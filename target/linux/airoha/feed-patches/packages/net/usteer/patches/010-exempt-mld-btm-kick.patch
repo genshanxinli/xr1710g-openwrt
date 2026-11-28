@@ -1,0 +1,66 @@
+From: OpenWrt XR1710G Maintainer <noreply@openwrt.org>
+Subject: [PATCH] usteer: exempt MLD interfaces from BTM steering and kick
+
+Multi-Link Operation (MLO) interfaces (phy*-mld* / ap-mld*) manage
+multi-link steering in mac80211/hostapd; issuing usteer BTM requests,
+band steering, or forced kicks on "-mld" interfaces disrupts MLD links.
+Skip BTM/band-steering/kick operations when ln->iface contains "-mld".
+
+Origin: local
+
+--- a/band_steering.c
++++ b/band_steering.c
+@@ -89,6 +89,9 @@ void usteer_band_steering_perform_stee
+ 	if (!config.band_steering_interval)
+ 		return;
+ 
++	if (ln->iface && strstr(ln->iface, "-mld") != NULL)
++		return;
++
+ 	/* Band-Steering is only available on 2.4 GHz interfaces */
+ 	if (ln->node.freq > 4000)
+ 		return;
+--- a/policy.c
++++ b/policy.c
+@@ -634,6 +634,9 @@ usteer_local_node_kick(struct usteer_loc
+ 		.node_local = &ln->node,
+ 	};
+ 
++	if (ln->iface && strstr(ln->iface, "-mld") != NULL)
++		return;
++
+ 	usteer_local_node_perform_kick(ln);
+ 
+ 	usteer_local_node_snr_kick(ln);
+--- a/ubus.c
++++ b/ubus.c
+@@ -680,6 +680,9 @@ int usteer_ubus_bss_transition_request(s
+ {
+ 	struct usteer_local_node *ln = container_of(si->node, struct usteer_local_node, node);
+ 
++	if (ln->iface && strstr(ln->iface, "-mld") != NULL)
++		return 0;
++
+ 	blob_buf_init(&b, 0);
+ 	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
+ 	blobmsg_add_u32(&b, "dialog_token", dialog_token);
+@@ -714,6 +717,9 @@ int usteer_ubus_band_steering_request(st
+ 	struct usteer_node *node;
+ 	void *c;
+ 
++	if (ln->iface && strstr(ln->iface, "-mld") != NULL)
++		return 0;
++
+ 	blob_buf_init(&b, 0);
+ 	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
+ 	blobmsg_add_u32(&b, "dialog_token", dialog_token);
+@@ -781,6 +787,9 @@ void usteer_ubus_kick_client(struct sta_
+ {
+ 	struct usteer_local_node *ln = container_of(si->node, struct usteer_local_node, node);
+ 
++	if (ln->iface && strstr(ln->iface, "-mld") != NULL)
++		return;
++
+ 	blob_buf_init(&b, 0);
+ 	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
+ 	blobmsg_add_u32(&b, "reason", kick_reason_code);

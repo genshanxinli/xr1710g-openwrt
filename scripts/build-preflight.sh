@@ -143,7 +143,8 @@ check_scripts() {
 		"$TOPDIR/package/boot/uboot-tools/uboot-envtools/files/uboot-envtools.sh" \
 		"$TOPDIR/package/network/services/hostapd/files/wpad.init" \
 		"$TOPDIR/package/network/config/netifd/files/etc/init.d/network" \
-		"$TOPDIR/scripts/flash-gate.sh" "$TOPDIR/scripts/build-preflight.sh"; do
+		"$TOPDIR/scripts/flash-gate.sh" "$TOPDIR/scripts/build-preflight.sh" \
+		"$TOPDIR/scripts/apply-feed-patches.sh"; do
 		[ -f "$f" ] && printf '%s\n' "$f" >> "$list"
 	done
 	for d in "$TOPDIR"/package/luci-app-*; do
@@ -708,7 +709,16 @@ PY
 	fi
 }
 
-[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; }
+check_feed_patches() {
+	[ -f "$TOPDIR/scripts/apply-feed-patches.sh" ] || return 0
+	if fp_out=$(TOPDIR="$TOPDIR" sh "$TOPDIR/scripts/apply-feed-patches.sh" --check 2>&1); then
+		ok "${fp_out#OK: }"
+	else
+		fail "feed patches: $(printf '%s' "$fp_out" | tr '\n' '; ')"
+	fi
+}
+
+[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; check_feed_patches; }
 [ "$DO_PATCHES" = 1 ] && check_patch_queue
 [ "$FAILS" -eq 0 ] || { printf 'build-preflight: %d failure(s)\n' "$FAILS" >&2; exit 1; }
 exit 0
