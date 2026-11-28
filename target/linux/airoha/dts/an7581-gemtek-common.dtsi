@@ -95,6 +95,51 @@
 				};
 			};
 		};
+
+		wifi-2g-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+
+			thermal-sensors = <&mt7996 0>;
+
+			trips {
+				wifi-2g-hot {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+			};
+		};
+
+		wifi-5g-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+
+			thermal-sensors = <&mt7996 1>;
+
+			trips {
+				wifi-5g-hot {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+			};
+		};
+
+		wifi-6g-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+
+			thermal-sensors = <&mt7996 2>;
+
+			trips {
+				wifi-6g-hot {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+			};
+		};
 	};
 };
 
@@ -250,10 +295,11 @@
 		#address-cells = <3>;
 		#size-cells = <2>;
 
-		wifi@0,0 {
+		mt7996: wifi@0,0 {
 			reg = <0 0 0 0 0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+			#thermal-sensor-cells = <1>;
 			nvmem-cells = <&eeprom>;
 			nvmem-cell-names = "eeprom";
 			airoha,npu = <&npu>;

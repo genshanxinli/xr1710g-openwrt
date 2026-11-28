@@ -371,18 +371,34 @@
 			};
 		};
 
-		/* Conservative hot-only trip; cooling and critical trips stay on cpu-thermal */
+		/* Passive throttling and hot trip for CPU die sensor (no HW IRQ on thermal 1) */
 		cpu_die_thermal: cpu-die-thermal {
-			polling-delay-passive = <0>;
-			polling-delay = <0>;
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
 
 			thermal-sensors = <&thermal 1>;
 
 			trips {
+				cpu_die_passive: cpu-die-passive {
+					temperature = <95000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
 				cpu_die_hot: cpu-die-hot {
 					temperature = <105000>;
 					hysteresis = <5000>;
 					type = "hot";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_die_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
