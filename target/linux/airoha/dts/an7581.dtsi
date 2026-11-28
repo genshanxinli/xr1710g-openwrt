@@ -63,7 +63,7 @@
 		npu_dma: npu-dma {
 			compatible = "shared-dma-pool";
 			no-map;
-			size = <0x0 0x1000000>;
+			size = <0x0 0xc00000>;
 			alignment = <0x0 0x100000>;
 			alloc-ranges = <0x0 0x91000000 0x0 0x2f000000>;
 		};
