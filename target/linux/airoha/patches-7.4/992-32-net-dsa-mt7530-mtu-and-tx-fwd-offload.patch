@@ -1,0 +1,40 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:11:00 +0800
+Subject: [PATCH] net: dsa: mt7530: relax 1522B MTU cap to 1552B and enable tx_fwd_offload
+
+Relax MT7530_GMACCR MAX_RX_PKT_LEN selection in mt7530_port_change_mtu()
+so length <= 1552 sets MAX_RX_PKT_LEN_1552 instead of 1522 (allowing
+802.1Q/QinQ/PPPoE overhead without truncation while preserving
+MAX_RX_JUMBO for isolated 9000-MTU wired ports/VLANs).
+
+Set *tx_fwd_offload = true in mt7530_port_bridge_join() so DSA L2
+forwarding between bridged switch ports (lan3/lan4) offloads directly to
+MT7530 switch hardware.
+
+Origin: local, xr1710g XR-15 XR-17
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -1393,11 +1393,7 @@
+ 
+ 	/* RX length also includes Ethernet header, MTK tag, and FCS length */
+ 	length = new_mtu + ETH_HLEN + MTK_HDR_LEN + ETH_FCS_LEN;
+-	if (length <= 1522) {
+-		val |= MAX_RX_PKT_LEN_1522;
+-	} else if (length <= 1536) {
+-		val |= MAX_RX_PKT_LEN_1536;
+-	} else if (length <= 1552) {
++	if (length <= 1552) {
+ 		val |= MAX_RX_PKT_LEN_1552;
+ 	} else {
+ 		val &= ~MAX_RX_JUMBO_MASK;
+@@ -1566,6 +1562,8 @@
+ 
+ 	mutex_unlock(&priv->reg_mutex);
+ 
++	*tx_fwd_offload = true;
++
+ 	return 0;
+ }
+ 

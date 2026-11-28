@@ -1,0 +1,23 @@
+#!/bin/sh
+# Enforce low-latency EEE off policy:
+# - 10G RTL8261BE ports (wan, lan2): EEE permanently OFF.
+# - 1G MT7530 GPHYs (lan3, lan4): EEE OFF by default unless network.@globals[0].gphy_eee='1'.
+
+[ "$ACTION" = "add" ] || [ "$ACTION" = "move" ] || exit 0
+command -v ethtool >/dev/null 2>&1 || exit 0
+
+case "$DEVICENAME" in
+wan|lan2)
+	ethtool --set-eee "$DEVICENAME" eee off >/dev/null 2>&1 || true
+	;;
+lan3|lan4)
+	eee_opt="$(uci -q get network.@globals[0].gphy_eee 2>/dev/null)"
+	if [ "$eee_opt" = "1" ]; then
+		ethtool --set-eee "$DEVICENAME" eee on >/dev/null 2>&1 || true
+	else
+		ethtool --set-eee "$DEVICENAME" eee off >/dev/null 2>&1 || true
+	fi
+	;;
+esac
+
+exit 0
