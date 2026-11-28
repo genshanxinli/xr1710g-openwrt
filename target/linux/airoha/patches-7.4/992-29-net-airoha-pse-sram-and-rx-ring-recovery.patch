@@ -1,0 +1,177 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:08:00 +0800
+Subject: [PATCH] net: airoha: recover unused GDM3 PSE SRAM, skip dead QDMA0 LRO/unwired RX rings, and balance RX IRQs
+
+Zero FE_PSE_PORT_GDM3 OQ_RSV when gdm3 (reg = <3>) is absent from the
+device tree, reclaiming 384 PSE SRAM pages (48 KiB).
+
+Skip unwired RX rings (10, 14, 16..20) via RX_IRQ_ACTIVE_MASK and skip
+unused QDMA0 (id == 0) RX24..31 LRO rings when QDMA0 serves multiple LAN
+MACs (gdm1 + gdm4), while keeping QDMA1 (id == 1, wan) HW LRO rings
+fully allocated. Raise Ring 0 page_pool size to min_t(u32, ndesc, 1024),
+enlarge multi-gig RX rings (2, 4, 11, 15) from 256 to 512 descriptors,
+and rebalance RX_IRQ0..3_BANK_PIN_MASK evenly across all 4 IRQ banks
+(mutually disjoint, exact union 0xffe0bbff).
+
+Origin: local, xr1710g XR-11
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -41,13 +41,13 @@
+ #define HW_DSCP_NUM			2048
+ #define IRQ_QUEUE_LEN(_n)		((_n) ? 1024 : 2048)
+ #define TX_DSCP_NUM			1024
+-/* Ring 0: 1024; multi-gig rings (2, 4, 11, 15): 256; LRO (>= 24) and
++/* Ring 0: 1024; multi-gig rings (2, 4, 11, 15): 512; LRO (>= 24) and
+  * unwired non-IRQ rings (10, 14, 16..20): 32; other active IRQ rings: 128.
+  */
+ #define RX_DSCP_NUM(_n)					\
+ 	((_n) ==  0 ? 1024 :				\
+ 	 (_n) ==  2 || (_n) ==  4 ||			\
+-	 (_n) == 11 || (_n) == 15 ? 256 :		\
++	 (_n) == 11 || (_n) == 15 ? 512 :		\
+ 	 (_n) >= 24 || (_n) == 10 || (_n) == 14 ||	\
+ 	 ((_n) >= 16 && (_n) <= 20) ? 32 : 128)
+ 
+@@ -564,10 +564,13 @@
+ };
+ 
+ /* RX queue to IRQ mapping: BIT(q) in IRQ(n) */
+-#define RX_IRQ0_BANK_PIN_MASK			0xbb9f
+-#define RX_IRQ1_BANK_PIN_MASK			0xffe00000
+-#define RX_IRQ2_BANK_PIN_MASK			0x20
+-#define RX_IRQ3_BANK_PIN_MASK			0x40
++#define RX_IRQ0_BANK_PIN_MASK			0x11201103
++#define RX_IRQ1_BANK_PIN_MASK			0x22402084
++#define RX_IRQ2_BANK_PIN_MASK			0x44800218
++#define RX_IRQ3_BANK_PIN_MASK			0x88008860
++#define RX_IRQ_ACTIVE_MASK			\
++	(RX_IRQ0_BANK_PIN_MASK | RX_IRQ1_BANK_PIN_MASK | \
++	 RX_IRQ2_BANK_PIN_MASK | RX_IRQ3_BANK_PIN_MASK)
+ #define RX_IRQ_BANK_PIN_MASK(_n)		\
+ 	(((_n) == 3) ? RX_IRQ3_BANK_PIN_MASK :	\
+ 	 ((_n) == 2) ? RX_IRQ2_BANK_PIN_MASK :	\
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -403,6 +403,40 @@
+ 		airoha_fe_set_pse_oq_rsv(eth, port, q, weight);
+ }
+ 
++static bool airoha_has_gdm_mac(struct airoha_eth *eth, u32 reg)
++{
++	struct device_node *np;
++	u32 val;
++
++	for_each_available_child_of_node(eth->dev->of_node, np) {
++		if (!of_device_is_compatible(np, "airoha,eth-mac"))
++			continue;
++		if (!of_property_read_u32(np, "reg", &val) && val == reg) {
++			of_node_put(np);
++			return true;
++		}
++	}
++
++	return false;
++}
++
++static int airoha_count_lan_gdm_macs(struct airoha_eth *eth)
++{
++	struct device_node *np;
++	int count = 0;
++	u32 val;
++
++	for_each_available_child_of_node(eth->dev->of_node, np) {
++		if (!of_device_is_compatible(np, "airoha,eth-mac"))
++			continue;
++		if (!of_property_read_u32(np, "reg", &val) &&
++		    val != AIROHA_GDM2_IDX)
++			count++;
++	}
++
++	return count;
++}
++
+ static void airoha_fe_pse_ports_init(struct airoha_eth *eth)
+ {
+ 	int q;
+@@ -428,8 +462,13 @@
+ 	for (q = 6; q < pse_port_num_queues[FE_PSE_PORT_GDM2]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_GDM2, q, 0);
+ 	/* GDM3 */
+-	airoha_pse_tune_port(eth, FE_PSE_PORT_GDM3,
+-			     pse_port_weight[FE_PSE_PORT_GDM3]);
++	if (airoha_has_gdm_mac(eth, AIROHA_GDM3_IDX)) {
++		airoha_pse_tune_port(eth, FE_PSE_PORT_GDM3,
++				     pse_port_weight[FE_PSE_PORT_GDM3]);
++	} else {
++		for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_GDM3]; q++)
++			airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_GDM3, q, 0);
++	}
+ 	/* PPE1 */
+ 	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_PPE1]; q++) {
+ 		u32 weight = q < pse_port_num_queues[FE_PSE_PORT_PPE1] / 2 ?
+@@ -1115,7 +1154,7 @@
+ 				     struct airoha_qdma *qdma, int ndesc)
+ {
+ 	struct page_pool_params pp_params = {
+-		.pool_size = 256,
++		.pool_size = min_t(u32, ndesc, 1024),
+ 		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+ 		.dma_dir = DMA_FROM_DEVICE,
+ 		.nid = NUMA_NO_NODE,
+@@ -1223,16 +1262,21 @@
+ 
+ static int airoha_qdma_init_rx(struct airoha_qdma *qdma)
+ {
++	int id = qdma - &qdma->eth->qdma[0];
++	bool skip_lan_lro = !id && airoha_count_lan_gdm_macs(qdma->eth) > 1;
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		int err;
+ 
+-		if (!(RX_DONE_INT_MASK & BIT(i))) {
++		if (!(RX_IRQ_ACTIVE_MASK & BIT(i))) {
+ 			/* rx-queue not binded to irq */
+ 			continue;
+ 		}
+ 
++		if (skip_lan_lro && airoha_qdma_is_lro_queue(&qdma->q_rx[i]))
++			continue;
++
+ 		err = airoha_qdma_init_rx_queue(&qdma->q_rx[i], qdma,
+ 						RX_DSCP_NUM(i));
+ 		if (err)
+@@ -1755,20 +1799,27 @@
+ 
+ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
+ {
++	u32 rx_active_mask = 0;
+ 	int i;
+ 
++	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++)
++		if (qdma->q_rx[i].ndesc)
++			rx_active_mask |= BIT(i);
++
+ 	for (i = 0; i < ARRAY_SIZE(qdma->irq_banks); i++) {
++		u32 bank_mask = RX_IRQ_BANK_PIN_MASK(i) & rx_active_mask;
++
+ 		/* clear pending irqs */
+ 		airoha_qdma_wr(qdma, REG_INT_STATUS(i), 0xffffffff);
+ 		/* setup rx irqs */
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX0,
+-				       INT_RX0_MASK(RX_IRQ_BANK_PIN_MASK(i)));
++				       INT_RX0_MASK(bank_mask));
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX1,
+-				       INT_RX1_MASK(RX_IRQ_BANK_PIN_MASK(i)));
++				       INT_RX1_MASK(bank_mask));
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX2,
+-				       INT_RX2_MASK(RX_IRQ_BANK_PIN_MASK(i)));
++				       INT_RX2_MASK(bank_mask));
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[i], QDMA_INT_REG_IDX3,
+-				       INT_RX3_MASK(RX_IRQ_BANK_PIN_MASK(i)));
++				       INT_RX3_MASK(bank_mask));
+ 	}
+ 	/* setup tx irqs */
+ 	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
