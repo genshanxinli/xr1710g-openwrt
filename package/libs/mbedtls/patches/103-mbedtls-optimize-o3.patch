@@ -1,0 +1,30 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] mbedtls: compile release build with -O3
+
+Override mbedtls's hardcoded -O2 release flag in CMakeLists.txt with -O3
+for higher throughput on asymmetric/symmetric crypto paths (AES/ChaCha20/
+SHA/ECDSA) alongside LTO.
+
+Origin: local, xr1710g XR-42
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/CMakeLists.txt	2026-11-28 17:33:43.232785742 +0800
++++ b/CMakeLists.txt	2026-11-28 17:33:43.233749119 +0800
+@@ -332,7 +332,7 @@
+     if (GCC_VERSION VERSION_GREATER 7.0 OR GCC_VERSION VERSION_EQUAL 7.0)
+       set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wformat-overflow=2 -Wformat-truncation")
+     endif()
+-    set(CMAKE_C_FLAGS_RELEASE     "-O2")
++    set(CMAKE_C_FLAGS_RELEASE     "-O3")
+     set(CMAKE_C_FLAGS_DEBUG       "-O0 -g3")
+     set(CMAKE_C_FLAGS_COVERAGE    "-O0 -g3 --coverage")
+     # Old GCC versions hit a performance problem with test_suite_pkwrite
+@@ -359,7 +359,7 @@
+ 
+ if(CMAKE_COMPILER_IS_CLANG)
+     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wwrite-strings -Wmissing-prototypes -Wpointer-arith -Wimplicit-fallthrough -Wshadow -Wvla -Wformat=2 -Wno-format-nonliteral")
+-    set(CMAKE_C_FLAGS_RELEASE     "-O2")
++    set(CMAKE_C_FLAGS_RELEASE     "-O3")
+     set(CMAKE_C_FLAGS_DEBUG       "-O0 -g3")
+     set(CMAKE_C_FLAGS_COVERAGE    "-O0 -g3 --coverage")
+     set(CMAKE_C_FLAGS_ASAN        "-fsanitize=address -fno-common -fsanitize=undefined -fno-sanitize-recover=all -O3")

@@ -10,7 +10,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=mbedtls
 PKG_VERSION:=3.6.8
 PKG_RELEASE:=2
-PKG_BUILD_FLAGS:=no-mips16 gc-sections no-lto
+PKG_BUILD_FLAGS:=no-mips16 gc-sections lto
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.bz2
 PKG_SOURCE_URL=https://github.com/Mbed-TLS/$(PKG_NAME)/releases/download/$(PKG_NAME)-$(PKG_VERSION)
