@@ -1,0 +1,108 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:09:00 +0800
+Subject: [PATCH] net: airoha: wire 802.3x MAC pause control and tune GDM2 PSE watermarks
+
+Update GDM_INGRESS_FC_EN_MASK in REG_GDM_INGRESS_CFG(port->id) based on
+tx_pause || rx_pause in airoha_mac_link_up() (and clear in
+airoha_mac_link_down()) for all GDM ports, and expose phylink pause
+parameters via ethtool_ops.{get,set}_pauseparam.
+
+Reinvest the reclaimed GDM3 PSE SRAM pages into GDM2 active queues 0..5
+(up to PSE_QUEUE_RSV_PAGES * 2 = 128 pages/queue within shared pool
+headroom), leaving unused queues 6..31 at 0 and keeping QDMA1 buf_size
+(1024 bytes) completely untouched.
+
+Origin: local, xr1710g XR-12
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -469,6 +469,24 @@
+ 		for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_GDM3]; q++)
+ 			airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_GDM3, q, 0);
+ 	}
++	/* GDM2 active queues 0..5: double OQ reserve within headroom */
++	{
++		u32 fq_limit = airoha_fe_get(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK);
++		u32 all_rsv = airoha_fe_get_pse_all_rsv(eth);
++		u32 orig_sum = 0, base_rsv, max_weight, weight;
++
++		for (q = 0; q < 6; q++)
++			orig_sum += airoha_fe_get_pse_queue_rsv_pages(eth,
++								     FE_PSE_PORT_GDM2,
++								     q);
++		base_rsv = all_rsv > orig_sum ? all_rsv - orig_sum : 0;
++		max_weight = fq_limit > base_rsv + 0x400 ?
++			     (fq_limit - base_rsv - 0x400) / 6 : 0;
++		weight = min_t(u32, PSE_QUEUE_RSV_PAGES * 2, max_weight);
++		for (q = 0; q < 6; q++)
++			airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_GDM2, q,
++						 weight);
++	}
+ 	/* PPE1 */
+ 	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_PPE1]; q++) {
+ 		u32 weight = q < pse_port_num_queues[FE_PSE_PORT_PPE1] / 2 ?
+@@ -3220,6 +3238,22 @@
+ 	return 0;
+ }
+ 
++static void airoha_ethtool_get_pauseparam(struct net_device *netdev,
++					  struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	phylink_ethtool_get_pauseparam(dev->phylink, pause);
++}
++
++static int airoha_ethtool_set_pauseparam(struct net_device *netdev,
++					 struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	return phylink_ethtool_set_pauseparam(dev->phylink, pause);
++}
++
+ static const char airoha_ethtool_stats_keys[][ETH_GSTRING_LEN] = {
+ 	"tx_ok_pkts",
+ 	"tx_ok_bytes",
+@@ -4266,6 +4300,8 @@
+ 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
+ 	.get_coalesce		= airoha_ethtool_get_coalesce,
+ 	.set_coalesce		= airoha_ethtool_set_coalesce,
++	.get_pauseparam		= airoha_ethtool_get_pauseparam,
++	.set_pauseparam		= airoha_ethtool_set_pauseparam,
+ 	.get_link		= ethtool_op_get_link,
+ };
+ 
+@@ -4338,6 +4374,12 @@
+ 	u32 frag_size_tx, frag_size_rx;
+ 	u32 mask, val;
+ 
++	spin_lock_bh(&port->lock);
++	airoha_fe_rmw(eth, REG_GDM_INGRESS_CFG(port->id),
++		      GDM_INGRESS_FC_EN_MASK,
++		      (tx_pause || rx_pause) ? GDM_INGRESS_FC_EN_MASK : 0);
++	spin_unlock_bh(&port->lock);
++
+ 	/* TX/RX frag is configured only for GDM4 */
+ 	if (port->id != AIROHA_GDM4_IDX)
+ 		return;
+@@ -4385,10 +4427,17 @@
+ 	spin_unlock_bh(&port->lock);
+ }
+ 
+-/* Nothing to do in MAC, everything is handled in PCS */
+ static void airoha_mac_link_down(struct phylink_config *config, unsigned int mode,
+ 				 phy_interface_t interface)
+ {
++	struct airoha_gdm_dev *dev = container_of(config, struct airoha_gdm_dev,
++						  phylink_config);
++	struct airoha_gdm_port *port = dev->port;
++
++	spin_lock_bh(&port->lock);
++	airoha_fe_clear(dev->eth, REG_GDM_INGRESS_CFG(port->id),
++			GDM_INGRESS_FC_EN_MASK);
++	spin_unlock_bh(&port->lock);
+ }
+ 
+ static const struct phylink_mac_ops airoha_phylink_ops = {
