@@ -2,7 +2,10 @@
 # Manage hardware LRO on the physical WAN (GDM2/QDMA1) netdev; resolves VLAN parents.
 
 [ "$ACTION" = ifup ] || [ "$ACTION" = ifupdate ] || [ "$ACTION" = ifdown ] || exit 0
-[ "$INTERFACE" = wan ] || exit 0
+case "$INTERFACE" in
+wan|lan) ;;
+*) exit 0 ;;
+esac
 
 command -v ethtool >/dev/null || {
 	logger -t wan-lro "ethtool not installed, leaving LRO alone on $INTERFACE"
@@ -96,6 +99,19 @@ LOCK_FILE="$LOCK_DIR/wan-lro.lock"
 		sleep 1
 	done
 
+	if [ "$INTERFACE" = "lan" ]; then
+		case "$ACTION" in
+		ifup|ifupdate)
+			if [ -d "$SYS_NET/lan2" ]; then
+				# HL-06: never touch rx-lro on lan2 (GDM4/QDMA0); enable software UDP GRO forwarding only.
+				ethtool -K lan2 rx-udp-gro-forwarding on >/dev/null 2>&1 &&
+					logger -t wan-lro "rx-udp-gro-forwarding enabled on lan2"
+			fi
+			;;
+		esac
+		exit 0
+	fi
+
 	DEV="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.device' 2>/dev/null)"
 	[ -n "$DEV" ] || DEV="${DEVICE:-}"
 	[ -n "$DEV" ] || DEV="$(uci -q get network.wan.device 2>/dev/null)"
@@ -114,25 +130,26 @@ LOCK_FILE="$LOCK_DIR/wan-lro.lock"
 	fi
 
 	STATE="$(ethtool -k "$DEV" 2>/dev/null)"
-	case "$STATE" in
-	*"large-receive-offload: off [fixed]"*)
-		logger -t wan-lro "refusing to touch $DEV: LRO is fixed off"
-		exit 0
-		;;
-	esac
-
 	case "$ACTION" in
 	ifup|ifupdate)
+		ethtool -K "$DEV" rx-udp-gro-forwarding on >/dev/null 2>&1 || true
 		case "$STATE" in
+		*"large-receive-offload: off [fixed]"*)
+			logger -t wan-lro "refusing to touch $DEV: LRO is fixed off"
+			exit 0
+			;;
 		*"large-receive-offload: on"*)
 			exit 0
 			;;
 		esac
 		ethtool -K "$DEV" rx-lro on >/dev/null 2>&1 &&
-			logger -t wan-lro "LRO enabled on $DEV"
+			logger -t wan-lro "LRO and rx-udp-gro-forwarding enabled on $DEV"
 		;;
 	ifdown)
-		ethtool -K "$DEV" rx-lro off >/dev/null 2>&1
+		case "$STATE" in
+		*"large-receive-offload: off [fixed]"*) ;;
+		*) ethtool -K "$DEV" rx-lro off >/dev/null 2>&1 ;;
+		esac
 		;;
 	esac
 )
