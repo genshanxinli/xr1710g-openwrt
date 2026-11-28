@@ -177,6 +177,18 @@
 	status = "okay";
 };
 
+&scuclk {
+	airoha,assert-resets = <EN7581_EMMC_RST EN7581_USB_HOST_P0_RST EN7581_CRYPTO_RST>;
+};
+
+&usb0_phy {
+	status = "disabled";
+};
+
+&{/soc/crypto@1fb70000} {
+	status = "disabled";
+};
+
 &spi_nand {
 	#address-cells = <1>;
 	#size-cells = <1>;

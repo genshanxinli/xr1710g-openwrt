@@ -1,0 +1,114 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] clk: en7523: assert board-scoped unused resets from DT
+
+Boards such as the Gemtek XR1710G leave eMMC (mmc0), USB0 (usb0/usb0_phy),
+and the EIP-93 crypto engine unused on PCB and/or disabled in software,
+while other EN7581 boards (EVB, Nokia Valyrian/XG-040G-MD) actively use
+mmc0/usb0.
+
+Parse an optional board-scoped airoha,assert-resets cell array on
+airoha,en7581-scu in en7581_reset_register() and assert those reset lines
+after registering the reset controller, while enforcing an explicit HL-07
+deny-list rejecting EN7581_PCIE{0,1,2}_RST, EN7581_PCIC_PERSTOUT{0,1,2}_RST,
+and EN7581_USB_HOST_P1_U3_PHY_RST.
+
+Origin: local, xr1710g XR-37
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/clk/clk-en7523.c	2026-11-28 17:40:31.974128138 +0800
++++ b/drivers/clk/clk-en7523.c	2026-11-28 17:40:31.982315914 +0800
+@@ -12,6 +12,7 @@
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/reset-controller.h>
++#include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <dt-bindings/clock/en7523-clk.h>
+ #include <dt-bindings/reset/airoha,en7523-reset.h>
+@@ -1258,11 +1259,71 @@
+ 	.status = en7523_reset_status,
+ };
+ 
++static bool en7581_reset_is_protected(u32 rst_id)
++{
++	switch (rst_id) {
++	case EN7581_PCIE0_RST:
++	case EN7581_PCIE1_RST:
++	case EN7581_PCIE2_RST:
++	case EN7581_PCIC_PERSTOUT0_RST:
++	case EN7581_PCIC_PERSTOUT1_RST:
++	case EN7581_PCIC_PERSTOUT2_RST:
++	case EN7581_USB_HOST_P1_U3_PHY_RST:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static void en7581_assert_board_resets(struct device *dev,
++				       struct en_rst_data *rst_data)
++{
++	int count, i;
++	u32 *ids;
++
++	if (!of_device_is_compatible(dev->of_node, "airoha,en7581-scu"))
++		return;
++
++	count = of_property_count_u32_elems(dev->of_node,
++					    "airoha,assert-resets");
++	if (count <= 0)
++		return;
++
++	ids = kcalloc(count, sizeof(*ids), GFP_KERNEL);
++	if (!ids)
++		return;
++
++	if (of_property_read_u32_array(dev->of_node, "airoha,assert-resets",
++				       ids, count)) {
++		kfree(ids);
++		return;
++	}
++
++	for (i = 0; i < count; i++) {
++		u32 id = ids[i];
++
++		if (id >= rst_data->rcdev.nr_resets) {
++			dev_warn(dev, "ignoring invalid reset id %u\n", id);
++			continue;
++		}
++		if (en7581_reset_is_protected(id)) {
++			dev_warn(dev,
++				 "refusing to assert protected reset id %u\n",
++				 id);
++			continue;
++		}
++		en7523_reset_assert(&rst_data->rcdev, rst_data->idx_map[id]);
++	}
++
++	kfree(ids);
++}
++
+ static int en7581_reset_register(struct device *dev, void __iomem *base,
+ 				 const u16 *rst_map, int nr_resets,
+ 				 const u16 *rst_reg_ofs)
+ {
+ 	struct en_rst_data *rst_data;
++	int ret;
+ 
+ 	rst_data = devm_kzalloc_obj(dev, *rst_data);
+ 	if (!rst_data)
+@@ -1280,7 +1341,13 @@
+ 	rst_data->rcdev.owner = THIS_MODULE;
+ 	rst_data->rcdev.dev = dev;
+ 
+-	return devm_reset_controller_register(dev, &rst_data->rcdev);
++	ret = devm_reset_controller_register(dev, &rst_data->rcdev);
++	if (ret)
++		return ret;
++
++	en7581_assert_board_resets(dev, rst_data);
++
++	return 0;
+ }
+ 
+ static int en7581_serdes_phy_set_mode(struct phy *phy, enum phy_mode mode,
