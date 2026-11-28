@@ -24,6 +24,11 @@ case "$(board_name)" in
 gemtek,xr1710g-ubi)
 	uci_set_default band_steering_min_snr -60 -70
 	uci_set_default roam_scan_snr 0 -75
+	uci_set_default roam_trigger_snr 0 -78
+	uci_set_default signal_diff_threshold 0 8
+	uci_set_default roam_kick_delay 10000 15000
+	uci_set_default band_steering_signal_threshold 5 5
+	uci_set_default min_snr 0 0
 	if [ -z "$(uci -q get usteer.@usteer[0]._xr1710g_local_mode_init)" ]; then
 		_lm_cur=$(uci -q get usteer.@usteer[0].local_mode)
 		if [ -z "$_lm_cur" ] || [ "$_lm_cur" = "0" ]; then

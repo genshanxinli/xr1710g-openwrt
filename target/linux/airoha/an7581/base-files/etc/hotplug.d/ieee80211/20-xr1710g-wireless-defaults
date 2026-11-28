@@ -7,6 +7,18 @@ WIRELESS_CFG="${WIRELESS_CONFIG:-${IPKG_INSTROOT:-}/etc/config/wireless}"
 # shellcheck disable=SC1090,SC1091
 . "${IPKG_INSTROOT:-}/lib/functions.sh"
 [ "$(board_name)" = "gemtek,xr1710g-ubi" ] || exit 0
+
+enable_implicit_txbf() {
+	_txbf_root="${XR1710G_DEBUGFS_DIR:-/sys/kernel/debug/ieee80211}"
+	_txbf_node="$_txbf_root/${DEVICENAME:-phy0}/mt76/implicit_txbf"
+	[ -L "$_txbf_node" ] && return 0
+	[ -w "$_txbf_node" ] || return 0
+	_txbf_cur="$(cat "$_txbf_node" 2>/dev/null || true)"
+	[ "$_txbf_cur" = "1" ] || printf '1\n' > "$_txbf_node" 2>/dev/null || true
+}
+
+enable_implicit_txbf
+
 [ -s "$WIRELESS_CFG" ] || exit 0
 [ "$(uci -q get wireless.radio0._xr1710g_tuned)" = "1" ] && exit 0
 
@@ -39,6 +51,24 @@ set_from() {
 	[ "$_sf_match" -eq 1 ] || return 0
 	uci -q set "wireless.$_sf_sec.$_sf_opt=$_sf_val"
 	changed=1
+}
+
+has_sae_key() {
+	_hsk_sec="$1"
+	_hsk_key="$(uci -q get "wireless.$_hsk_sec.key")"
+	if [ -n "$_hsk_key" ]; then
+		_hsk_len=${#_hsk_key}
+		if [ "$_hsk_len" -ge 8 ] && [ "$_hsk_len" -le 63 ]; then
+			return 0
+		fi
+	fi
+	[ -n "$(uci -q get "wireless.$_hsk_sec.ppsk")" ] && return 0
+	[ -n "$(uci -q get "wireless.$_hsk_sec.sae_station_passwords")" ] && return 0
+	[ -n "$(uci -q get "wireless.$_hsk_sec.sae_password_file")" ] && return 0
+	case "$(uci -q get "wireless.$_hsk_sec.hostapd_bss_options")" in
+	*sae_password=*) return 0 ;;
+	esac
+	return 1
 }
 
 (
@@ -100,6 +130,52 @@ set_from() {
 		[ "$c1" = "$c2" ] || logger -t xr1710g-wifi "radio1/radio2 country mismatch ($c1 vs $c2); MT7996 shares one regdomain"
 		;;
 	esac
+
+	# 6 GHz mandates WPA3-SAE (H2E); ap.uc refuses SAE without a valid passphrase (SAE_NO_PASSWORD).
+	if uci -q get wireless.default_radio2 >/dev/null; then
+		case "$c2" in
+		00|ZZ|'') ;;
+		[A-Z][A-Z])
+			set_from default_radio2 encryption sae owe none
+			set_from default_radio2 ieee80211w 2 0 1
+			if has_sae_key default_radio2; then
+				set_from default_radio2 disabled 0 1
+			fi
+			;;
+		esac
+	fi
+
+	# Idempotently provision tri-band MLO AP preset if no mlo='1' section exists.
+	has_mlo=0
+	for _sec in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		if [ "$(uci -q get "wireless.$_sec.mlo")" = "1" ]; then
+			has_mlo=1
+			break
+		fi
+	done
+	if [ "$has_mlo" -eq 0 ] && ! uci -q get wireless.mlo0 >/dev/null 2>&1; then
+		uci -q set wireless.mlo0=wifi-iface
+		uci -q add_list wireless.mlo0.device=radio0
+		uci -q add_list wireless.mlo0.device=radio1
+		uci -q add_list wireless.mlo0.device=radio2
+		uci -q set wireless.mlo0.network=lan
+		uci -q set wireless.mlo0.mode=ap
+		uci -q set wireless.mlo0.mlo=1
+		uci -q set wireless.mlo0.ssid=OpenWrt-MLO
+		uci -q set wireless.mlo0.encryption=sae
+		uci -q set wireless.mlo0.ieee80211w=2
+		uci -q set wireless.mlo0.disassoc_low_ack=0
+		uci -q set wireless.mlo0.uapsd=0
+		uci -q set wireless.mlo0.max_inactivity=86400
+		uci -q set wireless.mlo0.ieee80211k=1
+		uci -q set wireless.mlo0.bss_transition=1
+		if has_sae_key mlo0; then
+			uci -q set wireless.mlo0.disabled=0
+		else
+			uci -q set wireless.mlo0.disabled=1
+		fi
+		changed=1
+	fi
 
 	uci -q set wireless.radio0._xr1710g_tuned='1'
 	uci -q commit wireless
