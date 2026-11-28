@@ -190,6 +190,7 @@
 };
 
 &spi_nand {
+	spi-max-frequency = <66666666>;
 	#address-cells = <1>;
 	#size-cells = <1>;
 

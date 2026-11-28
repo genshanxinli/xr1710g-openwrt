@@ -1,0 +1,406 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] spi: airoha-snfi: tune Dual-RX clock, persistent DMA, and safe zero-copy
+
+Optimize Airoha EN7581 SNFI Dual-RX throughput safely without enabling
+quad mode (HL-05) or 100 MHz / SIDLY phase scan / SNFI IRQ (§5 #9):
+- Clamp SNFI clock rate in airoha_snand_setup() to exact integer
+  400000000 / div <= min_t(u32, spi->max_speed_hz ?: 50000000, 66666666)
+  (matching clk-en7523.c's exact-division check for 50 MHz / 66.67 MHz)
+  and set ctrl->max_speed_hz = 66666666.
+- Track cur_mode in struct airoha_snand_ctrl to stay in SPI_MODE_DMA across
+  consecutive page reads/writes and only switch to SPI_MODE_MANUAL for
+  exec_op() or error recovery.
+- Allocate the bounce buffer via kzalloc(SPI_NAND_CACHE_SIZE, GFP_KERNEL)
+  (guaranteeing ARCH_DMA_MINALIGN 128B alignment) with devm cleanup and a
+  persistent DMA_BIDIRECTIONAL mapping synced to actual transfer bytes.
+- Enable strict zero-copy in dirmap_read() only when offs == 0,
+  virt_addr_valid(buf), !object_is_on_stack(buf),
+  IS_ALIGNED((uintptr_t)buf, ARCH_DMA_MINALIGN), and IS_ALIGNED(len, 64),
+  falling back cleanly to the persistent bounce buffer for UBI vmalloc
+  or unaligned/partial reads.
+
+Origin: local, xr1710g XR-46
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/spi/spi-airoha-snfi.c	2026-11-28 17:35:01.417602948 +0800
++++ b/drivers/spi/spi-airoha-snfi.c	2026-11-28 17:35:50.910255912 +0800
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/cache.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+@@ -14,12 +15,15 @@
+ #include <linux/limits.h>
+ #include <linux/math.h>
+ #include <linux/minmax.h>
++#include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
++#include <linux/sched/task_stack.h>
+ #include <linux/sizes.h>
++#include <linux/slab.h>
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
+ #include <linux/types.h>
+@@ -206,6 +210,7 @@
+ 
+ #define SPI_NAND_CACHE_SIZE			(SZ_4K + SZ_256)
+ #define SPI_MAX_TRANSFER_SIZE			511
++#define AIROHA_SNAND_MAX_CLK_HZ			66666666U
+ 
+ enum airoha_snand_mode {
+ 	SPI_MODE_AUTO,
+@@ -218,11 +223,19 @@
+ 	SPI_CHIP_SEL_LOW,
+ };
+ 
++struct airoha_snand_buf {
++	u8 *buf;
++	dma_addr_t dma_addr;
++	struct device *dma_dev;
++};
++
+ struct airoha_snand_ctrl {
+ 	struct device *dev;
+ 	struct regmap *regmap_ctrl;
+ 	struct regmap *regmap_nfi;
+ 	struct clk *spi_clk;
++	enum airoha_snand_mode cur_mode;
++	u32 cur_speed_hz;
+ };
+ 
+ static int airoha_snand_set_fifo_op(struct airoha_snand_ctrl *as_ctrl,
+@@ -335,6 +348,9 @@
+ {
+ 	int err;
+ 
++	if (as_ctrl->cur_mode == mode)
++		return 0;
++
+ 	switch (mode) {
+ 	case SPI_MODE_MANUAL: {
+ 		u32 val;
+@@ -342,29 +358,29 @@
+ 		err = regmap_write(as_ctrl->regmap_ctrl,
+ 				   REG_SPI_CTRL_NFI2SPI_EN, 0);
+ 		if (err)
+-			return err;
++			goto err_reset_mode;
+ 
+ 		err = regmap_write(as_ctrl->regmap_ctrl,
+ 				   REG_SPI_CTRL_READ_IDLE_EN, 0);
+ 		if (err)
+-			return err;
++			goto err_reset_mode;
+ 
+ 		err = regmap_read_poll_timeout(as_ctrl->regmap_ctrl,
+ 					       REG_SPI_CTRL_RDCTL_FSM, val,
+ 					       !(val & SPI_CTRL_RDCTL_FSM),
+ 					       0, 250 * USEC_PER_MSEC);
+ 		if (err)
+-			return err;
++			goto err_reset_mode;
+ 
+ 		err = regmap_write(as_ctrl->regmap_ctrl,
+ 				   REG_SPI_CTRL_MTX_MODE_TOG, 9);
+ 		if (err)
+-			return err;
++			goto err_reset_mode;
+ 
+ 		err = regmap_write(as_ctrl->regmap_ctrl,
+ 				   REG_SPI_CTRL_MANUAL_EN, SPI_CTRL_MANUAL_EN);
+ 		if (err)
+-			return err;
++			goto err_reset_mode;
+ 		break;
+ 	}
+ 	case SPI_MODE_DMA:
+@@ -372,24 +388,33 @@
+ 				   REG_SPI_CTRL_NFI2SPI_EN,
+ 				   SPI_CTRL_MANUAL_EN);
+ 		if (err < 0)
+-			return err;
++			goto err_reset_mode;
+ 
+ 		err = regmap_write(as_ctrl->regmap_ctrl,
+ 				   REG_SPI_CTRL_MTX_MODE_TOG, 0x0);
+ 		if (err < 0)
+-			return err;
++			goto err_reset_mode;
+ 
+ 		err = regmap_write(as_ctrl->regmap_ctrl,
+ 				   REG_SPI_CTRL_MANUAL_EN, 0x0);
+ 		if (err < 0)
+-			return err;
++			goto err_reset_mode;
+ 		break;
+ 	case SPI_MODE_AUTO:
+ 	default:
+ 		break;
+ 	}
+ 
+-	return regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_DUMMY, 0);
++	err = regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_DUMMY, 0);
++	if (err)
++		goto err_reset_mode;
++
++	as_ctrl->cur_mode = mode;
++	return 0;
++
++err_reset_mode:
++	as_ctrl->cur_mode = SPI_MODE_AUTO;
++	return err;
+ }
+ 
+ static int airoha_snand_write_data(struct airoha_snand_ctrl *as_ctrl,
+@@ -534,9 +559,9 @@
+ 
+ static int airoha_snand_dirmap_create(struct spi_mem_dirmap_desc *desc)
+ {
+-	u8 *txrx_buf = spi_get_ctldata(desc->mem->spi);
++	struct airoha_snand_buf *sbuf = spi_get_ctldata(desc->mem->spi);
+ 
+-	if (!txrx_buf)
++	if (!sbuf || !sbuf->buf)
+ 		return -EINVAL;
+ 
+ 	if (desc->info.offset + desc->info.length > U32_MAX)
+@@ -556,10 +581,11 @@
+ 					u64 offs, size_t len, void *buf)
+ {
+ 	struct spi_device *spi = desc->mem->spi;
++	struct airoha_snand_buf *sbuf = spi_get_ctldata(spi);
+ 	struct airoha_snand_ctrl *as_ctrl;
+-	u8 *txrx_buf = spi_get_ctldata(spi);
+ 	dma_addr_t dma_addr;
+ 	u32 val, rd_mode, opcode;
++	bool zerocopy;
+ 	size_t bytes;
+ 	int err;
+ 
+@@ -567,6 +593,11 @@
+ 
+ 	/* minimum oob size is 64 */
+ 	bytes = round_up(offs + len, 64);
++	zerocopy = (offs == 0 &&
++		    virt_addr_valid(buf) &&
++		    !object_is_on_stack(buf) &&
++		    IS_ALIGNED((uintptr_t)buf, ARCH_DMA_MINALIGN) &&
++		    IS_ALIGNED(len, 64));
+ 
+ 	/*
+ 	 * DUALIO and QUADIO opcodes are not supported by the spi controller,
+@@ -641,11 +672,17 @@
+ 	if (err)
+ 		goto error_dma_mode_off;
+ 
+-	dma_addr = dma_map_single(as_ctrl->dev, txrx_buf, SPI_NAND_CACHE_SIZE,
+-				  DMA_FROM_DEVICE);
+-	err = dma_mapping_error(as_ctrl->dev, dma_addr);
+-	if (err)
+-		goto error_dma_mode_off;
++	if (zerocopy) {
++		dma_addr = dma_map_single(as_ctrl->dev, buf, bytes,
++					  DMA_FROM_DEVICE);
++		err = dma_mapping_error(as_ctrl->dev, dma_addr);
++		if (err)
++			goto error_dma_mode_off;
++	} else {
++		dma_addr = sbuf->dma_addr;
++		dma_sync_single_for_device(as_ctrl->dev, dma_addr, bytes,
++					   DMA_BIDIRECTIONAL);
++	}
+ 
+ 	/* set dma addr */
+ 	err = regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR,
+@@ -727,19 +764,24 @@
+ 	/* DMA read need delay for data ready from controller to DRAM */
+ 	udelay(1);
+ 
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
+-			 DMA_FROM_DEVICE);
+-	err = airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+-	if (err < 0)
+-		return err;
+-
+-	memcpy(buf, txrx_buf + offs, len);
++	if (zerocopy) {
++		dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
++				 DMA_FROM_DEVICE);
++	} else {
++		dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
++					DMA_BIDIRECTIONAL);
++		memcpy(buf, sbuf->buf + offs, len);
++	}
+ 
+ 	return len;
+ 
+ error_dma_unmap:
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
+-			 DMA_FROM_DEVICE);
++	if (zerocopy)
++		dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
++				 DMA_FROM_DEVICE);
++	else
++		dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
++					DMA_BIDIRECTIONAL);
+ error_dma_mode_off:
+ 	airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+ 	return err;
+@@ -749,7 +791,8 @@
+ 					 u64 offs, size_t len, const void *buf)
+ {
+ 	struct spi_device *spi = desc->mem->spi;
+-	u8 *txrx_buf = spi_get_ctldata(spi);
++	struct airoha_snand_buf *sbuf = spi_get_ctldata(spi);
++	u8 *txrx_buf = sbuf->buf;
+ 	struct airoha_snand_ctrl *as_ctrl;
+ 	dma_addr_t dma_addr;
+ 	u32 wr_mode, val, opcode;
+@@ -830,11 +873,9 @@
+ 	if (err)
+ 		goto error_dma_mode_off;
+ 
+-	dma_addr = dma_map_single(as_ctrl->dev, txrx_buf, SPI_NAND_CACHE_SIZE,
+-				  DMA_TO_DEVICE);
+-	err = dma_mapping_error(as_ctrl->dev, dma_addr);
+-	if (err)
+-		goto error_dma_mode_off;
++	dma_addr = sbuf->dma_addr;
++	dma_sync_single_for_device(as_ctrl->dev, dma_addr, bytes,
++				   DMA_BIDIRECTIONAL);
+ 
+ 	/* set dma addr */
+ 	err = regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR,
+@@ -913,17 +954,14 @@
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
+-			 DMA_TO_DEVICE);
+-	err = airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+-	if (err < 0)
+-		return err;
++	dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
++				DMA_BIDIRECTIONAL);
+ 
+ 	return len;
+ 
+ error_dma_unmap:
+-	dma_unmap_single(as_ctrl->dev, dma_addr, SPI_NAND_CACHE_SIZE,
+-			 DMA_TO_DEVICE);
++	dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
++				DMA_BIDIRECTIONAL);
+ error_dma_mode_off:
+ 	airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+ 	return err;
+@@ -1018,19 +1056,80 @@
+ 	.exec_op = airoha_snand_exec_op,
+ };
+ 
++static void airoha_snand_free_buf(void *data)
++{
++	struct airoha_snand_buf *sbuf = data;
++
++	if (sbuf->dma_addr)
++		dma_unmap_single(sbuf->dma_dev, sbuf->dma_addr,
++				 SPI_NAND_CACHE_SIZE, DMA_BIDIRECTIONAL);
++	kfree(sbuf->buf);
++}
++
++static unsigned long airoha_snand_clamp_rate(u32 max_hz)
++{
++	u32 target = min_t(u32, max_hz ?: 50000000U, AIROHA_SNAND_MAX_CLK_HZ);
++	unsigned int div;
++
++	for (div = 6; div <= 40; div += 2) {
++		unsigned long rate = 400000000UL / div;
++
++		if (rate <= target)
++			return rate;
++	}
++
++	return 400000000UL / 40;
++}
++
+ static int airoha_snand_setup(struct spi_device *spi)
+ {
+ 	struct airoha_snand_ctrl *as_ctrl;
+-	u8 *txrx_buf;
++	struct airoha_snand_buf *sbuf;
++	unsigned long target_rate;
++	int err;
+ 
+-	/* prepare device buffer */
+ 	as_ctrl = spi_controller_get_devdata(spi->controller);
+-	txrx_buf = devm_kzalloc(as_ctrl->dev, SPI_NAND_CACHE_SIZE,
+-				GFP_KERNEL);
+-	if (!txrx_buf)
+-		return -ENOMEM;
++	sbuf = spi_get_ctldata(spi);
++	if (!sbuf) {
++		sbuf = devm_kzalloc(as_ctrl->dev, sizeof(*sbuf), GFP_KERNEL);
++		if (!sbuf)
++			return -ENOMEM;
++
++		/* Use kzalloc() for ARCH_DMA_MINALIGN cacheline alignment. */
++		sbuf->buf = kzalloc(SPI_NAND_CACHE_SIZE, GFP_KERNEL);
++		if (!sbuf->buf)
++			return -ENOMEM;
++
++		sbuf->dma_dev = as_ctrl->dev;
++		sbuf->dma_addr = dma_map_single(as_ctrl->dev, sbuf->buf,
++						SPI_NAND_CACHE_SIZE,
++						DMA_BIDIRECTIONAL);
++		err = dma_mapping_error(as_ctrl->dev, sbuf->dma_addr);
++		if (err) {
++			kfree(sbuf->buf);
++			sbuf->buf = NULL;
++			sbuf->dma_addr = 0;
++			return err;
++		}
+ 
+-	spi_set_ctldata(spi, txrx_buf);
++		err = devm_add_action_or_reset(as_ctrl->dev,
++					       airoha_snand_free_buf, sbuf);
++		if (err)
++			return err;
++
++		spi_set_ctldata(spi, sbuf);
++	}
++
++	target_rate = airoha_snand_clamp_rate(spi->max_speed_hz);
++	if (target_rate != as_ctrl->cur_speed_hz) {
++		err = clk_set_rate(as_ctrl->spi_clk, target_rate);
++		if (err)
++			dev_warn(as_ctrl->dev,
++				 "failed to set SNFI clock to %lu Hz (%d), keeping boot rate\n",
++				 target_rate, err);
++		else
++			as_ctrl->cur_speed_hz = target_rate;
++	}
+ 
+ 	return 0;
+ }
+@@ -1073,6 +1172,7 @@
+ 
+ 	as_ctrl = spi_controller_get_devdata(ctrl);
+ 	as_ctrl->dev = dev;
++	as_ctrl->cur_mode = SPI_MODE_AUTO;
+ 
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base))
+@@ -1123,6 +1223,7 @@
+ 				   : &airoha_snand_nodma_mem_ops;
+ 	ctrl->bits_per_word_mask = SPI_BPW_MASK(8);
+ 	ctrl->mode_bits = SPI_RX_DUAL;
++	ctrl->max_speed_hz = AIROHA_SNAND_MAX_CLK_HZ;
+ 	ctrl->setup = airoha_snand_setup;
+ 
+ 	err = airoha_snand_nfi_init(as_ctrl);
