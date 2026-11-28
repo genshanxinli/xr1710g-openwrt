@@ -50,6 +50,34 @@ msi_function() {
 	return 1
 }
 
+parent_pcie_irq() {
+	local dev="$1" real bridge
+
+	real=$(readlink -f "$dev" 2>/dev/null) || return 1
+	case "$real" in
+	*/pci[0-9a-fA-F]*:*)
+		bridge=${real%%/pci[0-9a-fA-F]*:*}
+		bridge=${bridge##*/}
+		;;
+	*)
+		return 1
+		;;
+	esac
+	[ -n "$bridge" ] || return 1
+
+	awk -v br="$bridge" '
+		/^[ \t]*[0-9]+:/ {
+			if (tolower($NF) == tolower(br)) {
+				irq = $0
+				sub(/:.*/, "", irq)
+				gsub(/[ \t]/, "", irq)
+				print irq
+				exit 0
+			}
+		}
+	' /proc/interrupts 2>/dev/null
+}
+
 unmovable_msi_functions() {
 	local dir irq cur
 
@@ -80,22 +108,34 @@ norm_mask() {
 }
 
 pin_irq() {
-	local irq="$1" cpu="$2" mask want cur dev err
+	local irq="$1" cpu="$2" mask want cur dev parent_irq err
 
 	mask=$(printf '%08x' "$((1 << cpu))")
 	want=$(printf '%x' "$((1 << cpu))")
-	cur=$(cat "/proc/irq/$irq/smp_affinity" 2>/dev/null)
-	[ "$(norm_mask "$cur")" = "$want" ] && return 0
 
 	dev=$(msi_function "$irq") || dev=""
 	if [ -n "$dev" ]; then
 		case " $NO_AFFINITY_MSI " in
 		*" $dev "*)
+			parent_irq=$(parent_pcie_irq "$dev") || parent_irq=""
+			if [ -n "$parent_irq" ] && [ -e "/proc/irq/$parent_irq/smp_affinity" ]; then
+				cur=$(cat "/proc/irq/$parent_irq/smp_affinity" 2>/dev/null)
+				[ "$(norm_mask "$cur")" = "$want" ] && return 0
+				if err=$(echo "$mask" 2>&1 > "/proc/irq/$parent_irq/smp_affinity"); then
+					log "irq $parent_irq (parent PCIe host of ${dev##*/}) pinned to cpu$cpu"
+					return 0
+				fi
+				log "irq $parent_irq (parent PCIe host of ${dev##*/}): smp_affinity write to $mask rejected${err:+ ($err)}; leaving default"
+				return 0
+			fi
 			log "irq $irq: skipped, MSI domain of ${dev##*/} has no affinity support"
 			return 0
 			;;
 		esac
 	fi
+
+	cur=$(cat "/proc/irq/$irq/smp_affinity" 2>/dev/null)
+	[ "$(norm_mask "$cur")" = "$want" ] && return 0
 
 	if err=$(echo "$mask" 2>&1 > "/proc/irq/$irq/smp_affinity"); then
 		log "irq $irq pinned to cpu$cpu"
