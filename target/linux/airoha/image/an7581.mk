@@ -113,7 +113,7 @@ define Device/gemtek_xr1710g-ubi
   DEVICE_ALT0_VENDOR := Brightspeed
   DEVICE_ALT0_MODEL := XR1710G
   DEVICE_ALT0_VARIANT := (UBI)
-  DEVICE_DTS := an7581-gemtek_xr1710g-ubi
+  DEVICE_DTS := an7581-gemtek_xr1710g-ubi an7581-gemtek_xr1710g-ubi-recovery
   DEVICE_COMPAT_VERSION := 2.0
   DEVICE_COMPAT_MESSAGE := Partition table has been changed to cooperate \
        with the vendor bootloader with regard to the BMT/BBT partition at \
@@ -134,7 +134,7 @@ define Device/gemtek_xr1710g-ubi
   KERNEL_IN_UBI := 1
   KERNEL := kernel-bin | gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
-	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 128k | append-metadata
+	fit lzma $$(KDIR)/image-an7581-gemtek_xr1710g-ubi-recovery.dtb with-initrd | pad-to 128k | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
   IMAGES := sysupgrade.itb
   # 263 * 124 KiB UBI LEB ceiling below ramoops@86ff0000 (0x85000000 + 0x1ff0000).

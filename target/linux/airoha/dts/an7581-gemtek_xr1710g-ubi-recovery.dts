@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "an7581-gemtek_xr1710g-ubi.dts"
+
+/ {
+	chosen {
+		bootargs = "console=ttyS0,115200 earlycon loglevel=4 mitigations=off ubi.block=0,fit root=/dev/fit0 rootwait";
+	};
+};

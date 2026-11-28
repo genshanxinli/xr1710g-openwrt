@@ -1,0 +1,38 @@
+From: OpenWrt XR1710G Maintainer <noreply@openwrt.org>
+Subject: [PATCH] libfstools: mount overlayfs with xino=off and larger options buffer
+
+On Linux 7.4 with CONFIG_OVERLAY_FS_XINO_AUTO=y, SquashFS lowerdir has
+a null UUID, causing overlayfs to emit "null uuid in non-single lower fs,
+falling back to xino=off,index=off,nfs_export=off" on every boot.
+
+Enlarge mount_options from 64 to 128 bytes in fopivot() so appending
+",xino=off" never truncates "/overlay/upper" + "/overlay/work", and pass
+xino=off explicitly with a bounds check.
+
+Origin: local
+
+--- a/libfstools/mount.c
++++ b/libfstools/mount.c
+@@ -113,7 +113,8 @@ start(char *source, char *target, char *
+ int
+ fopivot(char *rw_root, char *ro_root)
+ {
+-	char overlay[64], mount_options[64], upperdir[64], workdir[64], upgrade[64], upgrade_dest[64];
++	char overlay[64], mount_options[128], upperdir[64], workdir[64], upgrade[64], upgrade_dest[64];
++	int len;
+ 	struct stat st;
+ 
+ 	if (find_filesystem("overlay")) {
+@@ -126,8 +127,10 @@ fopivot(char *rw_root, char *ro_root)
+ 	snprintf(workdir, sizeof(workdir), "%s/work", rw_root);
+ 	snprintf(upgrade, sizeof(upgrade), "%s/sysupgrade.tgz", rw_root);
+ 	snprintf(upgrade_dest, sizeof(upgrade_dest), "%s/sysupgrade.tgz", upperdir);
+-	snprintf(mount_options, sizeof(mount_options), "lowerdir=/,upperdir=%s,workdir=%s",
+-		 upperdir, workdir);
++	len = snprintf(mount_options, sizeof(mount_options),
++		       "lowerdir=/,upperdir=%s,workdir=%s,xino=off", upperdir, workdir);
++	if (len < 0 || (size_t)len >= sizeof(mount_options))
++		return -1;
+ 
+ 	/*
+ 	 * Initialize SELinux security label on newly created overlay
