@@ -1,0 +1,81 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: gate periodic MCU STA queries and enable NPU STA stats
+
+Move UNI_ALL_STA_TXRX_RATE and UNI_ALL_STA_TXRX_{ADM_STAT,MSDU_COUNT}
+inside mt7996_is_primary_running_phy(phy) in mt7996_mac_work() so the
+chip-wide ALL_STA_INFO MCU tables are queried once instead of per-band,
+and gate all periodic STA info/rate/RSSI MCU queries on a NULL-guarded
+0-STA early-exit helper checking dev->mt76.phys[]->num_sta under
+dev->mt76.mutex.
+
+Expand STA offload stats reporting in mt7996_mac_work() and
+mt7996_sta_statistics() from mtk_wed_device_active() to also cover
+mt76_npu_device_active(&dev->mt76).
+
+Origin: local, xr1710g XR-33
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 4e57ac6..2360b87 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3090,6 +3090,22 @@ static bool mt7996_is_primary_running_phy(struct mt7996_phy *phy)
+ 	return phy == &dev->phy;
+ }
+ 
++static bool mt7996_dev_has_sta(struct mt7996_dev *dev)
++{
++	int i;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.phys); i++) {
++		struct mt76_phy *mphy = dev->mt76.phys[i];
++
++		if (mphy && mphy->num_sta)
++			return true;
++	}
++
++	return false;
++}
++
+ static void
+ mt7996_mac_token_check(struct mt7996_dev *dev)
+ {
+@@ -3160,14 +3176,16 @@ void mt7996_mac_work(struct work_struct *work)
+ 
+ 		mt7996_mac_update_stats(phy);
+ 
+-		mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
+-		if (mt7996_is_primary_running_phy(phy)) {
++		if (mt7996_is_primary_running_phy(phy) &&
++		    mt7996_dev_has_sta(dev)) {
++			mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
+ 			mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_AIR_TIME);
+ 			mt7996_mcu_get_per_sta_info(phy, UNI_PER_STA_RSSI);
+-		}
+-		if (mtk_wed_device_active(&phy->dev->mt76.mmio.wed)) {
+-			mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_ADM_STAT);
+-			mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_MSDU_COUNT);
++			if (mtk_wed_device_active(&dev->mt76.mmio.wed) ||
++			    mt76_npu_device_active(&dev->mt76)) {
++				mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_ADM_STAT);
++				mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_MSDU_COUNT);
++			}
+ 		}
+ 	}
+ 
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 8bf92f1..2498660 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2703,7 +2703,8 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
+ 		-(s8)ewma_avg_signal_read(&msta_link->avg_ack_signal);
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
+ 
+-	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
++	if (mtk_wed_device_active(&dev->mt76.mmio.wed) ||
++	    mt76_npu_device_active(&dev->mt76)) {
+ 		sinfo->tx_bytes = msta_link->wcid.stats.tx_bytes;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
+ 
