@@ -1,0 +1,66 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] PCI: mediatek-gen3: forward MSI IRQ affinity to parent GIC SPI
+
+Remove MSI_FLAG_NO_AFFINITY from MTK_MSI_FLAGS_REQUIRED and wire
+.irq_set_affinity on mtk_msi_bottom_irq_chip so userspace smp_affinity
+writes on MSI vectors (such as mt7996e on pcie0/pcie2) forward to
+the parent GIC SPI (pcie->irq) and update effective affinity.
+
+Origin: local, xr1710g XR-32
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/pci/controller/pcie-mediatek-gen3.c	2026-11-28 16:57:39.715033620 +0800
++++ b/drivers/pci/controller/pcie-mediatek-gen3.c	2026-11-28 16:57:51.986130216 +0800
+@@ -13,6 +13,7 @@
+ #include <linux/clk-provider.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
++#include <linux/interrupt.h>
+ #include <linux/irq.h>
+ #include <linux/irqchip/irq-msi-lib.h>
+ #include <linux/irqchip/chained_irq.h>
+@@ -614,7 +615,6 @@
+ 
+ #define MTK_MSI_FLAGS_REQUIRED (MSI_FLAG_USE_DEF_DOM_OPS	| \
+ 				MSI_FLAG_USE_DEF_CHIP_OPS	| \
+-				MSI_FLAG_NO_AFFINITY		| \
+ 				MSI_FLAG_PCI_MSI_MASK_PARENT)
+ 
+ #define MTK_MSI_FLAGS_SUPPORTED (MSI_GENERIC_FLAGS_MASK		| \
+@@ -687,11 +687,36 @@
+ 	raw_spin_unlock_irqrestore(&pcie->irq_lock, flags);
+ }
+ 
++static int mtk_msi_bottom_irq_set_affinity(struct irq_data *data,
++					   const struct cpumask *mask,
++					   bool force)
++{
++	struct mtk_gen3_pcie *pcie = data->domain->host_data;
++	const struct cpumask *eff;
++	int ret;
++
++	if (!pcie || pcie->irq <= 0 || cpumask_empty(mask))
++		return -EINVAL;
++
++	if (force)
++		ret = irq_force_affinity(pcie->irq, mask);
++	else
++		ret = irq_set_affinity(pcie->irq, mask);
++	if (ret)
++		return ret;
++
++	eff = irq_get_effective_affinity_mask(pcie->irq);
++	irq_data_update_effective_affinity(data, eff ? eff : mask);
++
++	return IRQ_SET_MASK_OK_DONE;
++}
++
+ static struct irq_chip mtk_msi_bottom_irq_chip = {
+ 	.irq_ack		= mtk_msi_bottom_irq_ack,
+ 	.irq_mask		= mtk_msi_bottom_irq_mask,
+ 	.irq_unmask		= mtk_msi_bottom_irq_unmask,
+ 	.irq_compose_msi_msg	= mtk_compose_msi_msg,
++	.irq_set_affinity	= mtk_msi_bottom_irq_set_affinity,
+ 	.name			= "MSI",
+ };
+ 

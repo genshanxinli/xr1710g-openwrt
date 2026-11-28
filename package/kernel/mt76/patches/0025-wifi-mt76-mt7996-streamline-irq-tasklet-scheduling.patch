@@ -1,0 +1,34 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: streamline irq_enable tasklet scheduling
+
+Avoid unconditionally scheduling dev->mt76.irq_tasklet on every
+mt7996_irq_enable() NAPI exit. Instead, flush the updated irqmask to
+MT_INT_MASK_CSR / MT_INT1_MASK_CSR directly and only schedule
+irq_tasklet when WED is active or an unmasked interrupt bit is already
+pending in MT_INT_SOURCE_CSR / MT_INT1_SOURCE_CSR.
+
+Origin: local, xr1710g XR-32
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 427c229..7d2e18b 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -957,11 +957,14 @@ void mt7996_dual_hif_set_irq_mask(struct mt7996_dev *dev, bool write_reg,
+ static inline void mt7996_irq_enable(struct mt7996_dev *dev, u32 mask)
+ {
+ 	if (dev->hif2)
+-		mt7996_dual_hif_set_irq_mask(dev, false, 0, mask);
++		mt7996_dual_hif_set_irq_mask(dev, true, 0, mask);
+ 	else
+-		mt76_set_irq_mask(&dev->mt76, 0, 0, mask);
++		mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, 0, mask);
+ 
+-	tasklet_schedule(&dev->mt76.irq_tasklet);
++	if (mtk_wed_device_active(&dev->mt76.mmio.wed) ||
++	    (mt76_rr(dev, MT_INT_SOURCE_CSR) & mask) ||
++	    (dev->hif2 && (mt76_rr(dev, MT_INT1_SOURCE_CSR) & mask)))
++		tasklet_schedule(&dev->mt76.irq_tasklet);
+ }
+ 
+ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
