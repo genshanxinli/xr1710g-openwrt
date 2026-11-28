@@ -123,7 +123,8 @@ define Device/gemtek_xr1710g-ubi
 		    airoha-en7581-mt7996-npu-firmware fitblk \
 		    kmod-hwmon-nct7802 kmod-mt7996-firmware kmod-nft-fullcone \
 		    rtl826x-firmware dumpimage procd-seccomp \
-		    kmod-br-netfilter wpad-mbedtls usteer ethtool-full \
+		    kmod-br-netfilter kmod-tls kmod-crypto-chacha20poly1305 \
+		    wpad-mbedtls usteer ethtool-full \
 		    luci-ssl luci-app-airoha-fancontrol luci-app-mlo \
 		    luci-app-airoha-flowsense
   UBINIZE_OPTS := -E 5

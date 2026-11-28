@@ -622,7 +622,93 @@ check_patch_queue() {
 	check_uboot_patch_queue
 }
 
-[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; }
+check_crypto_redline() {
+	if cr_out=$(python3 - "$TOPDIR" 2>&1 <<'PY'
+import os, re, sys
+
+top = sys.argv[1]
+bad = []
+PLUS_CRYPTO_RE = re.compile(r"\+crypto(?![A-Za-z0-9_-])")
+WOLFSSL_CPU_RE = re.compile(r"\blibwolfsslcpu-crypto\b")
+PKG_LINE_RE = re.compile(r"^\s*(?:DEFAULT_PACKAGES|DEVICE_PACKAGES)\b")
+EXCLUDED = {
+    os.path.normpath("package/libs/wolfssl/Makefile"),
+    os.path.normpath("package/libs/wolfssl/Config.in"),
+}
+
+cfg = os.path.join(top, ".config")
+if os.path.isfile(cfg):
+    with open(cfg, encoding="utf-8", errors="replace") as f:
+        for lineno, line in enumerate(f, 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if re.match(r"^CONFIG_PACKAGE_libwolfsslcpu-crypto=(?:y|m)\b", s):
+                bad.append(f".config:{lineno}: active libwolfsslcpu-crypto (HL-01)")
+            elif PLUS_CRYPTO_RE.search(s):
+                bad.append(f".config:{lineno}: forbidden +crypto flag (HL-01)")
+
+def scan_file(rel):
+    norm = os.path.normpath(rel)
+    if norm in EXCLUDED:
+        return
+    p = os.path.join(top, rel)
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    in_pkg_var = False
+    for lineno, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        is_comment = stripped.startswith("#")
+        if not is_comment:
+            if PLUS_CRYPTO_RE.search(raw):
+                bad.append(f"{rel}:{lineno}: forbidden +crypto (HL-01)")
+            if PKG_LINE_RE.match(raw):
+                in_pkg_var = True
+            if in_pkg_var and WOLFSSL_CPU_RE.search(raw):
+                bad.append(f"{rel}:{lineno}: forbidden libwolfsslcpu-crypto in packages (HL-01)")
+            elif WOLFSSL_CPU_RE.search(raw) and (rel.startswith("target/linux/airoha/") or rel.startswith("include/") or rel == "rules.mk" or rel.startswith("config/")):
+                bad.append(f"{rel}:{lineno}: forbidden libwolfsslcpu-crypto (HL-01)")
+            if in_pkg_var and not raw.rstrip("\r\n").endswith("\\"):
+                in_pkg_var = False
+
+for single in ("rules.mk",):
+    if os.path.isfile(os.path.join(top, single)):
+        scan_file(single)
+
+for root_dir in ("target/linux/airoha", "include", "config", "package"):
+    base = os.path.join(top, root_dir)
+    if not os.path.isdir(base):
+        continue
+    for cur, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "feeds"))
+        for fn in sorted(files):
+            full = os.path.join(cur, fn)
+            if os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, top)
+            if root_dir == "package":
+                norm = os.path.normpath(rel)
+                if norm in EXCLUDED:
+                    continue
+                if fn not in ("Makefile", "Config.in") and not fn.endswith(".mk"):
+                    continue
+            scan_file(rel)
+
+if bad:
+    print("; ".join(bad[:10]))
+    sys.exit(1)
+PY
+	); then
+		ok "crypto redline gate verified (no +crypto or libwolfsslcpu-crypto)"
+	else
+		fail "crypto redline: $cr_out"
+	fi
+}
+
+[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; }
 [ "$DO_PATCHES" = 1 ] && check_patch_queue
 [ "$FAILS" -eq 0 ] || { printf 'build-preflight: %d failure(s)\n' "$FAILS" >&2; exit 1; }
 exit 0
