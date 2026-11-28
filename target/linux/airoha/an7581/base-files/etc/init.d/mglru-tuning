@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# shellcheck disable=SC2034
+# Enable full Multi-Gen LRU capabilities (0x0007) on Gemtek XR1710G.
+
+START=12
+
+MGLRU_ENABLED="${XR1710G_MGLRU_ENABLED:-/sys/kernel/mm/lru_gen/enabled}"
+
+start() {
+	case "$(board_name)" in
+	gemtek,xr1710g*) ;;
+	*) return 0 ;;
+	esac
+
+	[ -L "$MGLRU_ENABLED" ] && return 0
+	[ -w "$MGLRU_ENABLED" ] || return 0
+	printf '0x0007\n' > "$MGLRU_ENABLED" 2>/dev/null || true
+}
