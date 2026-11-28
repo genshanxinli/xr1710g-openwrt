@@ -47,17 +47,18 @@
  
 --- a/net/netfilter/nf_flow_table_path.c
 +++ b/net/netfilter/nf_flow_table_path.c
-@@ -14,6 +14,9 @@
+@@ -14,6 +14,10 @@
  #include <net/netfilter/nf_conntrack_core.h>
  #include <net/netfilter/nf_conntrack_extend.h>
  #include <net/netfilter/nf_flow_table.h>
 +#include <linux/if_bridge.h>
++#include <linux/netfilter_bridge.h>
 +#include <net/route.h>
 +#include <net/ip6_route.h>
  
  static enum flow_offload_xmit_type nft_xmit_type(struct dst_entry *dst)
  {
-@@ -41,7 +44,7 @@
+@@ -41,7 +45,7 @@
  	return true;
  }
  
@@ -66,17 +67,18 @@
  				     const struct dst_entry *dst_cache,
  				     const struct nf_conn *ct,
  				     enum ip_conntrack_dir dir, u8 *ha,
-@@ -49,9 +52,6 @@
+@@ -49,10 +53,6 @@
  {
  	const void *daddr = &ct->tuplehash[!dir].tuple.src.u3;
  	struct net_device *dev = dst_cache->dev;
 -	struct net_device_path_ctx ctx = {
 -		.dev = dev,
+-		.ieee80211 = true,
 -	};
  	struct neighbour *n;
  	u8 nud_state;
  
-@@ -60,6 +60,9 @@
+@@ -61,6 +61,9 @@
  		goto out;
  	}
  
@@ -86,25 +88,28 @@
  	n = dst_neigh_lookup(dst_cache, daddr);
  	if (!n)
  		return -1;
-@@ -74,9 +77,8 @@
+@@ -75,9 +78,11 @@
  		return -1;
  
  out:
 -	ether_addr_copy(ctx.daddr, ha);
--
--	return dev_fill_forward_path(&ctx, stack);
++	ctx->dev = dev;
++	ctx->ieee80211 = true;
 +	ether_addr_copy(ctx->daddr, ha);
+ 
+-	return dev_fill_forward_path(&ctx, stack);
 +	return dev_fill_forward_path(ctx, stack);
  }
  
  struct nft_forward_info {
-@@ -105,12 +107,12 @@
+@@ -106,13 +111,13 @@
  
  	for (i = 0; i < stack->num_paths; i++) {
  		path = &stack->path[i];
 +		info->indev = path->dev;
  		switch (path->type) {
  		case DEV_PATH_ETHERNET:
+ 		case DEV_PATH_IEEE80211:
  		case DEV_PATH_DSA:
  		case DEV_PATH_VLAN:
  		case DEV_PATH_PPPOE:
@@ -112,19 +117,18 @@
  			if (is_zero_ether_addr(info->h_source))
  				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
  
-@@ -152,18 +154,21 @@
+@@ -156,8 +161,8 @@
  				info->num_encaps++;
  				break;
  			case DEV_PATH_BR_VLAN_UNTAG:
--				if (WARN_ON_ONCE(info->num_encaps-- == 0)) {
--					info->indev = NULL;
+-				if (info->num_encaps == 0)
+-					return -1;
 +				if (WARN_ON_ONCE(info->num_encaps == 0))
- 					break;
--				}
-+				info->num_encaps--;
++					break;
+ 
+ 				info->num_encaps--;
  				break;
- 			case DEV_PATH_BR_VLAN_KEEP:
- 				break;
+@@ -166,6 +171,11 @@
  			}
  			info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
  			break;
@@ -134,45 +138,56 @@
 +			info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
 +			break;
  		default:
--			info->indev = NULL;
- 			break;
+ 			return -1;
  		}
- 	}
-@@ -194,25 +199,55 @@
+@@ -199,22 +209,67 @@
  	return found;
  }
  
--static void nft_dev_forward_path(struct nf_flow_route *route,
--				 const struct nf_conn *ct,
--				 enum ip_conntrack_dir dir,
--				 struct nft_flowtable *ft)
+-static int nft_dev_forward_path(struct nf_flow_route *route,
 +static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 +				bool is_bridging, struct nf_flow_route *route,
-+				const struct nf_conn *ct, enum ip_conntrack_dir dir,
-+				enum ip_conntrack_dir skb_dir, struct nft_flowtable *ft)
+ 				const struct nf_conn *ct,
+ 				enum ip_conntrack_dir dir,
++				enum ip_conntrack_dir skb_dir,
+ 				struct nft_flowtable *ft)
  {
  	const struct dst_entry *dst = route->tuple[dir].dst;
  	struct net_device_path_stack stack;
 +	struct net_device_path_ctx ctx = {
-+		.dev	= dst->dev,
++		.dev = dst->dev,
++		.ieee80211 = true,
 +	};
  	struct nft_forward_info info = {};
 -	unsigned char ha[ETH_ALEN];
 +	unsigned char ha[ETH_ALEN] = {};
  	int i;
  
--	if (nft_dev_fill_forward_path(route, dst, ct, dir, ha, &stack) >= 0)
+-	if (nft_dev_fill_forward_path(route, dst, ct, dir, ha, &stack) < 0 ||
 +	if (is_bridging) {
 +		struct ethhdr *eth = eth_hdr(pkt->skb);
-+		__be16 vlan_proto;
-+		u16 vlan_id;
++		const struct net_device *vlan_dev;
++		__be16 vlan_proto = 0;
++		u16 vlan_id = 0;
 +
 +		memcpy(ha, skb_dir != dir ? eth->h_source : eth->h_dest, ETH_ALEN);
 +		memcpy(info.h_source, skb_dir != dir ? eth->h_dest : eth->h_source, ETH_ALEN);
 +
 +		rcu_read_lock();
-+		vlan_id = br_vlan_get_offload_info_rcu(pkt->skb->dev,
-+							pkt->skb, &vlan_proto);
++		if (skb_dir != dir) {
++			vlan_dev = NULL;
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++			vlan_dev = nf_bridge_get_physindev(pkt->skb, nft_net(pkt));
++#endif
++			if (!vlan_dev)
++				vlan_dev = nft_in(pkt);
++		} else {
++			vlan_dev = pkt->skb->dev;
++		}
++		if (vlan_dev)
++			vlan_id = br_vlan_get_offload_info_rcu(vlan_dev,
++							       pkt->skb,
++							       &vlan_proto);
 +		if (vlan_id) {
 +			ctx.num_vlans = 1;
 +			ctx.vlan[0].id = vlan_id;
@@ -188,29 +203,16 @@
 +		rcu_read_unlock();
 +	}
 +
-+	if (nft_dev_fill_forward_path(&ctx, dst, ct, dir, ha, &stack) >= 0)
- 		nft_dev_path_info(&stack, &info, ha, &ft->data);
++	if (nft_dev_fill_forward_path(&ctx, dst, ct, dir, ha, &stack) < 0 ||
+ 	    nft_dev_path_info(&stack, &info, ha, &ft->data) < 0)
+ 		return -ENOENT;
+ 
+-	if (!nft_flowtable_find_dev(info.indev, ft))
++	if (!info.indev || !nft_flowtable_find_dev(info.indev, ft))
+ 		return -ENOENT;
  
  	if (info.outdev)
- 		route->tuple[dir].out.ifindex = info.outdev->ifindex;
- 
--	if (!info.indev || !nft_flowtable_find_dev(info.indev, ft))
--		return;
-+	if (!info.indev ||
-+	    (!is_bridging && !nft_flowtable_find_dev(info.indev, ft)))
-+		return -ENOENT;
- 
- 	route->tuple[!dir].in.ifindex = info.indev->ifindex;
- 	for (i = 0; i < info.num_encaps; i++) {
-@@ -228,17 +263,52 @@
- 		route->tuple[dir].out.hw_ifindex = info.hw_outdev->ifindex;
- 		route->tuple[dir].xmit_type = info.xmit_type;
- 	}
-+
-+	return 0;
- }
- 
- int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+@@ -242,11 +297,46 @@
  		   struct nf_flow_route *route, enum ip_conntrack_dir dir,
  		   struct nft_flowtable *ft)
  {
@@ -232,11 +234,13 @@
 +				this_dst = rt ? &rt->dst : NULL;
 +				break;
 +			}
++#if IS_ENABLED(CONFIG_IPV6)
 +			case NFPROTO_IPV6: {
-+				struct rt6_info *rt = ip6_dst_alloc(nft_net(pkt), br_dev, 0);
++				struct rt6_info *rt = ip6_dst_alloc(nft_net(pkt), br_dev, DST_NOXFRM);
 +				this_dst = rt ? &rt->dst : NULL;
 +				break;
 +			}
++#endif
 +			}
 +		}
 +		rcu_read_unlock();
@@ -259,33 +263,22 @@
  	switch (nft_pf(pkt)) {
  	case NFPROTO_IPV4:
  		fl.u.ip4.daddr = ct->tuplehash[dir].tuple.src.u3.ip;
-@@ -269,13 +339,25 @@
+@@ -277,15 +367,16 @@
  		return -ENOENT;
  	}
  
 +skip_l3:
-+
  	nft_default_forward_path(route, this_dst, dir);
  	nft_default_forward_path(route, other_dst, !dir);
  
--	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH)
--		nft_dev_forward_path(route, ct, dir, ft);
--	if (route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH)
--		nft_dev_forward_path(route, ct, !dir, ft);
-+	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
-+	    nft_dev_forward_path(pkt, is_bridging, route, ct, dir, dir, ft) &&
-+	    is_bridging) {
-+		dst_release(route->tuple[dir].dst);
-+		dst_release(route->tuple[!dir].dst);
-+		return -ENOENT;
-+	}
-+	if (route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
-+	    nft_dev_forward_path(pkt, is_bridging, route, ct, !dir, dir, ft) &&
-+	    is_bridging) {
-+		dst_release(route->tuple[dir].dst);
-+		dst_release(route->tuple[!dir].dst);
-+		return -ENOENT;
-+	}
+ 	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
+-	    nft_dev_forward_path(route, ct, dir, ft) < 0)
++	    nft_dev_forward_path(pkt, is_bridging, route, ct, dir, dir, ft) < 0)
+ 		goto err_dst_release;
+ 
+ 	if (route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
+-	    nft_dev_forward_path(route, ct, !dir, ft) < 0)
++	    nft_dev_forward_path(pkt, is_bridging, route, ct, !dir, dir, ft) < 0)
+ 		goto err_dst_release;
  
  	return 0;
- }
