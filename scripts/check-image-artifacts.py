@@ -117,7 +117,7 @@ def parse_fwx0_metadata(data: bytes, label: str, fit_total: int) -> dict:
     return meta
 
 
-def inspect_fit_kernel(data: bytes, label: str) -> tuple[str, int, int]:
+def inspect_fit_kernel(data: bytes, label: str, repo: Path = REPO_ROOT) -> tuple[str, int, int]:
     """Parse FIT FDT to locate kernel image and return (compression, compressed_size, decompressed_size)."""
     if len(data) < 40 or data[:4] != FIT_MAGIC:
         raise ValueError(f"{label}: invalid FIT header")
@@ -229,6 +229,24 @@ def inspect_fit_kernel(data: bytes, label: str) -> tuple[str, int, int]:
             raw_size = len(lzma.decompress(payload))
         elif comp == "gzip":
             raw_size = len(gzip.decompress(payload))
+        elif comp == "lz4":
+            host_lz4 = repo / "staging_dir/host/bin/lz4"
+            lz4_bin = str(host_lz4) if host_lz4.is_file() else shutil.which("lz4")
+            if not lz4_bin:
+                raise ValueError(f"{label}: lz4 binary not found to decompress FIT kernel")
+            proc = subprocess.run(
+                [lz4_bin, "-d", "-c"],
+                input=payload,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise ValueError(
+                    f"{label}: failed to decompress lz4 FIT kernel (rc={proc.returncode}): {detail}"
+                )
+            raw_size = len(proc.stdout)
         else:
             raise ValueError(f"{label}: unsupported FIT kernel compression {comp!r}")
     except (lzma.LZMAError, OSError, EOFError, zlib.error) as exc:
@@ -241,6 +259,7 @@ def check_image(
     dumpimage: str | None,
     require_dumpimage: bool,
     *,
+    repo: Path = REPO_ROOT,
     expect_fwx0: bool = True,
     max_bytes: int | None = None,
     ubi_leb_size: int | None = None,
@@ -272,7 +291,7 @@ def check_image(
 
     if max_kernel_bytes is not None:
         try:
-            comp, _comp_size, raw_size = inspect_fit_kernel(data, name)
+            comp, _comp_size, raw_size = inspect_fit_kernel(data, name, repo=repo)
         except ValueError as exc:
             errs.append(str(exc))
         else:
@@ -409,6 +428,7 @@ def main(argv: list[str]) -> int:
             recovery,
             dumpimage,
             args.require_dumpimage,
+            repo=repo,
             max_bytes=RECOVERY_MAX_BYTES,
             max_kernel_bytes=RECOVERY_KERNEL_MAX_BYTES,
         )

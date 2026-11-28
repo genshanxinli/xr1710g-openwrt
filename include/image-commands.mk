@@ -484,6 +484,11 @@ define Build/gzip
 	@mv $@.new $@
 endef
 
+define Build/lz4
+	$(STAGING_DIR_HOST)/bin/lz4 -f -9 -c $@ $(1) > $@.new
+	@mv $@.new $@
+endef
+
 define Build/gzip-filename
 	@mkdir -p $@.tmp
 	@cp $@ $@.tmp/$(word 1,$(1))
