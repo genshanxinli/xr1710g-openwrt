@@ -29,6 +29,7 @@ list_has_word() {
 dhcp_changed=0
 uhttpd_changed=0
 dropbear_changed=0
+system_changed=0
 
 if [ -e "${IPKG_INSTROOT:-}/etc/config/dhcp" ] && uci -q get dhcp.@dnsmasq[0] >/dev/null; then
 	_notifs="$(uci -q get dhcp.@dnsmasq[0].notinterface)"
@@ -38,6 +39,12 @@ if [ -e "${IPKG_INSTROOT:-}/etc/config/dhcp" ] && uci -q get dhcp.@dnsmasq[0] >/
 			dhcp_changed=1
 		fi
 	done
+	case "$(uci -q get dhcp.@dnsmasq[0].cachesize)" in
+	''|1000)
+		uci -q set dhcp.@dnsmasq[0].cachesize='8192'
+		dhcp_changed=1
+		;;
+	esac
 fi
 
 if [ -e "${IPKG_INSTROOT:-}/etc/config/uhttpd" ] && uci -q get uhttpd.main >/dev/null; then
@@ -47,6 +54,21 @@ if [ -e "${IPKG_INSTROOT:-}/etc/config/uhttpd" ] && uci -q get uhttpd.main >/dev
 			uhttpd_changed=1
 		fi
 	done
+	case "$(uci -q get uhttpd.main.max_requests)" in
+	''|3)
+		uci -q set uhttpd.main.max_requests='16'
+		uhttpd_changed=1
+		;;
+	esac
+fi
+
+if [ -e "${IPKG_INSTROOT:-}/etc/init.d/zram" ] && [ -e "${IPKG_INSTROOT:-}/etc/config/system" ] && uci -q get system.@system[0] >/dev/null; then
+	case "$(uci -q get system.@system[0].zram_comp_algo)" in
+	''|lzo)
+		uci -q set system.@system[0].zram_comp_algo='zstd'
+		system_changed=1
+		;;
+	esac
 fi
 
 if [ -e "${IPKG_INSTROOT:-}/etc/config/dropbear" ] && uci -q get dropbear.@dropbear[0] >/dev/null; then
@@ -73,5 +95,6 @@ fi
 [ "$dhcp_changed" = 1 ] && uci commit dhcp
 [ "$uhttpd_changed" = 1 ] && uci commit uhttpd
 [ "$dropbear_changed" = 1 ] && uci commit dropbear
+[ "$system_changed" = 1 ] && uci commit system
 
 exit 0
