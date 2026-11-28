@@ -1,0 +1,114 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: dsa: mt7530: optimize indirect C45 PHY poll latency
+
+mt7531_ind_c45_phy_read() and mt7531_ind_c45_phy_write() each perform
+three regmap_read_poll_timeout(..., 20, 100000) calls per indirect C45
+transaction. Because regmap_read_poll_timeout() sleeps with usleep_range()
+whenever MT7531_PHY_ACS_ST is still set on the initial read after a
+register write, every C45 MDIO access incurs repeated scheduler sleep
+delays even though MT7531/AN7581 completes the indirect cycle in a few
+microseconds.
+
+Add mt7531_ind_phy_wait_idle() to busy-poll with short udelay(2) steps
+(up to 24 us) before falling back to regmap_read_poll_timeout(..., 20,
+100000), keeping full 100 ms timeout safety on slow/hung transactions.
+
+Origin: local, xr1710g XR-18
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/dsa/mt7530.c	2026-11-28 17:27:34.596089176 +0800
++++ b/drivers/net/dsa/mt7530.c	2026-11-28 17:27:34.603280643 +0800
+@@ -5,6 +5,7 @@
+  */
+ #include <linux/etherdevice.h>
+ #include <linux/if_bridge.h>
++#include <linux/delay.h>
+ #include <linux/iopoll.h>
+ #include <linux/mdio.h>
+ #include <linux/mfd/syscon.h>
+@@ -482,6 +483,25 @@
+ }
+ 
+ static int
++mt7531_ind_phy_wait_idle(struct mt7530_priv *priv, u32 *val)
++{
++	int i, ret;
++
++	for (i = 0; i < 12; i++) {
++		ret = regmap_read(priv->regmap, MT7531_PHY_IAC, val);
++		if (ret < 0)
++			return ret;
++		if (!(*val & MT7531_PHY_ACS_ST))
++			return 0;
++		udelay(2);
++	}
++
++	return regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, *val,
++					!(*val & MT7531_PHY_ACS_ST),
++					20, 100000);
++}
++
++static int
+ mt7531_ind_c45_phy_read(struct mt7530_priv *priv, int port, int devad,
+ 			int regnum)
+ {
+@@ -490,8 +510,7 @@
+ 
+ 	mutex_lock(&priv->reg_mutex);
+ 
+-	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+-				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
++	ret = mt7531_ind_phy_wait_idle(priv, &val);
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "poll timeout\n");
+ 		goto out;
+@@ -504,8 +523,7 @@
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+-				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
++	ret = mt7531_ind_phy_wait_idle(priv, &val);
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "poll timeout\n");
+ 		goto out;
+@@ -518,8 +536,7 @@
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+-				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
++	ret = mt7531_ind_phy_wait_idle(priv, &val);
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "poll timeout\n");
+ 		goto out;
+@@ -541,8 +558,7 @@
+ 
+ 	mutex_lock(&priv->reg_mutex);
+ 
+-	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+-				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
++	ret = mt7531_ind_phy_wait_idle(priv, &val);
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "poll timeout\n");
+ 		goto out;
+@@ -555,8 +571,7 @@
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+-				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
++	ret = mt7531_ind_phy_wait_idle(priv, &val);
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "poll timeout\n");
+ 		goto out;
+@@ -569,8 +584,7 @@
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	ret = regmap_read_poll_timeout(priv->regmap, MT7531_PHY_IAC, val,
+-				       !(val & MT7531_PHY_ACS_ST), 20, 100000);
++	ret = mt7531_ind_phy_wait_idle(priv, &val);
+ 	if (ret < 0) {
+ 		dev_err(priv->dev, "poll timeout\n");
+ 		goto out;

@@ -2,18 +2,19 @@ From: Balázs Triszka <info@balika011.hu>
 Subject: net: phy: realtek: reapply the RTK SerDes tuning after aneg
 
 Apply realtek,sds-mode and RTK SerDes PSDS0 flow_s recovery after copper AN
-on boards such as XR1710G. Skip 743 sds_work when patch_rtk_serdes is set,
-use a 4s jiffies grace deadline with bounded retries, and reset state on
-link down and config_init() to prevent unplugged forced-mode pulsing.
+on boards such as XR1710G. Decouple flow_s pulsing and carrier recovery into
+an independent delayed_work (rtk_serdes_work) driven by link_change_notify()
+and a low-frequency carrier watchdog so rtl826x_read_status() performs no
+SerDes MDIO pulsing.
 
 Origin: archive/xr1710g-v1@e85677d284c0
 Signed-off-by: Balázs Triszka <info@balika011.hu>
 Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
---- a/drivers/net/phy/realtek/phy_patch_rtl826x.c
-+++ b/drivers/net/phy/realtek/phy_patch_rtl826x.c
-@@ -150,6 +150,32 @@ out:
+--- a/drivers/net/phy/realtek/phy_patch_rtl826x.c	2026-11-28 17:26:20.355806791 +0800
++++ b/drivers/net/phy/realtek/phy_patch_rtl826x.c	2026-11-28 17:27:24.085815878 +0800
+@@ -150,6 +150,32 @@
  	return ret;
  }
  
@@ -46,7 +47,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int rtl826x_phy_patch_op(struct phy_device *phydev, const struct rtlgen_hwpatch *patch)
  {
  	u32 mask = GENMASK(patch->msb, patch->lsb);
-@@ -264,7 +290,7 @@ static int rtl826x_phy_patch_db_init(str
+@@ -264,7 +290,7 @@
  	struct rtlgen_phy_patch_db *patch_db;
  	struct rtlgen_hwpatch *patches;
  	const struct firmware *fw;
@@ -55,7 +56,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	int ret;
  
  	ret = request_firmware_direct(&fw, fw_name, dev);
-@@ -297,16 +323,43 @@ static int rtl826x_phy_patch_db_init(str
+@@ -297,16 +323,43 @@
  		}
  	}
  
@@ -101,18 +102,18 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	priv->patch = patch_db;
  
---- a/drivers/net/phy/realtek/phy_patch_rtl826x.h
-+++ b/drivers/net/phy/realtek/phy_patch_rtl826x.h
-@@ -11,5 +11,6 @@ int rtl826x_phy_patch_sds_set(struct phy
+--- a/drivers/net/phy/realtek/phy_patch_rtl826x.h	2026-11-28 17:26:20.355891928 +0800
++++ b/drivers/net/phy/realtek/phy_patch_rtl826x.h	2026-11-28 17:27:24.085929756 +0800
+@@ -11,5 +11,6 @@
  
  int rtl8261n_phy_patch_db_init(struct phy_device *phydev);
  int rtl8264b_phy_patch_db_init(struct phy_device *phydev);
 +int rtl826x_phy_patch_rtk_serdes(struct phy_device *phydev);
  
  #endif
---- a/drivers/net/phy/realtek/realtek.h
-+++ b/drivers/net/phy/realtek/realtek.h
-@@ -10,10 +10,21 @@
+--- a/drivers/net/phy/realtek/realtek.h	2026-11-28 17:26:20.355939657 +0800
++++ b/drivers/net/phy/realtek/realtek.h	2026-11-28 17:26:36.117824899 +0800
+@@ -10,14 +10,27 @@
  #include "phy_patch.h"
  #include "phy_patch_rtl826x.h"
  
@@ -134,8 +135,14 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	struct phy_device *phydev;
  	struct delayed_work sds_work;
  	bool sds_work_disabled;
---- a/drivers/net/phy/realtek/realtek_main.c
-+++ b/drivers/net/phy/realtek/realtek_main.c
+ 	unsigned int sds_retries;
++	struct delayed_work rtk_serdes_work;
++	bool rtk_serdes_work_disabled;
+ };
+ 
+ int rtl822x_hwmon_init(struct phy_device *phydev);
+--- a/drivers/net/phy/realtek/realtek_main.c	2026-11-28 17:26:20.356126882 +0800
++++ b/drivers/net/phy/realtek/realtek_main.c	2026-11-28 17:27:14.770134613 +0800
 @@ -11,6 +11,7 @@
  #include <linux/crc32.h>
  #include <linux/ethtool_netlink.h>
@@ -144,7 +151,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #include <linux/of.h>
  #include <linux/phy.h>
  #include <linux/phy/phy-common-props.h>
-@@ -379,9 +380,15 @@ struct rtl8261x_fw_entry {
+@@ -379,9 +380,17 @@
  #define   RTL826X_SDS_RESET_ASSERT		0x40
  #define   RTL826X_SDS_RESET_RELEASE		0xc0
  
@@ -154,13 +161,15 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #define RTL826X_SDS_POLL_MS			100
  #define RTL826X_SDS_MAX_RESETS			20
  
++#define RTL826X_RTK_SERDES_POLL_MS		500
++#define RTL826X_RTK_SERDES_CHECK_MS		2000
 +#define RTL826X_RTK_SERDES_CARRIER_GRACE	(4 * HZ)
 +#define RTL826X_RTK_SERDES_MAX_PULSES		10
 +
  #define RTL826X_VEND1_PKG_MODEL			0x103
  #define   RTL826X_VEND1_PKG_MODEL_8251		0x8251
  #define   RTL826X_VEND1_PKG_MODEL_8254		0x8254
-@@ -3783,7 +3790,8 @@ static void rtl826x_sds_reset_work(struc
+@@ -3783,7 +3792,8 @@
  	int val, ret;
  
  	mutex_lock(&phydev->lock);
@@ -170,17 +179,142 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	    phydev->interface != PHY_INTERFACE_MODE_USXGMII)
  		goto out;
  
-@@ -3824,6 +3832,9 @@ static void rtl826x_link_change_notify(s
+@@ -3820,10 +3830,134 @@
+ 	mutex_unlock(&phydev->lock);
+ }
+ 
++static int rtl826x_rtk_serdes_pulse(struct phy_device *phydev)
++{
++	struct rtl826x_priv *priv = phydev->priv;
++	int ret;
++
++	ret = rtl826x_phy_patch_rtk_serdes(phydev);
++	if (ret < 0)
++		return ret;
++
++	priv->rtk_serdes_pulse_count++;
++	if (priv->rtk_serdes_pulse_count == 1)
++		phydev_info(phydev,
++			    "pulsed RTK SerDes flow_s 0x8003->0x80aa/0x5078 after copper AN\n");
++	else
++		phydev_dbg(phydev, "repeated RTK SerDes flow_s pulse %u\n",
++			   priv->rtk_serdes_pulse_count);
++
++	priv->rtk_serdes_state = RTL826X_RTK_SERDES_RELEASE;
++	priv->rtk_serdes_deadline = jiffies + RTL826X_RTK_SERDES_CARRIER_GRACE;
++
++	return 0;
++}
++
++static void rtl826x_rtk_serdes_work(struct work_struct *work)
++{
++	struct rtl826x_priv *priv = container_of(to_delayed_work(work),
++						 struct rtl826x_priv,
++						 rtk_serdes_work);
++	struct phy_device *phydev = priv->phydev;
++	int ret;
++
++	mutex_lock(&phydev->lock);
++	if (!priv->patch_rtk_serdes ||
++	    phydev->state != PHY_RUNNING ||
++	    !phydev->link ||
++	    phydev->interface != PHY_INTERFACE_MODE_USXGMII ||
++	    !phydev->attached_dev)
++		goto out;
++
++	if (netif_carrier_ok(phydev->attached_dev)) {
++		if (priv->rtk_serdes_state == RTL826X_RTK_SERDES_RELEASE ||
++		    priv->rtk_serdes_state == RTL826X_RTK_SERDES_CHECK_CARRIER)
++			phydev_info(phydev,
++				    "RTK SerDes carrier recovered after %u flow_s pulse(s)\n",
++				    priv->rtk_serdes_pulse_count);
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_IDLE;
++		priv->rtk_serdes_pulse_count = 0;
++		queue_delayed_work(system_dfl_wq, &priv->rtk_serdes_work,
++				   msecs_to_jiffies(RTL826X_RTK_SERDES_CHECK_MS));
++		goto out;
++	}
++
++	switch (priv->rtk_serdes_state) {
++	case RTL826X_RTK_SERDES_IDLE:
++		if (priv->rtk_serdes_pulse_count >= RTL826X_RTK_SERDES_MAX_PULSES)
++			goto out;
++		phydev_info(phydev,
++			    "netdev carrier lost with copper link up, restarting RTK SerDes\n");
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
++		priv->rtk_serdes_pulse_count = 0;
++		priv->rtk_serdes_deadline = 0;
++		fallthrough;
++	case RTL826X_RTK_SERDES_PULSE:
++		ret = rtl826x_rtk_serdes_pulse(phydev);
++		if (ret < 0)
++			goto out;
++		break;
++	case RTL826X_RTK_SERDES_RELEASE:
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_CHECK_CARRIER;
++		break;
++	case RTL826X_RTK_SERDES_CHECK_CARRIER:
++		if (time_before(jiffies, priv->rtk_serdes_deadline))
++			break;
++		if (priv->rtk_serdes_pulse_count >= RTL826X_RTK_SERDES_MAX_PULSES) {
++			phydev_warn(phydev,
++				    "RTK SerDes carrier did not recover after %u flow_s pulse(s)\n",
++				    priv->rtk_serdes_pulse_count);
++			priv->rtk_serdes_state = RTL826X_RTK_SERDES_IDLE;
++			goto out;
++		}
++		ret = rtl826x_rtk_serdes_pulse(phydev);
++		if (ret < 0)
++			goto out;
++		break;
++	}
++
++	queue_delayed_work(system_dfl_wq, &priv->rtk_serdes_work,
++			   msecs_to_jiffies(RTL826X_RTK_SERDES_POLL_MS));
++out:
++	mutex_unlock(&phydev->lock);
++}
++
++static void rtl826x_cancel_rtk_serdes_work(void *data)
++{
++	struct rtl826x_priv *priv = data;
++
++	disable_delayed_work_sync(&priv->rtk_serdes_work);
++}
++
+ static void rtl826x_link_change_notify(struct phy_device *phydev)
  {
  	struct rtl826x_priv *priv = phydev->priv;
  
-+	if (priv->patch_rtk_serdes)
++	if (priv->patch_rtk_serdes) {
++		if (phydev->state != PHY_RUNNING ||
++		    phydev->interface != PHY_INTERFACE_MODE_USXGMII) {
++			if (!priv->rtk_serdes_work_disabled) {
++				disable_delayed_work(&priv->rtk_serdes_work);
++				priv->rtk_serdes_work_disabled = true;
++			}
++			priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
++			priv->rtk_serdes_pulse_count = 0;
++			priv->rtk_serdes_deadline = 0;
++			return;
++		}
++
++		if (priv->rtk_serdes_work_disabled) {
++			enable_delayed_work(&priv->rtk_serdes_work);
++			priv->rtk_serdes_work_disabled = false;
++		}
++
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
++		priv->rtk_serdes_pulse_count = 0;
++		priv->rtk_serdes_deadline = 0;
++		mod_delayed_work(system_dfl_wq, &priv->rtk_serdes_work, 0);
 +		return;
++	}
 +
  	if (phydev->state != PHY_RUNNING ||
  	    phydev->interface != PHY_INTERFACE_MODE_USXGMII) {
  		if (!priv->sds_work_disabled) {
-@@ -3862,7 +3873,11 @@ static int rtl826x_probe(struct phy_devi
+@@ -3862,10 +3996,19 @@
  
  	mutex_init(&priv->sds_lock);
  	priv->enable_pma_low_power = device_property_read_bool(dev, "realtek,enable-pma-low-power");
@@ -192,7 +326,15 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	phydev->priv = priv;
  
  	INIT_DELAYED_WORK(&priv->sds_work, rtl826x_sds_reset_work);
-@@ -3890,6 +3905,39 @@ static int rtl826x_probe(struct phy_devi
++	INIT_DELAYED_WORK(&priv->rtk_serdes_work, rtl826x_rtk_serdes_work);
++	ret = devm_add_action_or_reset(dev, rtl826x_cancel_rtk_serdes_work, priv);
++	if (ret)
++		return ret;
++
+ 	ret = devm_add_action_or_reset(dev, rtl826x_cancel_sds_work, priv);
+ 	if (ret)
+ 		return ret;
+@@ -3890,6 +4033,39 @@
  	return 0;
  }
  
@@ -232,7 +374,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int rtl826x_config_serdes_polarity(struct phy_device *phydev)
  {
  	struct device *dev = &phydev->mdio.dev;
-@@ -3924,6 +3972,7 @@ static int rtl826x_config_serdes_polarit
+@@ -3924,6 +4100,7 @@
  
  static int rtl826x_config_init(struct phy_device *phydev)
  {
@@ -240,7 +382,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	const unsigned int max_dereset_tries = 5;
  	unsigned int tries = 0;
  	int ret;
-@@ -3966,6 +4015,16 @@ static int rtl826x_config_init(struct ph
+@@ -3966,6 +4143,16 @@
  		return ret;
  	}
  
@@ -257,7 +399,24 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	return rtl826x_config_serdes_polarity(phydev);
  }
  
-@@ -4027,11 +4086,17 @@ static int rtl825xb_get_features(struct
+@@ -3974,11 +4161,16 @@
+ 	struct rtl826x_priv *priv = phydev->priv;
+ 
+ 	disable_delayed_work_sync(&priv->sds_work);
++	disable_delayed_work_sync(&priv->rtk_serdes_work);
+ 	mutex_lock(&phydev->lock);
+ 	if (priv->sds_work_disabled)
+ 		enable_delayed_work(&priv->sds_work);
+ 	else
+ 		priv->sds_work_disabled = true;
++	if (priv->rtk_serdes_work_disabled)
++		enable_delayed_work(&priv->rtk_serdes_work);
++	else
++		priv->rtk_serdes_work_disabled = true;
+ 	mutex_unlock(&phydev->lock);
+ 
+ 	if (!priv->enable_pma_low_power)
+@@ -4027,11 +4219,17 @@
  
  static int rtl826x_config_aneg(struct phy_device *phydev)
  {
@@ -275,33 +434,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	if (phydev->autoneg == AUTONEG_DISABLE)
  		return genphy_c45_pma_setup_forced(phydev);
  
-@@ -4061,8 +4126,33 @@ static int rtl826x_config_aneg(struct ph
- 	return genphy_c45_check_and_restart_aneg(phydev, changed);
- }
+@@ -4063,6 +4261,8 @@
  
-+static int rtl826x_rtk_serdes_pulse(struct phy_device *phydev)
-+{
-+	struct rtl826x_priv *priv = phydev->priv;
-+	int ret;
-+
-+	ret = rtl826x_phy_patch_rtk_serdes(phydev);
-+	if (ret < 0)
-+		return ret;
-+
-+	priv->rtk_serdes_pulse_count++;
-+	if (priv->rtk_serdes_pulse_count == 1)
-+		phydev_info(phydev,
-+			    "pulsed RTK SerDes flow_s 0x8003->0x80aa/0x5078 after copper AN\n");
-+	else
-+		phydev_dbg(phydev, "repeated RTK SerDes flow_s pulse %u\n",
-+			   priv->rtk_serdes_pulse_count);
-+
-+	priv->rtk_serdes_state = RTL826X_RTK_SERDES_RELEASE;
-+	priv->rtk_serdes_deadline = jiffies + RTL826X_RTK_SERDES_CARRIER_GRACE;
-+
-+	return 0;
-+}
-+
  static int rtl826x_read_status(struct phy_device *phydev)
  {
 +	struct rtl826x_priv *priv = phydev->priv;
@@ -309,7 +443,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	int status;
  	int ret;
  
-@@ -4093,7 +4183,94 @@ static int rtl826x_read_status(struct ph
+@@ -4093,7 +4293,22 @@
  			return ret;
  	}
  
@@ -318,87 +452,15 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	if (ret)
 +		return ret;
 +
-+	if (!priv || !priv->patch_rtk_serdes)
++	if (!priv || !priv->patch_rtk_serdes || !phydev->link)
 +		return 0;
 +
 +	if (!aneg_done) {
 +		ret = genphy_c45_aneg_done(phydev);
 +		if (ret < 0)
 +			return ret;
-+		aneg_done = ret > 0;
-+	}
-+
-+	if (!phydev->link) {
-+		/* Keep retry state across C45 link-down transients during flow_s grace. */
-+		if (priv->rtk_serdes_state == RTL826X_RTK_SERDES_IDLE ||
-+		    (priv->rtk_serdes_state != RTL826X_RTK_SERDES_PULSE &&
-+		     time_after_eq(jiffies, priv->rtk_serdes_deadline))) {
-+			priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
-+			priv->rtk_serdes_pulse_count = 0;
-+			priv->rtk_serdes_deadline = 0;
-+		}
-+		return 0;
-+	}
-+
-+	if (priv->rtk_serdes_state == RTL826X_RTK_SERDES_IDLE) {
-+		if (!phydev->attached_dev)
-+			return 0;
-+
-+		if (netif_carrier_ok(phydev->attached_dev)) {
-+			priv->rtk_serdes_pulse_count = 0;
-+			return 0;
-+		}
-+
-+		if (priv->rtk_serdes_pulse_count >= RTL826X_RTK_SERDES_MAX_PULSES)
-+			return 0;
-+
-+		phydev_info(phydev,
-+			    "netdev carrier lost with copper link up, restarting RTK SerDes\n");
-+		priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
-+		priv->rtk_serdes_pulse_count = 0;
-+		priv->rtk_serdes_deadline = 0;
-+	}
-+
-+	if (!aneg_done) {
-+		phydev->link = false;
-+		return 0;
-+	}
-+
-+	switch (priv->rtk_serdes_state) {
-+	case RTL826X_RTK_SERDES_PULSE:
-+		return rtl826x_rtk_serdes_pulse(phydev);
-+	case RTL826X_RTK_SERDES_RELEASE:
-+		priv->rtk_serdes_state = RTL826X_RTK_SERDES_CHECK_CARRIER;
-+		return 0;
-+	case RTL826X_RTK_SERDES_CHECK_CARRIER:
-+		if (!phydev->attached_dev) {
-+			priv->rtk_serdes_state = RTL826X_RTK_SERDES_IDLE;
-+			return 0;
-+		}
-+
-+		if (netif_carrier_ok(phydev->attached_dev)) {
-+			phydev_info(phydev,
-+				    "RTK SerDes carrier recovered after %u flow_s pulse(s)\n",
-+				    priv->rtk_serdes_pulse_count);
-+			priv->rtk_serdes_state = RTL826X_RTK_SERDES_IDLE;
-+			priv->rtk_serdes_pulse_count = 0;
-+			return 0;
-+		}
-+
-+		if (time_before(jiffies, priv->rtk_serdes_deadline))
-+			return 0;
-+
-+		if (priv->rtk_serdes_pulse_count >= RTL826X_RTK_SERDES_MAX_PULSES) {
-+			phydev_warn(phydev,
-+				    "RTK SerDes carrier did not recover after %u flow_s pulse(s)\n",
-+				    priv->rtk_serdes_pulse_count);
-+			priv->rtk_serdes_state = RTL826X_RTK_SERDES_IDLE;
-+			return 0;
-+		}
-+
-+		return rtl826x_rtk_serdes_pulse(phydev);
-+	case RTL826X_RTK_SERDES_IDLE:
-+		return 0;
++		if (!ret)
++			phydev->link = false;
 +	}
 +
 +	return 0;
