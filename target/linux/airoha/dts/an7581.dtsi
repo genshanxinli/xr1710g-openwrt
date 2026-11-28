@@ -962,6 +962,8 @@
 				     <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
 			memory-region = <&npu_binary>, <&npu_dma>;
 			memory-region-names = "binary", "dma";
+			resets = <&scuclk EN7581_NPU_RST>;
+			reset-names = "npu";
 
 			status = "disabled";
 		};

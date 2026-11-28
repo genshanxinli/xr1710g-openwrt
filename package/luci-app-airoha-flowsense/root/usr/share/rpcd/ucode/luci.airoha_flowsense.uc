@@ -788,6 +788,45 @@ function make_ctx() {
 	};
 }
 
+function npu_wdt_stats() {
+	const out = {
+		wdt_events: 0,
+		recovery_ok: 0,
+		recovery_fail: 0,
+		recovering: 0,
+		last_wdt_core: -1,
+		last_pc: '',
+		last_recovery_ms: 0
+	};
+	for (let line in slurp_lines('/sys/kernel/debug/airoha_npu/stats')) {
+		const m = match(line, /^([a-z0-9_]+):\s*(.+)$/);
+		if (!m)
+			continue;
+		const k = m[1], v = trim(m[2]);
+		if (k == 'wdt_events') out.wdt_events = num(v, 0);
+		else if (k == 'recovery_ok') out.recovery_ok = num(v, 0);
+		else if (k == 'recovery_fail') out.recovery_fail = num(v, 0);
+		else if (k == 'recovering') out.recovering = num(v, 0);
+		else if (k == 'last_wdt_core') out.last_wdt_core = num(v, -1);
+		else if (k == 'last_pc') out.last_pc = v;
+		else if (k == 'last_recovery_ms') out.last_recovery_ms = num(v, 0);
+	}
+	return out;
+}
+
+function wifi_recovery_stats() {
+	let wm = 0, wa = 0;
+	for (let line in slurp_lines(`${PHY_DBG}/mt76/sys_recovery`)) {
+		const m = match(line, /SYS_RESET_COUNT:\s*WM\s+(\d+),\s*WA\s+(\d+)/);
+		if (m) {
+			wm = num(m[1], 0);
+			wa = num(m[2], 0);
+			break;
+		}
+	}
+	return { wm_resets: wm, wa_resets: wa };
+}
+
 function collect_status(ctx) {
 	ctx = ctx ?? make_ctx();
 	const drv = '/sys/bus/platform/drivers/airoha-npu';
@@ -815,6 +854,8 @@ function collect_status(ctx) {
 	const offload_total = ps.available
 		? (ps.bnd_total + ps.unb_pending)
 		: count_hex_lines(PPE_ENTRIES);
+	const npu_wdt = npu_wdt_stats();
+	const wifi_rec = wifi_recovery_stats();
 
 	return {
 		npu_version: npu_version(),
@@ -822,6 +863,15 @@ function collect_status(ctx) {
 		npu_device,
 		npu_clock: read_num('/sys/kernel/debug/clk/npu/clk_rate', 0),
 		npu_cores,
+		npu_wdt_events: npu_wdt.wdt_events,
+		npu_recovery_ok: npu_wdt.recovery_ok,
+		npu_recovery_fail: npu_wdt.recovery_fail,
+		npu_recovering: (npu_wdt.recovering != 0),
+		npu_last_wdt_core: npu_wdt.last_wdt_core,
+		npu_last_pc: npu_wdt.last_pc,
+		npu_last_recovery_ms: npu_wdt.last_recovery_ms,
+		wifi_wm_resets: wifi_rec.wm_resets,
+		wifi_wa_resets: wifi_rec.wa_resets,
 		offload_bound,
 		offload_total,
 		sram_entries: ps.available ? ps.sram_entries : 16384,

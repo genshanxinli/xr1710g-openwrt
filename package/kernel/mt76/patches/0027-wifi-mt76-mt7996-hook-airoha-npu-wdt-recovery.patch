@@ -1,0 +1,232 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: hook Airoha NPU WDT recovery chain
+
+Register mt7996's NPU watchdog notifier_block (priority 0, outside
+dev->mt76.mutex) via airoha_npu_register_wdt_notifier() so built-in
+airoha_npu can coordinate MT7996 recovery without direct module symbol
+references:
+- On AIROHA_NPU_WDT_PREPARE: disable NPU IRQs via mt76_npu_disable_irqs()
+  (avoiding slow 5.5 s mailbox timeouts inside mt7996_npu_hw_stop() on a
+  hung NPU), synchronize NPU IRQs and MT_RXQ_NPU0/1 NAPIs, and cancel
+  pending reset_work.
+- On AIROHA_NPU_WDT_RECOVER: re-send reserved memory descriptors via
+  airoha_npu_wlan_init_reserved_memory(npu), queue
+  mt7996_mac_full_reset_queue(dev) under dev->mt76.lock, and flush
+  dev->reset_work.
+- Mirror the new airoha_npu_wdt_event enum and inline stubs in mt76's
+  fallback airoha_offload.h for !CONFIG_NET_AIROHA_NPU builds.
+
+Origin: local, xr1710g XR-28
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/airoha_offload.h	2026-11-28 17:31:48.121872545 +0800
++++ b/airoha_offload.h	2026-11-28 17:32:13.688519704 +0800
+@@ -6,6 +6,7 @@
+ #ifndef AIROHA_OFFLOAD_H
+ #define AIROHA_OFFLOAD_H
+ 
++#include <linux/notifier.h>
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+@@ -208,9 +209,18 @@
+ #endif
+ };
+ 
++enum airoha_npu_wdt_event {
++	AIROHA_NPU_WDT_PREPARE,
++	AIROHA_NPU_WDT_RECOVER,
++};
++
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ struct airoha_npu *airoha_npu_get(struct device *dev);
+ void airoha_npu_put(struct airoha_npu *npu);
++int airoha_npu_register_wdt_notifier(struct airoha_npu *npu,
++				     struct notifier_block *nb);
++void airoha_npu_unregister_wdt_notifier(struct airoha_npu *npu,
++					struct notifier_block *nb);
+ 
+ static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
+ {
+@@ -268,6 +278,17 @@
+ {
+ }
+ 
++static inline int airoha_npu_register_wdt_notifier(struct airoha_npu *npu,
++						   struct notifier_block *nb)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void airoha_npu_unregister_wdt_notifier(struct airoha_npu *npu,
++						      struct notifier_block *nb)
++{
++}
++
+ static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
+ {
+ 	return -EOPNOTSUPP;
+--- a/mt7996/init.c	2026-11-28 17:31:48.124356427 +0800
++++ b/mt7996/init.c	2026-11-28 17:32:21.624582867 +0800
+@@ -1852,12 +1852,18 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = mt7996_npu_register_wdt_notifier(dev);
++	if (ret)
++		return ret;
++
+ 	mt7996_dma_rro_start(dev);
+ 
+ 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
+ 				   ARRAY_SIZE(mt76_rates));
+-	if (ret)
++	if (ret) {
++		mt7996_npu_unregister_wdt_notifier(dev);
+ 		return ret;
++	}
+ 
+ 	mt7996_for_each_phy(dev, phy)
+ 		mt7996_thermal_init(phy);
+@@ -1877,6 +1883,7 @@
+ 	return 0;
+ 
+ error:
++	mt7996_npu_unregister_wdt_notifier(dev);
+ 	cancel_work_sync(&dev->init_work);
+ 
+ 	return ret;
+@@ -1886,6 +1893,7 @@
+ {
+ 	int i;
+ 
++	mt7996_npu_unregister_wdt_notifier(dev);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->wed_rro.work);
+ 	cancel_work_sync(&dev->reset_work);
+--- a/mt7996/mt7996.h	2026-11-28 17:31:48.122626198 +0800
++++ b/mt7996/mt7996.h	2026-11-28 17:32:18.532558319 +0800
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/interrupt.h>
+ #include <linux/ktime.h>
++#include <linux/notifier.h>
+ #include "../mt76_connac.h"
+ #include "regs.h"
+ 
+@@ -579,6 +580,8 @@
+ 
+ 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
+ 	bool npu_del_sta_error;
++	struct notifier_block npu_wdt_nb;
++	bool npu_wdt_registered;
+ 
+ 	bool ibf;
+ 	u8 fw_debug_wm;
+@@ -1092,6 +1095,8 @@
+ int mt7996_npu_hw_stop(struct mt7996_dev *dev);
+ int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
+ void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx, u16 wcid_idx);
++int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev);
++void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev);
+ #else
+ static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+ {
+@@ -1122,6 +1127,15 @@
+ 				      u16 wcid_idx)
+ {
+ }
++
++static inline int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev)
++{
++	return 0;
++}
++
++static inline void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev)
++{
++}
+ #endif /* CONFIG_MT7996_NPU */
+ 
+ #endif
+--- a/mt7996/npu.c	2026-11-28 17:31:48.123483853 +0800
++++ b/mt7996/npu.c	2026-11-28 17:32:19.858343005 +0800
+@@ -700,3 +700,79 @@
+ 
+ 	return err;
+ }
++
++static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
++					unsigned long action, void *data)
++{
++	struct mt7996_dev *dev = container_of(nb, struct mt7996_dev,
++					      npu_wdt_nb);
++	struct airoha_npu *npu = data;
++	int i, err;
++
++	if (rcu_access_pointer(dev->mt76.mmio.npu) != npu)
++		return NOTIFY_DONE;
++
++	switch (action) {
++	case AIROHA_NPU_WDT_PREPARE:
++		dev->recovery.hw_full_reset = true;
++		mt76_npu_disable_irqs(&dev->mt76);
++		if (npu) {
++			for (i = 0; i < 2; i++) {
++				if (npu->irqs[i] > 0)
++					synchronize_irq(npu->irqs[i]);
++			}
++		}
++		for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++) {
++			if (dev->mt76.napi[i].dev)
++				napi_synchronize(&dev->mt76.napi[i]);
++		}
++		cancel_work_sync(&dev->reset_work);
++		return NOTIFY_OK;
++	case AIROHA_NPU_WDT_RECOVER:
++		err = airoha_npu_wlan_init_reserved_memory(npu);
++		if (err) {
++			dev_err(dev->mt76.dev,
++				"NPU WDT reserved memory re-init failed: %d\n",
++				err);
++			return NOTIFY_BAD;
++		}
++		spin_lock_bh(&dev->mt76.lock);
++		mt7996_mac_full_reset_queue(dev);
++		spin_unlock_bh(&dev->mt76.lock);
++		flush_work(&dev->reset_work);
++		return NOTIFY_OK;
++	default:
++		return NOTIFY_DONE;
++	}
++}
++
++int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev)
++{
++	struct airoha_npu *npu;
++	int err;
++
++	npu = rcu_access_pointer(dev->mt76.mmio.npu);
++	if (!npu)
++		return 0;
++
++	dev->npu_wdt_nb.notifier_call = mt7996_npu_wdt_notifier_cb;
++	dev->npu_wdt_nb.priority = 0;
++	err = airoha_npu_register_wdt_notifier(npu, &dev->npu_wdt_nb);
++	if (!err)
++		dev->npu_wdt_registered = true;
++
++	return err;
++}
++
++void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev)
++{
++	struct airoha_npu *npu;
++
++	if (!dev->npu_wdt_registered)
++		return;
++
++	npu = rcu_access_pointer(dev->mt76.mmio.npu);
++	if (npu)
++		airoha_npu_unregister_wdt_notifier(npu, &dev->npu_wdt_nb);
++	dev->npu_wdt_registered = false;
++}
