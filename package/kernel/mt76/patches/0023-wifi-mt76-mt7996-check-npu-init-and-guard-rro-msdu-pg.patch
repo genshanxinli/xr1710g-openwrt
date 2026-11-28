@@ -1,0 +1,101 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: check mt76_npu_init return and guard RRO msdu_pg on MT7996
+
+On boards with an active airoha,npu phandle, ignoring mt76_npu_init()
+failures leaves dev->mt76.dma_dev pointing at the PCIe device instead
+of < 0xc0000000 npu->dev, making coherent DMA placement ambiguous.
+Check mt76_npu_init() and defer/fail probe cleanly when an available
+airoha,npu phandle fails to initialize, while leaving non-NPU boards
+unaffected.
+
+Also skip allocating the 512 KiB wed_rro.msdu_pg buffers on MT7996,
+which uses HWRRO v3 and never programs MT_RRO_MSDU_PG_SEG_ADDR0.
+
+Origin: local, xr1710g XR-25
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+diff --git a/mt7996/init.c b/mt7996/init.c
+index c6e637f..b82fcdf 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1081,18 +1081,20 @@ static int mt7996_wed_rro_init(struct mt7996_dev *dev)
+ #endif /* CONFIG_NET_MEDIATEK_SOC_WED */
+ 	}
+ 
+-	for (i = 0; i < ARRAY_SIZE(dev->wed_rro.msdu_pg); i++) {
+-		ptr = dmam_alloc_coherent(dev->mt76.dma_dev,
+-					  MT7996_RRO_MSDU_PG_SIZE_PER_CR,
+-					  &dev->wed_rro.msdu_pg[i].phy_addr,
+-					  GFP_KERNEL);
+-		if (!ptr)
+-			return -ENOMEM;
++	if (!is_mt7996(&dev->mt76)) {
++		for (i = 0; i < ARRAY_SIZE(dev->wed_rro.msdu_pg); i++) {
++			ptr = dmam_alloc_coherent(dev->mt76.dma_dev,
++						  MT7996_RRO_MSDU_PG_SIZE_PER_CR,
++						  &dev->wed_rro.msdu_pg[i].phy_addr,
++						  GFP_KERNEL);
++			if (!ptr)
++				return -ENOMEM;
+ 
+-		dev->wed_rro.msdu_pg[i].ptr = ptr;
++			dev->wed_rro.msdu_pg[i].ptr = ptr;
+ 
+-		memset(dev->wed_rro.msdu_pg[i].ptr, 0,
+-		       MT7996_RRO_MSDU_PG_SIZE_PER_CR);
++			memset(dev->wed_rro.msdu_pg[i].ptr, 0,
++			       MT7996_RRO_MSDU_PG_SIZE_PER_CR);
++		}
+ 	}
+ 
+ 	if (!mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index a7c23b3..0bcc263 100644
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ 
+ #include "mt7996.h"
+@@ -146,8 +147,25 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 	hif2 = mt7996_pci_init_hif2(pdev);
+ 	dev->hif2 = hif2;
+ 
+-	mt76_npu_init(mdev, pci_resource_start(pdev, 0),
+-		      pci_domain_nr(pdev->bus) ? 3 : 2);
++	ret = mt76_npu_init(mdev, pci_resource_start(pdev, 0),
++			    pci_domain_nr(pdev->bus) ? 3 : 2);
++	if (ret) {
++		struct device_node *npu_np;
++
++		npu_np = of_parse_phandle(pdev->dev.of_node, "airoha,npu", 0);
++		if (npu_np) {
++			bool avail = of_device_is_available(npu_np);
++
++			of_node_put(npu_np);
++			if (avail) {
++				if (ret == -ENODEV)
++					ret = -EPROBE_DEFER;
++				dev_err_probe(&pdev->dev, ret,
++					      "NPU initialization failed\n");
++				goto free_hif2_put;
++			}
++		}
++	}
+ 
+ 	ret = mt7996_mmio_wed_init(dev, pdev, false, &irq);
+ 	if (ret < 0)
+@@ -223,6 +241,9 @@ free_wed_or_irq_vector:
+ 		mtk_wed_device_detach(&dev->mt76.mmio.wed);
+ 	else
+ 		pci_free_irq_vectors(pdev);
++	goto free_device;
++free_hif2_put:
++	mt7996_put_hif2(dev->hif2);
+ free_device:
+ 	mt76_free_device(&dev->mt76);
+ 
