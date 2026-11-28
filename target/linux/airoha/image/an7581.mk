@@ -135,7 +135,7 @@ define Device/gemtek_xr1710g-ubi
   PAGESIZE := 2048
   UBOOTENV_IN_UBI := 1
   KERNEL_IN_UBI := 1
-  KERNEL := kernel-bin | gzip
+  KERNEL := kernel-bin | libdeflate-gzip
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-an7581-gemtek_xr1710g-ubi-recovery.dtb with-initrd | pad-to 128k | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
