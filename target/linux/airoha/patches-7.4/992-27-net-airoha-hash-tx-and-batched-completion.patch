@@ -1,0 +1,198 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:04:00 +0800
+Subject: [PATCH] net: airoha: hash-shard TX queues and batch TX completions
+
+Enable flow-hashed multi-queue TX selection via airoha_tx_hash_key when
+no HW HTB QoS channel is active and skb->priority is unset, sharding flows
+across the port's 8 QoS queues within its assigned channel (preserving
+GDM4 Ch0 and GDM2 Ch2 routing). Split TX completion IRQs evenly between
+q_tx_irq[0] and q_tx_irq[1] instead of routing 31/32 rings to q_tx_irq[0].
+
+In airoha_qdma_tx_napi_poll(), coalesce BQL netdev_tx_completed_queue()
+accounting per (dev, qidx) and defer SKB freeing to napi_consume_skb()
+outside q->lock.
+
+Origin: local, xr1710g XR-09
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2024 AIROHA Inc
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
++#include <linux/jump_label.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+@@ -20,6 +21,27 @@
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
++static DEFINE_STATIC_KEY_TRUE(airoha_tx_hash_key);
++
++static void airoha_update_tx_hash_key(struct airoha_eth *eth)
++{
++	bool htb_active = false;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
++		if (!bitmap_empty(eth->qdma[i].qos_channel_map,
++				  AIROHA_NUM_QOS_CHANNELS)) {
++			htb_active = true;
++			break;
++		}
++	}
++
++	if (htb_active)
++		static_branch_disable(&airoha_tx_hash_key);
++	else
++		static_branch_enable(&airoha_tx_hash_key);
++}
++
+ u32 airoha_rr(void __iomem *base, u32 offset)
+ {
+ 	return readl(base + offset);
+@@ -1274,18 +1296,38 @@
+ 	e->dma_type = AIROHA_DMA_UNMAPPED;
+ }
+ 
++static void airoha_qdma_flush_bql(struct airoha_gdm_dev *dev, u16 qidx,
++				  unsigned int pkts, unsigned int bytes)
++{
++	struct netdev_queue *txq;
++
++	if (!dev || !pkts)
++		return;
++
++	txq = netdev_get_tx_queue(netdev_from_priv(dev), qidx);
++	spin_lock_bh(&dev->txq_lock[qidx]);
++	netdev_tx_completed_queue(txq, pkts, bytes);
++	spin_unlock_bh(&dev->txq_lock[qidx]);
++}
++
+ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ {
++	struct airoha_gdm_dev *bql_dev = NULL;
++	unsigned int bql_pkts = 0, bql_bytes = 0;
+ 	struct airoha_tx_irq_queue *irq_q;
+ 	int id, done = 0, irq_queued;
++	struct sk_buff_head free_list;
+ 	struct airoha_qdma *qdma;
+ 	struct airoha_eth *eth;
++	struct sk_buff *skb;
++	u16 bql_qidx = 0;
+ 	u32 status, head;
+ 
+ 	irq_q = container_of(napi, struct airoha_tx_irq_queue, napi);
+ 	qdma = irq_q->qdma;
+ 	id = irq_q - &qdma->q_tx_irq[0];
+ 	eth = qdma->eth;
++	__skb_queue_head_init(&free_list);
+ 
+ 	status = airoha_qdma_rr(qdma, REG_IRQ_STATUS(id));
+ 	head = FIELD_GET(IRQ_HEAD_IDX_MASK, status);
+@@ -1298,7 +1340,8 @@
+ 		struct airoha_queue_entry *e;
+ 		struct airoha_queue *q;
+ 		u32 index, desc_ctrl;
+-		struct sk_buff *skb;
++
++		skb = NULL;
+ 
+ 		if (val == 0xff)
+ 			break;
+@@ -1343,20 +1386,6 @@
+ 		WRITE_ONCE(desc->msg1, 0);
+ 		q->queued--;
+ 
+-		if (skb) {
+-			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
+-			u16 qidx = skb_get_queue_mapping(skb);
+-			struct netdev_queue *txq;
+-
+-			txq = skb_get_tx_queue(skb->dev, skb);
+-
+-			spin_lock_bh(&dev->txq_lock[qidx]);
+-			netdev_tx_completed_queue(txq, 1, skb->len);
+-			spin_unlock_bh(&dev->txq_lock[qidx]);
+-
+-			dev_kfree_skb_any(skb);
+-		}
+-
+ 		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr) {
+ 			/* Since multiple net_device TX queues can share the
+ 			 * same hw QDMA TX queue, there is no guarantee we have
+@@ -1371,8 +1400,29 @@
+ 
+ unlock:
+ 		spin_unlock_bh(&q->lock);
++
++		if (skb) {
++			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
++			u16 qidx = skb_get_queue_mapping(skb);
++
++			if (bql_dev && (bql_dev != dev || bql_qidx != qidx)) {
++				airoha_qdma_flush_bql(bql_dev, bql_qidx,
++						      bql_pkts, bql_bytes);
++				bql_pkts = 0;
++				bql_bytes = 0;
++			}
++			bql_dev = dev;
++			bql_qidx = qidx;
++			bql_pkts++;
++			bql_bytes += skb->len;
++			__skb_queue_tail(&free_list, skb);
++		}
+ 	}
+ 
++	airoha_qdma_flush_bql(bql_dev, bql_qidx, bql_pkts, bql_bytes);
++	while ((skb = __skb_dequeue(&free_list)))
++		napi_consume_skb(skb, budget);
++
+ 	if (done) {
+ 		int i, len = done >> 7;
+ 
+@@ -1729,7 +1779,7 @@
+ 		if (!qdma->q_tx[i].ndesc)
+ 			continue;
+ 
+-		if (TX_RING_IRQ_BLOCKING_MAP_MASK & BIT(i))
++		if (i & 1)
+ 			airoha_qdma_set(qdma, REG_TX_RING_BLOCKING(i),
+ 					TX_RING_IRQ_BLOCKING_CFG_MASK);
+ 		else
+@@ -2654,7 +2704,10 @@
+ 	 */
+ 	channel = netdev_uses_dsa(netdev) ? skb_get_queue_mapping(skb) : port->id;
+ 	channel = channel % AIROHA_NUM_QOS_CHANNELS;
+-	queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
++	if (static_branch_likely(&airoha_tx_hash_key) && !skb->priority)
++		queue = skb_get_hash(skb) % AIROHA_NUM_QOS_QUEUES;
++	else
++		queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
+ 	queue = channel * AIROHA_NUM_QOS_QUEUES + queue;
+ 
+ 	return queue < netdev->num_tx_queues ? queue : 0;
+@@ -3595,11 +3648,13 @@
+ 	}
+ 
+ 	set_bit(channel, dev->qos_sq_bmap);
++	airoha_update_tx_hash_key(dev->eth);
+ 	opt->qid = AIROHA_NUM_TX_RING + channel;
+ 
+ 	return 0;
+ error:
+ 	clear_bit(channel, qdma->qos_channel_map);
++	airoha_update_tx_hash_key(dev->eth);
+ 
+ 	return err;
+ }
+@@ -3790,6 +3845,7 @@
+ 	qdma = airoha_qdma_deref(dev);
+ 	clear_bit(queue, qdma->qos_channel_map);
+ 	clear_bit(queue, dev->qos_sq_bmap);
++	airoha_update_tx_hash_key(dev->eth);
+ 
+ 	if (!bitmap_empty(dev->qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS))
+ 		num_tx_queues += find_last_bit(dev->qos_sq_bmap,
