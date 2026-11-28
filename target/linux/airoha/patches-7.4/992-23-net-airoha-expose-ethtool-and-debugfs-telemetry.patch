@@ -1,0 +1,648 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 13:10:00 +0800
+Subject: [PATCH] net: airoha: expose FE/PSE/QDMA ethtool -S and O(1) PPE/FE debugfs stats
+
+Export per-GDM MIB, PSE queue/drop, CDM CPU/HWF, and QDMA QoS channel
+counters via ethtool_ops.get_ethtool_stats, and add read-only O(1) debugfs
+nodes (/sys/kernel/debug/ppe/summary, /sys/kernel/debug/fe/stats, and
+/sys/kernel/debug/pse_info) so userspace telemetry avoids full 16K/32K PPE
+SRAM table scans under REG_PPE_RAM_CTRL lock or /dev/mem access.
+
+Origin: local, xr1710g
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -98,9 +98,20 @@
+ #define REG_PSE_IQ_REV1			(PSE_BASE + 0x08)
+ #define PSE_IQ_RES1_P2_MASK		GENMASK(23, 16)
+ 
++#define REG_PSE_SHARE_BUF		(PSE_BASE + 0x04)
++#define PSE_USED_BUF_MASK		GENMASK(31, 16)
++#define PSE_FREE_BUF_MASK		GENMASK(14, 0)
++
+ #define REG_PSE_IQ_REV2			(PSE_BASE + 0x0c)
+ #define PSE_IQ_RES2_P5_MASK		GENMASK(15, 8)
+ #define PSE_IQ_RES2_P4_MASK		GENMASK(7, 0)
++
++#define AIROHA_PSE_NUM_PORTS		10
++#define REG_PSE_PORT_DROP(_n)		(PSE_BASE + 0x20 + ((_n) << 2))
++
++#define REG_PSE_PORT_QUEUE(_n)		(PSE_BASE + 0x50 + ((_n) << 2))
++#define PSE_PORT_IQ_MASK		GENMASK(31, 16)
++#define PSE_PORT_OQ_MASK		GENMASK(15, 0)
+ 
+ #define REG_FE_VIP_EN(_n)		(0x0300 + ((_n) << 3))
+ #define PATN_FCPU_EN_MASK		BIT(7)
+@@ -138,6 +149,12 @@
+ #define REG_CDM_LRO_AGE_TIME(_n)	(CDM_BASE(_n) + 0x88)
+ #define CDM_LRO_AGE_TIME_MASK		GENMASK(31, 16)
+ #define CDM_LRO_AGG_TIME_MASK		GENMASK(15, 0)
++
++#define REG_CDM_TX_PKT_CNT(_n)		(CDM_BASE(_n) + 0x180)
++#define REG_CDM_RX_CPU_PKT_CNT(_n)	(CDM_BASE(_n) + 0x190)
++#define REG_CDM_RX_HWF_PKT_CNT(_n)	(CDM_BASE(_n) + 0x194)
++#define REG_CDM_RX_CPU_DROP_CNT(_n)	(CDM_BASE(_n) + 0x1a0)
++#define REG_CDM_RX_HWF_DROP_CNT(_n)	(CDM_BASE(_n) + 0x1a4)
+ 
+ #define REG_GDM_FWD_CFG(_n)		GDM_BASE(_n)
+ #define GDM_PAD_EN_MASK			BIT(28)
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -260,6 +260,8 @@
+ 	u64 tx_multicast;
+ 	u64 tx_len[7];
+ 	u64 rx_broadcast;
++	u64 rx_fc_drops;
++	u64 rx_rc_drops;
+ 	u64 rx_fragment;
+ 	u64 rx_jabber;
+ 	u64 rx_len[7];
+@@ -284,6 +286,8 @@
+ 		u32 rx_errors;
+ 		u32 rx_crc_error;
+ 		u32 rx_over_errors;
++		u32 rx_fc_drops;
++		u32 rx_rc_drops;
+ 		u32 rx_fragment;
+ 		u32 rx_jabber;
+ 		u32 rx_runt;
+@@ -659,7 +663,17 @@
+ 	/* True when NPU accepted flow-stats allocation. */
+ 	bool foe_stats_enabled;
+ 
++	u8 *foe_bnd_type;
++	atomic_t bnd_total;
++	atomic_t bnd_ipv4;
++	atomic_t bnd_ipv6;
++	atomic_t bnd_l2;
++	atomic64_t commit_ok;
++	atomic64_t commit_fail;
++
+ 	struct dentry *debugfs_dir;
++	struct dentry *fe_debugfs_dir;
++	struct dentry *pse_debugfs_file;
+ };
+ 
+ struct airoha_eth_soc_data {
+@@ -760,6 +774,7 @@
+ }
+ 
+ int airoha_get_fe_port(struct airoha_gdm_dev *dev);
++void airoha_update_hw_stats(struct airoha_gdm_dev *dev);
+ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
+ 			     struct airoha_gdm_dev *dev);
+ 
+@@ -782,6 +797,7 @@
+ int airoha_ppe_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
++u32 airoha_ppe_get_total_sram_num_entries(struct airoha_ppe *ppe);
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
+ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+ 						  u32 hash);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2051,7 +2051,7 @@
+ 	}
+ }
+ 
+-static void airoha_update_hw_stats(struct airoha_gdm_dev *dev)
++void airoha_update_hw_stats(struct airoha_gdm_dev *dev)
+ {
+ 	struct airoha_gdm_port *port = dev->port;
+ 	struct airoha_eth *eth = dev->eth;
+@@ -2187,6 +2187,14 @@
+ 	val = airoha_fe_rr(eth, REG_FE_GDM_RX_OVERFLOW_DROP_CNT(port->id));
+ 	dev->stats.rx_over_errors += (u32)(val - dev->stats.mib_prev.rx_over_errors);
+ 	dev->stats.mib_prev.rx_over_errors = val;
++
++	val = airoha_fe_rr(eth, REG_FE_GDM_RX_FC_DROP_CNT(port->id));
++	dev->stats.rx_fc_drops += (u32)(val - dev->stats.mib_prev.rx_fc_drops);
++	dev->stats.mib_prev.rx_fc_drops = val;
++
++	val = airoha_fe_rr(eth, REG_FE_GDM_RX_RC_DROP_CNT(port->id));
++	dev->stats.rx_rc_drops += (u32)(val - dev->stats.mib_prev.rx_rc_drops);
++	dev->stats.mib_prev.rx_rc_drops = val;
+ 
+ 	val = airoha_fe_rr(eth, REG_FE_GDM_RX_ETH_FRAG_CNT(port->id));
+ 	dev->stats.rx_fragment += (u32)(val - dev->stats.mib_prev.rx_fragment);
+@@ -2969,6 +2977,153 @@
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
++static const char airoha_ethtool_stats_keys[][ETH_GSTRING_LEN] = {
++	"tx_ok_pkts",
++	"tx_ok_bytes",
++	"tx_drops",
++	"tx_broadcast",
++	"tx_multicast",
++	"tx_64_pkts",
++	"tx_65_to_127_pkts",
++	"tx_128_to_255_pkts",
++	"tx_256_to_511_pkts",
++	"tx_512_to_1023_pkts",
++	"tx_1024_to_1518_pkts",
++	"tx_1519_to_max_pkts",
++	"rx_ok_pkts",
++	"rx_ok_bytes",
++	"rx_drops",
++	"rx_fc_drops",
++	"rx_rc_drops",
++	"rx_over_errors",
++	"rx_errors",
++	"rx_crc_error",
++	"rx_broadcast",
++	"rx_multicast",
++	"rx_fragment",
++	"rx_jabber",
++	"rx_64_pkts",
++	"rx_65_to_127_pkts",
++	"rx_128_to_255_pkts",
++	"rx_256_to_511_pkts",
++	"rx_512_to_1023_pkts",
++	"rx_1024_to_1518_pkts",
++	"rx_1519_to_max_pkts",
++	"pse_port_iq_pages",
++	"pse_port_oq_pages",
++	"pse_port_drops",
++	"pse_shared_used",
++	"pse_shared_free",
++	"cdm_tx_pkts",
++	"cdm_rx_cpu_pkts",
++	"cdm_rx_hwf_pkts",
++	"cdm_rx_cpu_drops",
++	"cdm_rx_hwf_drops",
++	"qdma_ch0_cpu_tx_pkts",
++	"qdma_ch0_fwd_tx_pkts",
++	"qdma_ch1_cpu_tx_pkts",
++	"qdma_ch1_fwd_tx_pkts",
++	"qdma_ch2_cpu_tx_pkts",
++	"qdma_ch2_fwd_tx_pkts",
++	"qdma_ch3_cpu_tx_pkts",
++	"qdma_ch3_fwd_tx_pkts",
++	"qdma_tx_queued",
++	"qdma_rx0_queued",
++};
++
++static int airoha_ethtool_get_sset_count(struct net_device *netdev, int sset)
++{
++	if (sset != ETH_SS_STATS)
++		return -EOPNOTSUPP;
++
++	return ARRAY_SIZE(airoha_ethtool_stats_keys);
++}
++
++static void airoha_ethtool_get_strings(struct net_device *netdev, u32 stringset,
++				       u8 *data)
++{
++	if (stringset != ETH_SS_STATS)
++		return;
++
++	memcpy(data, airoha_ethtool_stats_keys,
++	       sizeof(airoha_ethtool_stats_keys));
++}
++
++static void airoha_ethtool_get_stats(struct net_device *netdev,
++				     struct ethtool_stats *stats, u64 *data)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_hw_stats *hw_stats = &dev->stats;
++	struct airoha_eth *eth = dev->eth;
++	struct airoha_qdma *qdma;
++	unsigned int start;
++	u32 val, psb, tx_queued = 0;
++	int i, idx, fe_port, cdm_id;
++
++	airoha_update_hw_stats(dev);
++	do {
++		idx = 0;
++		start = u64_stats_fetch_begin(&hw_stats->syncp);
++		data[idx++] = hw_stats->tx_ok_pkts;
++		data[idx++] = hw_stats->tx_ok_bytes;
++		data[idx++] = hw_stats->tx_drops;
++		data[idx++] = hw_stats->tx_broadcast;
++		data[idx++] = hw_stats->tx_multicast;
++		for (i = 0; i < ARRAY_SIZE(hw_stats->tx_len); i++)
++			data[idx++] = hw_stats->tx_len[i];
++
++		data[idx++] = hw_stats->rx_ok_pkts;
++		data[idx++] = hw_stats->rx_ok_bytes;
++		data[idx++] = hw_stats->rx_drops;
++		data[idx++] = hw_stats->rx_fc_drops;
++		data[idx++] = hw_stats->rx_rc_drops;
++		data[idx++] = hw_stats->rx_over_errors;
++		data[idx++] = hw_stats->rx_errors;
++		data[idx++] = hw_stats->rx_crc_error;
++		data[idx++] = hw_stats->rx_broadcast;
++		data[idx++] = hw_stats->rx_multicast;
++		data[idx++] = hw_stats->rx_fragment;
++		data[idx++] = hw_stats->rx_jabber;
++		for (i = 0; i < ARRAY_SIZE(hw_stats->rx_len); i++)
++			data[idx++] = hw_stats->rx_len[i];
++	} while (u64_stats_fetch_retry(&hw_stats->syncp, start));
++
++	fe_port = airoha_get_fe_port(dev);
++	if (fe_port >= 0 && fe_port < AIROHA_PSE_NUM_PORTS) {
++		val = airoha_fe_rr(eth, REG_PSE_PORT_QUEUE(fe_port));
++		data[idx++] = FIELD_GET(PSE_PORT_IQ_MASK, val);
++		data[idx++] = FIELD_GET(PSE_PORT_OQ_MASK, val);
++		data[idx++] = airoha_fe_rr(eth, REG_PSE_PORT_DROP(fe_port));
++	} else {
++		data[idx++] = 0;
++		data[idx++] = 0;
++		data[idx++] = 0;
++	}
++
++	psb = airoha_fe_rr(eth, REG_PSE_SHARE_BUF);
++	data[idx++] = FIELD_GET(PSE_USED_BUF_MASK, psb);
++	data[idx++] = FIELD_GET(PSE_FREE_BUF_MASK, psb);
++
++	cdm_id = airoha_is_lan_gdm_dev(dev) ? 1 : 2;
++	data[idx++] = airoha_fe_rr(eth, REG_CDM_TX_PKT_CNT(cdm_id));
++	data[idx++] = airoha_fe_rr(eth, REG_CDM_RX_CPU_PKT_CNT(cdm_id));
++	data[idx++] = airoha_fe_rr(eth, REG_CDM_RX_HWF_PKT_CNT(cdm_id));
++	data[idx++] = airoha_fe_rr(eth, REG_CDM_RX_CPU_DROP_CNT(cdm_id));
++	data[idx++] = airoha_fe_rr(eth, REG_CDM_RX_HWF_DROP_CNT(cdm_id));
++
++	qdma = airoha_qdma_deref(dev);
++	for (i = 0; i < AIROHA_NUM_QOS_CHANNELS; i++) {
++		data[idx++] = airoha_qdma_rr(qdma, REG_CNTR_VAL(i << 1));
++		data[idx++] = airoha_qdma_rr(qdma, REG_CNTR_VAL((i << 1) + 1));
++	}
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++)
++		tx_queued += max(READ_ONCE(qdma->q_tx[i].queued), 0);
++	data[idx++] = tx_queued;
++	data[idx++] = max(READ_ONCE(qdma->q_rx[0].queued), 0);
++
++	WARN_ON_ONCE(idx != ARRAY_SIZE(airoha_ethtool_stats_keys));
++}
++
+ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
+ 					 int channel, enum tx_sched_mode mode,
+ 					 const u16 *weights, u8 n_weights)
+@@ -3852,6 +4007,9 @@
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
++	.get_sset_count		= airoha_ethtool_get_sset_count,
++	.get_strings		= airoha_ethtool_get_strings,
++	.get_ethtool_stats	= airoha_ethtool_get_stats,
+ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -105,7 +105,7 @@
+ 	return hash % num_entries;
+ }
+ 
+-static u32 airoha_ppe_get_total_sram_num_entries(struct airoha_ppe *ppe)
++u32 airoha_ppe_get_total_sram_num_entries(struct airoha_ppe *ppe)
+ {
+ 	struct airoha_eth *eth = ppe->eth;
+ 
+@@ -756,6 +756,56 @@
+ 		FIELD_PREP(AIROHA_FOE_IB2_NBQ, nbq);
+ }
+ 
++enum {
++	AIROHA_PPE_SLOT_UNBOUND,
++	AIROHA_PPE_SLOT_IPV4,
++	AIROHA_PPE_SLOT_IPV6,
++	AIROHA_PPE_SLOT_L2,
++};
++
++static void airoha_ppe_track_slot_ib1(struct airoha_ppe *ppe, u32 hash, u32 ib1)
++{
++	u8 prev, cur = AIROHA_PPE_SLOT_UNBOUND;
++
++	if (!ppe->foe_bnd_type || hash >= airoha_ppe_get_total_num_entries(ppe))
++		return;
++
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1) == AIROHA_FOE_STATE_BIND) {
++		u32 type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, ib1);
++
++		if (type == PPE_PKT_TYPE_BRIDGE)
++			cur = AIROHA_PPE_SLOT_L2;
++		else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T)
++			cur = AIROHA_PPE_SLOT_IPV6;
++		else
++			cur = AIROHA_PPE_SLOT_IPV4;
++	}
++
++	prev = READ_ONCE(ppe->foe_bnd_type[hash]);
++	if (prev == cur)
++		return;
++
++	WRITE_ONCE(ppe->foe_bnd_type[hash], cur);
++	if (prev) {
++		atomic_dec(&ppe->bnd_total);
++		if (prev == AIROHA_PPE_SLOT_IPV4)
++			atomic_dec(&ppe->bnd_ipv4);
++		else if (prev == AIROHA_PPE_SLOT_IPV6)
++			atomic_dec(&ppe->bnd_ipv6);
++		else if (prev == AIROHA_PPE_SLOT_L2)
++			atomic_dec(&ppe->bnd_l2);
++	}
++	if (cur) {
++		atomic_inc(&ppe->bnd_total);
++		if (cur == AIROHA_PPE_SLOT_IPV4)
++			atomic_inc(&ppe->bnd_ipv4);
++		else if (cur == AIROHA_PPE_SLOT_IPV6)
++			atomic_inc(&ppe->bnd_ipv6);
++		else if (cur == AIROHA_PPE_SLOT_L2)
++			atomic_inc(&ppe->bnd_l2);
++	}
++}
++
+ static struct airoha_foe_entry *
+ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
+ {
+@@ -793,7 +843,13 @@
+ 					      REG_PPE_RAM_ENTRY(ppe2, i));
+ 	}
+ 
+-	return ppe->foe + hash * sizeof(struct airoha_foe_entry);
++	{
++		struct airoha_foe_entry *ehwe =
++			ppe->foe + hash * sizeof(struct airoha_foe_entry);
++
++		airoha_ppe_track_slot_ib1(ppe, hash, READ_ONCE(ehwe->ib1));
++		return ehwe;
++	}
+ }
+ 
+ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+@@ -889,6 +945,14 @@
+ 
+ 	if (hash < sram_num_entries)
+ 		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
++	if (!err) {
++		airoha_ppe_track_slot_ib1(ppe, hash, e->ib1);
++		if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, e->ib1) ==
++		    AIROHA_FOE_STATE_BIND)
++			atomic64_inc(&ppe->commit_ok);
++	} else {
++		atomic64_inc(&ppe->commit_fail);
++	}
+ unlock:
+ 	rcu_read_unlock();
+ 
+@@ -1677,6 +1741,12 @@
+ 		if (err)
+ 			return err;
+ 	}
++	if (ppe->foe_bnd_type)
++		memset(ppe->foe_bnd_type, 0, sram_num_entries);
++	atomic_set(&ppe->bnd_total, 0);
++	atomic_set(&ppe->bnd_ipv4, 0);
++	atomic_set(&ppe->bnd_ipv6, 0);
++	atomic_set(&ppe->bnd_l2, 0);
+ 
+ 	return 0;
+ }
+@@ -1947,6 +2017,10 @@
+ 	if (!ppe->foe_check_time)
+ 		return -ENOMEM;
+ 
++	ppe->foe_bnd_type = devm_kzalloc(eth->dev, ppe_num_entries, GFP_KERNEL);
++	if (!ppe->foe_bnd_type)
++		return -ENOMEM;
++
+ 	err = airoha_ppe_flush_sram_entries(ppe);
+ 	if (err)
+ 		return err;
+@@ -2000,5 +2074,7 @@
+ 
+ 	rhashtable_destroy(&eth->ppe->l2_flows);
+ 	rhashtable_destroy(&eth->flow_table);
++	debugfs_remove(eth->ppe->pse_debugfs_file);
++	debugfs_remove(eth->ppe->fe_debugfs_dir);
+ 	debugfs_remove(eth->ppe->debugfs_dir);
+ }
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -4,7 +4,10 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <net/sch_generic.h>
++
++#include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
+ static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
+ 					   void *src_addr, void *dest_addr,
+@@ -173,6 +176,193 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_foe_bind);
+ 
++static const char *const airoha_pse_port_names[AIROHA_PSE_NUM_PORTS] = {
++	[FE_PSE_PORT_CDM1] = "cdm1",
++	[FE_PSE_PORT_GDM1] = "gdm1",
++	[FE_PSE_PORT_GDM2] = "gdm2",
++	[FE_PSE_PORT_GDM3] = "gdm3",
++	[FE_PSE_PORT_PPE1] = "ppe1",
++	[FE_PSE_PORT_CDM2] = "cdm2",
++	[FE_PSE_PORT_CDM3] = "cdm3",
++	[FE_PSE_PORT_CDM4] = "cdm4",
++	[FE_PSE_PORT_PPE2] = "ppe2",
++	[FE_PSE_PORT_GDM4] = "gdm4",
++};
++
++static int airoha_ppe_debugfs_summary_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	int sw_total = max(atomic_read(&eth->flow_table.nelems), 0);
++	int sw_l2 = max(atomic_read(&ppe->l2_flows.nelems), 0);
++	int bnd_total = max(atomic_read(&ppe->bnd_total), 0);
++	int bnd_ipv4 = max(atomic_read(&ppe->bnd_ipv4), 0);
++	int bnd_ipv6 = max(atomic_read(&ppe->bnd_ipv6), 0);
++	int bnd_l2 = max(atomic_read(&ppe->bnd_l2), 0);
++	int sw_l3 = max(sw_total - sw_l2, 0);
++	int unb_pending = max(sw_l3 - (bnd_ipv4 + bnd_ipv6), 0);
++
++	seq_printf(m, "sram_entries: %u\n",
++		   airoha_ppe_get_total_sram_num_entries(ppe));
++	seq_printf(m, "total_entries: %u\n",
++		   airoha_ppe_get_total_num_entries(ppe));
++	seq_printf(m, "sw_flows_total: %d\n", sw_total);
++	seq_printf(m, "sw_l2_flows: %d\n", sw_l2);
++	seq_printf(m, "bnd_total: %d\n", bnd_total);
++	seq_printf(m, "bnd_ipv4: %d\n", bnd_ipv4);
++	seq_printf(m, "bnd_ipv6: %d\n", bnd_ipv6);
++	seq_printf(m, "bnd_l2: %d\n", bnd_l2);
++	seq_printf(m, "unb_pending: %d\n", unb_pending);
++	seq_printf(m, "foe_stats_enabled: %d\n",
++		   READ_ONCE(ppe->foe_stats_enabled) ? 1 : 0);
++	seq_printf(m, "foe_ts: 0x%08x\n", airoha_fe_rr(eth, REG_FE_FOE_TS));
++	seq_printf(m, "ppe0_en: %d\n", airoha_ppe_is_enabled(eth, 0) ? 1 : 0);
++	seq_printf(m, "ppe1_en: %d\n", airoha_ppe_is_enabled(eth, 1) ? 1 : 0);
++	seq_printf(m, "commit_ok: %lld\n", (long long)atomic64_read(&ppe->commit_ok));
++	seq_printf(m, "commit_fail: %lld\n", (long long)atomic64_read(&ppe->commit_fail));
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_summary);
++
++static int airoha_fe_debugfs_stats_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	u32 psb, fq_limit, all_rsv;
++	int i, q;
++
++	psb = airoha_fe_rr(eth, REG_PSE_SHARE_BUF);
++	fq_limit = airoha_fe_get(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK);
++	all_rsv = airoha_fe_get(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK);
++
++	seq_printf(m, "pse_used: %u\n", (u32)FIELD_GET(PSE_USED_BUF_MASK, psb));
++	seq_printf(m, "pse_free: %u\n", (u32)FIELD_GET(PSE_FREE_BUF_MASK, psb));
++	seq_printf(m, "pse_fq_limit: %u\n", fq_limit);
++	seq_printf(m, "pse_all_rsv: %u\n", all_rsv);
++
++	for (i = 0; i < AIROHA_PSE_NUM_PORTS; i++) {
++		u32 pq = airoha_fe_rr(eth, REG_PSE_PORT_QUEUE(i));
++		u32 drops = airoha_fe_rr(eth, REG_PSE_PORT_DROP(i));
++
++		seq_printf(m, "pse_port %d %s iq=%u oq=%u drops=%u\n",
++			   i, airoha_pse_port_names[i] ?: "unknown",
++			   (u32)FIELD_GET(PSE_PORT_IQ_MASK, pq),
++			   (u32)FIELD_GET(PSE_PORT_OQ_MASK, pq), drops);
++	}
++
++	for (i = 1; i <= 2; i++) {
++		seq_printf(m,
++			   "cdm%d tx=%u rx_cpu=%u rx_hwf=%u rx_cpu_drop=%u rx_hwf_drop=%u\n",
++			   i,
++			   airoha_fe_rr(eth, REG_CDM_TX_PKT_CNT(i)),
++			   airoha_fe_rr(eth, REG_CDM_RX_CPU_PKT_CNT(i)),
++			   airoha_fe_rr(eth, REG_CDM_RX_HWF_PKT_CNT(i)),
++			   airoha_fe_rr(eth, REG_CDM_RX_CPU_DROP_CNT(i)),
++			   airoha_fe_rr(eth, REG_CDM_RX_HWF_DROP_CNT(i)));
++	}
++	seq_printf(m, "cdm5 rx_oq1_drop=%u\n",
++		   airoha_fe_rr(eth, REG_CDM5_RX_OQ1_DROP_CNT));
++
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++		struct airoha_gdm_dev *dev;
++		unsigned int start;
++		u64 tx_pkts, tx_bytes, tx_drops;
++		u64 rx_pkts, rx_bytes, rx_drops, rx_fc, rx_rc, rx_over, rx_err;
++
++		if (!port || !port->devs[0])
++			continue;
++
++		dev = port->devs[0];
++		airoha_update_hw_stats(dev);
++		do {
++			start = u64_stats_fetch_begin(&dev->stats.syncp);
++			tx_pkts = dev->stats.tx_ok_pkts;
++			tx_bytes = dev->stats.tx_ok_bytes;
++			tx_drops = dev->stats.tx_drops;
++			rx_pkts = dev->stats.rx_ok_pkts;
++			rx_bytes = dev->stats.rx_ok_bytes;
++			rx_drops = dev->stats.rx_drops;
++			rx_fc = dev->stats.rx_fc_drops;
++			rx_rc = dev->stats.rx_rc_drops;
++			rx_over = dev->stats.rx_over_errors;
++			rx_err = dev->stats.rx_errors;
++		} while (u64_stats_fetch_retry(&dev->stats.syncp, start));
++
++		seq_printf(m,
++			   "gdm%d tx_pkts=%llu tx_bytes=%llu tx_drops=%llu rx_pkts=%llu rx_bytes=%llu rx_drops=%llu rx_fc_drops=%llu rx_rc_drops=%llu rx_over_errors=%llu rx_errors=%llu\n",
++			   port->id, tx_pkts, tx_bytes, tx_drops,
++			   rx_pkts, rx_bytes, rx_drops, rx_fc, rx_rc,
++			   rx_over, rx_err);
++	}
++
++	for (q = 0; q < ARRAY_SIZE(eth->qdma); q++) {
++		struct airoha_qdma *qdma = &eth->qdma[q];
++
++		seq_printf(m, "qdma%d", q);
++		for (i = 0; i < AIROHA_NUM_QOS_CHANNELS; i++) {
++			seq_printf(m, " ch%d_cpu_tx=%u ch%d_fwd_tx=%u",
++				   i, airoha_qdma_rr(qdma, REG_CNTR_VAL(i << 1)),
++				   i, airoha_qdma_rr(qdma, REG_CNTR_VAL((i << 1) + 1)));
++		}
++		seq_putc(m, '\n');
++	}
++
++	{
++		struct net_device *ndev;
++
++		rcu_read_lock();
++		for_each_netdev_rcu(&init_net, ndev) {
++			struct Qdisc *qdisc = rcu_dereference(ndev->qdisc);
++
++			if (qdisc && qdisc->ops)
++				seq_printf(m, "qdisc %s %s\n",
++					   ndev->name, qdisc->ops->id);
++		}
++		rcu_read_unlock();
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_fe_debugfs_stats);
++
++static int airoha_pse_debugfs_info_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	u32 psb = airoha_fe_rr(eth, REG_PSE_SHARE_BUF);
++	u32 buf_set = airoha_fe_rr(eth, REG_FE_PSE_BUF_SET);
++	u32 thd = airoha_fe_rr(eth, REG_PSE_SHARE_USED_THD);
++	u32 fq = airoha_fe_rr(eth, PSE_FQ_CFG);
++	u32 fc = airoha_fe_rr(eth, PSE_FC_CFG);
++	int i;
++
++	seq_puts(m, "=== PSE Shared Buffer Pool (128B pages) ===\n");
++	seq_printf(m, "  fq_limit:   %u\n", (u32)FIELD_GET(PSE_FQ_LIMIT_MASK, fq));
++	seq_printf(m, "  all_rsv:    %u\n", (u32)FIELD_GET(PSE_ALLRSV_MASK, buf_set));
++	seq_printf(m, "  used_pages: %u\n", (u32)FIELD_GET(PSE_USED_BUF_MASK, psb));
++	seq_printf(m, "  free_pages: %u\n", (u32)FIELD_GET(PSE_FREE_BUF_MASK, psb));
++	seq_printf(m, "  share_hthd: %u\n", (u32)FIELD_GET(PSE_SHARE_USED_HTHD_MASK, thd));
++	seq_printf(m, "  share_mthd: %u\n", (u32)FIELD_GET(PSE_SHARE_USED_MTHD_MASK, thd));
++	seq_printf(m, "  share_lthd: %u\n",
++		   (u32)FIELD_GET(PSE_SHARE_USED_LTHD_MASK, buf_set));
++	seq_printf(m, "  fc_cfg:     0x%08x\n", fc);
++	seq_puts(m, "\n  port | name | iq_pages | oq_pages |      drops\n");
++	for (i = 0; i < AIROHA_PSE_NUM_PORTS; i++) {
++		u32 pq = airoha_fe_rr(eth, REG_PSE_PORT_QUEUE(i));
++		u32 drops = airoha_fe_rr(eth, REG_PSE_PORT_DROP(i));
++
++		seq_printf(m, "  %4d | %4s | %8u | %8u | %10u\n",
++			   i, airoha_pse_port_names[i] ?: "unk",
++			   (u32)FIELD_GET(PSE_PORT_IQ_MASK, pq),
++			   (u32)FIELD_GET(PSE_PORT_OQ_MASK, pq), drops);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_pse_debugfs_info);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -180,6 +370,14 @@
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_bind_fops);
+-
+-	return 0;
+-}
++	debugfs_create_file("summary", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_summary_fops);
++
++	ppe->fe_debugfs_dir = debugfs_create_dir("fe", NULL);
++	debugfs_create_file("stats", 0444, ppe->fe_debugfs_dir, ppe,
++			    &airoha_fe_debugfs_stats_fops);
++	ppe->pse_debugfs_file = debugfs_create_file("pse_info", 0444, NULL, ppe,
++						    &airoha_pse_debugfs_info_fops);
++
++	return 0;
++}

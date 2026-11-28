@@ -22,20 +22,8 @@ function esc(s) {
 		.replace(/'/g, '&#39;');
 }
 
-var callNpuStatus         = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getStatus' });
-var callPpeEntries        = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getPpeEntries' });
-var callTokenInfo         = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getTokenInfo' });
-var callFrameEngine       = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getFrameEngine' });
-var callGetFlowOffload    = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getFlowOffload' });
+var callGetSnapshot       = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getSnapshot' });
 var callSetFlowOffload    = rpc.declare({ object: 'luci.airoha_flowsense', method: 'setFlowOffload', params: ['enabled'] });
-var callGetDeviceMode     = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getDeviceMode' });
-var callGetNpuBypass      = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getNpuBypass' });
-var callGetWanHealth      = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getWanHealth' });
-var callGetJitterResult   = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getJitterResult' });
-var callGetConflictAlerts = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getConflictAlerts' });
-var callGetWifiStats      = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getWifiStats' });
-var callGetBridgeStats    = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getBridgeStats' });
-var callGetEthStats       = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getEthStats' });
 
 var themeCSS = '\
 .soc-muted{color:var(--soc-muted)}\
@@ -395,8 +383,8 @@ function renderConflictAlerts(alertData) {
 	return E('div', { 'id': 'conflict-alerts', 'class': 'alert-wrap' }, items);
 }
 
-function hwBufferState(fe, ppe) {
-	fe = fe || {}; ppe = ppe || {};
+function hwBufferState(fe, ppe, ti) {
+	fe = fe || {}; ppe = ppe || {}; ti = ti || {};
 
 	var ports = Array.isArray(fe.pse_ports) ? fe.pse_ports : [];
 	var feSupported = fe.supported !== false && (ports.length > 0 || !!fe.cdm1 || !!fe.cdm2);
@@ -416,11 +404,16 @@ function hwBufferState(fe, ppe) {
 	var ppeUnb   = (ppe.unb || {}).total || 0;
 	var ppeTotal = ppeBound + ppeUnb;
 	var ppePct   = ppeTotal > 0 ? Math.round(ppeBound / ppeTotal * 100) : 0;
+	var tokUsed  = Number(ti.tokens_used) || 0;
+	var tokTotal = Number(ti.tokens_total) || 0;
+	var pleFree  = Number(ti.ple_free) || 0;
 
 	var color = activeDrop ? '#f5a623' : '#00cc44';
 	return {
 		feSupported: feSupported,
 		pseDrops: pseDrops, cdmHwfDrops: cdmHwfDrops, pseDelta: pseDelta, cdmHwfDelta: cdmHwfDelta,
+		pseUsed: Number(fe.pse_used) || 0, pseFree: Number(fe.pse_free) || 0,
+		tokUsed: tokUsed, tokTotal: tokTotal, pleFree: pleFree,
 		activeDrop: activeDrop,
 		ppeBound: ppeBound, ppeTotal: ppeTotal, ppePct: ppePct,
 		color: color, pulsing: activeDrop
@@ -1000,11 +993,12 @@ function renderCompassCards(cs, jitter, wan, bridge, mode) {
 	var eastColor = cs.eastColor;
 
 	var hb = cs.hwBuf || {};
+	var tokSuffix  = hb.tokTotal > 0 ? ' | Tok: '+hb.tokUsed+'/'+hb.tokTotal : '';
 	var southVal   = hb.activeDrop ? 'DROPPING' : 'HEALTHY';
 	var southColor = hb.color || '#00cc44';
 	var southSub   = hb.feSupported
-		? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'
-		: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')  |  FE MMIO: N/A';
+		? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix
+		: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix+' | FE: N/A';
 
 	var latVal   = cs.latMs > 0 ? cs.latMs.toFixed(1)+'ms' : (jitter.available===false ? 'N/A' : '---');
 	var latColor = cs.latColor;
@@ -1083,43 +1077,31 @@ function updateCompassCards(cs, jitter, wan, bridge, mode) {
 			: 'Jitter: '+(jitter.jitter||0).toFixed(1)+'ms  |  '+(jitter.samples||0)+' samples  |  '+(jitter.target||'auto'));
 
 	var hb = cs.hwBuf || {};
+	var tokSuffix2 = hb.tokTotal > 0 ? ' | Tok: '+hb.tokUsed+'/'+hb.tokTotal : '';
 	setCard(divs[3],
 		hb.activeDrop?'DROPPING':'HEALTHY',
 		hb.color||'#00cc44',
 		hb.feSupported
-			? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'
-			: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')  |  FE MMIO: N/A');
+			? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix2
+			: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix2+' | FE: N/A');
 }
 
 return view.extend({
 	load: function() {
-		return Promise.all([
-			callNpuStatus(),
-			callPpeEntries(),
-			callTokenInfo(),
-			callFrameEngine(),
-			callGetDeviceMode(),
-			callGetNpuBypass(),
-			callGetWanHealth(),
-			callGetJitterResult(),
-			callGetConflictAlerts(),
-			callGetWifiStats(),
-			callGetBridgeStats(),
-			callGetFlowOffload(),
-			callGetEthStats()
-		]);
+		return callGetSnapshot();
 	},
 
-	render: function(data) {
+	render: function(snap) {
 		injectCSS();
-		var st=data[0]||{}, ppe=data[1]||{}, ti=data[2]||{}, fe=data[3]||{};
-		var dm=data[4]||{}, bypass=data[5]||{}, wan=data[6]||{};
-		var jitter=data[7]||{}, alertData=data[8]||{};
-		var wifi=data[9]||{}, bridge=data[10]||{};
-		var flo=data[11]||{}, eth=data[12]||{};
+		snap = snap || {};
+		var st=snap.status||{}, ppe=snap.ppe||{}, ti=snap.token_info||{}, fe=snap.frame_engine||{};
+		var dm=snap.device_mode||{}, bypass=snap.npu_bypass||{}, wan=snap.wan_health||{};
+		var jitter=snap.jitter||{}, alertData=snap.conflict_alerts||{};
+		var wifi=snap.wifi_stats||{}, bridge=snap.bridge_stats||{};
+		var flo=snap.flow_offload||{}, eth=snap.eth_stats||{};
 		var mode = dm.mode || 'router';
 
-		var hwBuf = hwBufferState(fe, ppe);
+		var hwBuf = hwBufferState(fe, ppe, ti);
 		var cs = compassState(bypass, hwBuf, jitter, wan, wifi, mode);
 
 		var compassSvgWrap = E('div', { 'class': 'compass-svg-wrap', 'id': 'compass-svg-wrap' });
@@ -1150,22 +1132,17 @@ return view.extend({
 		]);
 
 		poll.add(L.bind(function() {
-			return Promise.all([
-				callNpuStatus(), callPpeEntries(), callTokenInfo(), callFrameEngine(),
-				callGetDeviceMode(), callGetNpuBypass(),
-				callGetWanHealth(), callGetJitterResult(), callGetConflictAlerts(),
-				callGetWifiStats(), callGetBridgeStats(),
-				callGetFlowOffload(), callGetEthStats()
-			]).then(L.bind(function(d) {
+			return callGetSnapshot().then(L.bind(function(d) {
 				injectCSS();
-				var st=d[0]||{}, ppe=d[1]||{}, ti=d[2]||{}, fe=d[3]||{};
-				var dm=d[4]||{}, bypass=d[5]||{}, wan=d[6]||{};
-				var jitter=d[7]||{}, alertData=d[8]||{};
-				var wifi=d[9]||{}, bridge=d[10]||{};
-				var flo=d[11]||{}, eth=d[12]||{};
+				d = d || {};
+				var st=d.status||{}, ppe=d.ppe||{}, ti=d.token_info||{}, fe=d.frame_engine||{};
+				var dm=d.device_mode||{}, bypass=d.npu_bypass||{}, wan=d.wan_health||{};
+				var jitter=d.jitter||{}, alertData=d.conflict_alerts||{};
+				var wifi=d.wifi_stats||{}, bridge=d.bridge_stats||{};
+				var flo=d.flow_offload||{}, eth=d.eth_stats||{};
 				var mode = dm.mode || 'router';
 
-				var hwBuf = hwBufferState(fe, ppe);
+				var hwBuf = hwBufferState(fe, ppe, ti);
 				var cs = compassState(bypass, hwBuf, jitter, wan, wifi, mode);
 				updateCompassSVG(cs, mode, ppe);
 				updateCompassCards(cs, jitter, wan, bridge, mode);
