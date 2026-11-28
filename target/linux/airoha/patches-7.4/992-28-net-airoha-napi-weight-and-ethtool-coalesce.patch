@@ -1,0 +1,278 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:07:00 +0800
+Subject: [PATCH] net: airoha: raise NAPI weight to 128 and add ethtool coalesce
+
+Raise RX and TX NAPI polling weights from 64 to 128 via
+netif_napi_add_weight() and netif_napi_add_tx_weight(), and register
+ethtool_ops.{get,set}_coalesce supporting RX_USECS, RX_MAX_FRAMES,
+TX_MAX_FRAMES (TX_IRQ_THR_MASK 1..32), and TX_USECS.
+
+Pair TX_IRQ_THR > 1 with a 25 us hrtimer flush fallback (because
+airoha_regs.h exposes no hardware TX delay timer register) and keep safe
+boot defaults (tx_max_coalesced_frames=1, rx_coalesce_usecs=0) so offline
+boot cannot stall TX while allowing full runtime ethtool -C tuning.
+
+Origin: local, xr1710g XR-10
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
++#include <linux/hrtimer.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
+@@ -34,6 +35,7 @@
+ #define AIROHA_FE_MC_MAX_VLAN_TABLE	64
+ #define AIROHA_FE_MC_MAX_VLAN_PORT	16
+ #define AIROHA_NUM_TX_IRQ		2
++#define AIROHA_NAPI_WEIGHT		128
+ #define AIROHA_RX_HEADROOM		(NET_SKB_PAD + NET_IP_ALIGN)
+ #define AIROHA_RX_LEN(_n)		((_n) - AIROHA_RX_HEADROOM)
+ #define HW_DSCP_NUM			2048
+@@ -597,6 +599,12 @@
+ 	struct airoha_queue q_tx[AIROHA_NUM_TX_RING];
+ 	struct airoha_queue q_rx[AIROHA_NUM_RX_RING];
+ 
++	struct hrtimer tx_coalesce_timer;
++	u32 rx_coalesce_usecs;
++	u32 rx_max_coalesced_frames;
++	u32 tx_coalesce_usecs;
++	u32 tx_max_coalesced_frames;
++
+ 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
+ };
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1153,7 +1153,8 @@
+ 
+ 	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
+ 	q->ndesc = ndesc;
+-	netif_napi_add(qdma->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
++	netif_napi_add_weight(qdma->napi_dev, &q->napi,
++			      airoha_qdma_rx_napi_poll, AIROHA_NAPI_WEIGHT);
+ 
+ 	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
+ 	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
+@@ -1499,14 +1500,15 @@
+ 	irq_q->size = size;
+ 	irq_q->qdma = qdma;
+ 
+-	netif_napi_add_tx(qdma->napi_dev, &irq_q->napi,
+-			  airoha_qdma_tx_napi_poll);
++	netif_napi_add_tx_weight(qdma->napi_dev, &irq_q->napi,
++				 airoha_qdma_tx_napi_poll, AIROHA_NAPI_WEIGHT);
+ 
+ 	airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
+ 	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_DEPTH_MASK,
+ 			FIELD_PREP(TX_IRQ_DEPTH_MASK, size));
+ 	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_THR_MASK,
+-			FIELD_PREP(TX_IRQ_THR_MASK, 1));
++			FIELD_PREP(TX_IRQ_THR_MASK,
++				   qdma->tx_max_coalesced_frames));
+ 
+ 	return 0;
+ }
+@@ -1910,6 +1912,47 @@
+ 	return 0;
+ }
+ 
++static enum hrtimer_restart airoha_qdma_tx_coalesce_timer(struct hrtimer *timer)
++{
++	struct airoha_qdma *qdma = container_of(timer, struct airoha_qdma,
++						tx_coalesce_timer);
++	u32 usecs = READ_ONCE(qdma->tx_coalesce_usecs);
++	bool pending = false;
++	int i;
++
++	if (!test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state) ||
++	    READ_ONCE(qdma->tx_max_coalesced_frames) <= 1 || !usecs)
++		return HRTIMER_NORESTART;
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
++		struct airoha_tx_irq_queue *irq_q = &qdma->q_tx_irq[i];
++		u32 status;
++
++		if (!irq_q->size)
++			continue;
++
++		status = airoha_qdma_rr(qdma, REG_IRQ_STATUS(i));
++		if (FIELD_GET(IRQ_ENTRY_LEN_MASK, status)) {
++			napi_schedule(&irq_q->napi);
++			pending = true;
++		}
++	}
++
++	if (pending)
++		return HRTIMER_NORESTART;
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
++		if (READ_ONCE(qdma->q_tx[i].queued) > 0) {
++			hrtimer_forward_now(timer,
++					    ns_to_ktime((u64)usecs *
++							NSEC_PER_USEC));
++			return HRTIMER_RESTART;
++		}
++	}
++
++	return HRTIMER_NORESTART;
++}
++
+ static int airoha_qdma_init(struct platform_device *pdev,
+ 			    struct airoha_eth *eth,
+ 			    struct airoha_qdma *qdma)
+@@ -1918,6 +1961,10 @@
+ 	const char *res;
+ 
+ 	qdma->eth = eth;
++	qdma->tx_max_coalesced_frames = 1;
++	qdma->tx_coalesce_usecs = 25;
++	hrtimer_setup(&qdma->tx_coalesce_timer, airoha_qdma_tx_coalesce_timer,
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	res = devm_kasprintf(eth->dev, GFP_KERNEL, "qdma%d", id);
+ 	if (!res)
+ 		return -ENOMEM;
+@@ -1990,6 +2037,7 @@
+ {
+ 	int i;
+ 
++	hrtimer_cancel(&qdma->tx_coalesce_timer);
+ 	airoha_qdma_stop_dma(qdma);
+ 	airoha_qdma_disable_irqs(qdma);
+ 
+@@ -2090,6 +2138,7 @@
+ {
+ 	int i;
+ 
++	hrtimer_cancel(&qdma->tx_coalesce_timer);
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
+ 		napi_disable(&qdma->q_tx_irq[i].napi);
+ 
+@@ -2923,6 +2972,17 @@
+ 				TX_RING_CPU_IDX_MASK,
+ 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
+ 
++	if (unlikely(READ_ONCE(qdma->tx_max_coalesced_frames) > 1)) {
++		u32 usecs = READ_ONCE(qdma->tx_coalesce_usecs);
++
++		if (usecs &&
++		    test_bit(DEV_STATE_INITIALIZED, &dev->eth->state) &&
++		    !hrtimer_is_queued(&qdma->tx_coalesce_timer))
++			hrtimer_start(&qdma->tx_coalesce_timer,
++				      ns_to_ktime((u64)usecs * NSEC_PER_USEC),
++				      HRTIMER_MODE_REL);
++	}
++
+ 	spin_unlock_bh(&q->lock);
+ 	rcu_read_unlock();
+ 
+@@ -3030,6 +3090,85 @@
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
++static int airoha_ethtool_get_coalesce(struct net_device *netdev,
++				       struct ethtool_coalesce *ec,
++				       struct kernel_ethtool_coalesce *kec,
++				       struct netlink_ext_ack *extack)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++
++	ec->rx_coalesce_usecs = qdma->rx_coalesce_usecs;
++	ec->rx_max_coalesced_frames = qdma->rx_max_coalesced_frames;
++	ec->tx_coalesce_usecs = qdma->tx_coalesce_usecs;
++	ec->tx_max_coalesced_frames = qdma->tx_max_coalesced_frames;
++
++	return 0;
++}
++
++static int airoha_ethtool_set_coalesce(struct net_device *netdev,
++				       struct ethtool_coalesce *ec,
++				       struct kernel_ethtool_coalesce *kec,
++				       struct netlink_ext_ack *extack)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++	u32 ptime, rx_delay = 0;
++	int i;
++
++	if (ec->tx_max_coalesced_frames < 1 ||
++	    ec->tx_max_coalesced_frames > 32) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "tx-frames must be between 1 and 32");
++		return -EINVAL;
++	}
++	if (ec->tx_coalesce_usecs > 1000 ||
++	    (ec->tx_max_coalesced_frames > 1 && !ec->tx_coalesce_usecs)) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "tx-usecs must be 1..1000 when tx-frames > 1");
++		return -EINVAL;
++	}
++	if (ec->rx_max_coalesced_frames > 127) {
++		NL_SET_ERR_MSG_MOD(extack, "rx-frames must be <= 127");
++		return -EINVAL;
++	}
++	if (ec->rx_coalesce_usecs > 255 * 20) {
++		NL_SET_ERR_MSG_MOD(extack, "rx-usecs must be <= 5100");
++		return -EINVAL;
++	}
++
++	WRITE_ONCE(qdma->tx_max_coalesced_frames, ec->tx_max_coalesced_frames);
++	WRITE_ONCE(qdma->tx_coalesce_usecs, ec->tx_coalesce_usecs);
++	qdma->rx_max_coalesced_frames = ec->rx_max_coalesced_frames;
++	qdma->rx_coalesce_usecs = ec->rx_coalesce_usecs;
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++		airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(i), TX_IRQ_THR_MASK,
++				FIELD_PREP(TX_IRQ_THR_MASK,
++					   qdma->tx_max_coalesced_frames));
++
++	if (qdma->rx_coalesce_usecs || qdma->rx_max_coalesced_frames) {
++		ptime = DIV_ROUND_UP(qdma->rx_coalesce_usecs, 20);
++		rx_delay = BIT(15) |
++			   FIELD_PREP(GENMASK(14, 8),
++				      qdma->rx_max_coalesced_frames) |
++			   FIELD_PREP(GENMASK(7, 0), ptime);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
++		if (!qdma->q_rx[i].ndesc)
++			continue;
++
++		airoha_qdma_rmw(qdma, REG_RX_DELAY_INT_IDX(i),
++				RX_DELAY_INT_MASK, rx_delay);
++	}
++
++	if (qdma->tx_max_coalesced_frames <= 1)
++		hrtimer_cancel(&qdma->tx_coalesce_timer);
++
++	return 0;
++}
++
+ static const char airoha_ethtool_stats_keys[][ETH_GSTRING_LEN] = {
+ 	"tx_ok_pkts",
+ 	"tx_ok_bytes",
+@@ -4062,6 +4201,10 @@
+ };
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {
++	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
++				     ETHTOOL_COALESCE_RX_MAX_FRAMES |
++				     ETHTOOL_COALESCE_TX_MAX_FRAMES |
++				     ETHTOOL_COALESCE_TX_USECS,
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
+ 	.get_sset_count		= airoha_ethtool_get_sset_count,
+ 	.get_strings		= airoha_ethtool_get_strings,
+@@ -4070,6 +4213,8 @@
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
+ 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
++	.get_coalesce		= airoha_ethtool_get_coalesce,
++	.set_coalesce		= airoha_ethtool_set_coalesce,
+ 	.get_link		= ethtool_op_get_link,
+ };
+ 
