@@ -1,0 +1,111 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:05:00 +0800
+Subject: [PATCH] net: airoha: split threaded NAPI dummy netdev per QDMA instance
+
+Registering all 68 RX/TX NAPI instances across QDMA0 and QDMA1 on a single
+"qdma_eth" dummy netdev names every threaded NAPI worker "napi/qdma_eth-<id>",
+preventing user-space packet steering from pinning QDMA0 NAPI threads to CPU0
+and QDMA1 NAPI threads to CPU1 alongside their respective Bank 0 IRQs.
+
+Allocate a dedicated threaded dummy net_device ("qdma_eth0", "qdma_eth1") per
+airoha_qdma instance so QDMA0 and QDMA1 NAPI workers are cleanly distinguishable.
+
+Origin: local, xr1710g XR-05
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -584,6 +584,7 @@
+ struct airoha_qdma {
+ 	struct airoha_eth *eth;
+ 	void __iomem *regs;
++	struct net_device *napi_dev;
+ 
+ 	int users;
+ 	/* Per-device LRO refcount on this QDMA. */
+@@ -705,8 +706,6 @@
+ 	struct reset_control_bulk_data rsts[AIROHA_MAX_NUM_RSTS];
+ 	struct reset_control_bulk_data *xsi_rsts;
+ 
+-	struct net_device *napi_dev;
+-
+ 	struct airoha_qdma qdma[AIROHA_MAX_NUM_QDMA];
+ 	struct airoha_gdm_port *ports[AIROHA_MAX_NUM_GDM_PORTS];
+ };
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1131,7 +1131,7 @@
+ 
+ 	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
+ 	q->ndesc = ndesc;
+-	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
++	netif_napi_add(qdma->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
+ 
+ 	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
+ 	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
+@@ -1449,7 +1449,7 @@
+ 	irq_q->size = size;
+ 	irq_q->qdma = qdma;
+ 
+-	netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
++	netif_napi_add_tx(qdma->napi_dev, &irq_q->napi,
+ 			  airoha_qdma_tx_napi_poll);
+ 
+ 	airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
+@@ -4511,15 +4511,23 @@
+ 		return err;
+ 	}
+ 
+-	eth->napi_dev = alloc_netdev_dummy(0);
+-	if (!eth->napi_dev)
+-		return -ENOMEM;
+-
+-	/* Enable threaded NAPI by default */
+-	eth->napi_dev->threaded = true;
+-	strscpy(eth->napi_dev->name, "qdma_eth", sizeof(eth->napi_dev->name));
+ 	platform_set_drvdata(pdev, eth);
+ 
++	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
++		struct net_device *napi_dev = alloc_netdev_dummy(0);
++
++		if (!napi_dev) {
++			err = -ENOMEM;
++			goto error_netdev_free;
++		}
++
++		/* Enable threaded NAPI by default */
++		napi_dev->threaded = true;
++		snprintf(napi_dev->name, sizeof(napi_dev->name),
++			 "qdma_eth%d", i);
++		eth->qdma[i].napi_dev = napi_dev;
++	}
++
+ 	err = airoha_hw_init(pdev, eth);
+ 	if (err)
+ 		goto error_netdev_free;
+@@ -4554,18 +4562,23 @@
+ error_napi_stop:
+ 	airoha_teardown(eth);
+ error_netdev_free:
+-	free_netdev(eth->napi_dev);
++	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++)
++		if (eth->qdma[i].napi_dev)
++			free_netdev(eth->qdma[i].napi_dev);
+ 	platform_set_drvdata(pdev, NULL);
+ 
+ 	return err;
+ }
+ 
+ static void airoha_remove(struct platform_device *pdev)
+ {
+ 	struct airoha_eth *eth = platform_get_drvdata(pdev);
++	int i;
+ 
+ 	airoha_teardown(eth);
+-	free_netdev(eth->napi_dev);
++	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++)
++		if (eth->qdma[i].napi_dev)
++			free_netdev(eth->qdma[i].napi_dev);
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 

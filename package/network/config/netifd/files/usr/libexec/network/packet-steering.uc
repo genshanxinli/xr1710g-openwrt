@@ -89,6 +89,19 @@ function set_netdev_cpu(dev, cpu, rx_queue) {
 	}
 }
 
+function set_netdev_xps(dev) {
+	let queues = glob(`/sys/class/net/${dev}/queues/tx-*/xps_cpus`);
+	let multi = length(queues) > 1;
+	for (let queue in queues) {
+		let qm = match(basename(dirname(queue)), /^tx-(\d+)$/);
+		let val = (!disable && multi && qm) ? cpu_mask(int(qm[1]) % length(cpus)) : 0;
+		if (debug || do_nothing)
+			warn(`echo ${val} > ${queue}\n`);
+		if (!do_nothing)
+			writefile(queue, `${val}`);
+	}
+}
+
 function task_device_match(name, device)
 {
 	let napi_match = match(name, /napi\/([^-]*)-\d+/);
@@ -98,6 +111,9 @@ function task_device_match(name, device)
 		return true;
 
 	if (device.driver == "mtk_soc_eth" && match(name, /napi\/mtk_eth-/))
+		return true;
+
+	if (device.driver == "airoha_eth" && match(name, /napi\/qdma_eth\d*-/))
 		return true;
 
 	return false;
@@ -234,8 +250,10 @@ function assign_dev_queues_cpu(dev) {
 			cpu = -1;
 		else
 			cpu = get_next_cpu(napi_weight, cpu);
-		for (let netdev in dev.netdev)
+		for (let netdev in dev.netdev) {
 			set_netdev_cpu(netdev, cpu, rxq);
+			set_netdev_xps(netdev);
+		}
 	}
 }
 
@@ -319,6 +337,30 @@ function dev_irq_cpus(path)
 }
 
 function assign_dev_cpu(dev) {
+	if (dev.driver == "airoha_eth" && length(dev.tasks) > 0) {
+		let seen_cpus = {};
+		dev.napi_cpus = [];
+		for (let i = 0; i < length(dev.tasks); i++) {
+			let task = dev.tasks[i];
+			let tname = task_name(task) ?? "";
+			let qm = match(tname, /napi\/qdma_eth(\d+)-/);
+			let qidx = qm ? int(qm[1]) : (i % (length(cpus) > 1 ? 2 : 1));
+			let cpu = qidx % length(cpus);
+			set_task_cpu(task, cpu);
+			if (!seen_cpus[`${cpu}`]) {
+				seen_cpus[`${cpu}`] = true;
+				push(dev.napi_cpus, cpu);
+				cpu_add_weight(cpu, napi_weight);
+			}
+		}
+		dev.napi_cpu = dev.napi_cpus[0];
+		for (let netdev in dev.netdev) {
+			set_netdev_cpu(netdev, all_cpus ? -1 : get_next_cpu(rx_weight, dev.napi_cpu));
+			set_netdev_xps(netdev);
+		}
+		return;
+	}
+
 	if (length(dev.rx_queues) > 1 &&
 		length(dev.rx_tasks) > 1)
 		return assign_dev_queues_cpu(dev);
@@ -345,7 +387,14 @@ function assign_dev_cpu(dev) {
 			cpu_add_weight(cpu, rx_weight / length(rps_cpus));
 	}
 
-	if (length(dev.tasks) > 0) {
+	if (length(dev.tasks) > 1) {
+		let per_weight = napi_weight / length(dev.tasks);
+		for (let task in dev.tasks) {
+			let cpu = get_next_cpu(per_weight);
+			dev.napi_cpu ??= cpu;
+			set_task_cpu(task, cpu);
+		}
+	} else if (length(dev.tasks) > 0) {
 		let cpu = dev.napi_cpu = get_next_cpu(napi_weight);
 		for (let task in dev.tasks)
 			set_task_cpu(task, cpu);
@@ -359,8 +408,10 @@ function assign_dev_cpu(dev) {
 			cpu = rps_cpus;
 		else if (!hw_spread)
 			cpu = get_next_cpu(rx_weight, dev.napi_cpu);
-		for (let netdev in dev.netdev)
+		for (let netdev in dev.netdev) {
 			set_netdev_cpu(netdev, cpu);
+			set_netdev_xps(netdev);
+		}
 	}
 }
 
@@ -374,9 +425,14 @@ for (let devname in phys_devs) {
 // Add bias to avoid assigning other tasks to CPUs with ethernet NAPI
 for (let devname in phys_devs) {
 	let dev = phys_devs[devname];
-	if (!length(dev.tasks) || dev.napi_cpu == null)
+	if (!length(dev.tasks))
 		continue;
-	cpu_add_weight(dev.napi_cpu, eth_bias);
+	if (dev.napi_cpus) {
+		for (let c in dev.napi_cpus)
+			cpu_add_weight(c, eth_bias);
+	} else if (dev.napi_cpu != null) {
+		cpu_add_weight(dev.napi_cpu, eth_bias);
+	}
 }
 
 // Assign WLAN devices

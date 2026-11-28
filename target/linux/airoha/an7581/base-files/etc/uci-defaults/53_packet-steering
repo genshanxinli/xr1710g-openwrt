@@ -1,18 +1,26 @@
 #!/bin/sh
-# Spread RX packet steering across all CPUs (mode 2) on Gemtek AN7581 boards.
+# Spread RX packet steering across all CPUs (mode 2) with 128 RFS flows/queue on Gemtek AN7581 boards.
 
 . /lib/functions.sh
 
 case "$(board_name)" in
 gemtek,xr1710g-ubi|gemtek,w1700k-ubi)
+	changed=0
 	cur=$(uci -q get network.@globals[0].packet_steering)
 	case "$cur" in
-	''|1) ;;
-	*) exit 0 ;;
+	''|1)
+		uci -q set network.@globals[0].packet_steering='2'
+		changed=1
+		;;
 	esac
 
-	uci -q set network.@globals[0].packet_steering='2'
-	uci -q commit network
+	flows=$(uci -q get network.@globals[0].steering_flows)
+	if [ -z "$flows" ]; then
+		uci -q set network.@globals[0].steering_flows='128'
+		changed=1
+	fi
+
+	[ "$changed" = 1 ] && uci -q commit network
 	;;
 esac
 

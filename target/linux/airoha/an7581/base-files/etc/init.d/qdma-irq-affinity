@@ -153,8 +153,38 @@ cpu_at() {
 	echo "$CPU_LIST" | cut -d' ' -f$(($1 + 1))
 }
 
+deterministic_cpu() {
+	local irq="$1" name="$2" suffix="$3" ncpu="$4" dev devname
+
+	case "$name" in
+	mt76-npu)
+		case "${suffix#.}" in
+		0) [ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; } ;;
+		1) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
+		esac
+		;;
+	mt7996e|mt7996e-hif)
+		dev=$(msi_function "$irq") || dev=""
+		devname=${dev##*/}
+		case "$devname" in
+		0001:*) return 2 ;;
+		0000:*) [ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; } ;;
+		0002:*) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
+		*)
+			if [ "$name" = "mt7996e" ]; then
+				[ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; }
+			else
+				[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
+			fi
+			;;
+		esac
+		;;
+	esac
+	return 1
+}
+
 main() {
-	local ncpu irq name suffix qdma cpu extra=0 first_shared=2 spare slot irqs
+	local ncpu irq name suffix qdma cpu rc extra=0 first_shared=2 spare slot irqs
 
 	CPU_LIST=$(online_cpu_list | tr '\n' ' ')
 	ncpu=$(echo "$CPU_LIST" | wc -w)
@@ -179,6 +209,13 @@ main() {
 		if [ "$name" = "$QDMA_IRQ_NAME" ]; then
 			qdma=$(qdma_bank0 "${suffix#.}")
 			[ -n "$qdma" ] && [ "$qdma" -lt "$first_shared" ] && continue
+		fi
+		if cpu=$(deterministic_cpu "$irq" "$name" "$suffix" "$ncpu"); then
+			pin_irq "$irq" "$cpu"
+			continue
+		else
+			rc=$?
+			[ "$rc" -eq 2 ] && continue
 		fi
 		slot=$extra
 		[ "$((ncpu - first_shared))" -gt 0 ] && slot=$((first_shared + extra % spare))
