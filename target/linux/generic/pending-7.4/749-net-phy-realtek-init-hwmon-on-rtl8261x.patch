@@ -1,0 +1,23 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:13:00 +0800
+Subject: [PATCH] net: phy: realtek: initialize hwmon in rtl8261x_probe()
+
+Call rtl822x_hwmon_init(phydev) at the end of rtl8261x_probe() when
+CONFIG_REALTEK_PHY_HWMON is enabled, matching rtl826x_probe() so
+RTL8261C/RTL8261D PHYs also register their hwmon temperature sensor.
+
+Origin: local, xr1710g XR-50
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -516,6 +516,9 @@
+ 		return -ENODEV;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_REALTEK_PHY_HWMON))
++		return rtl822x_hwmon_init(phydev);
++
+ 	return 0;
+ }
+ 
