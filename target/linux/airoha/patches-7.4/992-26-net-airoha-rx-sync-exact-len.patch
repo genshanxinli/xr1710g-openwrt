@@ -1,0 +1,34 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:02:00 +0800
+Subject: [PATCH] net: airoha: validate RX length before exact-length DMA sync
+
+Extract and validate the hardware descriptor packet length before calling
+dma_sync_single_for_cpu() in airoha_qdma_rx_process(), and sync only
+min_t(u32, len, data_len) bytes instead of the full e->dma_len buffer.
+On ARM64 NET_IP_ALIGN is 0, so AIROHA_RX_HEADROOM (64 bytes) already aligns
+DMA buffers to the 64-byte Cortex-A53 L1 cacheline.
+
+Origin: local, xr1710g XR-08
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -963,15 +963,15 @@
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+ 
+-		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len,
+-					dir);
+-
+ 		page = virt_to_head_page(e->buf);
+ 		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
+ 		data_len = q->skb ? AIROHA_RX_LEN(q->buf_size) : e->dma_len;
+ 		if (!len || data_len < len)
+ 			goto free_frag;
+ 
++		dma_sync_single_for_cpu(eth->dev, e->dma_addr,
++					min_t(u32, len, data_len), dir);
++
+ 		dev = airoha_qdma_get_gdm_dev(eth, desc);
+ 		if (IS_ERR(dev))
+ 			goto free_frag;
