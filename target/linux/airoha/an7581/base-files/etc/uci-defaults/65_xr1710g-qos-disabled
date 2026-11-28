@@ -1,0 +1,10 @@
+#!/bin/sh
+# Keep qosify and all QoS/tc shaping services disabled by default (§5 #16).
+# All QoS kernel modules, tc-bpf, and qosify remain pre-installed for opt-in use.
+
+if [ -x /etc/init.d/qosify ]; then
+	/etc/init.d/qosify stop >/dev/null 2>&1 || true
+	/etc/init.d/qosify disable >/dev/null 2>&1 || true
+fi
+
+exit 0
