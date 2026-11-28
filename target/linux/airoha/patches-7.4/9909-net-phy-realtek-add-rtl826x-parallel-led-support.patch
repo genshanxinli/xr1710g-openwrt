@@ -44,10 +44,10 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  struct rtl826x_priv {
  	struct rtlgen_phy_patch_db *patch;
  	struct mutex sds_lock;
-@@ -29,6 +41,8 @@
- 	struct delayed_work sds_work;
- 	bool sds_work_disabled;
+@@ -31,6 +43,8 @@
  	unsigned int sds_retries;
+ 	struct delayed_work rtk_serdes_work;
+ 	bool rtk_serdes_work_disabled;
 +	struct mutex led_lock;
 +	struct rtl826x_led_cfg leds[RTL826X_MAX_LEDS];
  };
@@ -55,7 +55,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  int rtl822x_hwmon_init(struct phy_device *phydev);
 --- a/drivers/net/phy/realtek/realtek_main.c
 +++ b/drivers/net/phy/realtek/realtek_main.c
-@@ -405,6 +405,40 @@
+@@ -407,6 +407,40 @@
  
  #define RTL826X_VND2_INSR			0xA43A
  
@@ -96,7 +96,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  MODULE_DESCRIPTION("Realtek PHY driver");
  MODULE_AUTHOR("Johnson Leung");
  MODULE_LICENSE("GPL");
-@@ -3876,6 +3910,7 @@
+@@ -4002,6 +4036,7 @@
  		return -ENOMEM;
  
  	mutex_init(&priv->sds_lock);
@@ -104,7 +104,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	priv->enable_pma_low_power = device_property_read_bool(dev, "realtek,enable-pma-low-power");
  	priv->patch_rtk_serdes =
  		device_property_read_bool(dev, "realtek,patch-rtk-serdes");
-@@ -3974,6 +4009,339 @@
+@@ -4105,6 +4140,339 @@
  			      mask, set);
  }
  
@@ -444,7 +444,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int rtl826x_config_init(struct phy_device *phydev)
  {
  	struct rtl826x_priv *priv = phydev->priv;
-@@ -4029,7 +4397,11 @@
+@@ -4160,7 +4528,11 @@
  		priv->rtk_serdes_deadline = 0;
  	}
  
@@ -457,7 +457,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  }
  
  static int rtl826x_suspend(struct phy_device *phydev)
-@@ -4907,6 +5279,11 @@
+@@ -4948,6 +5320,11 @@
  		.get_wol        = rtl826x_get_wol,
  		.get_tunable    = rtl826x_get_tunable,
  		.set_tunable    = rtl826x_set_tunable,
@@ -469,7 +469,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}, {
  		.name           = "RTL8254B 5Gbps PHY",
  		.config_init    = rtl826x_config_init,
-@@ -4924,6 +5301,11 @@
+@@ -4965,6 +5342,11 @@
  		.get_wol        = rtl826x_get_wol,
  		.get_tunable    = rtl826x_get_tunable,
  		.set_tunable    = rtl826x_set_tunable,
@@ -481,7 +481,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}, {
  		.name           = "RTL8261BE 10Gbps PHY",
  		.config_init    = rtl826x_config_init,
-@@ -4942,6 +5324,11 @@
+@@ -4983,6 +5365,11 @@
  		.get_wol        = rtl826x_get_wol,
  		.get_tunable    = rtl826x_get_tunable,
  		.set_tunable    = rtl826x_set_tunable,
@@ -493,7 +493,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}, {
  		.name           = "RTL8261N 10Gbps PHY",
  		.config_init    = rtl826x_config_init,
-@@ -4960,6 +5347,11 @@
+@@ -5001,6 +5388,11 @@
  		.get_wol        = rtl826x_get_wol,
  		.get_tunable    = rtl826x_get_tunable,
  		.set_tunable    = rtl826x_set_tunable,
@@ -505,7 +505,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}, {
  		PHY_ID_MATCH_EXACT(RTL_8264),
  		.name           = "RTL8264 10Gbps PHY",
-@@ -4977,6 +5369,11 @@
+@@ -5018,6 +5410,11 @@
  		.get_wol        = rtl826x_get_wol,
  		.get_tunable    = rtl826x_get_tunable,
  		.set_tunable    = rtl826x_set_tunable,
@@ -517,7 +517,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}, {
  		.name           = "RTL8264B 10Gbps PHY",
  		.config_init    = rtl826x_config_init,
-@@ -4994,6 +5391,11 @@
+@@ -5035,6 +5432,11 @@
  		.get_wol        = rtl826x_get_wol,
  		.get_tunable    = rtl826x_get_tunable,
  		.set_tunable    = rtl826x_set_tunable,
