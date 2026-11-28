@@ -119,7 +119,7 @@ define Device/gemtek_xr1710g-ubi
        with the vendor bootloader with regard to the BMT/BBT partition at \
        the end of flash. A reinstall including corrected chainloader is needed.
   # dumpimage is required by platform.sh to verify the FIT FDT board description.
-  DEVICE_PACKAGES := -airoha-en7581-npu-firmware \
+  DEVICE_PACKAGES := -airoha-en7581-npu-firmware -urngd \
 		    airoha-en7581-mt7996-npu-firmware fitblk \
 		    kmod-hwmon-nct7802 kmod-mt7996-firmware kmod-nft-fullcone \
 		    rtl826x-firmware dumpimage procd-seccomp \
