@@ -13,7 +13,7 @@
 	};
 
 	chosen {
-		bootargs = "console=ttyS0,115200 loglevel=4 mitigations=off ubi.block=0,fit root=/dev/fit0 rootwait";
+		bootargs = "console=ttyS0,115200 loglevel=4 ubi.block=0,fit root=/dev/fit0 rootwait";
 	};
 };
 

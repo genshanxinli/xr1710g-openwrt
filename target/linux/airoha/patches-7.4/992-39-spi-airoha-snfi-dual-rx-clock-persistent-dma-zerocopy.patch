@@ -15,7 +15,8 @@ quad mode (HL-05) or 100 MHz / SIDLY phase scan / SNFI IRQ (§5 #9):
   persistent DMA_BIDIRECTIONAL mapping synced to actual transfer bytes.
 - Enable strict zero-copy in dirmap_read() only when offs == 0,
   virt_addr_valid(buf), !object_is_on_stack(buf),
-  IS_ALIGNED((uintptr_t)buf, ARCH_DMA_MINALIGN), and IS_ALIGNED(len, 64),
+  IS_ALIGNED((uintptr_t)buf, ARCH_DMA_MINALIGN), and
+  IS_ALIGNED(len, ARCH_DMA_MINALIGN),
   falling back cleanly to the persistent bounce buffer for UBI vmalloc
   or unaligned/partial reads.
 
@@ -192,7 +193,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		    virt_addr_valid(buf) &&
 +		    !object_is_on_stack(buf) &&
 +		    IS_ALIGNED((uintptr_t)buf, ARCH_DMA_MINALIGN) &&
-+		    IS_ALIGNED(len, 64));
++		    IS_ALIGNED(len, ARCH_DMA_MINALIGN));
  
  	/*
  	 * DUALIO and QUADIO opcodes are not supported by the spi controller,
