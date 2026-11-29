@@ -1,0 +1,997 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:50:00 +0800
+Subject: [PATCH] wifi: mt76: mt7996: add PCIe AER error handlers and bus_hung circuit breaker
+
+On Airoha AN7581, full chip reset (e.g. sys_recovery echo 0,8) can trigger
+PCIe AER CmpltTO / UnxCmplt where MMIO reads permanently return 0xdead2117.
+Because neither mt7996_pci_driver nor mt7996_hif_driver registers
+pci_error_handlers or saves PCI config state, pcie_do_recovery() aborts
+with PCI_ERS_RESULT_NO_AER_DRIVER. Without a bus_hung / 0xdead2117 circuit
+breaker, mt7996_mac_full_reset() retries mt7996_mac_restart() 10 times under
+dev->mt76.mutex (~43 s) and unconditionally calls ieee80211_restart_hw(),
+looping infinitely and triggering hung_task > 61 s on rtnl_lock/mutex.
+
+Fix this end to end:
+- Short-circuit __mt76_poll() and ____mt76_poll_msec() in util.c on
+  dev->bus_hung before evaluating (cur == val) so zero-returning dead-bus
+  stubs never report false success for val == 0 polls and never busy-wait
+  for 500-1000 ms.
+- Add mt7996_aer_bus_hung_ops (all 7 bus callbacks + MT76_BUS_MMIO),
+  lockless dual-layer bus switching (dev->mt76.bus and dev->bus_ops via
+  WRITE_ONCE/READ_ONCE), and lockless dead-bus confirmation in mt7996_rr()
+  using pci_channel_offline() and fixed-mapped BAR0 registers (MT_TOP_MISC /
+  MT_WFDMA0_GLO_CFG, < 0x100000) so hardirq callers never touch remap
+  registers or acquire spin_lock_bh(&dev->reg_lock).
+- Initialize dev->reset_wait in mt7996_mmio_init() so wake_up(&dev->reset_wait)
+  is safe from probe onward, wake reset_wait/mcu.wait on bus_hung, break
+  mt7996_mac_full_reset() after 0-1 attempts without calling
+  ieee80211_restart_hw(), and short-circuit mt7996_driver_own() and
+  mt7996_firmware_state() with -EIO.
+- Register pci_error_handlers and pci_save_state() on both mt7996_pci_driver
+  and mt7996_hif_driver using standard AER capability offsets
+  (pdev->aer_cap / pci_find_ext_capability(PCI_EXT_CAP_ID_ERR) +
+  PCI_ERR_UNCOR_STATUS / PCI_ERR_COR_STATUS). Return PCI_ERS_RESULT_NEED_RESET
+  on frozen/uncorrectable/correctable errors after quiescing MMIO, NPU IRQs,
+  and irq_tasklet; restore PCI state and verify MMIO in slot_reset without
+  taking mt76.mutex/rtnl_lock/wiphy_lock/cancel_work_sync; deduplicate
+  asynchronous mt7996_mac_full_reset_queue() in resume via atomic_cmpxchg.
+- Clear hif2->mdev under hif_lock and release hif2 before mt76_free_device()
+  on all mt7996_pci_probe() error exit paths (including free_device) to
+  eliminate dangling pointer UAF.
+
+Origin: local, xr1710g (#404)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+diff --git a/mt7996/init.c b/mt7996/init.c
+index dbb2e14..a104620 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1829,7 +1829,6 @@ int mt7996_register_device(struct mt7996_dev *dev)
+ 	INIT_LIST_HEAD(&dev->sta_rc_list);
+ 	INIT_LIST_HEAD(&dev->twt_list);
+ 
+-	init_waitqueue_head(&dev->reset_wait);
+ 	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
+ 	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
+ 	mutex_init(&dev->dump_mutex);
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 2360b87..9d9d217 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2097,9 +2097,13 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
+ 	bool ret;
+ 
+ 	ret = wait_event_timeout(dev->reset_wait,
+-				 (READ_ONCE(dev->recovery.state) & state),
++				 (READ_ONCE(dev->recovery.state) & state) ||
++				 atomic_read(&dev->mt76.bus_hung),
+ 				 MT7996_RESET_TIMEOUT);
+ 
++	if (atomic_read(&dev->mt76.bus_hung))
++		return false;
++
+ 	WARN(!ret, "Timeout waiting for MCU reset state %x\n", state);
+ 	return ret;
+ }
+@@ -2511,6 +2515,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	struct ieee80211_hw *hw = mt76_hw(dev);
+ 	struct mt7996_twt_flow *flow, *tmp;
+ 	struct mt7996_phy *phy;
++	bool restarted = false;
+ 	LIST_HEAD(list);
+ 	int i;
+ 
+@@ -2531,12 +2536,25 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	for (i = 0; i < 10; i++) {
+-		if (!mt7996_mac_restart(dev))
++		if (atomic_read(&dev->mt76.bus_hung))
++			break;
++		if (!mt7996_mac_restart(dev)) {
++			restarted = true;
++			break;
++		}
++		if (atomic_read(&dev->mt76.bus_hung))
+ 			break;
+ 	}
+ 
+-	if (i == 10)
+-		dev_err(dev->mt76.dev, "chip full reset failed\n");
++	if (!restarted || atomic_read(&dev->mt76.bus_hung)) {
++		dev_err(dev->mt76.dev, "chip full reset failed%s\n",
++			atomic_read(&dev->mt76.bus_hung) ? " (bus hung)" : "");
++		clear_bit(MT76_RESTART, &dev->mphy.state);
++		dev->recovery.hw_full_reset = false;
++		mutex_unlock(&dev->mt76.mutex);
++		ieee80211_wake_queues(hw);
++		return;
++	}
+ 
+ 	if (dev->rdd2_phy)
+ 		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
+@@ -2600,6 +2618,9 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
+ {
+ 	lockdep_assert_held(&dev->mt76.lock);
+ 
++	if (!dev->recovery.hw_init_done || atomic_read(&dev->mt76.bus_hung))
++		return;
++
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	dev->recovery.restart = true;
+ 	wake_up(&dev->mt76.mcu.wait);
+@@ -2631,19 +2652,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 
+ 		mt7996_mac_full_reset(dev);
+ 
+-		/* enable mcu irq */
+-		mt7996_irq_enable(dev, MT_INT_MCU_CMD);
+-		mt7996_irq_disable(dev, 0);
++		if (!atomic_read(&dev->mt76.bus_hung)) {
++			/* enable mcu irq */
++			mt7996_irq_enable(dev, MT_INT_MCU_CMD);
++			mt7996_irq_disable(dev, 0);
+ 
+-		/* enable WA/WM WDT */
+-		mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
++			/* enable WA/WM WDT */
++			mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA,
++				 MT_MCU_CMD_WDT_MASK);
++		}
+ 
+ 		dev->recovery.state = MT_MCU_CMD_NORMAL_STATE;
+ 		dev->recovery.restart = false;
+ 		return;
+ 	}
+ 
+-	if (!(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA))
++	if (atomic_read(&dev->mt76.bus_hung) ||
++	    !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA))
+ 		return;
+ 
+ 	dev_info(dev->mt76.dev,"\n%s L1 SER recovery start.",
+@@ -2858,7 +2883,7 @@ skip_coredump:
+ 
+ void mt7996_reset(struct mt7996_dev *dev)
+ {
+-	if (!dev->recovery.hw_init_done)
++	if (!dev->recovery.hw_init_done || atomic_read(&dev->mt76.bus_hung))
+ 		return;
+ 
+ 	if (dev->recovery.hw_full_reset)
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 92bdf47..d463d57 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -4143,9 +4143,13 @@ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+ 
+ static int mt7996_driver_own(struct mt7996_dev *dev, u8 band)
+ {
++	if (atomic_read(&dev->mt76.bus_hung))
++		return -EIO;
++
+ 	mt76_wr(dev, MT_TOP_LPCR_HOST_BAND(band), MT_TOP_LPCR_HOST_DRV_OWN);
+ 	if (!mt76_poll_msec(dev, MT_TOP_LPCR_HOST_BAND(band),
+-			    MT_TOP_LPCR_HOST_FW_OWN_STAT, 0, 500)) {
++			    MT_TOP_LPCR_HOST_FW_OWN_STAT, 0, 500) ||
++	    atomic_read(&dev->mt76.bus_hung)) {
+ 		dev_err(dev->mt76.dev, "Timeout for driver own\n");
+ 		return -EIO;
+ 	}
+@@ -4375,8 +4379,12 @@ mt7996_firmware_state(struct mt7996_dev *dev, u8 fw_state)
+ {
+ 	u32 state = FIELD_PREP(MT_TOP_MISC_FW_STATE, fw_state);
+ 
++	if (atomic_read(&dev->mt76.bus_hung))
++		return -EIO;
++
+ 	if (!mt76_poll_msec(dev, MT_TOP_MISC, MT_TOP_MISC_FW_STATE,
+-			    state, 1000)) {
++			    state, 1000) ||
++	    atomic_read(&dev->mt76.bus_hung)) {
+ 		dev_err(dev->mt76.dev, "Timeout for initializing firmware\n");
+ 		return -EIO;
+ 	}
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index a2e1b3f..23536c6 100644
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -282,7 +282,8 @@ static const struct __map mt7990_reg_map[] = {
+ 	{0x0, 0x0, 0x0}, /* imply end of search */
+ };
+ 
+-static u32 mt7996_reg_map_l1(struct mt7996_dev *dev, u32 addr)
++static u32 mt7996_reg_map_l1(struct mt7996_dev *dev,
++			     const struct mt76_bus_ops *bus_ops, u32 addr)
+ {
+ 	u32 offset = FIELD_GET(MT_HIF_REMAP_L1_OFFSET, addr);
+ 	u32 base = FIELD_GET(MT_HIF_REMAP_L1_BASE, addr);
+@@ -296,14 +297,15 @@ static u32 mt7996_reg_map_l1(struct mt7996_dev *dev, u32 addr)
+ 		val = FIELD_PREP(MT_HIF_REMAP_L1_MASK, base);
+ 	}
+ 
+-	dev->bus_ops->rmw(&dev->mt76, MT_HIF_REMAP_L1, l1_mask, val);
++	bus_ops->rmw(&dev->mt76, MT_HIF_REMAP_L1, l1_mask, val);
+ 	/* use read to push write */
+-	dev->bus_ops->rr(&dev->mt76, MT_HIF_REMAP_L1);
++	bus_ops->rr(&dev->mt76, MT_HIF_REMAP_L1);
+ 
+ 	return MT_HIF_REMAP_BASE_L1 + offset;
+ }
+ 
+-static u32 mt7996_reg_map_l2(struct mt7996_dev *dev, u32 addr)
++static u32 mt7996_reg_map_l2(struct mt7996_dev *dev,
++			     const struct mt76_bus_ops *bus_ops, u32 addr)
+ {
+ 	u32 offset, base, l2_mask, val;
+ 
+@@ -319,23 +321,24 @@ static u32 mt7996_reg_map_l2(struct mt7996_dev *dev, u32 addr)
+ 		val = FIELD_PREP(MT_HIF_REMAP_L2_MASK, base);
+ 	}
+ 
+-	dev->bus_ops->rmw(&dev->mt76, MT_HIF_REMAP_L2, l2_mask, val);
++	bus_ops->rmw(&dev->mt76, MT_HIF_REMAP_L2, l2_mask, val);
+ 	/* use read to push write */
+-	dev->bus_ops->rr(&dev->mt76, MT_HIF_REMAP_L2);
++	bus_ops->rr(&dev->mt76, MT_HIF_REMAP_L2);
+ 
+ 	return MT_HIF_REMAP_BASE_L2 + offset;
+ }
+ 
+-static u32 mt7996_reg_map_cbtop(struct mt7996_dev *dev, u32 addr)
++static u32 mt7996_reg_map_cbtop(struct mt7996_dev *dev,
++				const struct mt76_bus_ops *bus_ops, u32 addr)
+ {
+ 	u32 offset = FIELD_GET(MT_HIF_REMAP_CBTOP_OFFSET, addr);
+ 	u32 base = FIELD_GET(MT_HIF_REMAP_CBTOP_BASE, addr);
+ 
+-	dev->bus_ops->rmw(&dev->mt76, MT_HIF_REMAP_CBTOP,
+-			  MT_HIF_REMAP_CBTOP_MASK,
+-			  FIELD_PREP(MT_HIF_REMAP_CBTOP_MASK, base));
++	bus_ops->rmw(&dev->mt76, MT_HIF_REMAP_CBTOP,
++		     MT_HIF_REMAP_CBTOP_MASK,
++		     FIELD_PREP(MT_HIF_REMAP_CBTOP_MASK, base));
+ 	/* use read to push write */
+-	dev->bus_ops->rr(&dev->mt76, MT_HIF_REMAP_CBTOP);
++	bus_ops->rr(&dev->mt76, MT_HIF_REMAP_CBTOP);
+ 
+ 	return MT_HIF_REMAP_BASE_CBTOP + offset;
+ }
+@@ -363,57 +366,217 @@ static u32 __mt7996_reg_addr(struct mt7996_dev *dev, u32 addr)
+ 	return INVALID_REG_ADDR;
+ }
+ 
+-static u32 __mt7996_reg_remap_addr(struct mt7996_dev *dev, u32 addr)
++static u32 __mt7996_reg_remap_addr(struct mt7996_dev *dev,
++				   const struct mt76_bus_ops *bus_ops,
++				   u32 addr)
+ {
+ 	if ((addr >= MT_INFRA_BASE && addr < MT_WFSYS0_PHY_START) ||
+ 	    (addr >= MT_WFSYS0_PHY_START && addr < MT_WFSYS1_PHY_START) ||
+ 	    (addr >= MT_WFSYS1_PHY_START && addr <= MT_WFSYS1_PHY_END))
+-		return mt7996_reg_map_l1(dev, addr);
++		return mt7996_reg_map_l1(dev, bus_ops, addr);
+ 
+ 	/* CONN_INFRA: covert to phyiscal addr and use layer 1 remap */
+ 	if (addr >= MT_INFRA_MCU_START && addr <= MT_INFRA_MCU_END) {
+ 		addr = addr - MT_INFRA_MCU_START + MT_INFRA_BASE;
+-		return mt7996_reg_map_l1(dev, addr);
++		return mt7996_reg_map_l1(dev, bus_ops, addr);
+ 	}
+ 
+ 	if (dev_is_pci(dev->mt76.dev) &&
+ 	    ((addr >= MT_CBTOP1_PHY_START && addr <= MT_CBTOP1_PHY_END) ||
+ 	    addr >= MT_CBTOP2_PHY_START)) {
+ 		if (is_mt7990(&dev->mt76))
+-			return mt7996_reg_map_cbtop(dev, addr);
+-		return mt7996_reg_map_l1(dev, addr);
++			return mt7996_reg_map_cbtop(dev, bus_ops, addr);
++		return mt7996_reg_map_l1(dev, bus_ops, addr);
+ 	}
+ 
+-	return mt7996_reg_map_l2(dev, addr);
++	return mt7996_reg_map_l2(dev, bus_ops, addr);
++}
++
++static u32 mt7996_aer_rr(struct mt76_dev *mdev, u32 offset)
++{
++	return 0;
++}
++
++static void mt7996_aer_wr(struct mt76_dev *mdev, u32 offset, u32 val)
++{
++}
++
++static u32 mt7996_aer_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
++{
++	return 0;
++}
++
++static void mt7996_aer_write_copy(struct mt76_dev *mdev, u32 offset,
++				  const void *data, int len)
++{
++}
++
++static void mt7996_aer_read_copy(struct mt76_dev *mdev, u32 offset,
++				 void *data, int len)
++{
++	if (data && len > 0)
++		memset(data, 0, len);
++}
++
++static int mt7996_aer_wr_rp(struct mt76_dev *mdev, u32 base,
++			    const struct mt76_reg_pair *data, int len)
++{
++	return -EIO;
++}
++
++static int mt7996_aer_rd_rp(struct mt76_dev *mdev, u32 base,
++			    struct mt76_reg_pair *data, int len)
++{
++	if (data) {
++		while (len > 0) {
++			data->value = 0;
++			data++;
++			len--;
++		}
++	}
++
++	return -EIO;
++}
++
++static const struct mt76_bus_ops mt7996_aer_bus_hung_ops = {
++	.rr = mt7996_aer_rr,
++	.wr = mt7996_aer_wr,
++	.rmw = mt7996_aer_rmw,
++	.write_copy = mt7996_aer_write_copy,
++	.read_copy = mt7996_aer_read_copy,
++	.wr_rp = mt7996_aer_wr_rp,
++	.rd_rp = mt7996_aer_rd_rp,
++	.type = MT76_BUS_MMIO,
++};
++
++static bool mt7996_is_dead_bus_val(u32 val)
++{
++	return val == MT_PCIE_DEAD_VAL || val == 0xffffffff;
++}
++
++static u32 __mt7996_rr_raw(struct mt7996_dev *dev,
++			   const struct mt76_bus_ops *bus_ops, u32 offset)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 addr = __mt7996_reg_addr(dev, offset), val;
++
++	if (addr != INVALID_REG_ADDR)
++		return bus_ops->rr(mdev, addr);
++
++	spin_lock_bh(&dev->reg_lock);
++	val = bus_ops->rr(mdev, __mt7996_reg_remap_addr(dev, bus_ops, offset));
++	spin_unlock_bh(&dev->reg_lock);
++
++	return val;
++}
++
++static bool mt7996_confirm_bus_hung(struct mt7996_dev *dev,
++				    const struct mt76_bus_ops *bus_ops,
++				    u32 offset)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 check_reg, check_addr;
++
++	if (dev_is_pci(mdev->dev) &&
++	    pci_channel_offline(to_pci_dev(mdev->dev)))
++		return true;
++
++	/* Confirm against a fixed-mapped BAR0 register (< 0x100000) so hardirq
++	 * callers never touch remap registers or acquire spin_lock_bh(&dev->reg_lock).
++	 */
++	check_reg = (offset == MT_TOP_MISC) ? MT_WFDMA0_GLO_CFG : MT_TOP_MISC;
++	check_addr = __mt7996_reg_addr(dev, check_reg);
++	if (check_addr != INVALID_REG_ADDR &&
++	    mt7996_is_dead_bus_val(bus_ops->rr(mdev, check_addr)))
++		return true;
++
++	return false;
++}
++
++void mt7996_pci_set_aer_bus_hung_ops(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++
++	if (!atomic_xchg(&mdev->bus_hung, 1))
++		dev_err(mdev->dev, "PCIe bus hung, disabling MMIO access\n");
++
++	if (READ_ONCE(mdev->bus) != &mt7996_aer_bus_hung_ops)
++		WRITE_ONCE(mdev->bus, &mt7996_aer_bus_hung_ops);
++	if (READ_ONCE(dev->bus_ops) != &mt7996_aer_bus_hung_ops)
++		WRITE_ONCE(dev->bus_ops, &mt7996_aer_bus_hung_ops);
++
++	set_bit(MT76_MCU_RESET, &mdev->phy.state);
++	wake_up(&mdev->mcu.wait);
++	wake_up(&dev->reset_wait);
++}
++
++bool mt7996_pci_clear_bus_hung(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	const struct mt76_bus_ops *raw_ops = dev->mmio_raw_bus_ops;
++	u32 val, rev;
++
++	if (!dev->mmio_bus_ops || !raw_ops)
++		return false;
++
++	val = raw_ops->rr(mdev, MT_TOP_MISC);
++	if (mt7996_is_dead_bus_val(val))
++		return false;
++
++	rev = __mt7996_rr_raw(dev, raw_ops, MT_HW_REV);
++	if (!rev || mt7996_is_dead_bus_val(rev))
++		return false;
++
++	WRITE_ONCE(dev->bus_ops, raw_ops);
++	WRITE_ONCE(mdev->bus, dev->mmio_bus_ops);
++	smp_wmb();
++	atomic_set(&mdev->bus_hung, 0);
++
++	return true;
+ }
+ 
+ void mt7996_memcpy_fromio(struct mt7996_dev *dev, void *buf, u32 offset,
+ 			  size_t len)
+ {
+-	u32 addr = __mt7996_reg_addr(dev, offset);
++	const struct mt76_bus_ops *bus_ops;
++	u32 addr;
+ 
++	if (unlikely(atomic_read(&dev->mt76.bus_hung))) {
++		if (buf && len)
++			memset(buf, 0, len);
++		return;
++	}
++
++	addr = __mt7996_reg_addr(dev, offset);
+ 	if (addr != INVALID_REG_ADDR) {
+ 		memcpy_fromio(buf, dev->mt76.mmio.regs + addr, len);
+ 		return;
+ 	}
+ 
++	bus_ops = READ_ONCE(dev->bus_ops);
+ 	spin_lock_bh(&dev->reg_lock);
+ 	memcpy_fromio(buf, dev->mt76.mmio.regs +
+-			   __mt7996_reg_remap_addr(dev, offset), len);
++			   __mt7996_reg_remap_addr(dev, bus_ops, offset), len);
+ 	spin_unlock_bh(&dev->reg_lock);
+ }
+ 
+ static u32 mt7996_rr(struct mt76_dev *mdev, u32 offset)
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+-	u32 addr = __mt7996_reg_addr(dev, offset), val;
++	const struct mt76_bus_ops *bus_ops;
++	u32 val;
+ 
+-	if (addr != INVALID_REG_ADDR)
+-		return dev->bus_ops->rr(mdev, addr);
++	if (unlikely(atomic_read(&mdev->bus_hung)))
++		return 0;
+ 
+-	spin_lock_bh(&dev->reg_lock);
+-	val = dev->bus_ops->rr(mdev, __mt7996_reg_remap_addr(dev, offset));
+-	spin_unlock_bh(&dev->reg_lock);
++	bus_ops = READ_ONCE(dev->bus_ops);
++	val = __mt7996_rr_raw(dev, bus_ops, offset);
++	if (unlikely(mt7996_is_dead_bus_val(val))) {
++		if (mt7996_confirm_bus_hung(dev, bus_ops, offset)) {
++			mt7996_pci_set_aer_bus_hung_ops(dev);
++			return 0;
++		}
++	}
+ 
+ 	return val;
+ }
+@@ -421,28 +584,41 @@ static u32 mt7996_rr(struct mt76_dev *mdev, u32 offset)
+ static void mt7996_wr(struct mt76_dev *mdev, u32 offset, u32 val)
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+-	u32 addr = __mt7996_reg_addr(dev, offset);
++	const struct mt76_bus_ops *bus_ops;
++	u32 addr;
+ 
++	if (unlikely(atomic_read(&mdev->bus_hung)))
++		return;
++
++	bus_ops = READ_ONCE(dev->bus_ops);
++	addr = __mt7996_reg_addr(dev, offset);
+ 	if (addr != INVALID_REG_ADDR) {
+-		dev->bus_ops->wr(mdev, addr, val);
++		bus_ops->wr(mdev, addr, val);
+ 		return;
+ 	}
+ 
+ 	spin_lock_bh(&dev->reg_lock);
+-	dev->bus_ops->wr(mdev, __mt7996_reg_remap_addr(dev, offset), val);
++	bus_ops->wr(mdev, __mt7996_reg_remap_addr(dev, bus_ops, offset), val);
+ 	spin_unlock_bh(&dev->reg_lock);
+ }
+ 
+ static u32 mt7996_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+-	u32 addr = __mt7996_reg_addr(dev, offset);
++	const struct mt76_bus_ops *bus_ops;
++	u32 addr;
+ 
++	if (unlikely(atomic_read(&mdev->bus_hung)))
++		return 0;
++
++	bus_ops = READ_ONCE(dev->bus_ops);
++	addr = __mt7996_reg_addr(dev, offset);
+ 	if (addr != INVALID_REG_ADDR)
+-		return dev->bus_ops->rmw(mdev, addr, mask, val);
++		return bus_ops->rmw(mdev, addr, mask, val);
+ 
+ 	spin_lock_bh(&dev->reg_lock);
+-	val = dev->bus_ops->rmw(mdev, __mt7996_reg_remap_addr(dev, offset), mask, val);
++	val = bus_ops->rmw(mdev, __mt7996_reg_remap_addr(dev, bus_ops, offset),
++			   mask, val);
+ 	spin_unlock_bh(&dev->reg_lock);
+ 
+ 	return val;
+@@ -648,6 +824,7 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
+ 	dev = container_of(mdev, struct mt7996_dev, mt76);
+ 	mt76_mmio_init(&dev->mt76, mem_base);
+ 	spin_lock_init(&dev->reg_lock);
++	init_waitqueue_head(&dev->reset_wait);
+ 
+ 	switch (device_id) {
+ 	case MT7996_DEVICE_ID:
+@@ -673,6 +850,7 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
+ 	}
+ 
+ 	dev->bus_ops = dev->mt76.bus;
++	dev->mmio_raw_bus_ops = dev->bus_ops;
+ 	bus_ops = devm_kmemdup(dev->mt76.dev, dev->bus_ops, sizeof(*bus_ops),
+ 			       GFP_KERNEL);
+ 	if (!bus_ops)
+@@ -681,7 +859,8 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
+ 	bus_ops->rr = mt7996_rr;
+ 	bus_ops->wr = mt7996_wr;
+ 	bus_ops->rmw = mt7996_rmw;
+-	dev->mt76.bus = bus_ops;
++	dev->mmio_bus_ops = bus_ops;
++	WRITE_ONCE(dev->mt76.bus, bus_ops);
+ 
+ 	mdev->rev = (device_id << 16) | (mt76_rr(dev, MT_HW_REV) & 0xff);
+ 
+@@ -743,6 +922,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+ 	struct mtk_wed_device *wed_hif2 = &dev->mt76.mmio.wed_hif2;
+ 	u32 i, intr, mask, intr1 = 0;
+ 
++	if (unlikely(atomic_read(&dev->mt76.bus_hung)))
++		return;
++
+ 	if (dev->hif2 && mtk_wed_device_active(wed_hif2)) {
+ 		mtk_wed_device_irq_set_mask(wed_hif2, 0);
+ 		intr1 = mtk_wed_device_irq_get(wed_hif2,
+@@ -777,6 +959,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+ 		}
+ 	}
+ 
++	if (unlikely(atomic_read(&dev->mt76.bus_hung)))
++		return;
++
+ 	trace_dev_irq(&dev->mt76, intr, dev->mt76.mmio.irqmask);
+ 
+ 	mask = intr & MT_INT_RX_DONE_ALL;
+@@ -807,6 +992,9 @@ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance)
+ {
+ 	struct mt7996_dev *dev = dev_instance;
+ 
++	if (unlikely(atomic_read(&dev->mt76.bus_hung)))
++		return IRQ_NONE;
++
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		mtk_wed_device_irq_set_mask(&dev->mt76.mmio.wed, 0);
+ 	else
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index feb590a..863caba 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -383,6 +383,7 @@ struct mt7996_hif {
+ 	struct list_head list;
+ 
+ 	struct device *dev;
++	struct mt76_dev *mdev;
+ 	void __iomem *regs;
+ 	int irq;
+ 
+@@ -503,6 +504,9 @@ struct mt7996_dev {
+ 	u64 mld_remap_idx_mask;
+ 
+ 	const struct mt76_bus_ops *bus_ops;
++	const struct mt76_bus_ops *mmio_raw_bus_ops;
++	const struct mt76_bus_ops *mmio_bus_ops;
++	atomic_t aer_reset_pending;
+ 	struct mt7996_phy phy;
+ 
+ 	/* monitor rx chain configured channel */
+@@ -978,8 +982,12 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
+ 		mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, mask, 0);
+ }
+ 
++#define MT_PCIE_DEAD_VAL	0xdead2117
++
+ void mt7996_memcpy_fromio(struct mt7996_dev *dev, void *buf, u32 offset,
+ 			  size_t len);
++void mt7996_pci_set_aer_bus_hung_ops(struct mt7996_dev *dev);
++bool mt7996_pci_clear_bus_hung(struct mt7996_dev *dev);
+ 
+ static inline u16 mt7996_rx_chainmask(struct mt7996_phy *phy)
+ {
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index 0bcc263..4c053d6 100644
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -7,6 +7,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pci.h>
++#include <linux/pci_regs.h>
+ 
+ #include "mt7996.h"
+ #include "mac.h"
+@@ -99,6 +100,7 @@ static int mt7996_pci_hif2_probe(struct pci_dev *pdev)
+ 	list_add(&hif->list, &hif_list);
+ 	spin_unlock_bh(&hif_lock);
+ 	pci_set_drvdata(pdev, hif);
++	pci_save_state(pdev);
+ 
+ 	return 0;
+ }
+@@ -143,8 +145,14 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 		return PTR_ERR(dev);
+ 
+ 	mdev = &dev->mt76;
++	pci_set_drvdata(pdev, mdev);
+ 	mt7996_wfsys_reset(dev);
+ 	hif2 = mt7996_pci_init_hif2(pdev);
++	if (hif2) {
++		spin_lock_bh(&hif_lock);
++		WRITE_ONCE(hif2->mdev, mdev);
++		spin_unlock_bh(&hif_lock);
++	}
+ 	dev->hif2 = hif2;
+ 
+ 	ret = mt76_npu_init(mdev, pci_resource_start(pdev, 0),
+@@ -184,6 +192,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 	if (ret)
+ 		goto free_wed_or_irq_vector;
+ 
++	pci_save_state(pdev);
++
+ 	mt76_wr(dev, MT_INT_MASK_CSR, 0);
+ 	/* master switch of PCIe interrupt enable */
+ 	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
+@@ -211,6 +221,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 		if (ret)
+ 			goto free_hif2_wed_irq_vector;
+ 
++		pci_save_state(hif2_dev);
++
+ 		mt76_wr(dev, MT_INT1_MASK_CSR, 0);
+ 		/* master switch of PCIe tnterrupt enable */
+ 		mt76_wr(dev, MT_PCIE1_MAC_INT_ENABLE, 0xff);
+@@ -233,8 +245,6 @@ free_hif2_wed_irq_vector:
+ 			pci_free_irq_vectors(hif2_dev);
+ 	}
+ free_hif2:
+-	if (dev->hif2)
+-		put_device(dev->hif2->dev);
+ 	devm_free_irq(mdev->dev, irq, dev);
+ free_wed_or_irq_vector:
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+@@ -243,8 +253,15 @@ free_wed_or_irq_vector:
+ 		pci_free_irq_vectors(pdev);
+ 	goto free_device;
+ free_hif2_put:
+-	mt7996_put_hif2(dev->hif2);
+ free_device:
++	if (dev->hif2) {
++		spin_lock_bh(&hif_lock);
++		WRITE_ONCE(dev->hif2->mdev, NULL);
++		spin_unlock_bh(&hif_lock);
++		mt7996_put_hif2(dev->hif2);
++		dev->hif2 = NULL;
++	}
++	pci_set_drvdata(pdev, NULL);
+ 	mt76_free_device(&dev->mt76);
+ 
+ 	return ret;
+@@ -254,7 +271,10 @@ static void mt7996_hif_remove(struct pci_dev *pdev)
+ {
+ 	struct mt7996_hif *hif = pci_get_drvdata(pdev);
+ 
++	spin_lock_bh(&hif_lock);
++	WRITE_ONCE(hif->mdev, NULL);
+ 	list_del(&hif->list);
++	spin_unlock_bh(&hif_lock);
+ }
+ 
+ static void mt7996_pci_remove(struct pci_dev *pdev)
+@@ -264,15 +284,238 @@ static void mt7996_pci_remove(struct pci_dev *pdev)
+ 
+ 	mdev = pci_get_drvdata(pdev);
+ 	dev = container_of(mdev, struct mt7996_dev, mt76);
++	if (dev->hif2) {
++		spin_lock_bh(&hif_lock);
++		WRITE_ONCE(dev->hif2->mdev, NULL);
++		spin_unlock_bh(&hif_lock);
++	}
+ 	mt7996_put_hif2(dev->hif2);
+ 	mt7996_unregister_device(dev);
++	pci_set_drvdata(pdev, NULL);
++}
++
++static int mt7996_pci_aer_cap(struct pci_dev *pdev)
++{
++#ifdef CONFIG_PCIEAER
++	if (pdev->aer_cap)
++		return pdev->aer_cap;
++#endif
++	return pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_ERR);
++}
++
++static void mt7996_pci_aer_quiesce(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++
++	mt7996_pci_set_aer_bus_hung_ops(dev);
++	mt76_npu_disable_irqs(mdev);
++	tasklet_kill(&mdev->irq_tasklet);
++}
++
++static void mt7996_pci_aer_resume_reset(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++
++	if (atomic_read(&mdev->bus_hung) && !mt7996_pci_clear_bus_hung(dev))
++		return;
++
++	if (atomic_cmpxchg(&dev->aer_reset_pending, 1, 0) != 1)
++		return;
++
++	spin_lock_bh(&mdev->lock);
++	mt7996_mac_full_reset_queue(dev);
++	spin_unlock_bh(&mdev->lock);
++}
++
++static pci_ers_result_t mt7996_pci_error_detected(struct pci_dev *pdev,
++						  pci_channel_state_t state)
++{
++	struct mt76_dev *mdev = pci_get_drvdata(pdev);
++	struct mt7996_dev *dev;
++	u32 aer_unc_val = 0, aer_cor_val = 0;
++	int aer_cap;
++
++	if (!mdev)
++		return PCI_ERS_RESULT_DISCONNECT;
++
++	dev = container_of(mdev, struct mt7996_dev, mt76);
++	dev_err(mdev->dev, "PCIe error detected, state: %d\n", state);
++
++	if (state == pci_channel_io_perm_failure) {
++		mt7996_pci_aer_quiesce(dev);
++		return PCI_ERS_RESULT_DISCONNECT;
++	}
++
++	aer_cap = mt7996_pci_aer_cap(pdev);
++	if (aer_cap) {
++		pci_read_config_dword(pdev, aer_cap + PCI_ERR_UNCOR_STATUS,
++				      &aer_unc_val);
++		pci_read_config_dword(pdev, aer_cap + PCI_ERR_COR_STATUS,
++				      &aer_cor_val);
++		dev_warn(mdev->dev, "PCIe AER uncor: 0x%x cor: 0x%x\n",
++			 aer_unc_val, aer_cor_val);
++	}
++
++	if (state == pci_channel_io_frozen || aer_unc_val || aer_cor_val ||
++	    atomic_read(&mdev->bus_hung)) {
++		mt7996_pci_aer_quiesce(dev);
++		atomic_set(&dev->aer_reset_pending, 1);
++		if (pci_is_enabled(pdev))
++			pci_disable_device(pdev);
++		return PCI_ERS_RESULT_NEED_RESET;
++	}
++
++	return PCI_ERS_RESULT_NONE;
++}
++
++static pci_ers_result_t mt7996_pci_slot_reset(struct pci_dev *pdev)
++{
++	struct mt76_dev *mdev = pci_get_drvdata(pdev);
++	struct mt7996_dev *dev;
++	int ret;
++
++	if (!mdev)
++		return PCI_ERS_RESULT_DISCONNECT;
++
++	dev = container_of(mdev, struct mt7996_dev, mt76);
++	ret = pci_enable_device_mem(pdev);
++	if (ret) {
++		dev_err(mdev->dev, "pci_enable_device_mem failed: %d\n", ret);
++		mt7996_pci_set_aer_bus_hung_ops(dev);
++		return PCI_ERS_RESULT_DISCONNECT;
++	}
++
++	pci_set_master(pdev);
++	pci_restore_state(pdev);
++	pci_save_state(pdev);
++
++	if (!mt7996_pci_clear_bus_hung(dev)) {
++		dev_err(mdev->dev, "MMIO still hung after PCIe slot reset\n");
++		mt7996_pci_set_aer_bus_hung_ops(dev);
++		return PCI_ERS_RESULT_DISCONNECT;
++	}
++
++	return PCI_ERS_RESULT_RECOVERED;
++}
++
++static void mt7996_pci_resume(struct pci_dev *pdev)
++{
++	struct mt76_dev *mdev = pci_get_drvdata(pdev);
++
++	if (!mdev)
++		return;
++
++	dev_info(mdev->dev, "PCIe AER recovery resumed\n");
++	mt7996_pci_aer_resume_reset(container_of(mdev, struct mt7996_dev, mt76));
++}
++
++static pci_ers_result_t mt7996_hif_error_detected(struct pci_dev *pdev,
++						  pci_channel_state_t state)
++{
++	struct mt7996_hif *hif = pci_get_drvdata(pdev);
++	struct mt76_dev *mdev = hif ? READ_ONCE(hif->mdev) : NULL;
++	struct mt7996_dev *dev = mdev ? container_of(mdev, struct mt7996_dev, mt76) : NULL;
++	u32 aer_unc_val = 0, aer_cor_val = 0;
++	int aer_cap;
++
++	dev_err(&pdev->dev, "PCIe HIF2 error detected, state: %d\n", state);
++
++	if (state == pci_channel_io_perm_failure) {
++		if (dev)
++			mt7996_pci_aer_quiesce(dev);
++		return PCI_ERS_RESULT_DISCONNECT;
++	}
++
++	aer_cap = mt7996_pci_aer_cap(pdev);
++	if (aer_cap) {
++		pci_read_config_dword(pdev, aer_cap + PCI_ERR_UNCOR_STATUS,
++				      &aer_unc_val);
++		pci_read_config_dword(pdev, aer_cap + PCI_ERR_COR_STATUS,
++				      &aer_cor_val);
++		dev_warn(&pdev->dev, "HIF2 PCIe AER uncor: 0x%x cor: 0x%x\n",
++			 aer_unc_val, aer_cor_val);
++	}
++
++	if (state == pci_channel_io_frozen || aer_unc_val || aer_cor_val ||
++	    (mdev && atomic_read(&mdev->bus_hung))) {
++		if (dev) {
++			mt7996_pci_aer_quiesce(dev);
++			atomic_set(&dev->aer_reset_pending, 1);
++		}
++		if (pci_is_enabled(pdev))
++			pci_disable_device(pdev);
++		return PCI_ERS_RESULT_NEED_RESET;
++	}
++
++	return PCI_ERS_RESULT_NONE;
++}
++
++static pci_ers_result_t mt7996_hif_slot_reset(struct pci_dev *pdev)
++{
++	struct mt7996_hif *hif = pci_get_drvdata(pdev);
++	struct mt76_dev *mdev = hif ? READ_ONCE(hif->mdev) : NULL;
++	struct mt7996_dev *dev = mdev ? container_of(mdev, struct mt7996_dev, mt76) : NULL;
++	u32 val;
++	int ret;
++
++	if (!hif)
++		return PCI_ERS_RESULT_DISCONNECT;
++
++	ret = pci_enable_device_mem(pdev);
++	if (ret) {
++		dev_err(&pdev->dev, "HIF2 pci_enable_device_mem failed: %d\n",
++			ret);
++		if (dev)
++			mt7996_pci_set_aer_bus_hung_ops(dev);
++		return PCI_ERS_RESULT_DISCONNECT;
++	}
++
++	pci_set_master(pdev);
++	pci_restore_state(pdev);
++	pci_save_state(pdev);
++
++	if (hif->regs) {
++		val = readl(hif->regs + MT_PCIE_RECOG_ID);
++		if (val == MT_PCIE_DEAD_VAL || val == 0xffffffff) {
++			dev_err(&pdev->dev,
++				"HIF2 MMIO still hung after PCIe slot reset\n");
++			if (dev)
++				mt7996_pci_set_aer_bus_hung_ops(dev);
++			return PCI_ERS_RESULT_DISCONNECT;
++		}
++	}
++
++	return PCI_ERS_RESULT_RECOVERED;
++}
++
++static void mt7996_hif_resume(struct pci_dev *pdev)
++{
++	struct mt7996_hif *hif = pci_get_drvdata(pdev);
++	struct mt76_dev *mdev = hif ? READ_ONCE(hif->mdev) : NULL;
++
++	dev_info(&pdev->dev, "PCIe HIF2 AER recovery resumed\n");
++	if (mdev)
++		mt7996_pci_aer_resume_reset(container_of(mdev, struct mt7996_dev, mt76));
+ }
+ 
++static const struct pci_error_handlers mt7996_hif_err_handler = {
++	.error_detected	= mt7996_hif_error_detected,
++	.slot_reset	= mt7996_hif_slot_reset,
++	.resume		= mt7996_hif_resume,
++};
++
++static const struct pci_error_handlers mt7996_err_handler = {
++	.error_detected	= mt7996_pci_error_detected,
++	.slot_reset	= mt7996_pci_slot_reset,
++	.resume		= mt7996_pci_resume,
++};
++
+ struct pci_driver mt7996_hif_driver = {
+ 	.name		= KBUILD_MODNAME "_hif",
+ 	.id_table	= mt7996_hif_device_table,
+ 	.probe		= mt7996_pci_probe,
+ 	.remove		= mt7996_hif_remove,
++	.err_handler	= &mt7996_hif_err_handler,
+ };
+ 
+ struct pci_driver mt7996_pci_driver = {
+@@ -280,6 +523,7 @@ struct pci_driver mt7996_pci_driver = {
+ 	.id_table	= mt7996_pci_device_table,
+ 	.probe		= mt7996_pci_probe,
+ 	.remove		= mt7996_pci_remove,
++	.err_handler	= &mt7996_err_handler,
+ };
+ 
+ MODULE_DEVICE_TABLE(pci, mt7996_pci_device_table);
+diff --git a/util.c b/util.c
+index 505b69c..47dedfe 100644
+--- a/util.c
++++ b/util.c
+@@ -13,7 +13,12 @@ bool __mt76_poll(struct mt76_dev *dev, u32 offset, u32 mask, u32 val,
+ 
+ 	timeout /= 10;
+ 	do {
++		if (atomic_read(&dev->bus_hung))
++			return false;
++
+ 		cur = __mt76_rr(dev, offset) & mask;
++		if (atomic_read(&dev->bus_hung))
++			return false;
+ 		if (cur == val)
+ 			return true;
+ 
+@@ -31,7 +36,12 @@ bool ____mt76_poll_msec(struct mt76_dev *dev, u32 offset, u32 mask, u32 val,
+ 
+ 	timeout /= tick;
+ 	do {
++		if (atomic_read(&dev->bus_hung))
++			return false;
++
+ 		cur = __mt76_rr(dev, offset) & mask;
++		if (atomic_read(&dev->bus_hung))
++			return false;
+ 		if (cur == val)
+ 			return true;
+ 
