@@ -518,6 +518,56 @@ check_uboot_patch_queue() {
 	ok "applied $ub_applied U-Boot ${ubver} patches cleanly with strict fuzz=0 against $ubsrc"
 }
 
+check_firewall4_patch_queue() {
+	fw4dir="$TOPDIR/package/network/config/firewall4/patches"
+	[ -d "$fw4dir" ] || return
+	fw4ver=$(awk '
+		/^PKG_SOURCE_DATE[ \t]*:?=/ { sub(/^[^=]*=[ \t]*/, ""); gsub(/[ \t\r]/, ""); gsub(/-/, "."); d = $0 }
+		/^PKG_SOURCE_VERSION[ \t]*:?=/ { sub(/^[^=]*=[ \t]*/, ""); gsub(/[ \t\r]/, ""); v = substr($0, 1, 8) }
+		END { if (d != "" && v != "") printf "%s~%s\n", d, v }
+	' "$TOPDIR/package/network/config/firewall4/Makefile" 2>/dev/null || true)
+	fw4src=${FIREWALL4_TARBALL:-}
+	if [ -z "$fw4src" ] && [ -n "$fw4ver" ]; then
+		dldir=${DL_DIR:-$TOPDIR/dl}
+		for cand in "$dldir/firewall4-${fw4ver}.tar.zst" "$dldir/firewall4-${fw4ver}.tar.xz" "$dldir/firewall4-${fw4ver}.tar.gz" "$dldir/firewall4-${fw4ver}.tar.bz2"; do
+			[ -f "$cand" ] && { fw4src=$cand; break; }
+		done
+	elif [ -n "$fw4src" ] && [ ! -e "$fw4src" ]; then
+		fail "firewall4 patch-queue source not found: $fw4src"; return
+	fi
+	if [ -z "$fw4src" ]; then
+		if [ "$REQUIRE_TARBALL" = 1 ]; then
+			fail "firewall4 ${fw4ver} tarball not found in ${DL_DIR:-$TOPDIR/dl} (--require-tarball; set FIREWALL4_TARBALL or DL_DIR)"
+		else
+			printf 'SKIP: firewall4 %s tarball not found in %s; set FIREWALL4_TARBALL or DL_DIR\n' "$fw4ver" "${DL_DIR:-$TOPDIR/dl}"
+		fi
+		return
+	fi
+
+	if [ -d "$fw4src" ]; then
+		if [ ! -f "$fw4src/root/sbin/fw4" ]; then
+			fail "firewall4 patch-queue source directory is not a firewall4 tree (missing root/sbin/fw4): $fw4src"
+			return
+		fi
+	fi
+	mkdir -p "$WORK/fw4-src"
+	if [ -d "$fw4src" ]; then
+		tar -C "$fw4src" -cf - . | tar -C "$WORK/fw4-src" -xf - || { fail "copying $fw4src failed"; return; }
+	else
+		tar -xf "$fw4src" -C "$WORK/fw4-src" --strip-components=1 || { fail "extracting $fw4src failed"; return; }
+	fi
+	fw4_applied=0
+	find "$fw4dir" -maxdepth 1 -type f -name '*.patch' | LC_ALL=C sort > "$WORK/fw4_patches"
+	while IFS= read -r p; do
+		[ -f "$p" ] || continue
+		if ! ( cd "$WORK/fw4-src" && patch -p1 -f -F0 --dry-run -s < "$p" >/dev/null && patch -p1 -f -F0 -s < "$p" >/dev/null ) 2>"$WORK/fw4.err"; then
+			fail "strict fuzz=0 firewall4 patch failed: ${p#"$TOPDIR"/}: $(head -n 1 "$WORK/fw4.err")"; return
+		fi
+		fw4_applied=$((fw4_applied + 1))
+	done < "$WORK/fw4_patches"
+	ok "applied $fw4_applied firewall4 ${fw4ver} patches cleanly with strict fuzz=0 against $fw4src"
+}
+
 check_patch_dir() {
 	_d=$1
 	[ -d "$TOPDIR/$_d" ] || return 0
@@ -625,6 +675,7 @@ check_patch_queue() {
 
 	check_linux_patch_queue
 	check_uboot_patch_queue
+	check_firewall4_patch_queue
 }
 
 check_crypto_redline() {

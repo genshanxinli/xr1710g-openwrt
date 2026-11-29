@@ -21,6 +21,12 @@ gemtek,xr1710g-ubi|gemtek,w1700k-ubi)
 	;;
 esac
 
+case "$(board_name)" in
+gemtek,xr1710g-ubi)
+	set_default bridge_flow_offloading 1
+	;;
+esac
+
 if [ -z "$(uci -q get firewall.pppoe_flowtable)" ]; then
 	uci set firewall.pppoe_flowtable='include'
 	uci set firewall.pppoe_flowtable.type='script'

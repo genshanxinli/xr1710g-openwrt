@@ -123,7 +123,7 @@ define Device/gemtek_xr1710g-ubi
 		    airoha-en7581-mt7996-npu-firmware airoha-fan-monitor fitblk \
 		    kmod-hwmon-nct7802 kmod-mt7996-firmware kmod-nft-fullcone \
 		    rtl826x-firmware dumpimage procd-seccomp \
-		    kmod-br-netfilter kmod-tls kmod-crypto-chacha20poly1305 \
+		    kmod-nft-bridge kmod-tls kmod-crypto-chacha20poly1305 \
 		    kmod-sched-cake kmod-sched-ets kmod-sched-bpf \
 		    kmod-sched-ctinfo kmod-sched-act-police kmod-sched-flower \
 		    kmod-ifb qosify tc-bpf -tc-tiny \
