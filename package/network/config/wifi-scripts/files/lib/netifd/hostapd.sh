@@ -147,6 +147,24 @@ hostapd_common_add_device_config() {
 	hostapd_add_log_config
 }
 
+WPAD_CFG_DIR="/var/run/wpad-cfg"
+HOSTAPD_CFG_DIR="${WPAD_CFG_DIR}/hostapd"
+WPAS_CFG_DIR="${WPAD_CFG_DIR}/wpa_supplicant"
+
+hostapd_ensure_cfg_dir() {
+	local dir="${1:-$HOSTAPD_CFG_DIR}"
+	local p
+
+	for p in "$WPAD_CFG_DIR" "$dir"; do
+		[ -d "$p" ] || mkdir -m 0700 -p "$p"
+		if chgrp network "$p" 2>/dev/null || chgrp 101 "$p" 2>/dev/null; then
+			chmod 0750 "$p" 2>/dev/null || true
+		else
+			chmod 0700 "$p" 2>/dev/null || true
+		fi
+	done
+}
+
 hostapd_secure_file() {
 	local file="$1"
 	[ -e "$file" ] || return 0
@@ -288,6 +306,7 @@ hostapd_prepare_device_config() {
 		append base_cfg "$val" "$N"
 	done
 
+	hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 	rm -f "$config"
 	(
 		umask 027
@@ -440,18 +459,19 @@ hostapd_set_vlan_file() {
 	local ifname="$1"
 	local vlan="$2"
 	json_get_vars name vid
+	hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 	(
 		umask 027
-		echo "${vid} ${ifname}-${name}" >> "/var/run/hostapd-${ifname}.vlan"
+		echo "${vid} ${ifname}-${name}" >> "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.vlan"
 	)
-	hostapd_secure_file "/var/run/hostapd-${ifname}.vlan"
+	hostapd_secure_file "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.vlan"
 	wireless_add_vlan "${vlan}" "${ifname}-${name}"
 }
 
 hostapd_set_vlan() {
 	local ifname="$1"
 
-	rm -f /var/run/hostapd-${ifname}.vlan
+	rm -f "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.vlan"
 	for_each_vlan hostapd_set_vlan_file ${ifname}
 }
 
@@ -464,19 +484,20 @@ hostapd_set_psk_file() {
 	json_get_values mac_list mac
 	set_default mac_list "00:00:00:00:00:00"
 	[ -n "$vid" ] && vlan_id="vlanid=$vid "
+	hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 	for mac in $mac_list; do
 		(
 			umask 027
-			echo "${vlan_id} ${mac} ${key}" >> "/var/run/hostapd-${ifname}.psk"
+			echo "${vlan_id} ${mac} ${key}" >> "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.psk"
 		)
 	done
-	hostapd_secure_file "/var/run/hostapd-${ifname}.psk"
+	hostapd_secure_file "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.psk"
 }
 
 hostapd_set_psk() {
 	local ifname="$1"
 
-	rm -f /var/run/hostapd-${ifname}.psk
+	rm -f "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.psk"
 	case "$auth_type" in
 		psk|psk-sae) ;;
 		*) return ;;
@@ -493,20 +514,21 @@ hostapd_set_sae_file() {
 	json_get_values mac_list mac
 	set_default mac_list "ff:ff:ff:ff:ff:ff"
 	[ -n "$vid" ] && vlan_id="|vlanid=$vid"
+	hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 	for mac in $mac_list; do
 		mac="|mac=$mac"
 		(
 			umask 027
-			printf '%s%s%s\n' "${key}" "${mac}" "${vlan_id}" >> "/var/run/hostapd-${ifname}.sae"
+			printf '%s%s%s\n' "${key}" "${mac}" "${vlan_id}" >> "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.sae"
 		)
 	done
-	hostapd_secure_file "/var/run/hostapd-${ifname}.sae"
+	hostapd_secure_file "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.sae"
 }
 
 hostapd_set_sae() {
 	local ifname="$1"
 
-	rm -f /var/run/hostapd-${ifname}.sae
+	rm -f "${HOSTAPD_CFG_DIR}/hostapd-${ifname}.sae"
 	case "$auth_type" in
 		sae|psk-sae) ;;
 		*) return ;;
@@ -738,14 +760,16 @@ hostapd_set_bss_options() {
 				wireless_setup_vif_failed INVALID_WPA_PSK
 				return 1
 			fi
-			[ -z "$wpa_psk_file" ] && set_default wpa_psk_file /var/run/hostapd-$ifname.psk
+			[ -z "$wpa_psk_file" ] && set_default wpa_psk_file "${HOSTAPD_CFG_DIR}/hostapd-$ifname.psk"
 			[ -n "$wpa_psk_file" ] && [ "$auth_type" = "psk" -o "$auth_type" = "psk-sae" ] && {
+				hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 				[ -e "$wpa_psk_file" ] || ( umask 027 && touch "$wpa_psk_file" )
 				hostapd_secure_file "$wpa_psk_file"
 				append bss_conf "wpa_psk_file=$wpa_psk_file" "$N"
 			}
-			[ -z "$sae_password_file" ] && set_default sae_password_file /var/run/hostapd-$ifname.sae
+			[ -z "$sae_password_file" ] && set_default sae_password_file "${HOSTAPD_CFG_DIR}/hostapd-$ifname.sae"
 			[ -n "$sae_password_file" ] && [ "$auth_type" = "sae" -o "$auth_type" = "psk-sae" ] && {
+				hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 				[ -e "$sae_password_file" ] || ( umask 027 && touch "$sae_password_file" )
 				hostapd_secure_file "$sae_password_file"
 				append bss_conf "sae_password_file=$sae_password_file" "$N"
@@ -1022,9 +1046,13 @@ hostapd_set_bss_options() {
 				append bss_conf "pmk_r1_push=$pmk_r1_push" "$N"
 
 				if [ -z "$rxkh_file" ]; then
-					set_default rxkh_file /var/run/hostapd-$ifname.rxkh
+					hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
+					set_default rxkh_file "${HOSTAPD_CFG_DIR}/hostapd-$ifname.rxkh"
 					[ -e "$rxkh_file" ] && rm -f "$rxkh_file"
-					touch "$rxkh_file"
+					(
+						umask 027
+						touch "$rxkh_file"
+					)
 
 					for kh in $r0kh; do
 						append rxkhs "r0kh=${kh//,/ }" "$N"
@@ -1032,7 +1060,11 @@ hostapd_set_bss_options() {
 					for kh in $r1kh; do
 						append rxkhs "r1kh=${kh//,/ }" "$N"
 					done
-					echo "$rxkhs" > "$rxkh_file"
+					(
+						umask 027
+						echo "$rxkhs" > "$rxkh_file"
+					)
+					hostapd_secure_file "$rxkh_file"
 				fi
 				append bss_conf "rxkh_file=$rxkh_file" "$N"
 			fi
@@ -1076,7 +1108,7 @@ hostapd_set_bss_options() {
 		esac
 	fi
 
-	_macfile="/var/run/hostapd-$ifname.maclist"
+	_macfile="${HOSTAPD_CFG_DIR}/hostapd-$ifname.maclist"
 	case "$macfilter" in
 		allow)
 			append bss_conf "macaddr_acl=1" "$N"
@@ -1097,6 +1129,7 @@ hostapd_set_bss_options() {
 		json_get_vars macfile
 		json_get_values maclist maclist
 
+		hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 		rm -f "$_macfile"
 		(
 			umask 027
@@ -1113,7 +1146,7 @@ hostapd_set_bss_options() {
 	[ -n "$vlan_possible" -a -n "$dynamic_vlan" ] && {
 		json_get_vars vlan_naming vlan_tagged_interface vlan_bridge vlan_file vlan_no_bridge
 		set_default vlan_naming 1
-		[ -z "$vlan_file" ] && set_default vlan_file /var/run/hostapd-$ifname.vlan
+		[ -z "$vlan_file" ] && set_default vlan_file "${HOSTAPD_CFG_DIR}/hostapd-$ifname.vlan"
 		append bss_conf "dynamic_vlan=$dynamic_vlan" "$N"
 		append bss_conf "vlan_naming=$vlan_naming" "$N"
 		if [ -n "$vlan_bridge" ]; then
@@ -1125,6 +1158,7 @@ hostapd_set_bss_options() {
 		[ -n "$vlan_tagged_interface" ] && \
 			append bss_conf "vlan_tagged_interface=$vlan_tagged_interface" "$N"
 		[ -n "$vlan_file" ] && {
+			hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
 			[ -e "$vlan_file" ] || ( umask 027 && touch "$vlan_file" )
 			hostapd_secure_file "$vlan_file"
 			append bss_conf "vlan_file=$vlan_file" "$N"
@@ -1304,7 +1338,7 @@ _wpa_supplicant_common() {
 	local ifname="$1"
 
 	_rpath="/var/run/wpa_supplicant"
-	_config="${_rpath}-$ifname.conf"
+	_config="${WPAS_CFG_DIR}/wpa_supplicant-$ifname.conf"
 }
 
 wpa_supplicant_teardown_interface() {
@@ -1354,6 +1388,7 @@ wpa_supplicant_prepare_interface() {
 		;;
 	esac
 
+	hostapd_ensure_cfg_dir "$WPAS_CFG_DIR"
 	multiap_flag_file="${_config}.is_multiap"
 	if [ "$multi_ap" = "1" ]; then
 		touch "$multiap_flag_file"

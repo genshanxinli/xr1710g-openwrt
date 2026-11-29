@@ -5,8 +5,8 @@ import { md5 } from 'digest';
 import * as fs from 'fs';
 
 import {
-	append, append_raw, append_value, append_vars, append_list, append_string_vars, comment, config_mark,
-	config_rewind, push_config, set_default, touch_file, write_secure_file
+	HOSTAPD_CFG_DIR, append, append_raw, append_value, append_vars, append_list, append_string_vars,
+	comment, config_mark, config_rewind, push_config, set_default, touch_file, write_secure_file
 } from 'wifi.common';
 import * as netifd from 'wifi.netifd';
 import * as iface from 'wifi.iface';
@@ -316,12 +316,12 @@ function iface_auth_type(config, band, eht) {
 		}
 
 		if (config.auth_type in [ 'psk', 'psk-sae', 'psk-sae-compat' ] && band != '6g') {
-			set_default(config, 'wpa_psk_file', `/var/run/hostapd-${config.ifname}.psk`);
+			set_default(config, 'wpa_psk_file', `${HOSTAPD_CFG_DIR}/hostapd-${config.ifname}.psk`);
 			touch_file(config.wpa_psk_file);
 		}
 
 		if (config.auth_type in [ 'sae', 'psk-sae', 'psk-sae-compat' ] || config.rsno2_sae) {
-			set_default(config, 'sae_password_file', `/var/run/hostapd-${config.ifname}.sae`);
+			set_default(config, 'sae_password_file', `${HOSTAPD_CFG_DIR}/hostapd-${config.ifname}.sae`);
 			touch_file(config.sae_password_file);
 		}
 		break;
@@ -428,7 +428,7 @@ function iface_ftm(config, phy_features) {
 }
 
 function iface_macfilter(config) {
-	let path = `/var/run/hostapd-${config.ifname}.maclist`;
+	let path = `${HOSTAPD_CFG_DIR}/hostapd-${config.ifname}.maclist`;
 
 	switch(config.macfilter) {
 	case 'allow':
@@ -459,7 +459,7 @@ function iface_macfilter(config) {
 }
 
 function iface_vlan(interface, config, vlans) {
-	let path = `/var/run/hostapd-${config.ifname}.vlan`;
+	let path = `${HOSTAPD_CFG_DIR}/hostapd-${config.ifname}.vlan`;
 	let content = '';
 
 	for (let k, vlan in vlans)
@@ -518,7 +518,7 @@ function iface_wpa_stations(config, stas) {
 			push(lines, (sta.config.vid ? `vlanid=${sta.config.vid} ` : '') + `${mac} ${sta.config.key}`);
 	}
 
-	station_file_write(config, 'wpa_psk_file', `/var/run/hostapd-${config.ifname}.psk`, lines);
+	station_file_write(config, 'wpa_psk_file', `${HOSTAPD_CFG_DIR}/hostapd-${config.ifname}.psk`, lines);
 }
 
 function iface_sae_stations(config, stas) {
@@ -536,7 +536,7 @@ function iface_sae_stations(config, stas) {
 		}
 	}
 
-	station_file_write(config, 'sae_password_file', `/var/run/hostapd-${config.ifname}.sae`, lines);
+	station_file_write(config, 'sae_password_file', `${HOSTAPD_CFG_DIR}/hostapd-${config.ifname}.sae`, lines);
 }
 
 function iface_eap_server(config) {

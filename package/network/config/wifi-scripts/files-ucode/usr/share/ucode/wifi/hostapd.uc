@@ -1,8 +1,8 @@
 'use strict';
 
 import {
-	append, append_raw, append_vars, dump_config, flush_config, secure_file_perms,
-	set_default, wiphy_info, wiphy_band
+	HOSTAPD_CFG_DIR, append, append_raw, append_vars, dump_config, ensure_wpad_cfg_dir,
+	flush_config, secure_file_perms, set_default, wiphy_info, wiphy_band
 } from 'wifi.common';
 import { validate } from 'wifi.validate';
 import * as netifd from 'wifi.netifd';
@@ -638,7 +638,8 @@ function setup_interface(interface, data, config, vlans, stas, phy_features, fix
 }
 
 export function setup(data) {
-	let file_name = `/var/run/hostapd-${data.phy}${data.vif_phy_suffix}.conf`;
+	ensure_wpad_cfg_dir(HOSTAPD_CFG_DIR);
+	let file_name = `${HOSTAPD_CFG_DIR}/hostapd-${data.phy}${data.vif_phy_suffix}.conf`;
 
 	flush_config();
 

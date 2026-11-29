@@ -1,9 +1,9 @@
 'use strict';
 
 import {
-	append, append_raw, append_vars, network_append, network_append_raw, network_append_vars,
-	network_append_string_vars, secure_file_perms, set_default, dump_network, flush_network,
-	wiphy_info, wiphy_band
+	WPAS_CFG_DIR, append, append_raw, append_vars, network_append, network_append_raw,
+	network_append_vars, network_append_string_vars, ensure_wpad_cfg_dir, secure_file_perms,
+	set_default, dump_network, flush_network, wiphy_info, wiphy_band
 } from 'wifi.common';
 import * as netifd from 'wifi.netifd';
 import * as iface from 'wifi.iface';
@@ -347,7 +347,8 @@ export function generate(config_list, data, interface) {
 
 	setup_sta(data.config, interface.config, phy_features);
 
-	let file_name = `/var/run/wpa-supplicant-${interface.config.ifname}.conf`;
+	ensure_wpad_cfg_dir(WPAS_CFG_DIR);
+	let file_name = `${WPAS_CFG_DIR}/wpa-supplicant-${interface.config.ifname}.conf`;
 	if (fs.stat(file_name)) {
 		fs.rename(file_name, file_name + '.prev');
 		secure_file_perms(file_name + '.prev');
