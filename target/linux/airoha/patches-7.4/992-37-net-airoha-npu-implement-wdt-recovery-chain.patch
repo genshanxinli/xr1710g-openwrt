@@ -22,6 +22,11 @@ recovery chain:
 - Serialize airoha_ppe WDT notifier registration and teardown with
   ppe->wdt_lock ordered strictly outside wdt_notifier.rwsem and
   flow_offload_mutex (zero double-registration, zero UAF, zero ABBA).
+- Never return NOTIFY_BAD from high-priority airoha_ppe_npu_wdt_cb()
+  (return NOTIFY_DONE on error so priority-0 consumers like mt7996 are
+  never starved by NOTIFY_STOP_MASK), and inspect all
+  blocking_notifier_call_chain() return codes in airoha_npu_wdt_work()
+  (logging dev_warn and incrementing recovery_fail on NOTIFY_STOP_MASK).
 
 Origin: local, xr1710g XR-28
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
@@ -271,7 +276,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
  {
  	struct airoha_npu *npu = npu_instance;
-@@ -492,24 +587,120 @@
+@@ -492,24 +587,141 @@
  static void airoha_npu_wdt_work(struct work_struct *work)
  {
  	struct airoha_npu_core *core;
@@ -281,6 +286,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	void *dump;
  	u32 val[3];
 -	int c;
++	bool notifier_err = false;
 +	int c, i, err;
  
  	core = container_of(work, struct airoha_npu_core, wdt_work);
@@ -318,8 +324,14 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	priv->last_sp = val[1];
 +	priv->last_lr = val[2];
 +
-+	blocking_notifier_call_chain(&priv->wdt_notifier,
-+				     AIROHA_NPU_WDT_PREPARE, npu);
++	err = blocking_notifier_call_chain(&priv->wdt_notifier,
++					   AIROHA_NPU_WDT_PREPARE, npu);
++	if (err & NOTIFY_STOP_MASK) {
++		notifier_err = true;
++		priv->recovery_fail++;
++		dev_warn(npu->dev,
++			 "NPU WDT prepare notifier returned stop: 0x%x\n", err);
++	}
 +
 +	atomic_set(&npu->resetting, 1);
 +	smp_mb();
@@ -339,11 +351,11 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +					   msecs_to_jiffies(AIROHA_NPU_MBOX_TIMEOUT_US /
 +							    USEC_PER_MSEC + 50));
 +	}
-+
-+	regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0);
-+	regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, 0);
  
 -	dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
++	regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0);
++	regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, 0);
++
 +	if (priv->rst) {
 +		reset_control_assert(priv->rst);
 +		usleep_range(1000, 2000);
@@ -374,8 +386,14 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	if (err) {
 +		priv->recovery_fail++;
 +		dev_err(npu->dev, "NPU WDT firmware reload failed: %d\n", err);
-+		blocking_notifier_call_chain(&priv->wdt_notifier,
-+					     AIROHA_NPU_WDT_FAILED, npu);
++		err = blocking_notifier_call_chain(&priv->wdt_notifier,
++						   AIROHA_NPU_WDT_FAILED, npu);
++		if (err & NOTIFY_STOP_MASK) {
++			priv->recovery_fail++;
++			dev_warn(npu->dev,
++				 "NPU WDT failed notifier returned stop: 0x%x\n",
++				 err);
++		}
 +		goto out_unlock;
 +	}
 +
@@ -383,10 +401,18 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	atomic_set(&npu->resetting, 0);
 +	smp_mb();
 +
-+	blocking_notifier_call_chain(&priv->wdt_notifier,
-+				     AIROHA_NPU_WDT_RECOVER, npu);
++	err = blocking_notifier_call_chain(&priv->wdt_notifier,
++					   AIROHA_NPU_WDT_RECOVER, npu);
++	if (err & NOTIFY_STOP_MASK) {
++		priv->recovery_fail++;
++		dev_warn(npu->dev,
++			 "NPU WDT recovery notifier returned stop: 0x%x\n",
++			 err);
++		goto out_unlock;
++	}
 +
-+	priv->recovery_ok++;
++	if (!notifier_err)
++		priv->recovery_ok++;
 +	priv->last_recovery_ms = ktime_ms_delta(ktime_get(), t0);
 +	dev_info(npu->dev,
 +		 "NPU WDT recovery completed in %llu ms (ok=%llu fail=%llu)\n",
@@ -399,7 +425,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  }
  
  static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
-@@ -604,7 +795,9 @@
+@@ -604,7 +816,9 @@
  				      dma_addr_t foe_stats_addr,
  				      u32 num_stats_entries)
  {
@@ -410,7 +436,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	struct ppe_mbox_data ppe_data = {
  		.func_type = NPU_OP_SET,
  		.func_id = PPE_FUNC_SET_WAIT_FLOW_STATS_SETUP,
-@@ -612,6 +805,7 @@
+@@ -612,6 +826,7 @@
  			.foe_stats_addr = foe_stats_addr,
  		},
  	};
@@ -418,7 +444,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	err = airoha_npu_send_msg(npu, NPU_FUNC_PPE, &ppe_data,
  				  sizeof(ppe_data));
-@@ -622,12 +816,27 @@
+@@ -622,12 +837,27 @@
  	if (!ppe_data.stats_info.npu_stats_addr)
  		return -ENOSPC;
  
@@ -446,7 +472,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	return 0;
  }
  
-@@ -665,9 +874,10 @@
+@@ -665,9 +895,10 @@
  	return err;
  }
  
@@ -460,7 +486,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  {
  	union {
  		struct wlan_mbox_data hdr;
-@@ -690,14 +900,23 @@
+@@ -690,14 +921,23 @@
  	wlan_data->func_type = NPU_OP_GET;
  	wlan_data->func_id = func_id;
  
@@ -486,7 +512,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int
  airoha_npu_wlan_set_reserved_memory(struct airoha_npu *npu,
  				    int ifindex, const char *name,
-@@ -869,6 +1088,32 @@
+@@ -869,6 +1109,32 @@
  }
  EXPORT_SYMBOL_GPL(airoha_npu_put);
  
@@ -519,7 +545,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static const struct airoha_npu_soc_data en7581_npu_soc_data = {
  	.fw_rv32 = {
  		.name = NPU_EN7581_FIRMWARE_RV32,
-@@ -911,6 +1156,36 @@
+@@ -911,6 +1177,36 @@
  	of_reserved_mem_device_release(data);
  }
  
@@ -556,7 +582,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int airoha_npu_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -919,7 +1194,6 @@
+@@ -919,7 +1215,6 @@
  	struct resource res;
  	void __iomem *base;
  	int i, irq, err;
@@ -564,7 +590,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	base = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(base))
-@@ -930,6 +1204,17 @@
+@@ -930,6 +1225,17 @@
  		return -ENOMEM;
  
  	npu = &priv->npu;
@@ -582,7 +608,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	npu->dev = dev;
  	npu->ops.ppe_init = airoha_npu_ppe_init;
-@@ -954,6 +1239,11 @@
+@@ -954,6 +1260,11 @@
  	if (err)
  		return err;
  
@@ -594,7 +620,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	irq = platform_get_irq(pdev, 0);
  	if (irq < 0)
  		return irq;
-@@ -1023,31 +1313,21 @@
+@@ -1023,31 +1334,21 @@
  			return -ENOMEM;
  	}
  
@@ -729,7 +755,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +			ppe->npu_failed = true;
 +			ppe->recovering = false;
 +			mutex_unlock(&flow_offload_mutex);
-+			return NOTIFY_BAD;
++			return NOTIFY_DONE;
 +		}
 +
 +		if (ppe->foe_stats && READ_ONCE(ppe->foe_stats_enabled)) {
