@@ -790,7 +790,26 @@ check_feed_patches() {
 	fi
 }
 
-[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; check_feed_patches; }
+check_cpu_mitigations() {
+    _cm_before=$FAILS
+    _kcfg="$TOPDIR/target/linux/airoha/an7581/config-7.4"
+    if [ ! -f "$_kcfg" ]; then
+        fail "cpu mitigations: missing $_kcfg"
+    else
+        for _sym in CONFIG_CPU_MITIGATIONS=y CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY=y CONFIG_UNMAP_KERNEL_AT_EL0=y; do
+            if ! grep -Fqx "$_sym" "$_kcfg"; then
+                fail "cpu mitigations: $_kcfg missing $_sym"
+            fi
+        done
+    fi
+    for _dts in "$TOPDIR/target/linux/airoha/dts/an7581-gemtek_xr1710g-ubi.dts" "$TOPDIR/target/linux/airoha/dts/an7581-gemtek_xr1710g-ubi-recovery.dts"; do
+        if [ -f "$_dts" ] && grep -Fq "mitigations=off" "$_dts"; then
+            fail "cpu mitigations: $_dts contains mitigations=off"
+        fi
+    done
+    [ "$FAILS" -eq "$_cm_before" ] && ok "cpu mitigations gate verified"
+}
+[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; check_feed_patches; check_cpu_mitigations; }
 [ "$DO_PATCHES" = 1 ] && check_patch_queue
 [ "$FAILS" -eq 0 ] || { printf 'build-preflight: %d failure(s)\n' "$FAILS" >&2; exit 1; }
 exit 0
