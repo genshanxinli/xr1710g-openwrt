@@ -924,15 +924,14 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		load_fan_uci(cfg, &uci_cfg);
 		eff_temp_mc = compute_feedforward_temp(slots, temp_mc);
 		auto_thr = get_auto_threshold(&nct, cfg, uci_cfg.manual_mode, temp_mc);
-		if (uci_cfg.manual_mode) {
-			if (ff_active) {
-				syslog(LOG_INFO,
-				       "exiting feedforward state on UCI manual mode");
-				ff_active = false;
-			}
-		}
 		if (!(uci_cfg.manual_mode && enable == 1 && pwm == 255))
 			manual_forced = false;
+		if (ff_active && (uci_cfg.manual_mode || enable != 1 || pwm == 0)) {
+			syslog(LOG_INFO,
+			       "exiting feedforward state (manual=%d pwm1_enable=%d pwm1=%d)",
+			       uci_cfg.manual_mode ? 1 : 0, enable, pwm);
+			ff_active = false;
+		}
 
 		if (!forced && !manual_forced && !ff_active && !healed && recover_cooldown == 0 &&
 		    samples >= cfg->supervise_after && temp_mc > auto_thr &&
@@ -1002,7 +1001,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		if (rpm == 0) {
 			unstall = 0;
 			if (!(enable == 1 && pwm == 0) &&
-			    (pwm > 0 || temp_mc >= auto_thr))
+			    (pwm > 0 || temp_mc > auto_thr))
 				zero++;
 			else
 				zero = 0;
@@ -1047,6 +1046,7 @@ next_sample:
 	return 0;
 }
 
+#ifndef AIROHA_FAN_MONITOR_UNDER_TEST
 int main(int argc, char **argv)
 {
 	struct monitor_cfg cfg;
@@ -1064,3 +1064,4 @@ int main(int argc, char **argv)
 	closelog();
 	return rc;
 }
+#endif
