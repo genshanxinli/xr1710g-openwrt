@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 PKG_LICENSE:=Apache-2.0
 
 LUCI_TITLE:=LuCI Airoha Fan Control
-LUCI_DEPENDS:=+luci-base +jsonfilter @TARGET_airoha
+LUCI_DEPENDS:=+luci-base +jsonfilter @TARGET_airoha +TARGET_airoha_an7581:airoha-fan-monitor
 
 define Package/luci-app-airoha-fancontrol/conffiles
 /etc/config/fan

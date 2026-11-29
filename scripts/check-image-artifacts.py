@@ -44,6 +44,7 @@ REQUIRED_PKGS = (
     "dumpimage",
     "fitblk",
     "kmod-hwmon-nct7802",
+    "airoha-fan-monitor",
     "airoha-en7581-mt7996-npu-firmware",
     "kmod-mt7996-firmware",
     "rtl826x-firmware",
