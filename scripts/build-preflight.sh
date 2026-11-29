@@ -570,6 +570,8 @@ check_patch_queue() {
 		package/network/config/firewall4/patches \
 		package/network/utils/fullconenat-nft/patches \
 		package/system/procd/patches \
+		package/system/fstools/patches \
+		package/libs/mbedtls/patches \
 		tools/fakeroot/patches \
 		package/network/services/hostapd/patches; do
 		check_patch_dir "$d"
@@ -588,12 +590,14 @@ check_patch_queue() {
 		package/boot/uboot-airoha/patches \
 		package/firmware/wireless-regdb/patches \
 		package/libs/libnftnl/patches \
+		package/libs/mbedtls/patches \
 		package/network/utils/nftables/patches \
 		package/network/services/hostapd/patches \
 		package/kernel/mac80211/patches \
 		package/network/config/firewall4/patches \
 		package/network/utils/fullconenat-nft/patches \
 		package/system/procd/patches \
+		package/system/fstools/patches \
 		tools/fakeroot/patches
 	if git -C "$TOPDIR" rev-parse --verify -q "$PATCH_BASE_REF" >/dev/null 2>&1; then
 		changed_patches_since "$PATCH_BASE_REF" "$@" > "$WORK/changed_patches"
