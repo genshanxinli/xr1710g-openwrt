@@ -3,42 +3,48 @@ Subject: [PATCH] net: airoha: npu: implement WDT cluster reset and PPE recovery 
 
 Replace the dump-only airoha_npu_wdt_work() stub with a full NPU watchdog
 recovery chain:
-- Export enum airoha_npu_wdt_event (AIROHA_NPU_WDT_PREPARE / RECOVER) and
-  airoha_npu_{register,unregister}_wdt_notifier() in airoha_offload.h
-  (with #else inline stubs) so built-in airoha_npu decouples cleanly from
-  downstream modules such as mt7996e.
+- Export enum airoha_npu_wdt_event (AIROHA_NPU_WDT_PREPARE / RECOVER /
+  FAILED) and airoha_npu_{register,unregister}_wdt_notifier() in
+  airoha_offload.h (with #else inline stubs) so built-in airoha_npu
+  decouples cleanly from downstream modules such as mt7996e.
 - Save fw_addr, fw_res, base, and optional reset_control "npu" at probe so
   firmware reload never re-calls devm_ioremap_resource() (-EBUSY).
-- Deduplicate concurrent multi-core WDT work with atomic_cmpxchg and
-  recovery_mutex, guard __airoha_npu_send_msg() on hw_resetting, notify
-  PREPARE, pulse EN7581_NPU_RST, clear WDT/MBOX state, reboot the NPU
-  cluster with saved fw_addr (< 0xc0000000 layout intact), notify RECOVER,
-  log diagnostics to kernel console (pstore), and expose counters at
-  /sys/kernel/debug/airoha_npu/stats.
-- Register airoha_ppe's npu_wdt_nb (priority 10) outside flow_offload_mutex
-  to prevent ABBA deadlock; detach eth->npu with synchronize_rcu() on
-  PREPARE, and re-init NPU/PPE, flush SRAM, and reset SW flow hashes and
-  L2 subflows on RECOVER.
+- Add atomic_t resetting in struct airoha_npu, set it before pulsing
+  EN7581_NPU_RST, barrier all cores[i].lock spinlocks and drain in-flight
+  atomic mailbox users before hardware reset, abort atomic polling on
+  resetting, and keep external callers rejected with -EBUSY until cluster
+  reboot succeeds (notifying AIROHA_NPU_WDT_FAILED on reboot failure so
+  consumers never stall permanently).
+- Reuse existing npu->stats mapping in airoha_npu_ppe_stats_setup() when
+  the stats SRAM address/size is unchanged (or unmap the prior devm
+  mapping before remapping) so repeated WDT recoveries never leak ioremap
+  virtual address space.
+- Serialize airoha_ppe WDT notifier registration and teardown with
+  ppe->wdt_lock ordered strictly outside wdt_notifier.rwsem and
+  flow_offload_mutex (zero double-registration, zero UAF, zero ABBA).
 
 Origin: local, xr1710g XR-28
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
---- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-11-28 17:43:57.408073899 +0800
-+++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-11-28 17:43:57.404693303 +0800
-@@ -686,6 +686,11 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -686,6 +686,14 @@
  	struct dentry *debugfs_dir;
  	struct dentry *fe_debugfs_dir;
  	struct dentry *pse_debugfs_file;
 +
++	struct mutex wdt_lock;
 +	struct notifier_block npu_wdt_nb;
 +	struct airoha_npu *wdt_npu;
 +	bool recovering;
++	bool npu_failed;
++	bool deinit;
 +	bool wdt_nb_registered;
  };
  
  struct airoha_eth_soc_data {
---- a/drivers/net/ethernet/airoha/airoha_npu.c	2026-11-28 17:43:57.408219745 +0800
-+++ b/drivers/net/ethernet/airoha/airoha_npu.c	2026-11-28 17:43:57.415538001 +0800
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
 @@ -4,17 +4,21 @@
   * Author: Lorenzo Bianconi <lorenzo@kernel.org>
   */
@@ -61,7 +67,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #include <linux/wait.h>
  
  #include "airoha_eth.h"
-@@ -180,6 +184,24 @@
+@@ -180,6 +184,25 @@
  struct airoha_npu_priv {
  	struct airoha_npu npu;
  	struct airoha_npu_mbox mbox[NPU_NUM_CORES];
@@ -72,7 +78,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	struct blocking_notifier_head wdt_notifier;
 +	struct mutex recovery_mutex;
 +	atomic_t recovering;
-+	bool hw_resetting;
++	phys_addr_t stats_phys;
++	size_t stats_size;
 +	atomic64_t wdt_events;
 +	atomic64_t core_wdt[NPU_NUM_CORES];
 +	u64 recovery_ok;
@@ -86,17 +93,91 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  };
  
  /* Use 20 ms timeout for atomic/BH callers and 500 ms for blocking init calls.
-@@ -293,6 +315,9 @@
+@@ -201,6 +224,9 @@
+ 	int err;
+ 
+ 	for (;;) {
++		if (atomic_read(&npu->resetting))
++			return -EBUSY;
++
+ 		err = regmap_read(npu->regmap, reg, val);
+ 		if (err || (*val & MBOX_MSG_DONE))
+ 			return err;
+@@ -273,9 +299,10 @@
+ 	return 0;
+ }
+ 
+-static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+-				 const void *data, int len, void *reply,
+-				 u16 reply_len, gfp_t gfp)
++static int __airoha_npu_send_msg_opts(struct airoha_npu *npu, int func_id,
++				      const void *data, int len, void *reply,
++				      u16 reply_len, gfp_t gfp,
++				      bool allow_during_reset)
+ {
+ 	struct airoha_npu_priv *priv = container_of(npu, struct airoha_npu_priv,
+ 						    npu);
+@@ -293,6 +320,9 @@
  	if (reply && reply_len > len)
  		return -EINVAL;
  
-+	if (READ_ONCE(priv->hw_resetting))
++	if (!allow_during_reset && atomic_read(&npu->resetting))
 +		return -EBUSY;
 +
  	if (gfpflags_allow_blocking(gfp)) {
  		might_sleep();
  
-@@ -441,39 +466,80 @@
+@@ -300,13 +330,22 @@
+ 
+ 		for (;;) {
+ 			spin_lock_bh(&core->lock);
++			if (!allow_during_reset &&
++			    atomic_read(&npu->resetting)) {
++				spin_unlock_bh(&core->lock);
++				mutex_unlock(&mbox->mutex);
++				return -EBUSY;
++			}
+ 			if (!mbox->busy) {
+ 				WRITE_ONCE(mbox->busy, true);
+ 				spin_unlock_bh(&core->lock);
+ 				break;
+ 			}
+ 			spin_unlock_bh(&core->lock);
+-			wait_event(mbox->waitq, !READ_ONCE(mbox->busy));
++			wait_event(mbox->waitq,
++				   !READ_ONCE(mbox->busy) ||
++				   (!allow_during_reset &&
++				    atomic_read(&npu->resetting)));
+ 		}
+ 
+ 		ret = airoha_npu_mbox_xfer(npu, core, offset, func_id, data,
+@@ -334,6 +373,10 @@
+ 	deadline = ktime_add_us(ktime_get(), timeout_us);
+ 	for (;;) {
+ 		spin_lock_bh(&core->lock);
++		if (!allow_during_reset && atomic_read(&npu->resetting)) {
++			spin_unlock_bh(&core->lock);
++			return -EBUSY;
++		}
+ 		if (!mbox->busy) {
+ 			WRITE_ONCE(mbox->busy, true);
+ 			spin_unlock_bh(&core->lock);
+@@ -376,6 +419,14 @@
+ 	return ret;
+ }
+ 
++static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
++				 const void *data, int len, void *reply,
++				 u16 reply_len, gfp_t gfp)
++{
++	return __airoha_npu_send_msg_opts(npu, func_id, data, len, reply,
++					  reply_len, gfp, false);
++}
++
+ /* Flow commits reach this from the PPE table under rcu_read_lock(), so they
+  * cannot sleep or sit in the mailbox for the probe-time budget.
+  */
+@@ -441,39 +492,83 @@
  					NPU_EN7581_FIRMWARE_DATA_MAX_SIZE);
  }
  
@@ -139,9 +220,10 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  					soc->fw_data.max_size);
  }
  
-+static int airoha_npu_wlan_msg_get(struct airoha_npu *npu, int ifindex,
-+				   enum airoha_npu_wlan_get_cmd func_id,
-+				   void *data, int data_len, gfp_t gfp);
++static int airoha_npu_wlan_msg_get_opts(struct airoha_npu *npu, int ifindex,
++					enum airoha_npu_wlan_get_cmd func_id,
++					void *data, int data_len, gfp_t gfp,
++					bool allow_during_reset);
 +
 +static int airoha_npu_boot_cluster(struct airoha_npu_priv *priv,
 +				   bool verify_alive)
@@ -173,8 +255,10 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0x1);
 +	msleep(100);
 +
-+	err = airoha_npu_wlan_msg_get(npu, 0, WLAN_FUNC_GET_WAIT_NPU_VERSION,
-+				      &val, sizeof(val), GFP_KERNEL);
++	err = airoha_npu_wlan_msg_get_opts(npu, 0,
++					   WLAN_FUNC_GET_WAIT_NPU_VERSION,
++					   &val, sizeof(val), GFP_KERNEL,
++					   verify_alive);
 +	if (!err)
 +		dev_info(dev, "NPU fw version: %0d.%d\n",
 +			 (val >> 16) & 0xffff, val & 0xffff);
@@ -187,7 +271,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
  {
  	struct airoha_npu *npu = npu_instance;
-@@ -492,24 +558,104 @@
+@@ -492,24 +587,120 @@
  static void airoha_npu_wdt_work(struct work_struct *work)
  {
  	struct airoha_npu_core *core;
@@ -237,16 +321,29 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	blocking_notifier_call_chain(&priv->wdt_notifier,
 +				     AIROHA_NPU_WDT_PREPARE, npu);
 +
-+	WRITE_ONCE(priv->hw_resetting, true);
++	atomic_set(&npu->resetting, 1);
 +	smp_mb();
 +
-+	for (i = 0; i < NPU_NUM_CORES; i++)
++	for (i = 0; i < NPU_NUM_CORES; i++) {
++		bool busy;
++
++		wake_up_all(&priv->mbox[i].waitq);
 +		mutex_lock(&priv->mbox[i].mutex);
- 
--	dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
++		/* Barrier against atomic mailbox callers acquiring mbox->busy. */
++		spin_lock_bh(&npu->cores[i].lock);
++		busy = READ_ONCE(priv->mbox[i].busy);
++		spin_unlock_bh(&npu->cores[i].lock);
++		if (busy)
++			wait_event_timeout(priv->mbox[i].waitq,
++					   !READ_ONCE(priv->mbox[i].busy),
++					   msecs_to_jiffies(AIROHA_NPU_MBOX_TIMEOUT_US /
++							    USEC_PER_MSEC + 50));
++	}
++
 +	regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0);
 +	regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, 0);
-+
+ 
+-	dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
 +	if (priv->rst) {
 +		reset_control_assert(priv->rst);
 +		usleep_range(1000, 2000);
@@ -269,19 +366,22 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		WRITE_ONCE(priv->mbox[i].busy, false);
 +		spin_unlock_bh(&npu->cores[i].lock);
 +		smp_mb();
-+		wake_up(&priv->mbox[i].waitq);
++		wake_up_all(&priv->mbox[i].waitq);
 +		mutex_unlock(&priv->mbox[i].mutex);
 +	}
-+
-+	WRITE_ONCE(priv->hw_resetting, false);
-+	smp_mb();
 +
 +	err = airoha_npu_boot_cluster(priv, true);
 +	if (err) {
 +		priv->recovery_fail++;
 +		dev_err(npu->dev, "NPU WDT firmware reload failed: %d\n", err);
++		blocking_notifier_call_chain(&priv->wdt_notifier,
++					     AIROHA_NPU_WDT_FAILED, npu);
 +		goto out_unlock;
 +	}
++
++	smp_mb();
++	atomic_set(&npu->resetting, 0);
++	smp_mb();
 +
 +	blocking_notifier_call_chain(&priv->wdt_notifier,
 +				     AIROHA_NPU_WDT_RECOVER, npu);
@@ -299,7 +399,94 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  }
  
  static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
-@@ -869,6 +1015,32 @@
+@@ -604,7 +795,9 @@
+ 				      dma_addr_t foe_stats_addr,
+ 				      u32 num_stats_entries)
+ {
+-	int err, size = num_stats_entries * sizeof(*npu->stats);
++	struct airoha_npu_priv *priv = container_of(npu, struct airoha_npu_priv,
++						    npu);
++	size_t size = (size_t)num_stats_entries * sizeof(*npu->stats);
+ 	struct ppe_mbox_data ppe_data = {
+ 		.func_type = NPU_OP_SET,
+ 		.func_id = PPE_FUNC_SET_WAIT_FLOW_STATS_SETUP,
+@@ -612,6 +805,7 @@
+ 			.foe_stats_addr = foe_stats_addr,
+ 		},
+ 	};
++	int err;
+ 
+ 	err = airoha_npu_send_msg(npu, NPU_FUNC_PPE, &ppe_data,
+ 				  sizeof(ppe_data));
+@@ -622,12 +816,27 @@
+ 	if (!ppe_data.stats_info.npu_stats_addr)
+ 		return -ENOSPC;
+ 
++	if (npu->stats &&
++	    priv->stats_phys == ppe_data.stats_info.npu_stats_addr &&
++	    priv->stats_size == size)
++		return 0;
++
++	if (npu->stats) {
++		devm_iounmap(npu->dev, npu->stats);
++		npu->stats = NULL;
++		priv->stats_phys = 0;
++		priv->stats_size = 0;
++	}
++
+ 	npu->stats = devm_ioremap(npu->dev,
+ 				  ppe_data.stats_info.npu_stats_addr,
+ 				  size);
+ 	if (!npu->stats)
+ 		return -ENOMEM;
+ 
++	priv->stats_phys = ppe_data.stats_info.npu_stats_addr;
++	priv->stats_size = size;
++
+ 	return 0;
+ }
+ 
+@@ -665,9 +874,10 @@
+ 	return err;
+ }
+ 
+-static int airoha_npu_wlan_msg_get(struct airoha_npu *npu, int ifindex,
+-				   enum airoha_npu_wlan_get_cmd func_id,
+-				   void *data, int data_len, gfp_t gfp)
++static int airoha_npu_wlan_msg_get_opts(struct airoha_npu *npu, int ifindex,
++					enum airoha_npu_wlan_get_cmd func_id,
++					void *data, int data_len, gfp_t gfp,
++					bool allow_during_reset)
+ {
+ 	union {
+ 		struct wlan_mbox_data hdr;
+@@ -690,14 +900,23 @@
+ 	wlan_data->func_type = NPU_OP_GET;
+ 	wlan_data->func_id = func_id;
+ 
+-	err = __airoha_npu_send_msg(npu, NPU_FUNC_WIFI, wlan_data, len,
+-				    data, data_len, gfp);
++	err = __airoha_npu_send_msg_opts(npu, NPU_FUNC_WIFI, wlan_data, len,
++					 data, data_len, gfp,
++					 allow_during_reset);
+ 	if (wlan_data != &stack_msg.hdr)
+ 		kfree(wlan_data);
+ 
+ 	return err;
+ }
+ 
++static int airoha_npu_wlan_msg_get(struct airoha_npu *npu, int ifindex,
++				   enum airoha_npu_wlan_get_cmd func_id,
++				   void *data, int data_len, gfp_t gfp)
++{
++	return airoha_npu_wlan_msg_get_opts(npu, ifindex, func_id, data,
++					    data_len, gfp, false);
++}
++
+ static int
+ airoha_npu_wlan_set_reserved_memory(struct airoha_npu *npu,
+ 				    int ifindex, const char *name,
+@@ -869,6 +1088,32 @@
  }
  EXPORT_SYMBOL_GPL(airoha_npu_put);
  
@@ -332,7 +519,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static const struct airoha_npu_soc_data en7581_npu_soc_data = {
  	.fw_rv32 = {
  		.name = NPU_EN7581_FIRMWARE_RV32,
-@@ -911,6 +1083,36 @@
+@@ -911,6 +1156,36 @@
  	of_reserved_mem_device_release(data);
  }
  
@@ -369,7 +556,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int airoha_npu_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -919,7 +1121,6 @@
+@@ -919,7 +1194,6 @@
  	struct resource res;
  	void __iomem *base;
  	int i, irq, err;
@@ -377,7 +564,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	base = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(base))
-@@ -930,6 +1131,16 @@
+@@ -930,6 +1204,17 @@
  		return -ENOMEM;
  
  	npu = &priv->npu;
@@ -385,6 +572,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	BLOCKING_INIT_NOTIFIER_HEAD(&priv->wdt_notifier);
 +	mutex_init(&priv->recovery_mutex);
 +	atomic_set(&priv->recovering, 0);
++	atomic_set(&npu->resetting, 0);
 +	priv->last_wdt_core = -1;
 +
 +	priv->rst = devm_reset_control_get_optional_exclusive(dev, "npu");
@@ -394,7 +582,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	npu->dev = dev;
  	npu->ops.ppe_init = airoha_npu_ppe_init;
-@@ -954,6 +1165,11 @@
+@@ -954,6 +1239,11 @@
  	if (err)
  		return err;
  
@@ -406,7 +594,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	irq = platform_get_irq(pdev, 0);
  	if (irq < 0)
  		return irq;
-@@ -1023,31 +1239,21 @@
+@@ -1023,31 +1313,21 @@
  			return -ENOMEM;
  	}
  
@@ -450,8 +638,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	platform_set_drvdata(pdev, npu);
  
---- a/drivers/net/ethernet/airoha/airoha_ppe.c	2026-11-28 17:43:57.408407381 +0800
-+++ b/drivers/net/ethernet/airoha/airoha_ppe.c	2026-11-28 17:43:57.405456534 +0800
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
 @@ -6,6 +6,7 @@
  
  #include <linux/ip.h>
@@ -460,10 +648,46 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #include <linux/of_platform.h>
  #include <linux/moduleparam.h>
  #include <linux/platform_device.h>
-@@ -1914,10 +1915,99 @@
+@@ -1914,6 +1915,122 @@
  	return err;
  }
  
++static void airoha_ppe_reset_sw_flows(struct airoha_ppe *ppe)
++{
++	struct rhashtable_iter iter;
++	struct airoha_flow_table_entry *l2e;
++	u32 i, num_entries;
++
++	rhashtable_walk_enter(&ppe->l2_flows, &iter);
++	rhashtable_walk_start(&iter);
++	while ((l2e = rhashtable_walk_next(&iter)) != NULL) {
++		struct airoha_flow_table_entry *sub;
++		struct hlist_node *tmp;
++
++		if (IS_ERR(l2e))
++			continue;
++		spin_lock_bh(&ppe_lock);
++		hlist_for_each_entry_safe(sub, tmp, &l2e->l2_flows,
++					  l2_subflow_node) {
++			sub->hash = 0xffff;
++			airoha_ppe_foe_remove_flow(ppe, sub);
++		}
++		spin_unlock_bh(&ppe_lock);
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++
++	num_entries = airoha_ppe_get_total_num_entries(ppe);
++	spin_lock_bh(&ppe_lock);
++	for (i = 0; i < num_entries; i++) {
++		struct airoha_flow_table_entry *e;
++
++		hlist_for_each_entry(e, &ppe->foe_flow[i], list)
++			e->hash = 0xffff;
++	}
++	spin_unlock_bh(&ppe_lock);
++}
++
 +static int airoha_ppe_npu_wdt_cb(struct notifier_block *nb,
 +				   unsigned long action, void *data)
 +{
@@ -471,9 +695,6 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +					      npu_wdt_nb);
 +	struct airoha_eth *eth = ppe->eth;
 +	struct airoha_npu *npu = data;
-+	struct rhashtable_iter iter;
-+	struct airoha_flow_table_entry *l2e;
-+	u32 i, num_entries;
 +	int err;
 +
 +	switch (action) {
@@ -485,6 +706,17 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		synchronize_rcu();
 +		mutex_unlock(&flow_offload_mutex);
 +		return NOTIFY_OK;
++	case AIROHA_NPU_WDT_FAILED:
++		mutex_lock(&flow_offload_mutex);
++		dev_err(eth->dev,
++			"PPE NPU WDT cluster reboot failed; disabling HW offload\n");
++		airoha_ppe_reset_sw_flows(ppe);
++		rcu_assign_pointer(eth->npu, NULL);
++		synchronize_rcu();
++		ppe->npu_failed = true;
++		ppe->recovering = false;
++		mutex_unlock(&flow_offload_mutex);
++		return NOTIFY_OK;
 +	case AIROHA_NPU_WDT_RECOVER:
 +		mutex_lock(&flow_offload_mutex);
 +		err = npu->ops.ppe_init(npu);
@@ -493,6 +725,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		if (err) {
 +			dev_err(eth->dev,
 +				"PPE NPU WDT recovery failed: %d\n", err);
++			airoha_ppe_reset_sw_flows(ppe);
++			ppe->npu_failed = true;
 +			ppe->recovering = false;
 +			mutex_unlock(&flow_offload_mutex);
 +			return NOTIFY_BAD;
@@ -501,9 +735,17 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		if (ppe->foe_stats && READ_ONCE(ppe->foe_stats_enabled)) {
 +			int n = airoha_ppe_get_total_num_stats_entries(ppe);
 +
-+			if (n > 0)
-+				npu->ops.ppe_init_stats(npu, ppe->foe_stats_dma,
-+							n);
++			if (n > 0) {
++				err = npu->ops.ppe_init_stats(npu,
++							      ppe->foe_stats_dma,
++							      n);
++				if (err) {
++					dev_warn(eth->dev,
++						 "PPE stats re-init during WDT recovery failed: %d\n",
++						 err);
++					WRITE_ONCE(ppe->foe_stats_enabled, false);
++				}
++			}
 +		}
 +		airoha_ppe_hw_init(ppe);
 +		airoha_ppe_foe_flow_stats_reset(ppe, npu);
@@ -513,35 +755,9 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +				 "PPE SRAM flush during WDT recovery failed: %d\n",
 +				 err);
 +
-+		rhashtable_walk_enter(&ppe->l2_flows, &iter);
-+		rhashtable_walk_start(&iter);
-+		while ((l2e = rhashtable_walk_next(&iter)) != NULL) {
-+			struct airoha_flow_table_entry *sub;
-+			struct hlist_node *tmp;
++		airoha_ppe_reset_sw_flows(ppe);
 +
-+			if (IS_ERR(l2e))
-+				continue;
-+			spin_lock_bh(&ppe_lock);
-+			hlist_for_each_entry_safe(sub, tmp, &l2e->l2_flows,
-+						  l2_subflow_node) {
-+				sub->hash = 0xffff;
-+				airoha_ppe_foe_remove_flow(ppe, sub);
-+			}
-+			spin_unlock_bh(&ppe_lock);
-+		}
-+		rhashtable_walk_stop(&iter);
-+		rhashtable_walk_exit(&iter);
-+
-+		num_entries = airoha_ppe_get_total_num_entries(ppe);
-+		spin_lock_bh(&ppe_lock);
-+		for (i = 0; i < num_entries; i++) {
-+			struct airoha_flow_table_entry *e;
-+
-+			hlist_for_each_entry(e, &ppe->foe_flow[i], list)
-+				e->hash = 0xffff;
-+		}
-+		spin_unlock_bh(&ppe_lock);
-+
++		ppe->npu_failed = false;
 +		rcu_assign_pointer(eth->npu, npu);
 +		synchronize_rcu();
 +		ppe->recovering = false;
@@ -555,88 +771,138 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
  {
  	struct airoha_ppe *ppe = dev->priv;
- 	struct airoha_eth *eth = ppe->eth;
-+	struct airoha_npu *reg_npu = NULL;
- 	int err = 0;
+@@ -1927,13 +2044,45 @@
+ 	if (!test_bit(DEV_STATE_REGISTERED, &eth->state))
+ 		return -EBUSY;
  
- 	/* Netfilter flowtable can try to offload flower rules while not all
-@@ -1929,13 +2019,28 @@
- 
- 	mutex_lock(&flow_offload_mutex);
+-	mutex_lock(&flow_offload_mutex);
++	if (unlikely(!rcu_access_pointer(eth->npu) ||
++		     !READ_ONCE(ppe->wdt_nb_registered))) {
++		struct airoha_npu *reg_npu = NULL;
++
++		/* Lock order: wdt_lock -> wdt_notifier.rwsem -> flow_offload_mutex */
++		mutex_lock(&ppe->wdt_lock);
++		mutex_lock(&flow_offload_mutex);
++		if (ppe->recovering || ppe->deinit) {
++			err = -EBUSY;
++		} else if (ppe->npu_failed) {
++			err = -ENODEV;
++		} else {
++			if (!eth->npu)
++				err = airoha_ppe_offload_setup(eth);
++			if (!err && !ppe->wdt_nb_registered)
++				reg_npu = rcu_dereference_protected(eth->npu,
++						lockdep_is_held(&flow_offload_mutex));
++		}
++		mutex_unlock(&flow_offload_mutex);
  
 -	if (!eth->npu)
-+	if (ppe->recovering) {
-+		err = -EBUSY;
-+	} else if (!eth->npu) {
- 		err = airoha_ppe_offload_setup(eth);
-+		if (!err && !ppe->wdt_nb_registered) {
-+			reg_npu = rcu_dereference_protected(eth->npu,
-+						lockdep_is_held(&flow_offload_mutex));
-+			if (reg_npu)
+-		err = airoha_ppe_offload_setup(eth);
+-	if (!err)
+-		err = airoha_ppe_flow_offload_cmd(eth, type_data);
++		if (!err && reg_npu && !ppe->wdt_nb_registered) {
++			if (!airoha_npu_register_wdt_notifier(reg_npu,
++							      &ppe->npu_wdt_nb)) {
 +				ppe->wdt_npu = reg_npu;
++				WRITE_ONCE(ppe->wdt_nb_registered, true);
++			}
 +		}
++		mutex_unlock(&ppe->wdt_lock);
++		if (err)
++			return err;
 +	}
- 	if (!err)
- 		err = airoha_ppe_flow_offload_cmd(eth, type_data);
  
++	mutex_lock(&flow_offload_mutex);
++	if (ppe->recovering || ppe->deinit)
++		err = -EBUSY;
++	else if (ppe->npu_failed || !eth->npu)
++		err = -ENODEV;
++	else
++		err = airoha_ppe_flow_offload_cmd(eth, type_data);
  	mutex_unlock(&flow_offload_mutex);
  
-+	if (reg_npu && !ppe->wdt_nb_registered) {
-+		if (!airoha_npu_register_wdt_notifier(reg_npu,
-+						      &ppe->npu_wdt_nb))
-+			ppe->wdt_nb_registered = true;
-+	}
-+
  	return err;
- }
- 
-@@ -2056,6 +2161,8 @@
+@@ -2056,6 +2205,9 @@
  	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
  	ppe->dev.priv = ppe;
  	ppe->eth = eth;
++	mutex_init(&ppe->wdt_lock);
 +	ppe->npu_wdt_nb.notifier_call = airoha_ppe_npu_wdt_cb;
 +	ppe->npu_wdt_nb.priority = 10;
  	eth->ppe = ppe;
  
  	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
-@@ -2112,10 +2219,20 @@
+@@ -2110,16 +2262,33 @@
+ void airoha_ppe_deinit(struct airoha_eth *eth)
+ {
  	struct airoha_ppe *ppe = eth->ppe;
- 	struct airoha_npu *npu;
- 
-+	if (ppe->wdt_nb_registered && ppe->wdt_npu) {
-+		airoha_npu_unregister_wdt_notifier(ppe->wdt_npu,
-+						     &ppe->npu_wdt_nb);
-+		ppe->wdt_nb_registered = false;
-+	}
+-	struct airoha_npu *npu;
++	struct airoha_npu *npu, *wdt_npu = NULL;
++	bool npu_failed;
 +
++	mutex_lock(&ppe->wdt_lock);
++	ppe->deinit = true;
++	if (ppe->wdt_nb_registered && ppe->wdt_npu) {
++		wdt_npu = ppe->wdt_npu;
++		airoha_npu_unregister_wdt_notifier(wdt_npu,
++						   &ppe->npu_wdt_nb);
++		WRITE_ONCE(ppe->wdt_nb_registered, false);
++	}
+ 
  	mutex_lock(&flow_offload_mutex);
  
  	npu = rcu_replace_pointer(eth->npu, NULL,
  				  lockdep_is_held(&flow_offload_mutex));
-+	if (!npu && ppe->recovering)
-+		npu = ppe->wdt_npu;
++	if (!npu)
++		npu = ppe->wdt_npu ?: wdt_npu;
++	npu_failed = ppe->npu_failed;
 +	ppe->wdt_npu = NULL;
 +	ppe->recovering = false;
++	ppe->npu_failed = false;
  	if (npu) {
  		WRITE_ONCE(ppe->foe_stats_enabled, false);
  		synchronize_rcu();
---- a/include/linux/soc/airoha/airoha_offload.h	2026-11-28 17:43:57.408530822 +0800
-+++ b/include/linux/soc/airoha/airoha_offload.h	2026-11-28 17:43:57.403100753 +0800
-@@ -6,6 +6,7 @@
+-		npu->ops.ppe_deinit(npu);
++		if (!npu_failed)
++			npu->ops.ppe_deinit(npu);
+ 		if (ppe->foe_stats) {
+ 			dma_free_coherent(npu->dev, ppe->foe_stats_size,
+ 					  ppe->foe_stats, ppe->foe_stats_dma);
+@@ -2131,6 +2300,7 @@
+ 	}
+ 
+ 	mutex_unlock(&flow_offload_mutex);
++	mutex_unlock(&ppe->wdt_lock);
+ 
+ 	rhashtable_destroy(&eth->ppe->l2_flows);
+ 	rhashtable_destroy(&eth->flow_table);
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -6,6 +6,8 @@
  #ifndef AIROHA_OFFLOAD_H
  #define AIROHA_OFFLOAD_H
  
++#include <linux/atomic.h>
 +#include <linux/notifier.h>
  #include <linux/skbuff.h>
  #include <linux/spinlock.h>
  #include <linux/workqueue.h>
-@@ -211,9 +212,18 @@
+@@ -181,6 +183,7 @@
+ 	int irqs[NPU_NUM_IRQ];
+ 
+ 	struct airoha_foe_stats __iomem *stats;
++	atomic_t resetting;
+ 
+ 	struct {
+ 		int (*ppe_init)(struct airoha_npu *npu);
+@@ -211,9 +214,19 @@
  #endif
  };
  
 +enum airoha_npu_wdt_event {
 +	AIROHA_NPU_WDT_PREPARE,
 +	AIROHA_NPU_WDT_RECOVER,
++	AIROHA_NPU_WDT_FAILED,
 +};
 +
  #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
@@ -649,7 +915,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
  {
-@@ -271,6 +281,17 @@
+@@ -271,6 +284,17 @@
  {
  }
  
