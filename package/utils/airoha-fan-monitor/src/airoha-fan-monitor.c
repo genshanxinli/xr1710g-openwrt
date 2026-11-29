@@ -923,18 +923,25 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 
 		load_fan_uci(cfg, &uci_cfg);
 		eff_temp_mc = compute_feedforward_temp(slots, temp_mc);
-		auto_thr = get_auto_threshold(&nct, cfg, uci_cfg.manual_mode, eff_temp_mc);
+		auto_thr = get_auto_threshold(&nct, cfg, uci_cfg.manual_mode, temp_mc);
+		if (uci_cfg.manual_mode) {
+			if (ff_active) {
+				syslog(LOG_INFO,
+				       "exiting feedforward state on UCI manual mode");
+				ff_active = false;
+			}
+		}
 		if (!(uci_cfg.manual_mode && enable == 1 && pwm == 255))
 			manual_forced = false;
 
 		if (!forced && !manual_forced && !ff_active && !healed && recover_cooldown == 0 &&
-		    samples >= cfg->supervise_after && eff_temp_mc > auto_thr &&
+		    samples >= cfg->supervise_after && temp_mc > auto_thr &&
 		    !uci_cfg.manual_mode && (enable != 2 || pwm == 0)) {
 			healed = true;
 			recover_cooldown = cfg->recover_cooldown;
 			syslog(LOG_WARNING,
-			       "curve not in effect (pwm1_enable=%d pwm1=%d eff_temp=%d), recovering",
-			       enable, pwm, eff_temp_mc);
+			       "curve not in effect (pwm1_enable=%d pwm1=%d temp1_input=%d), recovering",
+			       enable, pwm, temp_mc);
 			restore_fan_control(&nct, cfg, &uci_cfg, "curve recovery", temp_mc, false);
 			read_pwm_state(&nct, &enable, &pwm);
 		}
@@ -950,8 +957,9 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					enable = 1;
 					pwm = 255;
 				}
-			} else if (eff_temp_mc > auto_thr && samples >= cfg->supervise_after &&
-				   force_full_pwm(&nct, "manual zero", eff_temp_mc, rpm, has_rpm, enable, pwm)) {
+			} else if ((temp_mc > auto_thr || eff_temp_mc >= MANUAL_ZERO_TEMP_MC) &&
+				   samples >= cfg->supervise_after &&
+				   force_full_pwm(&nct, "manual zero", temp_mc, rpm, has_rpm, enable, pwm)) {
 				forced = true;
 				manual_forced = false;
 				healed = true;
@@ -993,14 +1001,15 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 
 		if (rpm == 0) {
 			unstall = 0;
-			if (eff_temp_mc > auto_thr && !(enable == 1 && pwm == 0))
+			if (!(enable == 1 && pwm == 0) &&
+			    (pwm > 0 || temp_mc >= auto_thr))
 				zero++;
 			else
 				zero = 0;
 
 			if (zero >= cfg->failsafe_samples &&
 			    (!forced || enable != 1 || pwm != 255) &&
-			    force_full_pwm(&nct, "tach zero", eff_temp_mc, 0, true, enable, pwm)) {
+			    force_full_pwm(&nct, "tach zero", temp_mc, 0, true, enable, pwm)) {
 				zero = 0;
 				unstall = 0;
 				forced = true;
