@@ -781,6 +781,45 @@ PY
 	fi
 }
 
+check_cpu_mitigations_guard() {
+	cm_before=$FAILS
+	cm_cfg="$TOPDIR/target/linux/airoha/an7581/config-7.4"
+	if [ ! -f "$cm_cfg" ]; then
+		fail "CPU mitigations guard: missing target/linux/airoha/an7581/config-7.4"
+	else
+		if grep -Fq '# CONFIG_CPU_MITIGATIONS is not set' "$cm_cfg"; then
+			fail "CPU mitigations guard: target/linux/airoha/an7581/config-7.4 must not disable CONFIG_CPU_MITIGATIONS"
+		fi
+		if ! grep -Fqx 'CONFIG_CPU_MITIGATIONS=y' "$cm_cfg"; then
+			fail "CPU mitigations guard: target/linux/airoha/an7581/config-7.4 must contain exact line CONFIG_CPU_MITIGATIONS=y"
+		fi
+	fi
+
+	cm_dts_n=0
+	cm_checked=0
+	for f in "$TOPDIR"/target/linux/airoha/dts/an7581-gemtek_xr1710g*.dts*; do
+		[ -f "$f" ] || continue
+		cm_dts_n=$((cm_dts_n + 1))
+		cm_checked=$((cm_checked + 1))
+		if grep -Fq 'mitigations=off' "$f"; then
+			fail "CPU mitigations guard: ${f#"$TOPDIR"/} must not contain mitigations=off"
+		fi
+	done
+	if [ "$cm_dts_n" -eq 0 ]; then
+		fail "CPU mitigations guard: no DTS/DTSI files matched target/linux/airoha/dts/an7581-gemtek_xr1710g*.dts*"
+	fi
+
+	cm_common="$TOPDIR/target/linux/airoha/dts/an7581-gemtek-common.dtsi"
+	if [ -f "$cm_common" ]; then
+		cm_checked=$((cm_checked + 1))
+		if grep -Fq 'mitigations=off' "$cm_common"; then
+			fail "CPU mitigations guard: ${cm_common#"$TOPDIR"/} must not contain mitigations=off"
+		fi
+	fi
+
+	[ "$FAILS" -eq "$cm_before" ] && ok "CPU mitigations guard verified (CONFIG_CPU_MITIGATIONS=y; $cm_checked XR1710G DTS/DTSI file(s) clean)"
+}
+
 check_feed_patches() {
 	[ -f "$TOPDIR/scripts/apply-feed-patches.sh" ] || return 0
 	if fp_out=$(TOPDIR="$TOPDIR" sh "$TOPDIR/scripts/apply-feed-patches.sh" --check 2>&1); then
@@ -790,7 +829,7 @@ check_feed_patches() {
 	fi
 }
 
-[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; check_feed_patches; }
+[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; check_cpu_mitigations_guard; check_feed_patches; }
 [ "$DO_PATCHES" = 1 ] && check_patch_queue
 [ "$FAILS" -eq 0 ] || { printf 'build-preflight: %d failure(s)\n' "$FAILS" >&2; exit 1; }
 exit 0
