@@ -1,0 +1,341 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:55:00 +0800
+Subject: [PATCH] wifi: mt76: mt7996: fix RCU locking in TXWI, beacon updates, and NPU dereferences
+
+Fix RCU lockdep violations in mt76/mt7996:
+
+1. In mt7996_mac_write_txwi(), wrap the rcu_dereference(mvif->mt76.link[link_id])
+   lookup and all reads of mlink in rcu_read_lock()/rcu_read_unlock().
+   Beacon and in-band discovery paths (mt7996_mcu_beacon_cont(),
+   mt7996_mcu_beacon_inband_discov()) invoke mt7996_mac_write_txwi() outside
+   an RCU read-side critical section, and nothing inside sleeps or allocates.
+   Also guard mt7996_tx_prepare_skb() with rcu_read_lock()/rcu_read_unlock()
+   so non-RCU PS release callers (mt76_release_buffered_frames()) do not
+   dereference RCU-protected link/sta pointers unprotected.
+
+2. In mt7996_update_vif_beacon(), replace for_each_vif_active_link()
+   (which triggers link_conf_dereference_check() warnings when called from
+   scan/ROC/SER paths holding dev->mt76.mutex without wiphy->mtx):
+   - For non-MLD vifs, use &vif->bss_conf directly with
+     mt7996_vif_link(dev, vif, 0).
+   - For MLD vifs, iterate active link IDs under dev->mt76.mutex, briefly
+     take rcu_read_lock() only to dereference vif->link_conf[link_id] and
+     snapshot the five scalar fields (enable_beacon, nontransmitted,
+     csa_active, color_change_active, bssid_indicator), then call the
+     factored __mt7996_mcu_add_beacon() helper outside RCU so GFP_KERNEL
+     allocations and MCU waits run safely without sleeping-while-atomic
+     violations or wiphy->mtx lock-order inversions.
+   Keep mt7996_mcu_add_beacon() as a thin wrapper for mt7996/main.c callers.
+
+3. Fix three rcu_dereference_protected(..., &...mutex) bare-pointer bugs
+   according to each caller's actual locking context:
+   - mt7996/npu.c (__mt7996_npu_hw_init): all callers (mt7996_npu_hw_init,
+     mt7996_mac_restart, mt7996_mac_reset_work) hold dev->mt76.mutex ->
+     use lockdep_is_held(&dev->mt76.mutex), matching __mt7996_npu_hw_stop().
+   - npu.c (mt76_npu_rx_queue_init): acquires mutex_lock(&dev->mutex) two
+     lines above -> use lockdep_is_held(&dev->mutex).
+   - npu.c (mt76_npu_queue_setup): called via mt76_dma_alloc_queue() during
+     mt7996_dma_init() and mt7996_register_phy() without dev->mutex (after
+     MT76_STATE_INITIALIZED is already set) as well as mt76_npu_rx_queue_init()
+     with dev->mutex; airoha_npu_wlan_get_queue_addr() is pure non-sleeping
+     register offset calculation -> use rcu_read_lock()/rcu_dereference()/
+     rcu_read_unlock().
+
+Origin: local, xr1710g (#447)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 9d9d217..0769b4d 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -814,6 +814,7 @@ void mt7996_mac_write_txwi(struct mt7996_dev *dev, __le32 *txwi,
+ 				    BSS_CHANGED_BEACON_ENABLED)) && (!inband_disc);
+ 
+ 	mvif = vif ? (struct mt7996_vif *)vif->drv_priv : NULL;
++	rcu_read_lock();
+ 	if (mvif) {
+ 		if (wcid->offchannel)
+ 			mlink = mt7996_offchannel_link(wcid);
+@@ -909,6 +910,7 @@ void mt7996_mac_write_txwi(struct mt7996_dev *dev, __le32 *txwi,
+ 		txwi[6] |= cpu_to_le32(val);
+ 		txwi[3] |= cpu_to_le32(MT_TXD3_BA_DISABLE);
+ 	}
++	rcu_read_unlock();
+ }
+ 
+ static bool
+@@ -977,6 +979,7 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 	    wcid != &dev->mt76.global_wcid)
+ 		link_id = wcid->link_id;
+ 
++	rcu_read_lock();
+ 	if (link_id != wcid->link_id && link_id != IEEE80211_LINK_UNSPECIFIED) {
+ 		if (msta) {
+ 			struct mt7996_sta_link *msta_link =
+@@ -995,8 +998,10 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 	t->skb = tx_info->skb;
+ 
+ 	id = mt76_token_consume(mdev, &t);
+-	if (id < 0)
++	if (id < 0) {
++		rcu_read_unlock();
+ 		return id;
++	}
+ 
+ 	/* Since the rules of HW MLD address translation are not fully
+ 	 * compatible with 802.11 EAPOL frame, we do the translation by
+@@ -1125,9 +1130,12 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 	tx_info->buf[1].skip_unmap = true;
+ 	tx_info->nbuf = MT_CT_DMA_BUF_NUM;
+ 
++	rcu_read_unlock();
++
+ 	return 0;
+ 
+ error_release_token:
++	rcu_read_unlock();
+ 	mt76_token_release(mdev, id, NULL);
+ 	return -EINVAL;
+ }
+@@ -2111,12 +2119,13 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
+ static void
+ mt7996_update_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
+ {
+-	struct ieee80211_bss_conf *link_conf;
+ 	struct mt7996_phy *phy = priv;
+ 	struct mt7996_dev *dev = phy->dev;
++	struct mt7996_vif_link *link;
++	struct mt7996_phy *link_phy;
++	unsigned long active_links;
+ 	unsigned int link_id;
+ 
+-
+ 	switch (vif->type) {
+ 	case NL80211_IFTYPE_MESH_POINT:
+ 	case NL80211_IFTYPE_ADHOC:
+@@ -2126,9 +2135,25 @@ mt7996_update_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
+ 		return;
+ 	}
+ 
+-	for_each_vif_active_link(vif, link_conf, link_id) {
+-		struct mt7996_vif_link *link;
+-		struct mt7996_phy *link_phy;
++	if (!ieee80211_vif_is_mld(vif)) {
++		link = mt7996_vif_link(dev, vif, 0);
++		if (!link)
++			return;
++
++		link_phy = mt7996_vif_link_phy(link);
++		if (link_phy != phy)
++			return;
++
++		mt7996_mcu_add_beacon(dev->mt76.hw, vif, &vif->bss_conf,
++				      vif->bss_conf.enable_beacon);
++		return;
++	}
++
++	active_links = READ_ONCE(vif->active_links);
++	for_each_set_bit(link_id, &active_links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		bool enable_beacon, nontransmitted, csa_active, color_change_active;
++		struct ieee80211_bss_conf *link_conf;
++		u8 bssid_indicator;
+ 
+ 		link = mt7996_vif_link(dev, vif, link_id);
+ 		if (!link)
+@@ -2138,8 +2163,24 @@ mt7996_update_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
+ 		if (link_phy != phy)
+ 			continue;
+ 
+-		mt7996_mcu_add_beacon(dev->mt76.hw, vif, link_conf,
+-				      link_conf->enable_beacon);
++		rcu_read_lock();
++		link_conf = rcu_dereference(vif->link_conf[link_id]);
++		if (!link_conf) {
++			rcu_read_unlock();
++			continue;
++		}
++
++		enable_beacon = link_conf->enable_beacon;
++		nontransmitted = link_conf->nontransmitted;
++		csa_active = link_conf->csa_active;
++		color_change_active = link_conf->color_change_active;
++		bssid_indicator = link_conf->bssid_indicator;
++		rcu_read_unlock();
++
++		__mt7996_mcu_add_beacon(dev->mt76.hw, vif, link, link_id,
++					nontransmitted, csa_active,
++					color_change_active, bssid_indicator,
++					enable_beacon);
+ 	}
+ }
+ 
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index d463d57..bfc5ed6 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -3947,8 +3947,8 @@ mt7996_mcu_beacon_mbss(struct sk_buff *rskb, struct sk_buff *skb,
+ }
+ 
+ static void
+-mt7996_mcu_beacon_cont(struct mt7996_dev *dev,
+-		       struct ieee80211_bss_conf *link_conf,
++mt7996_mcu_beacon_cont(struct mt7996_dev *dev, u8 link_id,
++		       bool csa_active, bool color_change_active,
+ 		       struct mt7996_vif_link *link,
+ 		       struct sk_buff *rskb, struct sk_buff *skb,
+ 		       struct bss_bcn_content_tlv *bcn,
+@@ -3968,24 +3968,26 @@ mt7996_mcu_beacon_cont(struct mt7996_dev *dev,
+ 	if (offs->cntdwn_counter_offs[0]) {
+ 		u16 offset = offs->cntdwn_counter_offs[0];
+ 
+-		if (link_conf->csa_active)
++		if (csa_active)
+ 			bcn->csa_ie_pos = cpu_to_le16(offset - 4);
+-		if (link_conf->color_change_active)
++		if (color_change_active)
+ 			bcn->bcc_ie_pos = cpu_to_le16(offset - 3);
+ 	}
+ 
+ 	buf = (u8 *)bcn + sizeof(*bcn);
+ 	mt7996_mac_write_txwi(dev, (__le32 *)buf, skb, wcid, NULL, 0, 0,
+-			      BSS_CHANGED_BEACON, link_conf->link_id);
++			      BSS_CHANGED_BEACON, link_id);
+ 
+ 	memcpy(buf + MT_TXD_SIZE, skb->data, skb->len);
+ }
+ 
+-int mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+-			  struct ieee80211_bss_conf *link_conf, bool enabled)
++int __mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			    struct mt7996_vif_link *link, u8 link_id,
++			    bool nontransmitted, bool csa_active,
++			    bool color_change_active, u8 bssid_indicator,
++			    bool enabled)
+ {
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+-	struct mt7996_vif_link *link = mt7996_vif_conf_link(dev, vif, link_conf);
+ 	struct mt76_phy *mphy = link ? mt76_vif_link_phy(&link->mt76) : NULL;
+ 	struct mt76_vif_link *mlink = link ? &link->mt76 : NULL;
+ 	struct ieee80211_mutable_offsets offs;
+@@ -3995,14 +3997,14 @@ int mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	struct bss_bcn_content_tlv *bcn;
+ 	int len, extra_len = 0, ret;
+ 
+-	if (link_conf->nontransmitted)
++	if (nontransmitted)
+ 		return 0;
+ 
+ 	if (!mlink)
+ 		return -EINVAL;
+ 
+ 	/* a later CSA needs a new template, also after a failed upload */
+-	if (!link_conf->csa_active)
++	if (!csa_active)
+ 		link->csa_bcn_uploaded = false;
+ 
+ 	if (mphy && mphy->offchannel)
+@@ -4013,7 +4015,7 @@ int mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	if (IS_ERR(rskb))
+ 		return PTR_ERR(rskb);
+ 
+-	skb = ieee80211_beacon_get_template(hw, vif, &offs, link_conf->link_id);
++	skb = ieee80211_beacon_get_template(hw, vif, &offs, link_id);
+ 	if (enabled && !skb) {
+ 		dev_kfree_skb(rskb);
+ 		return -EINVAL;
+@@ -4040,20 +4042,34 @@ int mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	info = IEEE80211_SKB_CB(skb);
+ 	info->hw_queue |= FIELD_PREP(MT_TX_HW_QUEUE_PHY, mlink->band_idx);
+ 
+-	mt7996_mcu_beacon_cont(dev, link_conf, link, rskb, skb, bcn, &offs);
+-	if (link_conf->bssid_indicator)
++	mt7996_mcu_beacon_cont(dev, link_id, csa_active, color_change_active,
++			       link, rskb, skb, bcn, &offs);
++	if (bssid_indicator)
+ 		mt7996_mcu_beacon_mbss(rskb, skb, bcn, &offs);
+-	mt7996_mcu_beacon_cntdwn(rskb, skb, &offs, link_conf->csa_active);
++	mt7996_mcu_beacon_cntdwn(rskb, skb, &offs, csa_active);
+ out:
+ 	dev_kfree_skb(skb);
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, rskb,
+ 				    MCU_WMWA_UNI_CMD(BSS_INFO_UPDATE) |
+ 				    MT7996_MCU_CMD_BCN_TEMPLATE, true);
+-	link->csa_bcn_uploaded = !ret && enabled && link_conf->csa_active;
++	link->csa_bcn_uploaded = !ret && enabled && csa_active;
+ 
+ 	return ret;
+ }
+ 
++int mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			  struct ieee80211_bss_conf *link_conf, bool enabled)
++{
++	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	struct mt7996_vif_link *link = mt7996_vif_conf_link(dev, vif, link_conf);
++
++	return __mt7996_mcu_add_beacon(hw, vif, link, link_conf->link_id,
++				       link_conf->nontransmitted,
++				       link_conf->csa_active,
++				       link_conf->color_change_active,
++				       link_conf->bssid_indicator, enabled);
++}
++
+ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+ 				    struct ieee80211_bss_conf *link_conf,
+ 				    struct mt7996_vif_link *link, u32 changed)
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 863caba..203e82a 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -857,6 +857,11 @@ int mt7996_mcu_add_rx_ba(struct mt7996_dev *dev,
+ int mt7996_mcu_update_bss_color(struct mt7996_dev *dev,
+ 				struct mt76_vif_link *mlink,
+ 				struct cfg80211_he_bss_color *he_bss_color);
++int __mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			    struct mt7996_vif_link *link, u8 link_id,
++			    bool nontransmitted, bool csa_active,
++			    bool color_change_active, u8 bssid_indicator,
++			    bool enabled);
+ int mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			  struct ieee80211_bss_conf *link_conf, bool enabled);
+ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index f1e3bf8..f7abe62 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -581,7 +581,8 @@ int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+ 	struct airoha_npu *npu;
+ 	int i, err;
+ 
+-	npu = rcu_dereference_protected(dev->mt76.mmio.npu, &dev->mt76.mutex);
++	npu = rcu_dereference_protected(dev->mt76.mmio.npu,
++					lockdep_is_held(&dev->mt76.mutex));
+ 	if (!npu)
+ 		return 0;
+ 
+diff --git a/npu.c b/npu.c
+index 77ff921..8e93483 100644
+--- a/npu.c
++++ b/npu.c
+@@ -276,9 +276,11 @@ void mt76_npu_queue_setup(struct mt76_dev *dev, struct mt76_queue *q)
+ 	if (!mt76_queue_is_npu(q))
+ 		return;
+ 
+-	npu = rcu_dereference_protected(dev->mmio.npu, &dev->mutex);
++	rcu_read_lock();
++	npu = rcu_dereference(dev->mmio.npu);
+ 	if (npu)
+ 		q->wed_regs = airoha_npu_wlan_get_queue_addr(npu, qid, xmit);
++	rcu_read_unlock();
+ }
+ 
+ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
+@@ -290,7 +292,8 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
+ 
+ 	mutex_lock(&dev->mutex);
+ 
+-	npu = rcu_dereference_protected(dev->mmio.npu, &dev->mutex);
++	npu = rcu_dereference_protected(dev->mmio.npu,
++					lockdep_is_held(&dev->mutex));
+ 	irq = npu && index < ARRAY_SIZE(npu->irqs) ? npu->irqs[index]
+ 						   : -EINVAL;
+ 	if (irq < 0) {
