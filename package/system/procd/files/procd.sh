@@ -244,6 +244,34 @@ _procd_add_jail_mount_rw() {
 	json_select ..
 }
 
+_procd_add_jail_setns() {
+	local _json_no_warning=1
+	local pid="$1"
+	local ns
+
+	case "$pid" in
+		''|*[!0-9]*) return ;;
+	esac
+	shift
+	[ "$#" -gt 0 ] || return
+
+	json_select "jail"
+	[ $? = 0 ] || return
+	if ! json_select "setns"; then
+		json_add_array "setns"
+	fi
+	json_add_object ""
+	json_add_int "pid" "$pid"
+	json_add_array "namespaces"
+	for ns in "$@"; do
+		[ -n "$ns" ] && json_add_string "" "$ns"
+	done
+	json_close_array
+	json_close_object
+	json_select ..
+	json_select ..
+}
+
 _procd_set_param() {
 	local type="$1"; shift
 
@@ -756,6 +784,7 @@ _procd_wrapper \
 	procd_add_jail \
 	procd_add_jail_mount \
 	procd_add_jail_mount_rw \
+	procd_add_jail_setns \
 	procd_set_param \
 	procd_append_param \
 	procd_add_validation \

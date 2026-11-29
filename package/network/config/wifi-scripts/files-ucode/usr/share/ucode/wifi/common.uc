@@ -141,6 +141,36 @@ export function push_config(dict, key, option, value) {
 	push(dict[key], value);
 };
 
+export const WPAD_CFG_DIR = '/var/run/wpad-cfg';
+export const HOSTAPD_CFG_DIR = '/var/run/wpad-cfg/hostapd';
+export const WPAS_CFG_DIR = '/var/run/wpad-cfg/wpa_supplicant';
+
+function ensure_cfg_dir(path) {
+	if (!fs.stat(path))
+		fs.mkdir(path, 0o700);
+	if (fs.chown(path, 0, 'network') || fs.chown(path, 0, 101))
+		fs.chmod(path, 0o750);
+	else
+		fs.chmod(path, 0o700);
+}
+
+export function ensure_wpad_cfg_dir(subdir) {
+	ensure_cfg_dir(WPAD_CFG_DIR);
+	if (subdir) {
+		let target = (substr(subdir, 0, 1) == '/') ? subdir : `${WPAD_CFG_DIR}/${subdir}`;
+		ensure_cfg_dir(target);
+		return target;
+	}
+	return WPAD_CFG_DIR;
+};
+
+function ensure_parent_wpad_cfg_dir(path) {
+	if (substr(path, 0, length(HOSTAPD_CFG_DIR) + 1) == HOSTAPD_CFG_DIR + '/')
+		ensure_wpad_cfg_dir(HOSTAPD_CFG_DIR);
+	else if (substr(path, 0, length(WPAS_CFG_DIR) + 1) == WPAS_CFG_DIR + '/')
+		ensure_wpad_cfg_dir(WPAS_CFG_DIR);
+}
+
 export function secure_file_perms(path) {
 	fs.chmod(path, 0o600);
 	if (fs.chown(path, 0, 'network') || fs.chown(path, 0, 101))
@@ -148,6 +178,7 @@ export function secure_file_perms(path) {
 };
 
 export function write_secure_file(path, data) {
+	ensure_parent_wpad_cfg_dir(path);
 	let file = fs.open(path, 'w', 0o600);
 	if (!file)
 		return false;
@@ -162,6 +193,7 @@ export function write_secure_file(path, data) {
 };
 
 export function touch_file(filename) {
+	ensure_parent_wpad_cfg_dir(filename);
 	let file = fs.open(filename, "a", 0o600);
 	if (file) {
 		file.close();

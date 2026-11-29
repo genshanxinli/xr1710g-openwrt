@@ -589,7 +589,8 @@ mac80211_hostapd_setup_bss() {
 	}
 	[ "$staidx" -gt 0 -o "$start_disabled" -eq 1 ] && append hostapd_cfg "start_disabled=1" "$N"
 
-	cat >> /var/run/hostapd-$phy$vif_phy_suffix.conf <<EOF
+	hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
+	cat >> "${hostapd_conf_file:-${HOSTAPD_CFG_DIR}/hostapd-$phy$vif_phy_suffix.conf}" <<EOF
 $hostapd_cfg
 ${macaddr:+bssid=$macaddr}
 ${default_macaddr:+#default_macaddr}
@@ -1156,7 +1157,7 @@ drv_mac80211_cleanup() {
 }
 
 mac80211_reset_config() {
-	hostapd_conf_file="/var/run/hostapd-$phy$vif_phy_suffix.conf"
+	hostapd_conf_file="${HOSTAPD_CFG_DIR}/hostapd-$phy$vif_phy_suffix.conf"
 	ubus_call hostapd config_set '{ "phy": "'"$phy"'", "radio": '"$radio"', "config": "", "prev_config": "'"$hostapd_conf_file"'" }' > /dev/null
 	ubus_call wpa_supplicant config_set '{ "phy": "'"$phy"'", "radio": '"$radio"', "config": [] }' > /dev/null
 	wdev_tool "$phy$phy_suffix" set_config '{}'
@@ -1218,7 +1219,8 @@ drv_mac80211_setup() {
 		}
 	}
 
-	hostapd_conf_file="/var/run/hostapd-$phy$vif_phy_suffix.conf"
+	hostapd_ensure_cfg_dir "$HOSTAPD_CFG_DIR"
+	hostapd_conf_file="${HOSTAPD_CFG_DIR}/hostapd-$phy$vif_phy_suffix.conf"
 
 	staidx=0
 

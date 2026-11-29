@@ -2,7 +2,7 @@
 
 'use strict';
 
-import { set_default, log } from 'wifi.common';
+import { HOSTAPD_CFG_DIR, set_default, log } from 'wifi.common';
 import { validate, dump_options } from 'wifi.validate';
 import * as supplicant from 'wifi.supplicant';
 import * as hostapd from 'wifi.hostapd';
@@ -50,7 +50,7 @@ function reset_config(phy, radio) {
 	invalidate_radio_txpower_retry(phy, radio);
 
 	let name = phy + phy_suffix(radio, ".");
-	let prev_config = `/var/run/hostapd-${name}.conf`;
+	let prev_config = `${HOSTAPD_CFG_DIR}/hostapd-${name}.conf`;
 
 	global.ubus.call('hostapd', 'config_set', { phy, radio, config: '', prev_config });
 	global.ubus.call('wpa_supplicant', 'config_set', { phy, radio, config: []});

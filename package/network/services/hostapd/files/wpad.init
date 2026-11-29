@@ -6,15 +6,108 @@ STOP=21
 USE_PROCD=1
 NAME=wpad
 
+wpad_ensure_dir() {
+	mkdir -p "$1"
+	chown "$2" "$1"
+	chmod "$3" "$1"
+}
+
+wpad_mount_if_exists() {
+	local p
+	for p in "$@"; do
+		[ -e "$p" ] && procd_add_jail_mount "$p"
+	done
+}
+
+_wpad_uci_add_mount() {
+	local val="$1"
+	local real
+
+	[ -n "$val" ] || return 0
+
+	case "$val" in
+		/*) ;;
+		*) return 0 ;;
+	esac
+	case "$val" in
+		*".."*|*"//"*|*" "*|*"	"*|*"${_wpad_nl}"*) return 0 ;;
+	esac
+	case "$val" in
+		/etc/radius|/etc/radius/*) return 0 ;;
+		/var/run/wpad-cfg|/var/run/wpad-cfg/*|\
+		/etc/ssl/certs|/etc/ssl/certs/*|\
+		/usr/share/hostap|/usr/share/hostap/*|\
+		/usr/lib/ucode|/usr/lib/ucode/*)
+			return 0
+		;;
+	esac
+
+	[ -e "$val" ] || return 0
+
+	real="$(readlink -f "$val" 2>/dev/null || true)"
+	case "$real" in
+		/etc/radius|/etc/radius/*) return 0 ;;
+	esac
+
+	case "$_wpad_seen" in
+		*"${_wpad_nl}${val}${_wpad_nl}"*) return 0 ;;
+	esac
+	_wpad_seen="${_wpad_seen}${val}${_wpad_nl}"
+	procd_add_jail_mount "$val"
+}
+
+_wpad_uci_iface_mounts() {
+	local cfg="$1"
+	local opt val
+
+	for opt in $_wpad_fields; do
+		val=""
+		config_get val "$cfg" "$opt"
+		[ -n "$val" ] && _wpad_uci_add_mount "$val"
+	done
+}
+
+wpad_add_uci_mounts() {
+	local role="$1"
+	local _wpad_fields _wpad_seen _wpad_nl
+
+	case "$role" in
+		hostapd)
+			_wpad_fields="vlan_file wpa_psk_file sae_password_file rxkh_file accept_mac_file deny_mac_file eap_user_file ca_cert server_cert server_cert2 priv_key priv_key2 private_key private_key2 dh_file eap_sim_db"
+		;;
+		supplicant)
+			_wpad_fields="ca_cert ca_cert2 client_cert client_cert2 priv_key priv_key2 private_key private_key2 pac_file"
+		;;
+		*)
+			return 0
+		;;
+	esac
+
+	_wpad_nl='
+'
+	_wpad_seen="$_wpad_nl"
+
+	config_load wireless || return 0
+	config_foreach _wpad_uci_iface_mounts wifi-iface
+}
+
 start_service() {
+	wpad_ensure_dir /var/run/wpad-cfg root:network 0750
+	wpad_ensure_dir /var/run/wpad-cfg/hostapd root:network 0750
+	wpad_ensure_dir /var/run/wpad-cfg/wpa_supplicant root:network 0750
+
 	if [ -x "/usr/sbin/hostapd" ]; then
-		mkdir -p /var/run/hostapd
-		chown network:network /var/run/hostapd
+		wpad_ensure_dir /var/run/hostapd network:network 0755
 		procd_open_instance hostapd
 		procd_set_param command /usr/sbin/hostapd -s -g /var/run/hostapd/global
 		procd_set_param respawn 3600 1 0
 		[ -x /sbin/ujail -a -e /etc/capabilities/wpad.json ] && {
-			procd_add_jail hostapd
+			procd_add_jail hostapd log ubus udebug sysfs ronly
+			procd_add_jail_setns 1 pid
+			procd_add_jail_mount /var/run/wpad-cfg/hostapd /usr/share/hostap /usr/lib/ucode
+			wpad_mount_if_exists /etc/ssl/certs /etc/TZ
+			wpad_add_uci_mounts hostapd
+			procd_add_jail_mount_rw /var/run/hostapd
 			procd_set_param capabilities /etc/capabilities/wpad.json
 			procd_set_param user network
 			procd_set_param group network
@@ -24,13 +117,17 @@ start_service() {
 	fi
 
 	if [ -x "/usr/sbin/wpa_supplicant" ]; then
-		mkdir -p /var/run/wpa_supplicant
-		chown network:network /var/run/wpa_supplicant
+		wpad_ensure_dir /var/run/wpa_supplicant network:network 0755
 		procd_open_instance supplicant
 		procd_set_param command /usr/sbin/wpa_supplicant -n -s -g /var/run/wpa_supplicant/global
 		procd_set_param respawn 3600 1 0
 		[ -x /sbin/ujail -a -e /etc/capabilities/wpad.json ] && {
-			procd_add_jail wpa_supplicant
+			procd_add_jail wpa_supplicant log ubus udebug sysfs ronly
+			procd_add_jail_setns 1 pid
+			procd_add_jail_mount /var/run/wpad-cfg/wpa_supplicant /usr/share/hostap /usr/lib/ucode
+			wpad_mount_if_exists /etc/ssl/certs /etc/TZ
+			wpad_add_uci_mounts supplicant
+			procd_add_jail_mount_rw /var/run/wpa_supplicant
 			procd_set_param capabilities /etc/capabilities/wpad.json
 			procd_set_param user network
 			procd_set_param group network
@@ -38,4 +135,8 @@ start_service() {
 		}
 		procd_close_instance
 	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "wireless"
 }
