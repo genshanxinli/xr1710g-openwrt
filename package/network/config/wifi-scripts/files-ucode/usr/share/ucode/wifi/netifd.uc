@@ -25,7 +25,9 @@ export function set_data(data) {
 };
 
 export function add_process(exe, pid, required, keep) {
-	exe = fs.realpath(exe);
+	let real_exe = fs.realpath(exe);
+	let proc_exe = (pid != null) ? fs.readlink(`/proc/${pid}/exe`) : null;
+	exe = (proc_exe == exe) ? exe : (real_exe ?? exe);
 
 	notify(CMD_PROCESS_ADD, null, { pid, exe, required, keep });
 };
