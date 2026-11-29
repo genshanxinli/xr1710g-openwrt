@@ -49,19 +49,4 @@ case "$BASEDEV" in
 esac
 raise_mtu "$BASEDEV" 1508
 
-L3DEV="$(printf '%s\n' "$STATUS" | jsonfilter -e '@.l3_device' 2>/dev/null)"
-[ -n "$L3DEV" ] || L3DEV="pppoe-$INTERFACE"
-CFG_MTU="$(uci -q get "network.$INTERFACE.mtu" 2>/dev/null)"
-if [ -z "$CFG_MTU" ] || [ "$CFG_MTU" = "1492" ]; then
-	if [ -r "/sys/class/net/$BASEDEV/mtu" ]; then
-		BASE_MTU="$(cat "/sys/class/net/$BASEDEV/mtu" 2>/dev/null)"
-		case "$BASE_MTU" in
-		""|*[!0-9]*) ;;
-		*)
-			[ "$BASE_MTU" -ge 1508 ] && raise_mtu "$L3DEV" 1500
-			;;
-		esac
-	fi
-fi
-
 exit 0
