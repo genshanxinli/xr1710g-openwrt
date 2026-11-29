@@ -635,7 +635,9 @@ PKG_LINE_RE = re.compile(r"^\s*(?:DEFAULT_PACKAGES|DEVICE_PACKAGES)\b")
 EXCLUDED = {
     os.path.normpath("package/libs/wolfssl/Makefile"),
     os.path.normpath("package/libs/wolfssl/Config.in"),
+    os.path.normpath("scripts/build-preflight.sh"),
 }
+SKIP_EXTS = (".patch", ".diff", ".bin", ".fw", ".elf", ".img", ".dtb", ".dtbo", ".dts", ".dtsi")
 
 cfg = os.path.join(top, ".config")
 if os.path.isfile(cfg):
@@ -649,16 +651,32 @@ if os.path.isfile(cfg):
             elif PLUS_CRYPTO_RE.search(s):
                 bad.append(f".config:{lineno}: forbidden +crypto flag (HL-01)")
 
+def should_scan(rel, fn):
+    norm = os.path.normpath(rel)
+    if norm in EXCLUDED:
+        return False
+    if fn.endswith(SKIP_EXTS):
+        return False
+    if fn in ("Makefile", "Config.in") or fn.startswith(("Config-", "config-")) or fn.endswith((".mk", ".in", ".config", ".sh")):
+        return True
+    wrapped = "/" + norm.replace(os.sep, "/") + "/"
+    if any(seg in wrapped for seg in ("/base-files/", "/etc/config/", "/etc/uci-defaults/", "/etc/init.d/", "/etc/hotplug.d/")):
+        return True
+    return False
+
 def scan_file(rel):
     norm = os.path.normpath(rel)
     if norm in EXCLUDED:
         return
     p = os.path.join(top, rel)
     try:
-        with open(p, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+        with open(p, "rb") as f:
+            raw_bytes = f.read()
     except OSError:
         return
+    if b"\x00" in raw_bytes[:8192]:
+        return
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines(True)
     in_pkg_var = False
     for lineno, raw in enumerate(lines, 1):
         stripped = raw.strip()
@@ -679,23 +697,22 @@ for single in ("rules.mk",):
     if os.path.isfile(os.path.join(top, single)):
         scan_file(single)
 
-for root_dir in ("target/linux/airoha", "include", "config", "package"):
+for root_dir in ("target/linux/airoha", "include", "config", "package", "scripts"):
     base = os.path.join(top, root_dir)
     if not os.path.isdir(base):
         continue
     for cur, dirs, files in os.walk(base):
-        dirs[:] = sorted(d for d in dirs if d not in (".git", "feeds"))
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in (".git", "feeds", "dts") and not d.startswith("patches")
+        )
         for fn in sorted(files):
             full = os.path.join(cur, fn)
             if os.path.islink(full):
                 continue
             rel = os.path.relpath(full, top)
-            if root_dir == "package":
-                norm = os.path.normpath(rel)
-                if norm in EXCLUDED:
-                    continue
-                if fn not in ("Makefile", "Config.in") and not fn.endswith(".mk"):
-                    continue
+            if not should_scan(rel, fn):
+                continue
             scan_file(rel)
 
 if bad:
