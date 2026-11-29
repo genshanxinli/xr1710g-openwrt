@@ -10,32 +10,44 @@ references:
   hung NPU), synchronize NPU IRQs and MT_RXQ_NPU0/1 NAPIs, and cancel
   pending reset_work.
 - On AIROHA_NPU_WDT_RECOVER: re-send reserved memory descriptors via
-  airoha_npu_wlan_init_reserved_memory(npu), queue
-  mt7996_mac_full_reset_queue(dev) under dev->mt76.lock, and flush
-  dev->reset_work.
-- Mirror the new airoha_npu_wdt_event enum and inline stubs in mt76's
-  fallback airoha_offload.h for !CONFIG_NET_AIROHA_NPU builds.
+  airoha_npu_wlan_init_reserved_memory(npu) (clearing hw_full_reset on
+  error), queue mt7996_mac_full_reset_queue(dev) under dev->mt76.lock,
+  and flush dev->reset_work.
+- On AIROHA_NPU_WDT_FAILED: log error and clear hw_full_reset so the
+  radio never remains permanently stuck in recovery state.
+- Mirror atomic_t resetting, AIROHA_NPU_WDT_FAILED, and inline stubs in
+  mt76's fallback airoha_offload.h for !CONFIG_NET_AIROHA_NPU builds.
 
 Origin: local, xr1710g XR-28
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
---- a/airoha_offload.h	2026-11-28 17:31:48.121872545 +0800
-+++ b/airoha_offload.h	2026-11-28 17:32:13.688519704 +0800
-@@ -6,6 +6,7 @@
+--- a/airoha_offload.h
++++ b/airoha_offload.h
+@@ -6,6 +6,8 @@
  #ifndef AIROHA_OFFLOAD_H
  #define AIROHA_OFFLOAD_H
  
++#include <linux/atomic.h>
 +#include <linux/notifier.h>
  #include <linux/skbuff.h>
  #include <linux/spinlock.h>
  #include <linux/workqueue.h>
-@@ -208,9 +209,18 @@
+@@ -178,6 +180,7 @@
+ 	int irqs[NPU_NUM_IRQ];
+ 
+ 	struct airoha_foe_stats __iomem *stats;
++	atomic_t resetting;
+ 
+ 	struct {
+ 		int (*ppe_init)(struct airoha_npu *npu);
+@@ -208,9 +211,19 @@
  #endif
  };
  
 +enum airoha_npu_wdt_event {
 +	AIROHA_NPU_WDT_PREPARE,
 +	AIROHA_NPU_WDT_RECOVER,
++	AIROHA_NPU_WDT_FAILED,
 +};
 +
  #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
@@ -48,7 +60,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
  {
-@@ -268,6 +278,17 @@
+@@ -268,6 +281,17 @@
  {
  }
  
@@ -66,8 +78,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
  {
  	return -EOPNOTSUPP;
---- a/mt7996/init.c	2026-11-28 17:31:48.124356427 +0800
-+++ b/mt7996/init.c	2026-11-28 17:32:21.624582867 +0800
+--- a/mt7996/init.c
++++ b/mt7996/init.c
 @@ -1852,12 +1852,18 @@
  	if (ret)
  		return ret;
@@ -104,8 +116,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	cancel_work_sync(&dev->dump_work);
  	cancel_work_sync(&dev->wed_rro.work);
  	cancel_work_sync(&dev->reset_work);
---- a/mt7996/mt7996.h	2026-11-28 17:31:48.122626198 +0800
-+++ b/mt7996/mt7996.h	2026-11-28 17:32:18.532558319 +0800
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
 @@ -8,6 +8,7 @@
  
  #include <linux/interrupt.h>
@@ -148,9 +160,9 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #endif /* CONFIG_MT7996_NPU */
  
  #endif
---- a/mt7996/npu.c	2026-11-28 17:31:48.123483853 +0800
-+++ b/mt7996/npu.c	2026-11-28 17:32:19.858343005 +0800
-@@ -700,3 +700,79 @@
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -700,3 +700,85 @@
  
  	return err;
  }
@@ -182,12 +194,18 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		}
 +		cancel_work_sync(&dev->reset_work);
 +		return NOTIFY_OK;
++	case AIROHA_NPU_WDT_FAILED:
++		dev_err(dev->mt76.dev,
++			"NPU WDT cluster reboot failed; leaving NPU IRQs disabled\n");
++		dev->recovery.hw_full_reset = false;
++		return NOTIFY_OK;
 +	case AIROHA_NPU_WDT_RECOVER:
 +		err = airoha_npu_wlan_init_reserved_memory(npu);
 +		if (err) {
 +			dev_err(dev->mt76.dev,
 +				"NPU WDT reserved memory re-init failed: %d\n",
 +				err);
++			dev->recovery.hw_full_reset = false;
 +			return NOTIFY_BAD;
 +		}
 +		spin_lock_bh(&dev->mt76.lock);
