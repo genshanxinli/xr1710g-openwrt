@@ -8,6 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xr1710g-flow-classifier
+PKG_VERSION:=1.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPL-2.0-only
@@ -18,15 +19,23 @@ PKG_FLAGS:=nonshared
 
 # XR-23 build-time classifier knobs.  They can be overridden on the make
 # command line for a bench build, e.g.
-#   make XR_FLOW_ELEPHANT_BYTES=4194304 XR_FLOW_MARK=0x7 XR_FLOW_DSCP=0x0a
+#   make XR_FLOW_ELEPHANT_BYTES=4194304 XR_FLOW_MARK=0x80000000
 # Runtime attachment (which netdevs, direction, prio) stays in UCI.
+#
+# skb->priority is deliberately NOT written by default: on the AN7581 the
+# priority field also selects the hardware TX QoS queue (priority % 8) and
+# turns off hash-based TX queue sharding, so a fixed value would pin every
+# elephant flow to one TX queue.  Only set XR_FLOW_SET_PRIORITY for a
+# bench experiment that wants the DSCP-in-priority hint.
 XR_FLOW_ELEPHANT_BYTES ?= 1048576
-XR_FLOW_MARK ?= 1
+XR_FLOW_MARK ?= 0x80000000U
 XR_FLOW_DSCP ?= 8
+XR_FLOW_SET_PRIORITY ?=
+XR_FLOW_PRIORITY_CFLAGS:=$(if $(XR_FLOW_SET_PRIORITY),-DXR_FLOW_SET_PRIORITY -DXR_FLOW_DSCP=$(XR_FLOW_DSCP),)
 XR_FLOW_CFLAGS:= \
 	-DXR_FLOW_ELEPHANT_BYTES=$(XR_FLOW_ELEPHANT_BYTES) \
 	-DXR_FLOW_MARK=$(XR_FLOW_MARK) \
-	-DXR_FLOW_DSCP=$(XR_FLOW_DSCP)
+	$(XR_FLOW_PRIORITY_CFLAGS)
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/bpf.mk

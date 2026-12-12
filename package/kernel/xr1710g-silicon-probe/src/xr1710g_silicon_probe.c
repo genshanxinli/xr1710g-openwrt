@@ -12,6 +12,13 @@
  * result: it says the candidate window is not implemented, not that this
  * probe should retry with a write.
  *
+ * Note that copy_from_kernel_nofault() catches synchronous External Aborts
+ * on arm64 through the exception table, but it cannot catch asynchronous
+ * SErrors raised later by the interconnect: a block that is not clocked or
+ * powered may still take the machine down asynchronously.  That is why the
+ * unconfirmed GDMA/HSDMA candidate windows are skipped unless allow_raw=1
+ * is set explicitly on a UART bench.
+ *
  * Evidence column: the XR-38 bench note only names "SOE 0x1fbfa000"; GDMA
  * and HSDMA bases are candidate windows that still need board confirmation.
  * Keep them clearly marked so a read of 0x00000000 is never mistaken for
@@ -37,6 +44,7 @@ struct xr_probe_block {
 	const char *name;
 	phys_addr_t base;
 	u32 window;
+	bool confirmed;
 	const char *evidence;
 	const struct xr_probe_reg *regs;
 	unsigned int num_regs;
@@ -45,18 +53,28 @@ struct xr_probe_block {
 /*
  * HL-07 hard deny-list, applied at read time as a second line of defence.
  * The table below never points into these windows, and must not be changed
- * to do so:
- *  - PCIe0/1/2 host bridges and the PCIe PHY/PCS windows;
- *  - the pin controller / GPIO bank behind syscon@0x1fbf0200 (gpio46 and
- *    gpio43/44 must never be requested or driven by this package);
- *  - the console UART / watchdog window.
+ * to do so.  Overlap is what matters: a block is denied when its window
+ * intersects a denied range at all.
  */
-static bool xr_block_denied(phys_addr_t base)
+static const struct {
+	phys_addr_t start;
+	phys_addr_t end;
+	const char *what;
+} xr_denied[] = {
+	{ 0x1fbf0000, 0x1fbf0800, "UART1-5/watchdog/pinctrl+GPIO syscon (gpio43/44/46)" },
+	{ 0x1fbf8000, 0x1fbf8300, "I2C0/1" },
+	{ 0x1fa5a000, 0x1fa5d000, "PCIe PHY PMA" },
+	{ 0x1fc00000, 0x1fc80000, "PCIe0/1/2 MAC/CSR" },
+};
+
+static bool xr_block_denied(phys_addr_t base, size_t window)
 {
-	if (base >= 0x1fc00000 && base < 0x1fc80000)
-		return true;
-	if (base >= 0x1fbf0000 && base < 0x1fbf0300)
-		return true;
+	phys_addr_t end = base + window;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(xr_denied); i++)
+		if (base < xr_denied[i].end && end > xr_denied[i].start)
+			return true;
 	return false;
 }
 
@@ -87,6 +105,7 @@ static const struct xr_probe_block xr_blocks[] = {
 		.name = "SOE",
 		.base = 0x1fbfa000,
 		.window = 0x200,
+		.confirmed = true,
 		.evidence = "candidate: base from the XR-38 bench note, no datasheet confirmation",
 		.regs = xr_soe_regs,
 		.num_regs = ARRAY_SIZE(xr_soe_regs),
@@ -95,6 +114,7 @@ static const struct xr_probe_block xr_blocks[] = {
 		.name = "HSDMA",
 		.base = 0x1fbfb000,
 		.window = 0x200,
+		.confirmed = false,
 		.evidence = "candidate: unverified window in the 0x1fbf_xxxx peripheral block",
 		.regs = xr_hsdma_regs,
 		.num_regs = ARRAY_SIZE(xr_hsdma_regs),
@@ -103,11 +123,18 @@ static const struct xr_probe_block xr_blocks[] = {
 		.name = "GDMA",
 		.base = 0x1fbfc000,
 		.window = 0x200,
+		.confirmed = false,
 		.evidence = "candidate: unverified window in the 0x1fbf_xxxx peripheral block",
 		.regs = xr_gdma_regs,
 		.num_regs = ARRAY_SIZE(xr_gdma_regs),
 	},
 };
+
+/* The unconfirmed candidate windows are only sampled on explicit request,
+ * because an unclocked block can still raise an asynchronous SError. */
+static bool allow_raw;
+module_param(allow_raw, bool, 0644);
+MODULE_PARM_DESC(allow_raw, "Probe unconfirmed GDMA/HSDMA candidate windows (default: no)");
 
 static void xr_report_reg(struct seq_file *m, void __iomem *map,
 			  const struct xr_probe_reg *reg, unsigned int *ok,
@@ -155,7 +182,12 @@ static int xr_status_show(struct seq_file *m, void *v)
 			   (unsigned long long)blk->base, blk->window);
 		seq_printf(m, "  evidence: %s\n", blk->evidence);
 
-		if (xr_block_denied(blk->base)) {
+		if (!blk->confirmed && !allow_raw) {
+			seq_puts(m, "  skipped: unconfirmed candidate window (insmod with allow_raw=1 to probe)\n\n");
+			continue;
+		}
+
+		if (xr_block_denied(blk->base, blk->window)) {
 			seq_puts(m, "  denied by the HL-07 deny-list, not mapped\n\n");
 			continue;
 		}
@@ -166,8 +198,15 @@ static int xr_status_show(struct seq_file *m, void *v)
 			continue;
 		}
 
-		for (j = 0; j < blk->num_regs; j++)
+		for (j = 0; j < blk->num_regs; j++) {
+			if (blk->regs[j].offset + sizeof(u32) > blk->window) {
+				seq_printf(m, "  +0x%03x %-18s skipped (outside the 0x%x window)\n",
+					   blk->regs[j].offset, blk->regs[j].name,
+					   blk->window);
+				continue;
+			}
 			xr_report_reg(m, map, &blk->regs[j], &ok, &faulted);
+		}
 
 		iounmap(map);
 		seq_putc(m, '\n');
@@ -182,9 +221,12 @@ static struct dentry *xr_probe_dir;
 
 static int __init xr_probe_init(void)
 {
+	struct dentry *file;
+	int err;
+
 	xr_probe_dir = debugfs_create_dir(XR_PROBE_NAME, NULL);
 	if (IS_ERR(xr_probe_dir)) {
-		int err = PTR_ERR(xr_probe_dir);
+		err = PTR_ERR(xr_probe_dir);
 
 		xr_probe_dir = NULL;
 		return err;
@@ -192,9 +234,16 @@ static int __init xr_probe_init(void)
 	if (!xr_probe_dir)
 		return -ENOMEM;
 
-	if (IS_ERR_OR_NULL(debugfs_create_file("status", 0444, xr_probe_dir,
-					       NULL, &xr_status_fops))) {
-		debugfs_remove(xr_probe_dir);
+	file = debugfs_create_file("status", 0444, xr_probe_dir, NULL,
+				   &xr_status_fops);
+	if (IS_ERR(file)) {
+		err = PTR_ERR(file);
+		debugfs_remove_recursive(xr_probe_dir);
+		xr_probe_dir = NULL;
+		return err;
+	}
+	if (!file) {
+		debugfs_remove_recursive(xr_probe_dir);
 		xr_probe_dir = NULL;
 		return -ENOMEM;
 	}
@@ -206,7 +255,7 @@ static int __init xr_probe_init(void)
 
 static void __exit xr_probe_exit(void)
 {
-	debugfs_remove(xr_probe_dir);
+	debugfs_remove_recursive(xr_probe_dir);
 	xr_probe_dir = NULL;
 }
 

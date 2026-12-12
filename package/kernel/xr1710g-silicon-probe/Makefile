@@ -32,6 +32,8 @@ define KernelPackage/xr1710g-silicon-probe/description
   Strictly read-only (HL-07): no MMIO writes, no reset assertions, no GPIO
   or PCIe access, and nothing runs until the debugfs file is read.  There is
   deliberately no AUTOLOAD, so the module only loads on an explicit insmod.
+  The unconfirmed GDMA/HSDMA candidate windows stay skipped unless the
+  module is loaded with allow_raw=1 on a UART bench.
 endef
 
 define Build/Compile

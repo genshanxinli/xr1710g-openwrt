@@ -6,10 +6,17 @@
  * LRU-hashed 5-tuple table of per-flow byte counts:
  *
  *  - elephant flows (bytes > XR_FLOW_ELEPHANT_BYTES) get skb->mark set to
- *    XR_FLOW_MARK so the PPE / flow-offload path (or any tc rule keyed on
- *    that mark) can take them, plus a DSCP hint in skb->priority;
+ *    XR_FLOW_MARK (a reserved high bit by default, so it cannot collide with
+ *    the low fwmark values mwan3 and firewall4 use) so the PPE / flow-offload
+ *    path can take them;
  *  - mouse / interactive flows are left entirely untouched, so CAKE or any
  *    software QoS path still sees them unmarked.
+ *
+ * skb->priority is not written unless the build defines XR_FLOW_SET_PRIORITY.
+ * On the AN7581 the TX priority also selects the hardware TX QoS queue
+ * (priority % 8, patches 915-02/992-27) and disables hash-based TX queue
+ * sharding, so a fixed priority would pin every elephant flow to one queue.
+ * The DSCP hint is therefore an explicit opt-in bench knob.
  *
  * Only plain IPv4 TCP/UDP is parsed.  ARP, IPv6, IP fragments and non-TCP /
  * non-UDP traffic are passed through without a lookup.  The table key is the
@@ -37,11 +44,13 @@
 #endif
 
 #ifndef XR_FLOW_MARK
-#define XR_FLOW_MARK 1
+#define XR_FLOW_MARK 0x80000000U
 #endif
 
+#ifdef XR_FLOW_SET_PRIORITY
 #ifndef XR_FLOW_DSCP
 #define XR_FLOW_DSCP 8
+#endif
 #endif
 
 /* UAPI <linux/ip.h> has no fragment-flag names; these are the IPv4
@@ -69,7 +78,7 @@ struct xr_flow_stat {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 65536);
+	__uint(max_entries, 16384);
 	__type(key, struct xr_flow_key);
 	__type(value, struct xr_flow_stat);
 } xr_flow_stats SEC(".maps");
@@ -97,10 +106,11 @@ static __always_inline int xr_account(struct __sk_buff *skb,
 	stat->last_seen_ns = bpf_ktime_get_ns();
 
 	if (stat->bytes > XR_FLOW_ELEPHANT_BYTES) {
-		/* skb->mark drives PPE offload; skb->priority carries the DSCP
-		 * hint (bits 2..7) for tc/DSCP consumers. */
 		skb->mark = XR_FLOW_MARK;
+#ifdef XR_FLOW_SET_PRIORITY
+		/* Opt-in only: on AN7581 this also picks the HW TX queue. */
 		skb->priority = (XR_FLOW_DSCP & 0x3f) << 2;
+#endif
 	}
 
 	return TC_ACT_OK;
