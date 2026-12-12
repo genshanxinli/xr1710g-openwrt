@@ -1,0 +1,188 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 16:05:00 +0800
+Subject: [PATCH] net: airoha: prototype GDM4 TX QoS on QDMA0/CDM1 without loopback
+
+Add gdm4_cdm1_qos, a read-only module parameter defaulting to false, that
+lets a GDM4 LAN device attach its TX QoS to its own QDMA0/CDM1 egress
+path instead of taking the WAN role and setting up the GDM2 loopback.
+
+With the parameter disabled airoha_enable_qos_for_gdm34() keeps the
+stock 206 behaviour byte for byte: GDM4 still demands the GDM2 loopback
+and is still refused while GDM2 carries the WAN port. With it enabled and
+the port being GDM4, the function skips the WAN/QDMA takeover and the
+loopback, keeps the LAN role, and only refreshes the MAC, the egress MTU
+and the GDM forwarding target. airoha_disable_qos_for_gdm34() mirrors
+that branch so it never tears down a loopback it did not set up.
+
+FoE entries that egress a shaped GDM4 port stop setting
+AIROHA_FOE_IB2_FAST_PATH, so offloaded packets still traverse the PSE
+QoS queue of the port instead of the SRAM fast path, and the shaped
+egress is no longer a reason to refuse the offload itself.
+
+This is an experimental prototype: the default configuration is
+unchanged and the loopback-free path only exists while the parameter is
+enabled.
+
+Origin: local, xr1710g XR-24
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -23,6 +23,20 @@
+ 
+ static DEFINE_STATIC_KEY_TRUE(airoha_tx_hash_key);
+ 
++/* Prototype gate for attaching GDM4 TX QoS to QDMA0/CDM1 without the
++ * GDM2 loopback. Off by default so the stock GDM3/GDM4 QoS behaviour
++ * (refusing HW QoS when GDM2 carries the WAN port) is preserved.
++ */
++static bool gdm4_cdm1_qos;
++module_param(gdm4_cdm1_qos, bool, 0444);
++MODULE_PARM_DESC(gdm4_cdm1_qos,
++		 "Attach GDM4 TX QoS to QDMA0/CDM1 without the GDM2 loopback");
++
++bool airoha_gdm4_cdm1_qos_enabled(void)
++{
++	return gdm4_cdm1_qos;
++}
++
+ static void airoha_update_tx_hash_key(struct airoha_eth *eth)
+ {
+ 	bool htb_active = false;
+@@ -4363,6 +4377,21 @@ static void airoha_disable_qos_for_gdm34(struct net_device *netdev)
+ 	    port->id != AIROHA_GDM4_IDX)
+ 		return;
+ 
++	if (airoha_gdm4_cdm1_qos_enabled() &&
++	    port->id == AIROHA_GDM4_IDX) {
++		/* The CDM1 prototype never enabled the GDM2 loopback nor
++		 * moved GDM4 to the WAN role: only undo its own settings.
++		 */
++		clear_bit(AIROHA_DEV_F_TX_QOS, &dev->flags);
++		airoha_dev_set_xmit_frame_size(netdev);
++
++		if (netif_running(netdev))
++			airoha_set_gdm_port_fwd_cfg(dev->eth,
++						    REG_GDM_FWD_CFG(port->id),
++						    FE_PSE_PORT_PPE1);
++		return;
++	}
++
+ 	err = airoha_disable_gdm2_loopback(dev);
+ 	if (err)
+ 		netdev_warn(netdev,
+@@ -4397,6 +4426,39 @@ static int airoha_enable_qos_for_gdm34(struct net_device *netdev,
+ 	if (!airoha_is_lan_gdm_dev(dev)) /* Already enabled */
+ 		return 0;
+ 
++	if (airoha_gdm4_cdm1_qos_enabled() &&
++	    port->id == AIROHA_GDM4_IDX) {
++		u32 pse_port;
++
++		/* GDM4 keeps its LAN role and uses its own QDMA0/CDM1
++		 * egress QoS: no GDM2 loopback, no WAN/QDMA takeover.
++		 */
++		if (test_bit(AIROHA_DEV_F_TX_QOS, &dev->flags))
++			return 0;
++
++		mutex_lock(&flow_offload_mutex);
++		err = airoha_set_macaddr(dev, netdev->dev_addr);
++		if (err)
++			goto cdm1_unlock;
++
++		airoha_dev_set_xmit_frame_size(netdev);
++		if (netif_running(netdev)) {
++			pse_port = airoha_ppe_is_enabled(eth, 1) ?
++				   FE_PSE_PORT_PPE2 : FE_PSE_PORT_PPE1;
++			airoha_set_gdm_port_fwd_cfg(eth,
++						    REG_GDM_FWD_CFG(port->id),
++						    pse_port);
++		}
++		mutex_unlock(&flow_offload_mutex);
++
++		return 0;
++
++cdm1_unlock:
++		mutex_unlock(&flow_offload_mutex);
++
++		return err;
++	}
++
+ 	mutex_lock(&flow_offload_mutex);
+ 
+ 	wan_dev = airoha_get_wan_gdm_dev(eth);
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -879,6 +879,8 @@ void airoha_update_hw_stats(struct airoha_gdm_dev *dev);
+ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
+ 			     struct airoha_gdm_dev *dev);
+ 
++bool airoha_gdm4_cdm1_qos_enabled(void);
++
+ extern struct mutex flow_offload_mutex;
+ 
+ static inline struct airoha_qdma *
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -382,6 +382,36 @@ static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
+ 	br->src_mac_lo = get_unaligned_be32(eh->h_source + 2);
+ }
+ 
++/* QDMA0/CDM1 shaping prototype (gdm4_cdm1_qos): a GDM4 LAN device carrying
++ * its own TX QoS must not use the PPE SRAM fast path, otherwise offloaded
++ * egress packets bypass the PSE QoS queue the shaper is attached to.
++ */
++static bool airoha_ppe_gdm4_cdm1_shaped(struct airoha_gdm_dev *dev)
++{
++	return airoha_gdm4_cdm1_qos_enabled() &&
++	       dev->port->id == AIROHA_GDM4_IDX &&
++	       test_bit(AIROHA_DEV_F_TX_QOS, &dev->flags);
++}
++
++static bool airoha_ppe_cdm1_shaped_egress(struct airoha_eth *eth,
++					  struct net_device *netdev)
++{
++	struct airoha_gdm_dev *dev;
++
++	if (!netdev || !airoha_gdm4_cdm1_qos_enabled())
++		return false;
++
++	(void)airoha_get_dsa_port(&netdev);
++	if (!netdev)
++		return false;
++
++	dev = netdev_priv(netdev);
++	if (!airoha_is_valid_gdm_dev(eth, dev))
++		return false;
++
++	return airoha_ppe_gdm4_cdm1_shaped(dev);
++}
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+@@ -460,7 +490,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 			/* For downlink traffic consume SRAM memory for hw
+ 			 * forwarding descriptors queue.
+ 			 */
+-			if (airoha_is_lan_gdm_dev(dev))
++			if (airoha_is_lan_gdm_dev(dev) &&
++			    !airoha_ppe_gdm4_cdm1_shaped(dev))
+ 				val |= AIROHA_FOE_IB2_FAST_PATH;
+ 			if (dsa_port >= 0)
+ 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
+@@ -1724,8 +1755,13 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+ 
++	/* The CDM1 prototype keeps offloading behind the shaper: the entry is
++	 * installed without the SRAM fast path so traffic still goes through
++	 * the PSE QoS queue of the shaped GDM4 port.
++	 */
+ 	if (airoha_ppe_flow_is_shaped(odev, meta.mask->ingress_ifindex ?
+-					    meta.key->ingress_ifindex : 0))
++					    meta.key->ingress_ifindex : 0) &&
++	    !airoha_ppe_cdm1_shaped_egress(eth, odev))
+ 		return -EOPNOTSUPP;
+ 
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
