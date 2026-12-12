@@ -16,8 +16,10 @@ that branch so it never tears down a loopback it did not set up.
 
 FoE entries that egress a shaped GDM4 port stop setting
 AIROHA_FOE_IB2_FAST_PATH, so offloaded packets still traverse the PSE
-QoS queue of the port instead of the SRAM fast path, and the shaped
-egress is no longer a reason to refuse the offload itself.
+QoS queue of the port instead of the SRAM fast path. Only that egress
+shaper is exempted from the offload refusal: an ingress shaper on the
+flow (IFB, CAKE, police) still returns -EOPNOTSUPP, so the 986 rule that
+keeps shaped ingress traffic out of the PPE is unchanged.
 
 This is an experimental prototype: the default configuration is
 unchanged and the loopback-free path only exists while the parameter is
@@ -161,7 +163,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
  					struct airoha_foe_entry *hwe,
  					struct net_device *netdev, int type,
-@@ -460,7 +490,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+@@ -462,7 +492,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
  			/* For downlink traffic consume SRAM memory for hw
  			 * forwarding descriptors queue.
  			 */
@@ -171,18 +173,82 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  				val |= AIROHA_FOE_IB2_FAST_PATH;
  			if (dsa_port >= 0)
  				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
-@@ -1724,8 +1755,13 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+@@ -1511,6 +1542,24 @@ static int airoha_ppe_entry_idle_time(struct airoha_ppe *ppe,
+ 	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
+ }
+ 
++static bool airoha_ppe_ingress_is_shaped(const struct net_device *egress,
++					 int ingress_ifindex)
++{
++	struct net_device *ingress;
++	bool shaped = false;
++
++	if (!egress || ingress_ifindex <= 0)
++		return false;
++
++	rcu_read_lock();
++	ingress = dev_get_by_index_rcu(dev_net(egress), ingress_ifindex);
++	if (ingress && tc_netdev_has_shaper_rcu(ingress))
++		shaped = true;
++	rcu_read_unlock();
++
++	return shaped;
++}
++
+ static bool airoha_ppe_flow_is_shaped(const struct net_device *egress,
+ 				      int ingress_ifindex)
+ {
+@@ -1520,19 +1569,12 @@ static bool airoha_ppe_flow_is_shaped(const struct net_device *egress,
+ 		return false;
+ 
+ 	rcu_read_lock();
+-	if (tc_netdev_has_shaper_rcu(egress)) {
++	if (tc_netdev_has_shaper_rcu(egress))
+ 		shaped = true;
+-	} else if (ingress_ifindex > 0) {
+-		struct net_device *ingress;
+-
+-		ingress = dev_get_by_index_rcu(dev_net(egress),
+-					       ingress_ifindex);
+-		if (ingress && tc_netdev_has_shaper_rcu(ingress))
+-			shaped = true;
+-	}
+ 	rcu_read_unlock();
+ 
+-	return shaped;
++	return shaped ||
++	       airoha_ppe_ingress_is_shaped(egress, ingress_ifindex);
+ }
+ 
+ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+@@ -1552,6 +1594,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	bool enc = false;
+ 	u16 enc_type = 0;
+ 	u16 addr_type = 0;
++	u32 ingress_ifindex;
+ 	u32 prio = 0;
+ 
+ 	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
+@@ -1746,9 +1789,20 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  	    !is_valid_ether_addr(data.eth.h_dest))
  		return -EINVAL;
  
-+	/* The CDM1 prototype keeps offloading behind the shaper: the entry is
-+	 * installed without the SRAM fast path so traffic still goes through
-+	 * the PSE QoS queue of the shaped GDM4 port.
-+	 */
- 	if (airoha_ppe_flow_is_shaped(odev, meta.mask->ingress_ifindex ?
+-	if (airoha_ppe_flow_is_shaped(odev, meta.mask->ingress_ifindex ?
 -					    meta.key->ingress_ifindex : 0))
-+					    meta.key->ingress_ifindex : 0) &&
-+	    !airoha_ppe_cdm1_shaped_egress(eth, odev))
++	ingress_ifindex = meta.mask->ingress_ifindex ?
++			  meta.key->ingress_ifindex : 0;
++
++	/* The CDM1 prototype keeps offloading behind the egress shaper: the
++	 * entry is installed without the SRAM fast path so traffic still goes
++	 * through the PSE QoS queue of the shaped GDM4 port. An ingress
++	 * shaper (IFB/CAKE/police) is never exempted.
++	 */
++	if (airoha_ppe_cdm1_shaped_egress(eth, odev)) {
++		if (airoha_ppe_ingress_is_shaped(odev, ingress_ifindex))
++			return -EOPNOTSUPP;
++	} else if (airoha_ppe_flow_is_shaped(odev, ingress_ifindex)) {
  		return -EOPNOTSUPP;
++	}
  
  	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+ 					   &data, l4proto, dsfield, prio,
