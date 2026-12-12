@@ -1,0 +1,74 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:44:00 +0800
+Subject: [PATCH] crypto: eip93: enable the optional crypto clock and reset
+
+Boards that describe the engine clock and reset in DT need both
+enabled before the first register access. Acquire the clock and the
+reset optionally so boards that do not describe them (MT7621 and other
+SoCs) keep working, and deassert the reset on probe and assert it again
+on remove.
+
+Origin: local, xr1710g XR-37
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+
+---
+
+--- a/drivers/crypto/inside-secure/eip93/eip93-main.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-main.c
+@@ -14,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/reset.h>
+ #include <linux/spinlock.h>
+ #include <crypto/aes.h>
+ #include <crypto/ctr.h>
+@@ -455,6 +456,28 @@ static int eip93_crypto_probe(struct platform_device *pdev)
+ 	eip93->dev = dev;
+ 	platform_set_drvdata(pdev, eip93);
+ 
++	/*
++	 * The engine clock and reset are described by the board DTS. Both are
++	 * optional so boards that keep the engine always clocked (MT7621) keep
++	 * working.
++	 */
++	eip93->clk = devm_clk_get_optional_enabled(dev, "crypto");
++	if (IS_ERR(eip93->clk))
++		return dev_err_probe(dev, PTR_ERR(eip93->clk),
++				     "failed to get crypto clock\n");
++
++	eip93->rst = devm_reset_control_get_optional_exclusive(dev, "crypto");
++	if (IS_ERR(eip93->rst))
++		return dev_err_probe(dev, PTR_ERR(eip93->rst),
++				     "failed to get crypto reset\n");
++
++	if (eip93->rst) {
++		ret = reset_control_deassert(eip93->rst);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to deassert crypto reset\n");
++	}
++
+ 	/*
+ 	 * The engine descriptor and buffer addresses are written into 32-bit
+ 	 * registers and the crypto DMA master is only wired to the low DRAM
+@@ -526,6 +549,9 @@ static void eip93_crypto_remove(struct platform_device *pdev)
+ 
+ 	eip93_unregister_algs(algo_flags, ARRAY_SIZE(eip93_algs));
+ 	eip93_cleanup(eip93);
++
++	if (eip93->rst)
++		reset_control_assert(eip93->rst);
+ }
+ 
+ static const struct of_device_id eip93_crypto_of_match[] = {
+--- a/drivers/crypto/inside-secure/eip93/eip93-main.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-main.h
+@@ -129,6 +129,7 @@ struct eip93_device {
+ 	void __iomem		*base;
+ 	struct device		*dev;
+ 	struct clk		*clk;
++	struct reset_control	*rst;
+ 	int			irq;
+ 	struct eip93_ring	ring[];
+ };

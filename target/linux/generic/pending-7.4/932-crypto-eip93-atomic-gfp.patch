@@ -1,0 +1,109 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:44:00 +0800
+Subject: [PATCH] crypto: eip93: allocate request state in atomic context
+
+xfrm/ESP submits crypto requests from softirq, where the driver must
+not sleep. The per-request SA state was allocated with GFP_KERNEL and the
+scatter list bounce buffers always used GFP_KERNEL, so a memory
+allocation on the request path could schedule. Allocate the request
+state with GFP_ATOMIC and derive the bounce buffer allocation context
+from CRYPTO_TFM_REQ_MAY_SLEEP.
+
+Origin: local, xr1710g XR-37
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+
+---
+
+--- a/drivers/crypto/inside-secure/eip93/eip93-aead.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-aead.c
+@@ -46,6 +46,9 @@ static int eip93_aead_send_req(struct crypto_async_request *async)
+ 	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
+ 	int err;
+ 
++	rctx->gfp = (async->flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
++		    GFP_KERNEL : GFP_ATOMIC;
++
+ 	err = check_valid_request(rctx);
+ 	if (err) {
+ 		aead_request_complete(req, err);
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.c
+@@ -36,6 +36,9 @@ static int eip93_skcipher_send_req(struct crypto_async_request *async)
+ 	struct eip93_cipher_reqctx *rctx = skcipher_request_ctx(req);
+ 	int err;
+ 
++	rctx->gfp = (async->flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
++		    GFP_KERNEL : GFP_ATOMIC;
++
+ 	err = check_valid_request(rctx);
+ 
+ 	if (err) {
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
+@@ -33,6 +33,7 @@ struct eip93_cipher_reqctx {
+ 	unsigned int			assoclen;
+ 	unsigned int			authsize;
+ 	dma_addr_t			sa_record_base;
++	gfp_t				gfp;
+ 	struct sa_state			*sa_state;
+ 	dma_addr_t			sa_state_base;
+ 	struct eip93_descriptor		*cdesc;
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
+@@ -148,16 +148,15 @@ static void eip93_free_sg_copy(const int len, struct scatterlist **sg)
+ }
+ 
+ static int eip93_make_sg_copy(struct scatterlist *src, struct scatterlist **dst,
+-			      const u32 len, const bool copy)
++			      const u32 len, const bool copy, gfp_t gfp)
+ {
+ 	void *pages;
+ 
+-	*dst = kmalloc_obj(**dst);
++	*dst = kmalloc_obj(**dst, gfp);
+ 	if (!*dst)
+ 		return -ENOMEM;
+ 
+-	pages = (void *)__get_free_pages(GFP_KERNEL | GFP_DMA,
+-					 get_order(len));
++	pages = (void *)__get_free_pages(gfp | GFP_DMA, get_order(len));
+ 	if (!pages) {
+ 		kfree(*dst);
+ 		*dst = NULL;
+@@ -267,13 +266,15 @@ int check_valid_request(struct eip93_cipher_reqctx *rctx)
+ 
+ 	copy_len = max(totlen_src, totlen_dst);
+ 	if (!src_align) {
+-		err = eip93_make_sg_copy(src, &rctx->sg_src, copy_len, true);
++		err = eip93_make_sg_copy(src, &rctx->sg_src, copy_len, true,
++					 rctx->gfp);
+ 		if (err)
+ 			return err;
+ 	}
+ 
+ 	if (!dst_align) {
+-		err = eip93_make_sg_copy(dst, &rctx->sg_dst, copy_len, false);
++		err = eip93_make_sg_copy(dst, &rctx->sg_dst, copy_len, false,
++					 rctx->gfp);
+ 		if (err)
+ 			return err;
+ 	}
+@@ -533,7 +534,7 @@ int eip93_send_req(struct crypto_async_request *async,
+ 
+ 	memcpy(iv, reqiv, rctx->ivsize);
+ 
+-	rctx->sa_state = kzalloc_obj(*rctx->sa_state);
++	rctx->sa_state = kzalloc_obj(*rctx->sa_state, GFP_ATOMIC);
+ 	if (!rctx->sa_state)
+ 		return -ENOMEM;
+ 
+@@ -561,7 +562,8 @@ int eip93_send_req(struct crypto_async_request *async,
+ 			iv[3] = 0xffffffff;
+ 			crypto_inc((u8 *)iv, AES_BLOCK_SIZE);
+ 
+-			rctx->sa_state_ctr = kzalloc_obj(*rctx->sa_state_ctr);
++			rctx->sa_state_ctr = kzalloc_obj(*rctx->sa_state_ctr,
++							 GFP_ATOMIC);
+ 			if (!rctx->sa_state_ctr) {
+ 				err = -ENOMEM;
+ 				goto free_sa_state;

@@ -1,0 +1,217 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:44:00 +0800
+Subject: [PATCH] crypto: eip93: keep per-direction SA records
+
+The direction bit, and for AEAD also the pad/digest copy flags, are
+part of the SA command words. Decryption patched those bits into the SA
+record shared by both directions, so the setting stuck: an inbound
+request followed by an outbound one ran the engine with the wrong
+direction. Allocate a dedicated inbound record next to the outbound one,
+build it at setkey()/setauthsize()/setassoc() time and select it per
+request instead of mutating the shared record.
+
+Origin: local, xr1710g XR-37
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+
+---
+
+--- a/drivers/crypto/inside-secure/eip93/eip93-aead.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-aead.c
+@@ -77,6 +77,13 @@ static int eip93_aead_cra_init(struct crypto_tfm *tfm)
+ 	if (!ctx->sa_record)
+ 		return -ENOMEM;
+ 
++	ctx->sa_record_in = kzalloc_obj(*ctx->sa_record_in);
++	if (!ctx->sa_record_in) {
++		kfree(ctx->sa_record);
++		ctx->sa_record = NULL;
++		return -ENOMEM;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -84,6 +91,8 @@ static void eip93_aead_cra_exit(struct crypto_tfm *tfm)
+ {
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++	kfree(ctx->sa_record_in);
++
+ 	dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
+ 			 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
+ 	kfree(ctx->sa_record);
+@@ -156,6 +165,12 @@ static int eip93_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
+ 
+ 	ctx->set_assoc = true;
+ 
++	/* Build the inbound record from the freshly keyed outbound one. */
++	memcpy(ctx->sa_record_in, sa_record, sizeof(*sa_record));
++	ctx->sa_record_in->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
++	ctx->sa_record_in->sa_cmd1_word &= ~(EIP93_SA_CMD_COPY_PAD |
++					     EIP93_SA_CMD_COPY_DIGEST);
++
+ 	return ret;
+ }
+ 
+@@ -165,10 +180,17 @@ static int eip93_aead_setauthsize(struct crypto_aead *ctfm,
+ 	struct crypto_tfm *tfm = crypto_aead_tfm(ctfm);
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++	struct sa_record *sa_records[] = { ctx->sa_record, ctx->sa_record_in };
++	unsigned int i;
++
+ 	ctx->authsize = authsize;
+-	ctx->sa_record->sa_cmd0_word &= ~EIP93_SA_CMD_DIGEST_LENGTH;
+-	ctx->sa_record->sa_cmd0_word |= FIELD_PREP(EIP93_SA_CMD_DIGEST_LENGTH,
+-						   ctx->authsize / sizeof(u32));
++
++	for (i = 0; i < ARRAY_SIZE(sa_records); i++) {
++		sa_records[i]->sa_cmd0_word &= ~EIP93_SA_CMD_DIGEST_LENGTH;
++		sa_records[i]->sa_cmd0_word |=
++			FIELD_PREP(EIP93_SA_CMD_DIGEST_LENGTH,
++				   ctx->authsize / sizeof(u32));
++	}
+ 
+ 	return 0;
+ }
+@@ -176,11 +198,15 @@ static int eip93_aead_setauthsize(struct crypto_aead *ctfm,
+ static void eip93_aead_setassoc(struct eip93_crypto_ctx *ctx,
+ 				struct aead_request *req)
+ {
+-	struct sa_record *sa_record = ctx->sa_record;
+-
+-	sa_record->sa_cmd1_word &= ~EIP93_SA_CMD_HASH_CRYPT_OFFSET;
+-	sa_record->sa_cmd1_word |= FIELD_PREP(EIP93_SA_CMD_HASH_CRYPT_OFFSET,
+-					      req->assoclen / sizeof(u32));
++	struct sa_record *sa_records[] = { ctx->sa_record, ctx->sa_record_in };
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(sa_records); i++) {
++		sa_records[i]->sa_cmd1_word &= ~EIP93_SA_CMD_HASH_CRYPT_OFFSET;
++		sa_records[i]->sa_cmd1_word |=
++			FIELD_PREP(EIP93_SA_CMD_HASH_CRYPT_OFFSET,
++				   req->assoclen / sizeof(u32));
++	}
+ 
+ 	ctx->assoclen = req->assoclen;
+ }
+@@ -191,10 +217,16 @@ static int eip93_aead_crypt(struct aead_request *req)
+ 	struct crypto_async_request *async = &req->base;
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct crypto_aead *aead = crypto_aead_reqtfm(req);
++	struct sa_record *sa_record;
+ 	int ret;
+ 
+-	ctx->sa_record_base = dma_map_single(ctx->eip93->dev, ctx->sa_record,
+-					     sizeof(*ctx->sa_record), DMA_TO_DEVICE);
++	if (IS_DECRYPT(rctx->flags))
++		sa_record = ctx->sa_record_in;
++	else
++		sa_record = ctx->sa_record;
++
++	ctx->sa_record_base = dma_map_single(ctx->eip93->dev, sa_record,
++					     sizeof(*sa_record), DMA_TO_DEVICE);
+ 	ret = dma_mapping_error(ctx->eip93->dev, ctx->sa_record_base);
+ 	if (ret)
+ 		return ret;
+@@ -240,10 +272,6 @@ static int eip93_aead_decrypt(struct aead_request *req)
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
+ 
+-	ctx->sa_record->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
+-	ctx->sa_record->sa_cmd1_word &= ~(EIP93_SA_CMD_COPY_PAD |
+-					  EIP93_SA_CMD_COPY_DIGEST);
+-
+ 	rctx->flags = ctx->flags;
+ 	rctx->flags |= EIP93_DECRYPT;
+ 	if (ctx->set_assoc) {
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.c
+@@ -68,6 +68,13 @@ static int eip93_skcipher_cra_init(struct crypto_tfm *tfm)
+ 	if (!ctx->sa_record)
+ 		return -ENOMEM;
+ 
++	ctx->sa_record_in = kzalloc_obj(*ctx->sa_record_in);
++	if (!ctx->sa_record_in) {
++		kfree(ctx->sa_record);
++		ctx->sa_record = NULL;
++		return -ENOMEM;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -75,6 +82,8 @@ static void eip93_skcipher_cra_exit(struct crypto_tfm *tfm)
+ {
+ 	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
+ 
++	kfree(ctx->sa_record_in);
++
+ 	dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
+ 			 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
+ 	kfree(ctx->sa_record);
+@@ -133,6 +142,10 @@ static int eip93_skcipher_setkey(struct crypto_skcipher *ctfm, const u8 *key,
+ 	ctx->sa_nonce = nonce;
+ 	sa_record->sa_nonce = nonce;
+ 
++	/* Build the inbound record from the freshly keyed outbound one. */
++	memcpy(ctx->sa_record_in, sa_record, sizeof(*sa_record));
++	ctx->sa_record_in->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
++
+ 	return 0;
+ }
+ 
+@@ -162,6 +175,24 @@ static int eip93_skcipher_crypt(struct skcipher_request *req)
+ 	if (ret)
+ 		return ret;
+ 
++	if (IS_DECRYPT(rctx->flags)) {
++		/*
++		 * Use the inbound record: its command words are already built
++		 * for this direction, so the record shared by outbound
++		 * requests is not modified at all.
++		 */
++		dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
++				 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
++		ctx->sa_record_base =
++			dma_map_single(ctx->eip93->dev, ctx->sa_record_in,
++				       sizeof(*ctx->sa_record_in),
++				       DMA_TO_DEVICE);
++		ret = dma_mapping_error(ctx->eip93->dev,
++					ctx->sa_record_base);
++		if (ret)
++			return ret;
++	}
++
+ 	rctx->assoclen = 0;
+ 	rctx->textsize = req->cryptlen;
+ 	rctx->authsize = 0;
+@@ -189,13 +220,10 @@ static int eip93_skcipher_encrypt(struct skcipher_request *req)
+ 
+ static int eip93_skcipher_decrypt(struct skcipher_request *req)
+ {
+-	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
+ 	struct eip93_cipher_reqctx *rctx = skcipher_request_ctx(req);
+ 	struct eip93_alg_template *tmpl = container_of(req->base.tfm->__crt_alg,
+ 				struct eip93_alg_template, alg.skcipher.base);
+ 
+-	ctx->sa_record->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
+-
+ 	rctx->flags = tmpl->flags;
+ 	rctx->flags |= EIP93_DECRYPT;
+ 
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
+@@ -17,6 +17,12 @@ struct eip93_crypto_ctx {
+ 	u32				sa_nonce;
+ 	int				blksize;
+ 	dma_addr_t			sa_record_base;
++	/*
++	 * The direction (and for AEAD the digest handling) is encoded in the
++	 * SA command words, so inbound requests use a record of their own
++	 * instead of toggling bits in the record shared by both directions.
++	 */
++	struct sa_record		*sa_record_in;
+ 	/* AEAD specific */
+ 	unsigned int			authsize;
+ 	unsigned int			assoclen;

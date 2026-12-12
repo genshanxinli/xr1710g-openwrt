@@ -1,0 +1,150 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:44:00 +0800
+Subject: [PATCH] crypto: eip93: fix hard IRQ registration and bound the PE ready poll
+
+The driver registered a hard IRQ handler with IRQF_ONESHOT but no
+threaded handler, which Linux 7.3 warns about in request_threaded_irq()
+and which is pointless for a handler that only masks the interrupt and
+schedules a tasklet. Use devm_request_irq() instead.
+
+The result reaper also busy-spun on the descriptor ready bits without any
+bound. A stuck descriptor wedged the softirq that reaps the result ring.
+Poll with a bounded udelay() loop and fail the descriptor with
+dev_err_ratelimited() plus -EIO instead of spinning forever.
+
+Origin: local, xr1710g XR-37
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+
+---
+
+--- a/drivers/crypto/inside-secure/eip93/eip93-main.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-main.c
+@@ -188,7 +188,7 @@ static void eip93_handle_result_descriptor(struct eip93_device *eip93)
+ 	struct crypto_async_request *async;
+ 	struct eip93_descriptor *rdesc;
+ 	u16 desc_flags, crypto_idr;
+-	bool last_entry;
++	bool last_entry, last_ready;
+ 	int handled, left, err;
+ 	u32 pe_ctrl_stat;
+ 	u32 pe_length;
+@@ -205,8 +205,12 @@ get_more:
+ 	}
+ 
+ 	last_entry = false;
++	last_ready = false;
+ 
+ 	while (left) {
++		bool ready = false;
++		int retry;
++
+ 		scoped_guard(spinlock_irqsave, &eip93->ring->read_lock)
+ 			rdesc = eip93_get_descriptor(eip93);
+ 		if (IS_ERR(rdesc)) {
+@@ -215,29 +219,50 @@ get_more:
+ 			err = -EIO;
+ 			break;
+ 		}
+-		/* make sure DMA is finished writing */
+-		do {
+-			pe_ctrl_stat = READ_ONCE(rdesc->pe_ctrl_stat_word);
+-			pe_length = READ_ONCE(rdesc->pe_length_word);
+-		} while (FIELD_GET(EIP93_PE_CTRL_PE_READY_DES_TRING_OWN, pe_ctrl_stat) !=
+-			 EIP93_PE_CTRL_PE_READY ||
+-			 FIELD_GET(EIP93_PE_LENGTH_HOST_PE_READY, pe_length) !=
+-			 EIP93_PE_LENGTH_PE_READY);
+-
+-		err = rdesc->pe_ctrl_stat_word & (EIP93_PE_CTRL_PE_EXT_ERR_CODE |
+-						  EIP93_PE_CTRL_PE_EXT_ERR |
+-						  EIP93_PE_CTRL_PE_SEQNUM_ERR |
+-						  EIP93_PE_CTRL_PE_PAD_ERR |
+-						  EIP93_PE_CTRL_PE_AUTH_ERR);
+ 
+ 		desc_flags = FIELD_GET(EIP93_PE_USER_ID_DESC_FLAGS, rdesc->user_id);
+ 		crypto_idr = FIELD_GET(EIP93_PE_USER_ID_CRYPTO_IDR, rdesc->user_id);
+ 
++		/*
++		 * Make sure DMA is finished writing. The engine normally completes
++		 * the descriptor before the read pointer moves, so a short bounded
++		 * poll is enough; spinning here without a limit would wedge the
++		 * softirq that reaps the result ring.
++		 */
++		for (retry = 0; retry < EIP93_PE_READY_RETRIES; retry++) {
++			pe_ctrl_stat = READ_ONCE(rdesc->pe_ctrl_stat_word);
++			pe_length = READ_ONCE(rdesc->pe_length_word);
++			if (FIELD_GET(EIP93_PE_CTRL_PE_READY_DES_TRING_OWN,
++				      pe_ctrl_stat) == EIP93_PE_CTRL_PE_READY &&
++			    FIELD_GET(EIP93_PE_LENGTH_HOST_PE_READY,
++				      pe_length) == EIP93_PE_LENGTH_PE_READY) {
++				ready = true;
++				break;
++			}
++			udelay(1);
++		}
++
++		if (ready) {
++			err = rdesc->pe_ctrl_stat_word &
++			      (EIP93_PE_CTRL_PE_EXT_ERR_CODE |
++			       EIP93_PE_CTRL_PE_EXT_ERR |
++			       EIP93_PE_CTRL_PE_SEQNUM_ERR |
++			       EIP93_PE_CTRL_PE_PAD_ERR |
++			       EIP93_PE_CTRL_PE_AUTH_ERR);
++		} else {
++			err = -EIO;
++			dev_err_ratelimited(eip93->dev,
++					    "descriptor 0x%x not ready after %dus (ctrl 0x%08x length 0x%08x)\n",
++					    crypto_idr, EIP93_PE_READY_RETRIES,
++					    pe_ctrl_stat, pe_length);
++		}
++
+ 		writel(1, eip93->base + EIP93_REG_PE_RD_COUNT);
+ 		eip93_irq_clear(eip93, EIP93_INT_RDR_THRESH);
+ 
+ 		handled++;
+ 		left--;
++		last_ready = ready;
+ 
+ 		if (desc_flags & EIP93_DESC_LAST) {
+ 			last_entry = true;
+@@ -254,8 +279,16 @@ get_more:
+ 		idr_remove(&eip93->ring->crypto_async_idr, crypto_idr);
+ 	}
+ 
+-	/* Parse error in ctrl stat word */
+-	err = eip93_parse_ctrl_stat_err(eip93, err);
++	if (!async) {
++		dev_err_ratelimited(eip93->dev,
++				    "no async request for descriptor id %d\n",
++				    crypto_idr);
++		return;
++	}
++
++	/* Parse error in ctrl stat word, unless the poll already failed */
++	if (last_ready)
++		err = eip93_parse_ctrl_stat_err(eip93, err);
+ 
+ 	if (desc_flags & EIP93_DESC_SKCIPHER)
+ 		eip93_skcipher_handle_result(async, err);
+@@ -441,9 +474,8 @@ static int eip93_crypto_probe(struct platform_device *pdev)
+ 	if (eip93->irq < 0)
+ 		return eip93->irq;
+ 
+-	ret = devm_request_threaded_irq(eip93->dev, eip93->irq, eip93_irq_handler,
+-					NULL, IRQF_ONESHOT,
+-					dev_name(eip93->dev), eip93);
++	ret = devm_request_irq(eip93->dev, eip93->irq, eip93_irq_handler,
++			       0, dev_name(eip93->dev), eip93);
+ 	if (ret)
+ 		return ret;
+ 
+--- a/drivers/crypto/inside-secure/eip93/eip93-main.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-main.h
+@@ -16,6 +16,8 @@
+ 
+ #define EIP93_RING_BUSY_DELAY		500
+ 
++#define EIP93_PE_READY_RETRIES		1000
++
+ #define EIP93_RING_NUM			512
+ #define EIP93_RING_BUSY			32
+ #define EIP93_CRA_PRIORITY		1500

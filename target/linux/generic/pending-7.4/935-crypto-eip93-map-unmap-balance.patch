@@ -1,0 +1,257 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:44:00 +0800
+Subject: [PATCH] crypto: eip93: fix DMA map/unmap balance
+
+The engine writes the IV and the digest back into sa_state, yet the
+buffer was mapped for the device and unmapped for the CPU (and the hash
+paths did the opposite), which breaks cache maintenance on non-coherent
+platforms. Map and unmap sa_state and sa_state_ctr bidirectional.
+
+Also fix the error paths: free the source bounce buffer when the
+destination copy fails, keep the copies from leaking when
+sg_nents_for_len() fails, do not unmap never-mapped state on the early
+error labels, and store the allocation order used for the bounce pages
+instead of recomputing it from a length that can differ at free time.
+
+Origin: local, xr1710g XR-37
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+
+---
+
+--- a/drivers/crypto/inside-secure/eip93/eip93-cipher.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
+@@ -45,6 +45,8 @@ struct eip93_cipher_reqctx {
+ 	struct eip93_descriptor		*cdesc;
+ 	struct scatterlist		*sg_src;
+ 	struct scatterlist		*sg_dst;
++	unsigned int			sg_src_order;
++	unsigned int			sg_dst_order;
+ 	int				src_nents;
+ 	int				dst_nents;
+ 	struct sa_state			*sa_state_ctr;
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
+@@ -137,12 +137,13 @@ void *eip93_get_descriptor(struct eip93_device *eip93)
+ 	return ptr;
+ }
+ 
+-static void eip93_free_sg_copy(const int len, struct scatterlist **sg)
++static void eip93_free_sg_copy(struct scatterlist **sg,
++			       const unsigned int order)
+ {
+-	if (!*sg || !len)
++	if (!*sg)
+ 		return;
+ 
+-	free_pages((unsigned long)sg_virt(*sg), get_order(len));
++	free_pages((unsigned long)sg_virt(*sg), order);
+ 	kfree(*sg);
+ 	*sg = NULL;
+ }
+@@ -270,27 +271,53 @@ int check_valid_request(struct eip93_cipher_reqctx *rctx)
+ 					 rctx->gfp);
+ 		if (err)
+ 			return err;
++
++		rctx->sg_src_order = get_order(copy_len);
+ 	}
+ 
+ 	if (!dst_align) {
+ 		err = eip93_make_sg_copy(dst, &rctx->sg_dst, copy_len, false,
+ 					 rctx->gfp);
+-		if (err)
++		if (err) {
++			if (rctx->sg_src != src)
++				eip93_free_sg_copy(&rctx->sg_src,
++						   rctx->sg_src_order);
++			rctx->sg_src = src;
+ 			return err;
++		}
++
++		rctx->sg_dst_order = get_order(copy_len);
+ 	}
+ 
+ 	src_nents = sg_nents_for_len(rctx->sg_src, totlen_src);
+-	if (src_nents < 0)
+-		return src_nents;
++	if (src_nents < 0) {
++		err = src_nents;
++		goto free_copies;
++	}
+ 
+ 	dst_nents = sg_nents_for_len(rctx->sg_dst, totlen_dst);
+-	if (dst_nents < 0)
+-		return dst_nents;
++	if (dst_nents < 0) {
++		err = dst_nents;
++		goto free_copies;
++	}
+ 
+ 	rctx->src_nents = src_nents;
+ 	rctx->dst_nents = dst_nents;
+ 
+ 	return 0;
++
++free_copies:
++	if (rctx->sg_dst != dst) {
++		eip93_free_sg_copy(&rctx->sg_dst, rctx->sg_dst_order);
++		rctx->sg_dst = dst;
++	}
++
++	if (rctx->sg_src != src) {
++		eip93_free_sg_copy(&rctx->sg_src, rctx->sg_src_order);
++		rctx->sg_src = src;
++	}
++
++	return err;
+ }
+ 
+ /*
+@@ -580,7 +607,7 @@ int eip93_send_req(struct crypto_async_request *async,
+ 
+ 			rctx->sa_state_ctr_base = dma_map_single(eip93->dev, rctx->sa_state_ctr,
+ 								 sizeof(*rctx->sa_state_ctr),
+-								 DMA_TO_DEVICE);
++								 DMA_BIDIRECTIONAL);
+ 			err = dma_mapping_error(eip93->dev, rctx->sa_state_ctr_base);
+ 			if (err)
+ 				goto free_sa_state_ctr;
+@@ -588,7 +615,8 @@ int eip93_send_req(struct crypto_async_request *async,
+ 	}
+ 
+ 	rctx->sa_state_base = dma_map_single(eip93->dev, rctx->sa_state,
+-					     sizeof(*rctx->sa_state), DMA_TO_DEVICE);
++					     sizeof(*rctx->sa_state),
++					     DMA_BIDIRECTIONAL);
+ 	err = dma_mapping_error(eip93->dev, rctx->sa_state_base);
+ 	if (err)
+ 		goto free_sa_state_ctr_dma;
+@@ -603,6 +631,10 @@ skip_iv:
+ 	scoped_guard(spinlock_bh, &eip93->ring->idr_lock)
+ 		crypto_async_idr = idr_alloc(&eip93->ring->crypto_async_idr, async, 0,
+ 					     EIP93_RING_NUM - 1, GFP_ATOMIC);
++	if (crypto_async_idr < 0) {
++		err = crypto_async_idr;
++		goto free_sa_state_ctr_dma;
++	}
+ 
+ 	cdesc.user_id = FIELD_PREP(EIP93_PE_USER_ID_CRYPTO_IDR, (u16)crypto_async_idr) |
+ 			FIELD_PREP(EIP93_PE_USER_ID_DESC_FLAGS, rctx->desc_flags);
+@@ -631,15 +663,17 @@ free_sa_state_ctr_dma:
+ 	if (rctx->sa_state_ctr)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_ctr_base,
+ 				 sizeof(*rctx->sa_state_ctr),
+-				 DMA_TO_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ free_sa_state_ctr:
+ 	kfree(rctx->sa_state_ctr);
++	rctx->sa_state_ctr = NULL;
+ 	if (rctx->sa_state)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_base,
+ 				 sizeof(*rctx->sa_state),
+-				 DMA_TO_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ free_sa_state:
+ 	kfree(rctx->sa_state);
++	rctx->sa_state = NULL;
+ 
+ 	return err;
+ }
+@@ -663,7 +697,7 @@ void eip93_unmap_dma(struct eip93_device *eip93, struct eip93_cipher_reqctx *rct
+ 		     DMA_TO_DEVICE);
+ 
+ 	if (rctx->sg_src != reqsrc)
+-		eip93_free_sg_copy(len +  rctx->authsize, &rctx->sg_src);
++		eip93_free_sg_copy(&rctx->sg_src, rctx->sg_src_order);
+ 
+ 	dma_unmap_sg(eip93->dev, rctx->sg_dst, rctx->dst_nents,
+ 		     DMA_BIDIRECTIONAL);
+@@ -684,7 +718,7 @@ process_tag:
+ 	if (rctx->sg_dst != reqdst) {
+ 		sg_copy_from_buffer(reqdst, sg_nents(reqdst),
+ 				    sg_virt(rctx->sg_dst), len + authsize);
+-		eip93_free_sg_copy(len + rctx->authsize, &rctx->sg_dst);
++		eip93_free_sg_copy(&rctx->sg_dst, rctx->sg_dst_order);
+ 	}
+ }
+ 
+@@ -694,12 +728,12 @@ void eip93_handle_result(struct eip93_device *eip93, struct eip93_cipher_reqctx
+ 	if (rctx->sa_state_ctr)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_ctr_base,
+ 				 sizeof(*rctx->sa_state_ctr),
+-				 DMA_FROM_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ 
+ 	if (rctx->sa_state)
+ 		dma_unmap_single(eip93->dev, rctx->sa_state_base,
+ 				 sizeof(*rctx->sa_state),
+-				 DMA_FROM_DEVICE);
++				 DMA_BIDIRECTIONAL);
+ 
+ 	if (!IS_ECB(rctx->flags))
+ 		memcpy(reqiv, rctx->sa_state->state_iv, rctx->ivsize);
+--- a/drivers/crypto/inside-secure/eip93/eip93-hash.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-hash.c
+@@ -67,7 +67,7 @@ void eip93_hash_handle_result(struct crypto_async_request *async, int err)
+ 	int i;
+ 
+ 	dma_unmap_single(eip93->dev, rctx->sa_state_base,
+-			 sizeof(*sa_state), DMA_FROM_DEVICE);
++			 sizeof(*sa_state), DMA_BIDIRECTIONAL);
+ 
+ 	/*
+ 	 * With partial_hash assume SHA256_DIGEST_SIZE buffer is passed.
+@@ -406,7 +406,7 @@ static int eip93_hash_update(struct ahash_request *req)
+ 
+ 	rctx->sa_state_base = dma_map_single(eip93->dev, sa_state,
+ 					     sizeof(*sa_state),
+-					     DMA_TO_DEVICE);
++					     DMA_BIDIRECTIONAL);
+ 	ret = dma_mapping_error(eip93->dev, rctx->sa_state_base);
+ 	if (ret)
+ 		return ret;
+@@ -430,7 +430,7 @@ free_sa_record:
+ 
+ free_sa_state:
+ 	dma_unmap_single(eip93->dev, rctx->sa_state_base,
+-			 sizeof(*sa_state), DMA_TO_DEVICE);
++			 sizeof(*sa_state), DMA_BIDIRECTIONAL);
+ 
+ 	return ret;
+ }
+@@ -482,7 +482,7 @@ static int __eip93_hash_final(struct ahash_request *req, bool map_dma)
+ 	if (map_dma) {
+ 		rctx->sa_state_base = dma_map_single(eip93->dev, sa_state,
+ 						     sizeof(*sa_state),
+-						     DMA_TO_DEVICE);
++						     DMA_BIDIRECTIONAL);
+ 		ret = dma_mapping_error(eip93->dev, rctx->sa_state_base);
+ 		if (ret)
+ 			return ret;
+@@ -511,7 +511,7 @@ free_blocks:
+ 
+ free_sa_state:
+ 	dma_unmap_single(eip93->dev, rctx->sa_state_base,
+-			 sizeof(*sa_state), DMA_TO_DEVICE);
++			 sizeof(*sa_state), DMA_BIDIRECTIONAL);
+ 
+ 	return ret;
+ }
+@@ -534,7 +534,7 @@ static int eip93_hash_finup(struct ahash_request *req)
+ 	if (rctx->len + req->nbytes || IS_HMAC(ctx->flags)) {
+ 		rctx->sa_state_base = dma_map_single(eip93->dev, sa_state,
+ 						     sizeof(*sa_state),
+-						     DMA_TO_DEVICE);
++						     DMA_BIDIRECTIONAL);
+ 		ret = dma_mapping_error(eip93->dev, rctx->sa_state_base);
+ 		if (ret)
+ 			return ret;
+@@ -558,7 +558,7 @@ free_sa_record:
+ 			 sizeof(*sa_record), DMA_TO_DEVICE);
+ free_sa_state:
+ 	dma_unmap_single(eip93->dev, rctx->sa_state_base,
+-			 sizeof(*sa_state), DMA_TO_DEVICE);
++			 sizeof(*sa_state), DMA_BIDIRECTIONAL);
+ 
+ 	return ret;
+ }
