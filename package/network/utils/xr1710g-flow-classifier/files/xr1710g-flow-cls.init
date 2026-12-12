@@ -1,0 +1,127 @@
+#!/bin/sh /etc/rc.common
+#
+# XR-23 tc-bpf flow classifier attachment.
+#
+# clsact may be shared with qosify/CAKE, so stop_service removes only this
+# package's filters (matched by prio) and never deletes the qdisc itself.
+
+START=95
+
+USE_PROCD=1
+
+BPF_OBJ=/usr/lib/bpf/xr1710g_flow_cls.o
+BPF_SEC=classifier
+
+attach_one() {
+	local dev="$1"
+	local dir="$2"
+	local prio="$3"
+
+	if [ ! -e "/sys/class/net/$dev" ]; then
+		logger -t xr1710g-flow-cls "netdev $dev not present, skipped"
+		return 0
+	fi
+
+	tc qdisc add dev "$dev" clsact 2>/dev/null
+	if ! tc qdisc show dev "$dev" | grep -q clsact; then
+		logger -t xr1710g-flow-cls "clsact qdisc unavailable on $dev"
+		return 1
+	fi
+
+	tc filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
+	if ! tc filter add dev "$dev" "$dir" prio "$prio" protocol all \
+			bpf da obj "$BPF_OBJ" sec "$BPF_SEC"; then
+		logger -t xr1710g-flow-cls "attach failed on $dev/$dir"
+		return 1
+	fi
+
+	logger -t xr1710g-flow-cls "attached $dir classifier prio $prio on $dev"
+	return 0
+}
+
+attach_device() {
+	local dev="$1"
+	local direction
+	local prio
+
+	config_get direction classifier direction both
+	config_get prio classifier prio 1
+	case "$prio" in
+	''|*[!0-9]*) prio=1 ;;
+	esac
+
+	case "$direction" in
+	ingress)
+		attach_one "$dev" ingress "$prio" || XR_RC=1
+		;;
+	egress)
+		attach_one "$dev" egress "$prio" || XR_RC=1
+		;;
+	*)
+		attach_one "$dev" ingress "$prio" || XR_RC=1
+		attach_one "$dev" egress "$prio" || XR_RC=1
+		;;
+	esac
+}
+
+detach_device() {
+	local dev="$1"
+	local direction
+	local prio
+
+	config_get direction classifier direction both
+	config_get prio classifier prio 1
+	case "$prio" in
+	''|*[!0-9]*) prio=1 ;;
+	esac
+
+	[ -e "/sys/class/net/$dev" ] || return 0
+
+	case "$direction" in
+	ingress)
+		tc filter del dev "$dev" ingress prio "$prio" 2>/dev/null
+		;;
+	egress)
+		tc filter del dev "$dev" egress prio "$prio" 2>/dev/null
+		;;
+	*)
+		tc filter del dev "$dev" ingress prio "$prio" 2>/dev/null
+		tc filter del dev "$dev" egress prio "$prio" 2>/dev/null
+		;;
+	esac
+}
+
+start_service() {
+	local enabled
+
+	config_load xr1710g-flow-cls
+	config_get_bool enabled classifier enabled 0
+
+	if [ "$enabled" != 1 ]; then
+		logger -t xr1710g-flow-cls "disabled in /etc/config/xr1710g-flow-cls"
+		return 0
+	fi
+
+	if ! command -v tc >/dev/null 2>&1; then
+		logger -t xr1710g-flow-cls "tc not installed"
+		return 1
+	fi
+
+	if [ ! -r "$BPF_OBJ" ]; then
+		logger -t xr1710g-flow-cls "missing BPF object $BPF_OBJ"
+		return 1
+	fi
+
+	XR_RC=0
+	config_list_foreach classifier device attach_device
+	return "$XR_RC"
+}
+
+stop_service() {
+	config_load xr1710g-flow-cls
+	config_list_foreach classifier device detach_device
+}
+
+service_triggers() {
+	procd_add_reload_trigger xr1710g-flow-cls
+}

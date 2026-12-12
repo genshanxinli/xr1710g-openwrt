@@ -1,0 +1,71 @@
+#
+# Copyright (C) 2026 genshanxinli
+#
+# This is free software, licensed under the GNU General Public License v2.
+# See /LICENSE for more information.
+#
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=xr1710g-flow-classifier
+PKG_RELEASE:=1
+
+PKG_LICENSE:=GPL-2.0-only
+PKG_MAINTAINER:=genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+
+PKG_BUILD_DEPENDS:=bpf-headers
+PKG_FLAGS:=nonshared
+
+# XR-23 build-time classifier knobs.  They can be overridden on the make
+# command line for a bench build, e.g.
+#   make XR_FLOW_ELEPHANT_BYTES=4194304 XR_FLOW_MARK=0x7 XR_FLOW_DSCP=0x0a
+# Runtime attachment (which netdevs, direction, prio) stays in UCI.
+XR_FLOW_ELEPHANT_BYTES ?= 1048576
+XR_FLOW_MARK ?= 1
+XR_FLOW_DSCP ?= 8
+XR_FLOW_CFLAGS:= \
+	-DXR_FLOW_ELEPHANT_BYTES=$(XR_FLOW_ELEPHANT_BYTES) \
+	-DXR_FLOW_MARK=$(XR_FLOW_MARK) \
+	-DXR_FLOW_DSCP=$(XR_FLOW_DSCP)
+
+include $(INCLUDE_DIR)/package.mk
+include $(INCLUDE_DIR)/bpf.mk
+
+define Package/xr1710g-flow-classifier
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=XR-23 tc-bpf elephant/mouse flow classifier (opt-in)
+  DEPENDS:=+tc-bpf +kmod-sched-bpf +kmod-sched-core $(BPF_DEPENDS)
+endef
+
+define Package/xr1710g-flow-classifier/description
+  Opt-in lab package for the Gemtek XR1710G / Airoha AN7581 gateway.
+
+  Attaches a tc clsact direct-action eBPF classifier to the netdevs listed
+  in /etc/config/xr1710g-flow-cls.  Per-flow byte counters live in a small
+  LRU hash; flows above the elephant threshold get an skb mark (for the PPE
+  offload path) and a DSCP hint, while mouse/interactive flows stay
+  untouched so CAKE and other software QoS paths keep seeing them.
+endef
+
+define Build/Compile
+	$(call CompileBPF,$(PKG_BUILD_DIR)/xr1710g_flow_cls.bpf.c,$(XR_FLOW_CFLAGS))
+endef
+
+define Package/xr1710g-flow-classifier/conffiles
+/etc/config/xr1710g-flow-cls
+endef
+
+define Package/xr1710g-flow-classifier/install
+	$(INSTALL_DIR) $(1)/usr/lib/bpf
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/xr1710g_flow_cls.bpf.o \
+		$(1)/usr/lib/bpf/xr1710g_flow_cls.o
+	$(INSTALL_BIN) ./files/xr1710g-flow-cls.init \
+		$(1)/etc/init.d/xr1710g-flow-cls
+	$(INSTALL_CONF) ./files/xr1710g-flow-cls.conf \
+		$(1)/etc/config/xr1710g-flow-cls
+endef
+
+$(eval $(call BuildPackage,xr1710g-flow-classifier))
