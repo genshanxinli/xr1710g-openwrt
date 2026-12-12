@@ -1,0 +1,364 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 16:00:00 +0800
+Subject: [PATCH] net: airoha: offload DS-Lite/6RD tunnel flows and gate 802.1ad
+
+Program PPE FoE entries for IPv4-in-IPv6 (DS-Lite) and IPv6-in-IPv4 (6RD)
+tunnel flows and keep 802.1ad service tags the entry cannot represent on
+the software path.
+
+The PPE packet types already existed but the hash walker hit WARN_ON_ONCE
+and returned entry 0 for both, so a tunnel flow could never be installed
+without a spurious warning. Compute the DS-Lite hash over the
+decapsulated inner IPv4 tuple and the 6RD hash over the inner IPv6 tuple,
+select the matching payload layout in airoha_ppe_foe_entry_prepare(),
+program IB1 TUNNEL_DECAP plus the priority/DSCP, and write the inner
+tuples and the outer IPv4 pair through the dedicated setters.
+airoha_ppe_foe_compare_entry() now compares the tunnel payload up to
+ib2 so two 6RD flows sharing an inner tuple but using different outer
+endpoints do not clobber each other.
+
+Flow replacement derives the tunnel type from the inner address type plus
+the ENC dissector keys exported by nf_flow_table for LWT flows: inner
+IPv4 with an IPv6 outer becomes IPV4_DSLITE, inner IPv6 with an IPv4
+outer becomes IPV6_6RD. Combinations the entry cannot describe (missing
+outer addresses, partial masks, MANGLE, VLAN push, PPPoE push) fall back
+to the software path instead of programming a wrong entry.
+
+The entry format carries no outer TPID, so an 802.1ad VLAN (outer or
+stacked) is rejected explicitly and stays in software, while plain
+802.1Q and 0x8100-stacked QinQ flows keep their previous behaviour.
+
+Zero functional change for IPv4, IPv6, PPPoE and 802.1Q VLAN offload.
+
+Origin: local, xr1710g XR-14
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -471,6 +471,42 @@ struct airoha_foe_ipv4_dslite {
+ 	struct airoha_foe_mac_info l2;
+ };
+ 
++/* IPv6-in-IPv4 (6RD) entries match the inner IPv6 flow and carry the outer
++ * IPv4 tunnel endpoints used by the encapsulation. The payload is kept
++ * within PPE_ENTRY_SIZE (80 bytes including ib1).
++ */
++struct airoha_foe_ipv6_6rd {
++	u32 src_ip[4];
++	u32 dest_ip[4];
++
++	union {
++		struct {
++			u16 dest_port;
++			u16 src_port;
++		};
++		struct {
++			u8 protocol;
++			u8 pad[3]; /* fill with 0xa5a5a5 */
++		};
++		u32 ports;
++	};
++
++	u32 tunnel_src_ip;
++	u32 tunnel_dest_ip;
++
++	u16 hdr_csum;
++	u8 dscp;
++	u8 ttl;
++
++	u32 data;
++
++	u32 ib2;
++
++	struct airoha_foe_mac_info_common l2;
++
++	u32 meter;
++};
++
+ struct airoha_foe_ipv6 {
+ 	u32 src_ip[4];
+ 	u32 dest_ip[4];
+@@ -505,6 +541,7 @@ struct airoha_foe_entry {
+ 				struct airoha_foe_ipv4 ipv4;
+ 				struct airoha_foe_ipv4_dslite dslite;
+ 				struct airoha_foe_ipv6 ipv6;
++				struct airoha_foe_ipv6_6rd ipv6_6rd;
+ 				DECLARE_FLEX_ARRAY(u32, d);
+ 			};
+ 		};
+@@ -551,6 +588,12 @@ struct airoha_flow_data {
+ 		u16 sid;
+ 		u8 num;
+ 	} pppoe;
++
++	/* Outer IPv4 endpoints of a 6RD (IPv6-in-IPv4) flow. */
++	struct {
++		__be32 src_addr;
++		__be32 dst_addr;
++	} tunnel_v4;
+ };
+ 
+ enum airoha_flow_entry_type {
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -404,6 +404,9 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, data->vlan.num) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, data->vlan.num) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num);
++	/* Tunnel flows are matched on the decapsulated inner tuple. */
++	if (type == PPE_PKT_TYPE_IPV4_DSLITE || type == PPE_PKT_TYPE_IPV6_6RD)
++		val |= AIROHA_FOE_IB1_BIND_TUNNEL_DECAP;
+ 	if (type != PPE_PKT_TYPE_BRIDGE && !bridged)
+ 		val |= AIROHA_FOE_IB1_BIND_TTL;
+ 	hwe->ib1 = val;
+@@ -481,6 +484,16 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 		hwe->bridge.data = qdata;
+ 		hwe->bridge.ib2 = val;
+ 		l2 = &hwe->bridge.l2.common;
++	} else if (type == PPE_PKT_TYPE_IPV4_DSLITE) {
++		hwe->dslite.data = qdata;
++		hwe->dslite.ib2 = val;
++		hwe->dslite.priority = dsfield;
++		l2 = &hwe->dslite.l2.common;
++	} else if (type == PPE_PKT_TYPE_IPV6_6RD) {
++		hwe->ipv6_6rd.data = qdata;
++		hwe->ipv6_6rd.ib2 = val;
++		hwe->ipv6_6rd.dscp = dsfield;
++		l2 = &hwe->ipv6_6rd.l2;
+ 	} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+ 		hwe->ipv6.data = qdata;
+ 		hwe->ipv6.ib2 = val;
+@@ -499,8 +512,12 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 		struct airoha_foe_mac_info *mac_info;
+ 
+ 		l2->src_mac_hi = get_unaligned_be32(data->eth.h_source);
+-		hwe->ipv4.l2.src_mac_lo =
+-			get_unaligned_be16(data->eth.h_source + 4);
++		if (type == PPE_PKT_TYPE_IPV4_DSLITE)
++			hwe->dslite.l2.src_mac_lo =
++				get_unaligned_be16(data->eth.h_source + 4);
++		else
++			hwe->ipv4.l2.src_mac_lo =
++				get_unaligned_be16(data->eth.h_source + 4);
+ 
+ 		mac_info = (struct airoha_foe_mac_info *)l2;
+ 		mac_info->pppoe_id = data->pppoe.sid;
+@@ -542,10 +559,18 @@ static int airoha_ppe_foe_entry_set_ipv4_tuple(struct airoha_foe_entry *hwe,
+ 			break;
+ 		}
+ 		fallthrough;
+-	case PPE_PKT_TYPE_IPV4_DSLITE:
+ 	case PPE_PKT_TYPE_IPV4_ROUTE:
+ 		t = &hwe->ipv4.orig_tuple;
+ 		break;
++	case PPE_PKT_TYPE_IPV4_DSLITE:
++		t = &hwe->dslite.ip4;
++		break;
++	case PPE_PKT_TYPE_IPV6_6RD:
++		hwe->ipv6_6rd.tunnel_src_ip =
++			be32_to_cpu(data->tunnel_v4.src_addr);
++		hwe->ipv6_6rd.tunnel_dest_ip =
++			be32_to_cpu(data->tunnel_v4.dst_addr);
++		return 0;
+ 	default:
+ 		WARN_ON_ONCE(1);
+ 		return -EINVAL;
+@@ -570,8 +595,20 @@ static int airoha_ppe_foe_entry_set_ipv6_tuple(struct airoha_foe_entry *hwe,
+ 	u32 *src, *dest;
+ 
+ 	switch (type) {
+-	case PPE_PKT_TYPE_IPV6_ROUTE_5T:
++	case PPE_PKT_TYPE_IPV4_DSLITE:
++		/* The PPE entry has no room for the outer IPv6 endpoints. */
++		return -EOPNOTSUPP;
+ 	case PPE_PKT_TYPE_IPV6_6RD:
++		hwe->ipv6_6rd.src_port = be16_to_cpu(data->src_port);
++		hwe->ipv6_6rd.dest_port = be16_to_cpu(data->dst_port);
++		hwe->ipv6_6rd.tunnel_src_ip =
++			be32_to_cpu(data->tunnel_v4.src_addr);
++		hwe->ipv6_6rd.tunnel_dest_ip =
++			be32_to_cpu(data->tunnel_v4.dst_addr);
++		src = hwe->ipv6_6rd.src_ip;
++		dest = hwe->ipv6_6rd.dest_ip;
++		break;
++	case PPE_PKT_TYPE_IPV6_ROUTE_5T:
+ 		hwe->ipv6.src_port = be16_to_cpu(data->src_port);
+ 		hwe->ipv6.dest_port = be16_to_cpu(data->dst_port);
+ 		fallthrough;
+@@ -629,7 +666,25 @@ static u32 airoha_ppe_foe_get_entry_hash(struct airoha_ppe *ppe,
+ 		break;
+ 	}
+ 	case PPE_PKT_TYPE_IPV4_DSLITE:
++		/* DS-Lite entries match the decapsulated inner IPv4 flow. */
++		hv1 = hwe->dslite.ip4.ports;
++		hv2 = hwe->dslite.ip4.dest_ip;
++		hv3 = hwe->dslite.ip4.src_ip;
++		break;
+ 	case PPE_PKT_TYPE_IPV6_6RD:
++		/* The PPE hashes the inner IPv6 flow; the outer IPv4 pair
++		 * lives in the entry payload and is covered by the compare
++		 * prefix below.
++		 */
++		hv1 = hwe->ipv6_6rd.src_ip[3] ^ hwe->ipv6_6rd.dest_ip[3];
++		hv1 ^= hwe->ipv6_6rd.ports;
++
++		hv2 = hwe->ipv6_6rd.src_ip[2] ^ hwe->ipv6_6rd.dest_ip[2];
++		hv2 ^= hwe->ipv6_6rd.dest_ip[0];
++
++		hv3 = hwe->ipv6_6rd.src_ip[1] ^ hwe->ipv6_6rd.dest_ip[1];
++		hv3 ^= hwe->ipv6_6rd.src_ip[0];
++		break;
+ 	default:
+ 		WARN_ON_ONCE(1);
+ 		return 0;
+@@ -913,7 +968,11 @@ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
+ 	if ((hwe->ib1 ^ e->data.ib1) & AIROHA_FOE_IB1_BIND_UDP)
+ 		return false;
+ 
+-	if (type > PPE_PKT_TYPE_IPV4_DSLITE)
++	if (type == PPE_PKT_TYPE_IPV4_DSLITE)
++		len = offsetof(struct airoha_foe_entry, dslite.ib2);
++	else if (type == PPE_PKT_TYPE_IPV6_6RD)
++		len = offsetof(struct airoha_foe_entry, ipv6_6rd.ib2);
++	else if (type > PPE_PKT_TYPE_IPV4_DSLITE)
+ 		len = offsetof(struct airoha_foe_entry, ipv6.data);
+ 	else
+ 		len = offsetof(struct airoha_foe_entry, ipv4.ib2);
+@@ -1478,6 +1537,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
+ 	bool has_prio = false;
++	bool tunnel = false;
++	bool enc = false;
++	u16 enc_type = 0;
+ 	u16 addr_type = 0;
+ 	u32 prio = 0;
+ 
+@@ -1502,6 +1564,38 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* Tunnel offload: nf_flow_table exposes the outer endpoints through
++	 * the ENC dissector keys for LWT-encapsulated flows.
++	 */
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL)) {
++		struct flow_match_control match;
++
++		flow_rule_match_enc_control(rule, &match);
++		enc_type = match.key->addr_type;
++		enc = true;
++	}
++
++	/* The PPE entry only carries the VLAN id, not the outer TPID, so
++	 * 802.1ad service tags always stay on the software path instead of
++	 * being emitted with the wrong 0x8100 tag. A stacked 0x8100 pair
++	 * (QinQ with plain VLAN tags) keeps working as before.
++	 */
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++		struct flow_match_vlan match;
++
++		flow_rule_match_vlan(rule, &match);
++		if (match.key->vlan_tpid == htons(ETH_P_8021AD))
++			return -EOPNOTSUPP;
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
++		struct flow_match_vlan match;
++
++		flow_rule_match_cvlan(rule, &match);
++		if (match.key->vlan_tpid != htons(ETH_P_8021Q))
++			return -EOPNOTSUPP;
++	}
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
+ 		struct flow_match_basic match;
+ 
+@@ -1520,6 +1614,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 	switch (addr_type) {
+ 	case 0:
++		if (enc)
++			return -EOPNOTSUPP;
++
+ 		offload_type = PPE_PKT_TYPE_BRIDGE;
+ 		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
+ 			struct flow_match_eth_addrs match;
+@@ -1533,18 +1630,56 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		break;
+ 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
+ 		offload_type = PPE_PKT_TYPE_IPV4_HNAPT;
++		if (!enc)
++			break;
++
++		/* IPv4 inside an IPv6 tunnel is DS-Lite. */
++		if (enc_type != FLOW_DISSECTOR_KEY_IPV6_ADDRS)
++			return -EOPNOTSUPP;
++		if (!flow_rule_match_key(rule,
++					 FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS))
++			return -EOPNOTSUPP;
++
++		offload_type = PPE_PKT_TYPE_IPV4_DSLITE;
+ 		break;
+ 	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
+ 		offload_type = PPE_PKT_TYPE_IPV6_ROUTE_5T;
++		if (!enc)
++			break;
++
++		/* IPv6 inside an IPv4 tunnel is 6RD. The entry can hold the
++		 * outer IPv4 endpoints, so require a fully-matched pair.
++		 */
++		if (enc_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS)
++			return -EOPNOTSUPP;
++		if (!flow_rule_match_key(rule,
++					 FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS))
++			return -EOPNOTSUPP;
++
++		{
++			struct flow_match_ipv4_addrs addrs;
++
++			flow_rule_match_enc_ipv4_addrs(rule, &addrs);
++			if (!addrs.key->src || !addrs.key->dst ||
++			    addrs.mask->src != 0xffffffff ||
++			    addrs.mask->dst != 0xffffffff)
++				return -EOPNOTSUPP;
++			data.tunnel_v4.src_addr = addrs.key->src;
++			data.tunnel_v4.dst_addr = addrs.key->dst;
++		}
++		offload_type = PPE_PKT_TYPE_IPV6_6RD;
+ 		break;
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	tunnel = offload_type == PPE_PKT_TYPE_IPV4_DSLITE ||
++		 offload_type == PPE_PKT_TYPE_IPV6_6RD;
++
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		switch (act->id) {
+ 		case FLOW_ACTION_MANGLE:
+-			if (offload_type == PPE_PKT_TYPE_BRIDGE)
++			if (offload_type == PPE_PKT_TYPE_BRIDGE || tunnel)
+ 				return -EOPNOTSUPP;
+ 
+ 			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH)
+@@ -1560,7 +1695,10 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+-			if (data.vlan.num == 2 ||
++			/* Tunnel flows cannot push tags, and the entry has no
++			 * field for the 802.1ad outer TPID.
++			 */
++			if (data.vlan.num == 2 || tunnel ||
+ 			    act->vlan.proto != htons(ETH_P_8021Q))
+ 				return -EOPNOTSUPP;
+ 
+@@ -1571,7 +1709,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		case FLOW_ACTION_VLAN_POP:
+ 			break;
+ 		case FLOW_ACTION_PPPOE_PUSH:
+-			if (data.pppoe.num == 1 || data.vlan.num == 2)
++			if (data.pppoe.num == 1 || data.vlan.num == 2 || tunnel)
+ 				return -EOPNOTSUPP;
+ 
+ 			data.pppoe.sid = act->pppoe.sid;
