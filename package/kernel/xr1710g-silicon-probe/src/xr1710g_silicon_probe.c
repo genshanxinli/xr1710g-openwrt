@@ -64,6 +64,7 @@ static const struct {
 	{ 0x1fbf0000, 0x1fbf0800, "UART1-5/watchdog/pinctrl+GPIO syscon (gpio43/44/46)" },
 	{ 0x1fbf8000, 0x1fbf8300, "I2C0/1" },
 	{ 0x1fa5a000, 0x1fa5d000, "PCIe PHY PMA" },
+	{ 0x1fbe3400, 0x1fbe3500, "PCIe pbus-csr" },
 	{ 0x1fc00000, 0x1fc80000, "PCIe0/1/2 MAC/CSR" },
 };
 

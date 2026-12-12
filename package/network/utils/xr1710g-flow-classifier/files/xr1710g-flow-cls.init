@@ -2,15 +2,12 @@
 #
 # XR-23 tc-bpf flow classifier attachment.
 #
-# clsact and chain 0 are shared with qosify/CAKE, and tc filter deletion is
-# "everything matching this selector", not "this package".  So this package
-# keeps its BPF filter in a private chain (BPF_CHAIN), reached, like every
-# non-zero chain, through an explicit "goto chain" from chain 0, and detaches
-# only that chain plus the one matchall jump it installed.  qosify's own
-# filters at prio 1 in chain 0 are never touched.
-#
-# Applied attachments are recorded in STATE_FILE, so stop detaches exactly
-# what start attached even if UCI changed in between.
+# clsact may be shared with qosify/CAKE, and tc filter deletion is
+# selector-based, so this package keeps its filter at a high package-owned
+# prio (default 1000) in chain 0 and detaches only the {dev,dir,prio}
+# entries it recorded in STATE_FILE.  act_goto (CONFIG_NET_ACT_GOTO) is not
+# built by kmod-sched-core in this tree, so a private tc chain reached via
+# "action goto chain" is not available and must not be used.
 
 START=95
 
@@ -18,12 +15,32 @@ USE_PROCD=1
 
 BPF_OBJ=/usr/lib/bpf/xr1710g_flow_cls.o
 BPF_SEC=classifier
-BPF_CHAIN=1000
 STATE_FILE=/var/run/xr1710g-flow-cls.state
 STATE_TMP=$STATE_FILE.tmp
 
 record() {
 	printf '%s %s %s\n' "$1" "$2" "$3" >> "$STATE_TMP"
+}
+
+detach_one() {
+	local dev="$1"
+	local dir="$2"
+	local prio="$3"
+
+	[ -e "/sys/class/net/$dev" ] || return 0
+	tc filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
+}
+
+detach_state() {
+	local dev dir prio
+
+	[ -r "$STATE_FILE" ] || return 0
+	while read -r dev dir prio; do
+		[ -n "$dev" ] || continue
+		[ -n "$dir" ] || continue
+		detach_one "$dev" "$dir" "$prio"
+	done < "$STATE_FILE"
+	rm -f "$STATE_FILE"
 }
 
 attach_one() {
@@ -42,26 +59,17 @@ attach_one() {
 		return 1
 	fi
 
-	# Clear leftovers in this package's private chain only.
-	tc filter del dev "$dev" "$dir" chain "$BPF_CHAIN" 2>/dev/null
-
-	# chain 0 is traversed by default; other chains only run after a goto.
-	tc filter del dev "$dev" "$dir" prio "$prio" chain 0 2>/dev/null
+	# Clear a leftover filter of ours at this prio, then install the BPF
+	# filter directly in chain 0.  The prio is package-owned (default
+	# 1000), well away from the prio 1 qosify/CAKE uses.
+	tc filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
 	if ! tc filter add dev "$dev" "$dir" protocol all prio "$prio" \
-			matchall action goto chain "$BPF_CHAIN"; then
-		logger -t xr1710g-flow-cls "chain jump failed on $dev/$dir"
-		return 1
-	fi
-
-	if ! tc filter add dev "$dev" "$dir" protocol all chain "$BPF_CHAIN" \
 			bpf da obj "$BPF_OBJ" sec "$BPF_SEC"; then
 		logger -t xr1710g-flow-cls "attach failed on $dev/$dir"
-		tc filter del dev "$dev" "$dir" prio "$prio" chain 0 2>/dev/null
-		tc filter del dev "$dev" "$dir" chain "$BPF_CHAIN" 2>/dev/null
 		return 1
 	fi
 
-	logger -t xr1710g-flow-cls "attached $dir prio $prio into chain $BPF_CHAIN on $dev"
+	logger -t xr1710g-flow-cls "attached $dir classifier prio $prio on $dev"
 	record "$dev" "$dir" "$prio"
 	return 0
 }
@@ -91,24 +99,18 @@ attach_device() {
 	esac
 }
 
-detach_one() {
-	local dev="$1"
-	local dir="$2"
-
-	[ -e "/sys/class/net/$dev" ] || return 0
-
-	tc filter del dev "$dev" "$dir" prio "$3" chain 0 2>/dev/null
-	tc filter del dev "$dev" "$dir" chain "$BPF_CHAIN" 2>/dev/null
-}
-
 start_service() {
 	local enabled
 
 	config_load xr1710g-flow-cls
 	config_get_bool enabled classifier enabled 0
 
+	# Whatever start decides, the filters applied by an earlier start are
+	# detach-able: either they are replaced by the new run or this is the
+	# "disabled now" transition that has to clean up after itself.
+	detach_state
+
 	if [ "$enabled" != 1 ]; then
-		rm -f "$STATE_FILE"
 		logger -t xr1710g-flow-cls "disabled in /etc/config/xr1710g-flow-cls"
 		return 0
 	fi
@@ -131,14 +133,7 @@ start_service() {
 }
 
 stop_service() {
-	local dev dir prio
-
-	[ -r "$STATE_FILE" ] || return 0
-	while read -r dev dir prio; do
-		[ -n "$dev" ] || continue
-		detach_one "$dev" "$dir" "$prio"
-	done < "$STATE_FILE"
-	rm -f "$STATE_FILE"
+	detach_state
 }
 
 service_triggers() {
