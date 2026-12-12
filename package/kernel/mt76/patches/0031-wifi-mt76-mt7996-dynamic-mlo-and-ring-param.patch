@@ -1,0 +1,278 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:54:00 +0800
+Subject: [PATCH] wifi: mt76: mt7996: add opt-in TX ring depth and dynamic MLO link selection
+
+Add the XR-34 skeleton for a parameterized NPU/WFDMA TX ring depth and
+load-aware MLO TX link selection. Both are off by default, so stock
+behaviour is unchanged unless a bench explicitly opts in:
+
+1. npu_tx_ring_size (uint, default 0): override the data TX ring depth
+   used by mt7996_dma_init(), mt7996_register_phy() and
+   mt7996_npu_hw_init(). 0 keeps the stock MT7996_TX_RING_SIZE (2048),
+   MT7996_NPU_TX_RING_SIZE (1024) and MT7996_NPU_TX_RING_SIZE / 2 (512)
+   depths bit for bit, so production behaviour is identical. A non-zero
+   value must be a power of two within [512, 2048]; anything else is
+   rejected with a dev_warn and the stock depth is kept. A dev_info
+   bench notice is logged when the override is honoured. The NPU TXD
+   regions go through the same helper, so every band's TXD region tracks
+   its ring depth 1:1 while the fixed 1024-entry RX TXD pool stays
+   untouched. The parameter is module load / boot only (0444) so the
+   depth cannot change under a live ring.
+
+2. dynamic_mlo_select (bool, default false): when enabled, MLO data
+   frames that mac80211 left without a link hint (802.3 or QoS data on
+   an MLO station, excluding EAPOL) no longer use the stock TID parity
+   choice between deflink and seclink. mt7996_mlo_select_link() scans
+   that pair under RCU, skips links with no mac80211 link sta or whose
+   wcid is no longer linked, and picks the link whose band TX queue has
+   the lowest queued depth. The per-flow skb->hash (falling back to
+   skb->priority) rotates the scan so equal loads keep a flow pinned to
+   one link. Frames mac80211 already hinted a link for keep their
+   hint: the selector only runs when IEEE80211_TX_CTRL_MLO_LINK reads
+   IEEE80211_LINK_UNSPECIFIED. Other links are not considered because
+   mt7996_get_tx_wcid() re-homes them to the deflink wcid, which would
+   desynchronise wcid and link_id. As mt76_connac_init_tx_queues()
+   points every AC queue of a band at the same q_tx[0] queue, the band
+   queue depth can only act as a tie-break: until per-link counters are
+   bench validated this mostly pins each flow by its hash.
+
+Both parameters are read with READ_ONCE() and only change the paths
+above when set.
+
+Origin: local, xr1710g XR-34
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index 4450d35..996c025 100644
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -4,10 +4,49 @@
+  */
+ 
+ #include <linux/iopoll.h>
++#include <linux/log2.h>
++#include <linux/moduleparam.h>
+ #include "mt7996.h"
+ #include "../dma.h"
+ #include "mac.h"
+ 
++static unsigned int npu_tx_ring_size;
++module_param(npu_tx_ring_size, uint, 0444);
++MODULE_PARM_DESC(npu_tx_ring_size,
++		 "Bench-only TX ring depth override, 0 = stock depth; "
++		 "otherwise a power of two in [512, 2048]");
++
++u32 mt7996_tx_ring_size(u32 stock)
++{
++	u32 size = READ_ONCE(npu_tx_ring_size);
++
++	if (!size || size < MT7996_TX_RING_SIZE_MIN ||
++	    size > MT7996_TX_RING_SIZE_MAX || !is_power_of_2(size))
++		return stock;
++
++	return size;
++}
++
++void mt7996_tx_ring_size_notice(struct mt7996_dev *dev)
++{
++	u32 size = READ_ONCE(npu_tx_ring_size);
++
++	if (!size)
++		return;
++
++	if (size < MT7996_TX_RING_SIZE_MIN || size > MT7996_TX_RING_SIZE_MAX ||
++	    !is_power_of_2(size)) {
++		dev_warn(dev->mt76.dev,
++			 "npu_tx_ring_size=%u rejected, keeping stock ring depth (want a power of two in [512, 2048])\n",
++			 size);
++		return;
++	}
++
++	dev_info(dev->mt76.dev,
++		 "npu_tx_ring_size=%u bench override of the TX ring depth\n",
++		 size);
++}
++
+ int mt7996_init_tx_queues(struct mt7996_phy *phy, int idx, int n_desc,
+ 			  int ring_base, struct mtk_wed_device *wed)
+ {
+@@ -670,6 +709,8 @@ int mt7996_dma_init(struct mt7996_dev *dev)
+ 	u32 hif1_ofs = 0;
+ 	int ret;
+ 
++	mt7996_tx_ring_size_notice(dev);
++
+ 	mt7996_dma_config(dev);
+ 
+ 	mt76_dma_attach(&dev->mt76);
+@@ -682,13 +723,13 @@ int mt7996_dma_init(struct mt7996_dev *dev)
+ 	/* init tx queue */
+ 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76))
+ 		ret = mt7996_init_tx_queues(&dev->phy, MT_TXQ_ID(0),
+-					    MT7996_NPU_TX_RING_SIZE,
++					    mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE),
+ 					    MT_TXQ_RING_BASE(0) + hif1_ofs,
+ 					    wed);
+ 	else
+ 		ret = mt7996_init_tx_queues(&dev->phy,
+ 					    MT_TXQ_ID(dev->mphy.band_idx),
+-					    MT7996_TX_RING_SIZE,
++					    mt7996_tx_ring_size(MT7996_TX_RING_SIZE),
+ 					    MT_TXQ_RING_BASE(0), wed);
+ 	if (ret)
+ 		return ret;
+diff --git a/mt7996/init.c b/mt7996/init.c
+index 07c11c8..a129ebd 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -818,7 +818,8 @@ static int mt7996_register_phy(struct mt7996_dev *dev, enum mt76_band_id band)
+ 	} else {
+ 		int size = is_mt7996(&dev->mt76) &&
+ 			   mt76_npu_device_active(&dev->mt76)
+-			   ? MT7996_NPU_TX_RING_SIZE / 2 : MT7996_TX_RING_SIZE;
++			   ? mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE / 2)
++			   : mt7996_tx_ring_size(MT7996_TX_RING_SIZE);
+ 
+ 		ret = mt7996_init_tx_queues(mphy->priv, MT_TXQ_ID(band), size,
+ 					    MT_TXQ_RING_BASE(band) + hif1_ofs,
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 51a443b..a9cb8ad 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/etherdevice.h>
++#include <linux/moduleparam.h>
+ #include <linux/timekeeping.h>
+ #include "coredump.h"
+ #include "mt7996.h"
+@@ -934,6 +935,73 @@ mt7996_tx_use_mgmt(struct mt7996_dev *dev, struct sk_buff *skb)
+ 	return false;
+ }
+ 
++static bool dynamic_mlo_select;
++module_param(dynamic_mlo_select, bool, 0644);
++MODULE_PARM_DESC(dynamic_mlo_select,
++		 "Select normally un-hinted MLO data TX links by queued load");
++
++/* XR-34: bench-only skeleton. Data frames on an MLO station without a
++ * mac80211 link hint are parked on the deflink/seclink pair by TID parity.
++ * When enabled, pick the pair member with the lowest queued load on its link
++ * band's TX queue instead, rotating the scan by the flow hash so equal loads
++ * keep a flow on one link. Only the deflink/seclink pair is considered
++ * because mt7996_get_tx_wcid() maps any other link wcid back to the deflink.
++ * The band loads are only a tie-break: mt76_connac_init_tx_queues() points
++ * every AC queue of a band at the same q_tx[0] queue, so until per-link
++ * counters are bench validated this mostly pins each flow by its hash.
++ */
++static u32 mt7996_mlo_link_load(struct mt7996_dev *dev, struct mt76_wcid *wcid)
++{
++	struct mt76_phy *mphy;
++
++	if (wcid->phy_idx >= ARRAY_SIZE(dev->mt76.phys))
++		return U32_MAX;
++
++	mphy = READ_ONCE(dev->mt76.phys[wcid->phy_idx]);
++	if (!mphy || !mphy->q_tx[MT_TXQ_BE])
++		return U32_MAX;
++
++	return (u32)READ_ONCE(mphy->q_tx[MT_TXQ_BE]->queued);
++}
++
++static u8 mt7996_mlo_select_link(struct mt7996_dev *dev, struct mt7996_sta *msta,
++				 struct ieee80211_sta *sta,
++				 struct sk_buff *skb)
++{
++	u8 links[] = { msta->deflink_id, msta->seclink_id };
++	u32 hash = READ_ONCE(skb->hash);
++	u32 best_load = U32_MAX;
++	u8 best = msta->deflink_id, start, i, count = 0;
++
++	start = (hash ?: (u32)skb->priority) & 1;
++
++	for (i = 0; i < ARRAY_SIZE(links); i++) {
++		struct mt7996_sta_link *msta_link;
++		u8 link_id = links[(start + i) & 1];
++		u32 load;
++
++		if (link_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++		    !rcu_dereference(sta->link[link_id]))
++			continue;
++
++		msta_link = mt7996_sta_link(msta, link_id);
++		if (!msta_link || !READ_ONCE(msta_link->wcid.link_valid))
++			continue;
++
++		load = mt7996_mlo_link_load(dev, &msta_link->wcid);
++		count++;
++		if (load < best_load) {
++			best = link_id;
++			best_load = load;
++		}
++	}
++
++	if (!count)
++		return msta->deflink_id;
++
++	return best;
++}
++
+ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			  struct ieee80211_sta *sta,
+@@ -980,6 +1048,15 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 		link_id = wcid->link_id;
+ 
+ 	rcu_read_lock();
++
++	/* XR-34: keep mac80211's own link hint if it set one */
++	if (READ_ONCE(dynamic_mlo_select) && msta && sta->mlo &&
++	    (is_8023 || ieee80211_is_data_qos(hdr->frame_control)) &&
++	    likely(tx_info->skb->protocol != cpu_to_be16(ETH_P_PAE)) &&
++	    u32_get_bits(info->control.flags, IEEE80211_TX_CTRL_MLO_LINK) ==
++	    IEEE80211_LINK_UNSPECIFIED)
++		link_id = mt7996_mlo_select_link(dev, msta, sta, tx_info->skb);
++
+ 	if (link_id != wcid->link_id && link_id != IEEE80211_LINK_UNSPECIFIED) {
+ 		if (msta) {
+ 			struct mt7996_sta_link *msta_link =
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 85bd9c3..dd3c585 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -28,6 +28,8 @@
+ #define MT7996_TSF_WRITE_TRIES		2
+ 
+ #define MT7996_TX_RING_SIZE		2048
++#define MT7996_TX_RING_SIZE_MIN		512
++#define MT7996_TX_RING_SIZE_MAX		2048
+ #define MT7996_TX_MCU_RING_SIZE		256
+ #define MT7996_TX_FWDL_RING_SIZE	128
+ 
+@@ -803,6 +805,8 @@ int mt7996_eeprom_get_target_power(struct mt7996_dev *dev,
+ 				   struct ieee80211_channel *chan);
+ s8 mt7996_eeprom_get_power_delta(struct mt7996_dev *dev, int band);
+ bool mt7996_eeprom_has_background_radar(struct mt7996_dev *dev);
++u32 mt7996_tx_ring_size(u32 stock);
++void mt7996_tx_ring_size_notice(struct mt7996_dev *dev);
+ int mt7996_dma_init(struct mt7996_dev *dev);
+ void mt7996_dma_reset(struct mt7996_dev *dev, bool force);
+ void mt7996_dma_prefetch(struct mt7996_dev *dev);
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index f7abe62..5ea14d3 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -629,9 +629,9 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
+ 	for (i = 0; i < ARRAY_SIZE(dev->npu_txd_addr); i += 3) {
+ 		int band = i && is_mt7996(&dev->mt76) ? MT_BAND2 : MT_BAND0;
+ 		u32 size = is_mt7996(&dev->mt76) ? band == MT_BAND2
+-						 ? MT7996_NPU_TX_RING_SIZE
+-						 : MT7996_NPU_RX_RING_SIZE / 2
+-						 : MT7996_TX_RING_SIZE;
++						 ? mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE)
++						 : mt7996_tx_ring_size(MT7996_NPU_RX_RING_SIZE / 2)
++						 : mt7996_tx_ring_size(MT7996_TX_RING_SIZE);
+ 
+ 		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * size,
+ 					 &dev->npu_txd_addr[i], GFP_KERNEL))
