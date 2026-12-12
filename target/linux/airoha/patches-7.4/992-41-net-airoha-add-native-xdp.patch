@@ -1,0 +1,657 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: add native XDP support
+
+Wire the airoha Gigabit Ethernet controller into the XDP fast path.
+
+RX buffers are handed out by the per RX queue page_pool, so the driver can
+build an xdp_buff straight from the DMA buffer without any copy.  While an
+XDP program is attached to a GDM port the RX path reserves
+XDP_PACKET_HEADROOM in front of the payload and allocates a full page per
+frame instead of half of it, keeping the payload capacity (and therefore the
+maximum frame size) unchanged.  The layout is recorded in every queue entry,
+so descriptors queued before the program was installed keep being handled by
+the regular skb path, and the RX path is byte for byte unchanged when no
+program is attached (xdp_prog == NULL).
+
+XDP is only run on linear frames received on non-LRO queues: LRO queues get
+frames aggregated by the hardware and a multi buffer frame cannot be
+described by a single xdp_buff.  The XDP program and LRO are mutually
+exclusive, the driver strips NETIF_F_LRO from the features of a port with an
+attached program and refuses XDP_SETUP_PROG while LRO is enabled.
+
+XDP_PASS builds the skb from the (possibly adjusted) xdp_buff pointers,
+XDP_DROP and XDP_ABORTED recycle the buffer through the page_pool,
+XDP_REDIRECT goes through xdp_do_redirect() with the per NAPI poll
+xdp_do_flush(), and XDP_TX (as .ndo_xdp_xmit) submits the frame to the QDMA
+TX ring, dropping it safely when the ring is full.  Frames submitted by
+XDP_TX are returned to the page_pool and frames mapped by .ndo_xdp_xmit are
+unmapped when the TX completion ring reports them.
+
+Origin: local, xr1710g XR-13
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -10,12 +10,14 @@
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
+ #include <linux/hrtimer.h>
++#include <linux/if_vlan.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ #include <net/dsa.h>
++#include <net/xdp.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+ #define AIROHA_MAX_NUM_GDM_DEVS		2
+@@ -38,6 +40,18 @@
+ #define AIROHA_NAPI_WEIGHT		128
+ #define AIROHA_RX_HEADROOM		(NET_SKB_PAD + NET_IP_ALIGN)
+ #define AIROHA_RX_LEN(_n)		((_n) - AIROHA_RX_HEADROOM)
++/*
++ * Headroom reserved in front of the packet payload while an XDP program is
++ * attached to a GDM port: BPF programs may call bpf_xdp_adjust_head() and
++ * the driver stores the xdp_frame at the beginning of the buffer.  The
++ * fragment is doubled (one full page instead of half of it) so that the
++ * payload capacity, and therefore the maximum frame size, does not shrink.
++ */
++#define AIROHA_XDP_HEADROOM		XDP_PACKET_HEADROOM
++#define AIROHA_XDP_FRAG_SIZE(_n)	((_n) * 2)
++#define AIROHA_XDP_MAX_MTU						\
++	(SKB_WITH_OVERHEAD(AIROHA_XDP_FRAG_SIZE(AIROHA_MAX_PACKET_SIZE) -	\
++			   AIROHA_XDP_HEADROOM) - VLAN_ETH_HLEN)
+ #define HW_DSCP_NUM			2048
+ #define IRQ_QUEUE_LEN(_n)		((_n) ? 1024 : 2048)
+ #define TX_DSCP_NUM			1024
+@@ -195,6 +209,10 @@
+ 	AIROHA_DMA_UNMAPPED,
+ 	AIROHA_DMA_MAP_SINGLE,
+ 	AIROHA_DMA_MAP_PAGE,
++	/* xdp_frame mapped by .ndo_xdp_xmit */
++	AIROHA_DMA_MAP_XDP_NDO,
++	/* page_pool backed buffer handed to the TX ring by XDP_TX */
++	AIROHA_DMA_XDP_PAGE,
+ };
+ 
+ struct airoha_queue_entry {
+@@ -202,12 +220,17 @@
+ 		void *buf;
+ 		struct {
+ 			struct list_head list;
+-			struct sk_buff *skb;
++			union {
++				struct sk_buff *skb;
++				struct xdp_frame *xdpf;
++			};
+ 			enum airoha_dma_map_type dma_type;
+ 		};
+ 	};
+ 	dma_addr_t dma_addr;
+ 	u16 dma_len;
++	u16 headroom;
++	u16 frag_size;
+ };
+ 
+ struct airoha_queue {
+@@ -230,6 +253,8 @@
+ 	struct napi_struct napi;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
++	struct xdp_rxq_info xdp_rxq;
++	bool xdp_redirect;
+ 
+ 	struct list_head tx_list;
+ };
+@@ -594,6 +619,8 @@
+ 	int users;
+ 	/* Per-device LRO refcount on this QDMA. */
+ 	int lro_users;
++	/* Number of GDM ports with an XDP program attached to this QDMA. */
++	int xdp_users;
+ 
+ 	struct airoha_irq_bank irq_banks[AIROHA_MAX_NUM_IRQ_BANKS];
+ 
+@@ -651,6 +678,9 @@
+ 	/* protect concurrent hw_stats and frag register accesses */
+ 	spinlock_t lock;
+ 
++	/* XDP program running on the RX path of this port. */
++	struct bpf_prog __rcu *xdp_prog;
++
+ 	struct metadata_dst *dsa_meta[AIROHA_MAX_DSA_PORTS];
+ };
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -824,11 +824,25 @@
+ 		struct airoha_queue_entry *e = &q->entry[q->head];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->head];
+ 		struct page *page;
++		u32 headroom, frag_size;
+ 		int offset;
+ 		u32 val;
+ 
++		headroom = AIROHA_RX_HEADROOM;
++		frag_size = q->buf_size;
++		/* While an XDP program is attached to this QDMA reserve the XDP
++		 * headroom and use a full page per frame, so that the payload
++		 * capacity is not reduced.  The layout is recorded in the
++		 * queue entry, buffers allocated before (or after) the program
++		 * was installed keep working.
++		 */
++		if (!airoha_qdma_is_lro_queue(q) && READ_ONCE(qdma->xdp_users)) {
++			headroom = AIROHA_XDP_HEADROOM;
++			frag_size = AIROHA_XDP_FRAG_SIZE(q->buf_size);
++		}
++
+ 		page = page_pool_dev_alloc_frag(q->page_pool, &offset,
+-						q->buf_size);
++						frag_size);
+ 		if (!page)
+ 			break;
+ 
+@@ -836,10 +850,12 @@
+ 		q->queued++;
+ 		nframes++;
+ 
+-		offset += AIROHA_RX_HEADROOM;
++		offset += headroom;
+ 		e->buf = page_address(page) + offset;
+ 		e->dma_addr = page_pool_get_dma_addr(page) + offset;
+-		e->dma_len = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
++		e->headroom = headroom;
++		e->frag_size = frag_size;
++		e->dma_len = SKB_WITH_OVERHEAD(frag_size - headroom);
+ 
+ 		WRITE_ONCE(desc->tcp_ts_reply, 0);
+ 		val = FIELD_PREP(QDMA_DESC_LEN_MASK, e->dma_len);
+@@ -1018,6 +1034,167 @@
+ 	return 0;
+ }
+ 
++/**
++ * airoha_qdma_xdp_prog - return the XDP program to run on a RX buffer
++ * @q: RX queue the descriptor belongs to
++ * @dev: GDM device the frame was received from
++ * @e: queue entry carrying the buffer
++ * @desc_ctrl: descriptor control word
++ *
++ * XDP is supported only on linear frames received on non-LRO queues, and
++ * only for buffers allocated with the XDP headroom, i.e. after the program
++ * has been installed on the port.
++ *
++ * Must be called with the RCU read lock held.
++ */
++static struct bpf_prog *
++airoha_qdma_xdp_prog(struct airoha_queue *q, struct airoha_gdm_dev *dev,
++		     struct airoha_queue_entry *e, u32 desc_ctrl)
++{
++	if (unlikely((desc_ctrl & QDMA_DESC_MORE_MASK) ||
++		     airoha_qdma_is_lro_queue(q) ||
++		     e->headroom < AIROHA_XDP_HEADROOM))
++		return NULL;
++
++	return rcu_dereference(dev->port->xdp_prog);
++}
++
++static int airoha_qdma_xdp_xmit_frame(struct airoha_qdma *qdma,
++				      struct net_device *netdev,
++				      struct xdp_frame *xdpf, bool dma_map)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_queue_entry *e, *next;
++	struct airoha_qdma_desc *desc;
++	struct airoha_queue *q;
++	dma_addr_t addr;
++	u32 msg0, msg1;
++	u16 index, next_index;
++	int qid;
++
++	if (unlikely(!xdpf || xdp_frame_has_frags(xdpf)))
++		return -EOPNOTSUPP;
++
++	/* XDP frames are not tied to a net_device TX queue, use the first
++	 * hardware queue of the QDMA.
++	 */
++	qid = airoha_qdma_get_txq(qdma, 0);
++	q = &qdma->q_tx[qid];
++	if (unlikely(!q->ndesc))
++		return -ENODEV;
++
++	if (dma_map) {
++		addr = dma_map_single(netdev->dev.parent, xdpf->data, xdpf->len,
++				      DMA_TO_DEVICE);
++		if (unlikely(dma_mapping_error(netdev->dev.parent, addr)))
++			return -ENOMEM;
++	} else {
++		struct page *page = virt_to_head_page(xdpf->data);
++
++		addr = page_pool_get_dma_addr(page) +
++		       (xdpf->data - page_address(page));
++		dma_sync_single_for_device(qdma->eth->dev, addr, xdpf->len,
++					   DMA_BIDIRECTIONAL);
++	}
++
++	spin_lock_bh(&q->lock);
++	if (unlikely(q->flushing || q->queued + 1 >= q->ndesc)) {
++		spin_unlock_bh(&q->lock);
++		if (dma_map)
++			dma_unmap_single(netdev->dev.parent, addr, xdpf->len,
++					 DMA_TO_DEVICE);
++		return -ENOSPC;
++	}
++
++	e = list_first_entry(&q->tx_list, struct airoha_queue_entry, list);
++	index = e - q->entry;
++	list_move_tail(&e->list, &q->tx_list);
++	next = list_first_entry(&q->tx_list, struct airoha_queue_entry, list);
++	next_index = next - q->entry;
++
++	e->skb = NULL;
++	e->xdpf = xdpf;
++	e->dma_type = dma_map ? AIROHA_DMA_MAP_XDP_NDO : AIROHA_DMA_XDP_PAGE;
++	e->dma_addr = addr;
++	e->dma_len = xdpf->len;
++
++	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
++			  qid / AIROHA_NUM_QOS_QUEUES) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++			  qid % AIROHA_NUM_QOS_QUEUES);
++	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, airoha_get_fe_port(dev)) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
++
++	desc = &q->desc[index];
++	WRITE_ONCE(desc->ctrl,
++		   cpu_to_le32(FIELD_PREP(QDMA_DESC_LEN_MASK, xdpf->len)));
++	WRITE_ONCE(desc->addr, cpu_to_le32(addr));
++	WRITE_ONCE(desc->data,
++		   cpu_to_le32(FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, next_index)));
++	WRITE_ONCE(desc->msg0, cpu_to_le32(msg0));
++	WRITE_ONCE(desc->msg1, cpu_to_le32(msg1));
++	WRITE_ONCE(desc->msg2, cpu_to_le32(0xffff));
++	q->queued++;
++
++	airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid), TX_RING_CPU_IDX_MASK,
++			FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
++	spin_unlock_bh(&q->lock);
++
++	return 0;
++}
++
++/**
++ * airoha_qdma_rx_xdp - run the XDP program attached to @netdev on a buffer
++ * @q: RX queue owning @page
++ * @netdev: net_device the frame belongs to
++ * @page: page_pool page backing the buffer
++ * @e: queue entry carrying the buffer
++ * @len: frame length
++ * @prog: XDP program to run
++ * @xdp: xdp_buff filled by this helper
++ *
++ * Returns the XDP action.  XDP_PASS leaves the buffer to the caller and
++ * reports the (possibly adjusted) data pointers through @xdp; every other
++ * action consumes or releases the buffer.
++ */
++static u32 airoha_qdma_rx_xdp(struct airoha_queue *q, struct net_device *netdev,
++			      struct page *page, struct airoha_queue_entry *e,
++			      u32 len, struct bpf_prog *prog,
++			      struct xdp_buff *xdp)
++{
++	u32 act;
++
++	xdp_init_buff(xdp, e->frag_size, &q->xdp_rxq);
++	xdp_prepare_buff(xdp, e->buf - e->headroom, e->headroom, len, false);
++	xdp_buff_clear_frags_flag(xdp);
++
++	act = bpf_prog_run_xdp(prog, xdp);
++	switch (act) {
++	case XDP_PASS:
++		return act;
++	case XDP_REDIRECT:
++		if (!xdp_do_redirect(netdev, xdp, prog))
++			return act;
++		break;
++	case XDP_TX:
++		if (!airoha_qdma_xdp_xmit_frame(q->qdma, netdev,
++						xdp_convert_buff_to_frame(xdp),
++						false))
++			return act;
++		break;
++	case XDP_ABORTED:
++		break;
++	default:
++		bpf_warn_invalid_xdp_action(netdev, prog, act);
++		break;
++	}
++
++	page_pool_recycle_direct(q->page_pool, page);
++
++	return XDP_DROP;
++}
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+@@ -1044,7 +1221,7 @@
+ 
+ 		page = virt_to_head_page(e->buf);
+ 		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
+-		data_len = q->skb ? AIROHA_RX_LEN(q->buf_size) : e->dma_len;
++		data_len = q->skb ? e->frag_size - e->headroom : e->dma_len;
+ 		if (!len || data_len < len)
+ 			goto free_frag;
+ 
+@@ -1059,13 +1236,46 @@
+ 		netdev = netdev_from_priv(dev);
+ 
+ 		if (!q->skb) { /* first buffer */
+-			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
+-						q->buf_size);
++			struct xdp_buff xdp;
++			struct bpf_prog *prog;
++			u32 data_off = e->headroom;
++			u32 act = XDP_PASS;
++			u32 metalen = 0;
++
++			rcu_read_lock();
++			prog = airoha_qdma_xdp_prog(q, dev, e, desc_ctrl);
++			if (prog)
++				act = airoha_qdma_rx_xdp(q, netdev, page, e, len,
++							 prog, &xdp);
++
++			if (prog && act == XDP_PASS) {
++				/* The program may have moved the data pointers
++				 * with bpf_xdp_adjust_head()/_adjust_meta().
++				 */
++				data_off = xdp.data - xdp.data_hard_start;
++				len = xdp.data_end - xdp.data;
++				if (xdp.data > xdp.data_meta)
++					metalen = xdp.data - xdp.data_meta;
++			}
++			rcu_read_unlock();
++
++			if (act != XDP_PASS) {
++				if (act == XDP_REDIRECT)
++					q->xdp_redirect = true;
++
++				/* the XDP action consumed the buffer */
++				continue;
++			}
++
++			q->skb = napi_build_skb(e->buf - e->headroom,
++						e->frag_size);
+ 			if (!q->skb)
+ 				goto free_frag;
+ 
+-			skb_reserve(q->skb, AIROHA_RX_HEADROOM);
++			skb_reserve(q->skb, data_off);
+ 			__skb_put(q->skb, len);
++			if (metalen)
++				skb_metadata_set(q->skb, metalen);
+ 			skb_mark_for_recycle(q->skb);
+ 			q->skb->dev = netdev;
+ 			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+@@ -1088,7 +1298,7 @@
+ 
+ 			skb_add_rx_frag(q->skb, nr_frags, page,
+ 					e->buf - page_address(page), len,
+-					q->buf_size);
++					e->frag_size);
+ 		}
+ 
+ 		if (FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))
+@@ -1147,6 +1357,11 @@
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
++	if (q->xdp_redirect) {
++		q->xdp_redirect = false;
++		xdp_do_flush();
++	}
++
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		struct airoha_qdma *qdma = q->qdma;
+ 		int i, qid = q - &qdma->q_rx[0];
+@@ -1181,6 +1396,7 @@
+ 	};
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qid = q - &qdma->q_rx[0], thr;
++	int err;
+ 	dma_addr_t dma_addr;
+ 	bool lro_q;
+ 
+@@ -1213,6 +1429,18 @@
+ 	netif_napi_add_weight(qdma->napi_dev, &q->napi,
+ 			      airoha_qdma_rx_napi_poll, AIROHA_NAPI_WEIGHT);
+ 
++	err = xdp_rxq_info_reg(&q->xdp_rxq, qdma->napi_dev, qid,
++			       q->napi.napi_id);
++	if (err)
++		return err;
++
++	err = xdp_rxq_info_reg_mem_model(&q->xdp_rxq, MEM_TYPE_PAGE_POOL,
++					 q->page_pool);
++	if (err) {
++		xdp_rxq_info_unreg(&q->xdp_rxq);
++		return err;
++	}
++
+ 	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
+ 	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
+ 			RX_RING_SIZE_MASK,
+@@ -1352,6 +1580,13 @@
+ 		dma_unmap_single(eth->dev, e->dma_addr, e->dma_len,
+ 				 DMA_TO_DEVICE);
+ 		break;
++	case AIROHA_DMA_MAP_XDP_NDO:
++		dma_unmap_single(eth->dev, e->dma_addr, e->dma_len,
++				 DMA_TO_DEVICE);
++		break;
++	case AIROHA_DMA_XDP_PAGE:
++		/* the buffer stays mapped by the page_pool */
++		break;
+ 	case AIROHA_DMA_UNMAPPED:
+ 	default:
+ 		break;
+@@ -1383,6 +1618,7 @@
+ 	struct airoha_qdma *qdma;
+ 	struct airoha_eth *eth;
+ 	struct sk_buff *skb;
++	struct xdp_frame *xdpf;
+ 	u16 bql_qidx = 0;
+ 	u32 status, head;
+ 
+@@ -1405,6 +1641,7 @@
+ 		u32 index, desc_ctrl;
+ 
+ 		skb = NULL;
++		xdpf = NULL;
+ 
+ 		if (val == 0xff)
+ 			break;
+@@ -1440,6 +1677,9 @@
+ 
+ 		e = &q->entry[index];
+ 		skb = e->skb;
++		if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
++		    e->dma_type == AIROHA_DMA_XDP_PAGE)
++			xdpf = e->xdpf;
+ 		e->skb = NULL;
+ 
+ 		airoha_unmap_xmit_buf(eth, e);
+@@ -1464,7 +1704,9 @@
+ unlock:
+ 		spin_unlock_bh(&q->lock);
+ 
+-		if (skb) {
++		if (xdpf) {
++			xdp_return_frame_rx_napi(xdpf);
++		} else if (skb) {
+ 			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
+ 			u16 qidx = skb_get_queue_mapping(skb);
+ 
+@@ -1624,10 +1866,15 @@
+ 			struct airoha_queue_entry *e = &q->entry[j];
+ 			struct airoha_qdma_desc *desc = &q->desc[j];
+ 			struct sk_buff *skb = e->skb;
++			struct xdp_frame *xdpf = NULL;
+ 
+ 			if (e->dma_type == AIROHA_DMA_UNMAPPED)
+ 				continue;
+ 
++			if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
++			    e->dma_type == AIROHA_DMA_XDP_PAGE)
++				xdpf = e->xdpf;
++
+ 			airoha_unmap_xmit_buf(qdma->eth, e);
+ 			list_add_tail(&e->list, &q->tx_list);
+ 
+@@ -1638,7 +1885,10 @@
+ 			WRITE_ONCE(desc->msg1, 0);
+ 			WRITE_ONCE(desc->msg2, 0);
+ 
+-			if (skb) {
++			if (xdpf) {
++				xdp_return_frame(xdpf);
++				e->xdpf = NULL;
++			} else if (skb) {
+ 				struct netdev_queue *txq;
+ 
+ 				txq = skb_get_tx_queue(skb->dev, skb);
+@@ -2117,6 +2367,7 @@
+ 		netif_napi_del(&qdma->q_rx[i].napi);
+ 		airoha_qdma_cleanup_rx_queue(&qdma->q_rx[i]);
+ 		if (qdma->q_rx[i].page_pool) {
++			xdp_rxq_info_unreg(&qdma->q_rx[i].xdp_rxq);
+ 			page_pool_destroy(qdma->q_rx[i].page_pool);
+ 			qdma->q_rx[i].page_pool = NULL;
+ 		}
+@@ -2890,7 +3141,7 @@
+ 	struct airoha_qdma *qdma;
+ 
+ 	qdma = airoha_qdma_deref(dev);
+-	if (qdma->users > 1)
++	if (qdma->users > 1 || rcu_access_pointer(dev->port->xdp_prog))
+ 		features &= ~NETIF_F_LRO;
+ 
+ 	return features;
+@@ -4271,6 +4522,106 @@
+ 	}
+ }
+ 
++static int airoha_netdev_xdp_xmit(struct net_device *netdev, int num_frame,
++				  struct xdp_frame **frames, u32 flags)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma;
++	int i, nxmit = 0;
++
++	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
++		return -EINVAL;
++
++	rcu_read_lock();
++	qdma = rcu_dereference(dev->qdma);
++	if (!qdma)
++		goto out;
++
++	for (i = 0; i < num_frame; i++) {
++		if (airoha_qdma_xdp_xmit_frame(qdma, netdev, frames[i], true))
++			break;
++
++		nxmit++;
++	}
++
++out:
++	rcu_read_unlock();
++
++	return nxmit;
++}
++
++static int airoha_netdev_xdp_setup(struct net_device *netdev,
++				   struct bpf_prog *prog,
++				   struct netlink_ext_ack *extack)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_gdm_port *port = dev->port;
++	struct airoha_qdma *qdma;
++	struct bpf_prog *old_prog;
++	bool changed;
++	int i;
++
++	qdma = airoha_qdma_deref(dev);
++
++	if (prog) {
++		if (unlikely(netdev_uses_dsa(netdev))) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "XDP is not supported on DSA user ports");
++			return -EOPNOTSUPP;
++		}
++
++		/* The RX rings are shared by every net_device of the GDM port,
++		 * XDP is allowed only to a single user of the port.
++		 */
++		for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
++			struct airoha_gdm_dev *iter = port->devs[i];
++
++			if (!iter || iter == dev)
++				continue;
++
++			if (netdev_from_priv(iter)->reg_state ==
++			    NETREG_REGISTERED) {
++				NL_SET_ERR_MSG_MOD(extack,
++						   "XDP requires an exclusive GDM port");
++				return -EBUSY;
++			}
++		}
++
++		if (unlikely(qdma->lro_users ||
++			     (netdev->features & NETIF_F_LRO))) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "XDP and LRO are mutually exclusive");
++			return -EOPNOTSUPP;
++		}
++
++		if (unlikely(netdev->mtu > AIROHA_XDP_MAX_MTU)) {
++			NL_SET_ERR_MSG_MOD(extack, "MTU too large for XDP");
++			return -EOPNOTSUPP;
++		}
++	}
++
++	changed = !!rcu_access_pointer(port->xdp_prog) != !!prog;
++	old_prog = rcu_replace_pointer(port->xdp_prog, prog,
++				       lockdep_rtnl_is_held());
++	if (changed)
++		WRITE_ONCE(qdma->xdp_users, qdma->xdp_users + (prog ? 1 : -1));
++
++	if (old_prog)
++		bpf_prog_put(old_prog);
++
++	return 0;
++}
++
++static int airoha_netdev_bpf(struct net_device *netdev, struct netdev_bpf *bpf)
++{
++	switch (bpf->command) {
++	case XDP_SETUP_PROG:
++		return airoha_netdev_xdp_setup(netdev, bpf->prog, bpf->extack);
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct net_device_ops airoha_netdev_ops = {
+ 	.ndo_init		= airoha_dev_init,
+ 	.ndo_open		= airoha_dev_open,
+@@ -4283,6 +4634,8 @@
+ 	.ndo_get_stats64        = airoha_dev_get_stats64,
+ 	.ndo_set_mac_address	= airoha_dev_set_macaddr,
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
++	.ndo_bpf		= airoha_netdev_bpf,
++	.ndo_xdp_xmit		= airoha_netdev_xdp_xmit,
+ };
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {

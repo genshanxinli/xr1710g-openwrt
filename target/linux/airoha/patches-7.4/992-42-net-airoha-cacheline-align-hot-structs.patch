@@ -1,0 +1,101 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: cacheline align hot cross-core structures
+
+The EN7581/AN7581 Cortex-A53 cores have 64 byte L1 data cache lines and the
+driver is heavily multi-core: each QDMA TX/RX ring is serviced by a single
+CPU, the IRQ banks are shared between the interrupt handler and the queue
+path, and the PPE flow table is updated from the control path while the RX
+path reads the FOE entries.
+
+False sharing between two adjacent rings, or between the producer/consumer
+indices and the NAPI context of the same ring, forces the cores to bounce
+whole cache lines back and forth for unrelated fields.
+
+Align the hot structures on the SMP cache line:
+- struct airoha_queue is aligned and its producer/consumer fields are kept
+  apart from the NAPI context, so two rings never share a cache line;
+- the q_tx, q_rx, q_tx_irq and irq_banks arrays of struct airoha_qdma get
+  their own cache line boundaries, as the QDMA structure itself;
+- struct airoha_ppe starts on a cache line so the flow table/statistics
+  fields updated from the offload path do not share a line with the cold
+  debugfs/watchdog state.
+
+Only alignment attributes are added, the structures keep their fields and
+their order, so no cold data is duplicated or moved into the hot lines.
+
+Origin: local, xr1710g XR-43
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -250,14 +250,17 @@
+ 	bool txq_stopped;
+ 	bool flushing;
+ 
+-	struct napi_struct napi;
++	/* NAPI context and the RX pool are only touched by the CPU running
++	 * this queue, keep them off the producer/consumer cache line.
++	 */
++	struct napi_struct napi ____cacheline_aligned_in_smp;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
+ 	struct xdp_rxq_info xdp_rxq;
+ 	bool xdp_redirect;
+ 
+ 	struct list_head tx_list;
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ struct airoha_tx_irq_queue {
+ 	struct airoha_qdma *qdma;
+@@ -266,7 +269,7 @@
+ 
+ 	int size;
+ 	u32 *q;
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ struct airoha_hw_stats {
+ 	struct u64_stats_sync syncp;
+@@ -622,12 +625,19 @@
+ 	/* Number of GDM ports with an XDP program attached to this QDMA. */
+ 	int xdp_users;
+ 
+-	struct airoha_irq_bank irq_banks[AIROHA_MAX_NUM_IRQ_BANKS];
++	struct airoha_irq_bank irq_banks[AIROHA_MAX_NUM_IRQ_BANKS]
++		____cacheline_aligned_in_smp;
+ 
+-	struct airoha_tx_irq_queue q_tx_irq[AIROHA_NUM_TX_IRQ];
++	struct airoha_tx_irq_queue q_tx_irq[AIROHA_NUM_TX_IRQ]
++		____cacheline_aligned_in_smp;
+ 
+-	struct airoha_queue q_tx[AIROHA_NUM_TX_RING];
+-	struct airoha_queue q_rx[AIROHA_NUM_RX_RING];
++	/* TX and RX rings are driven by different CPUs, and each ring is
++	 * driven by a single CPU: keep every ring on its own cache line.
++	 */
++	struct airoha_queue q_tx[AIROHA_NUM_TX_RING]
++		____cacheline_aligned_in_smp;
++	struct airoha_queue q_rx[AIROHA_NUM_RX_RING]
++		____cacheline_aligned_in_smp;
+ 
+ 	struct hrtimer tx_coalesce_timer;
+ 	u32 rx_coalesce_usecs;
+@@ -636,7 +646,7 @@
+ 	u32 tx_max_coalesced_frames;
+ 
+ 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ enum airoha_dev_flags {
+ 	AIROHA_DEV_F_WAN,
+@@ -724,7 +734,7 @@
+ 	bool npu_failed;
+ 	bool deinit;
+ 	bool wdt_nb_registered;
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ struct airoha_eth_soc_data {
+ 	u16 version;
