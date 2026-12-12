@@ -1,11 +1,25 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 09:44:00 +0800
-Subject: [PATCH] crypto: eip93: do not sleep while waiting for descriptor space
+Subject: [PATCH] crypto: eip93: never sleep while retrying descriptor submission
 
-When the descriptor ring is full the driver retried with
-usleep_range(), which is illegal in the softirq context xfrm submits
-from. Retry with a bounded udelay() loop instead and fail the request
-with -EBUSY, like the other request failures.
+eip93_scatter_combine() and eip93_send_hash_req() used usleep_range() when
+the descriptor ring was full. These paths run from the crypto API in
+atomic context, so sleeping there is not allowed and lockdep complains.
+
+Replace the sleep with a bounded udelay() retry and fail the request with
+-EBUSY when the ring does not drain.
+
+The descriptor chain of a request must reach the ring as a whole: a chain
+that stops before its EIP93_DESC_LAST descriptor leaves the engine waiting
+forever and the request never completes. Reserve room for the chain
+(worst case one descriptor per source/destination segment plus the split
+boundaries) before submitting the first descriptor and hold the write
+lock for the whole chain, so a failed submission always happens before any
+descriptor was handed to the engine.
+
+The hash path also leaked state when it gave up: the idr slot allocated for
+the last block, the mapped sa_record_hmac and the mapped block data were
+never released. Release them all on the give-up path.
 
 Origin: local, xr1710g XR-37
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
@@ -14,58 +28,171 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 
 --- a/drivers/crypto/inside-secure/eip93/eip93-common.c
 +++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
-@@ -394,7 +394,7 @@ static int eip93_scatter_combine(struct eip93_device *eip93,
+@@ -119,6 +119,34 @@ int eip93_put_descriptor(struct eip93_device *eip93,
+ 	return 0;
+ }
+ 
++/*
++ * Number of descriptors the ring can still take. One slot is always kept
++ * free so an empty ring can not be confused with a full one.
++ */
++static unsigned int eip93_ring_free_slots(struct eip93_desc_ring *ring)
++{
++	unsigned int used;
++
++	if (ring->write >= ring->read)
++		used = (ring->write - ring->read) / ring->offset;
++	else
++		used = (EIP93_RING_NUM -
++			(ring->read - ring->base) / ring->offset) +
++		       (ring->write - ring->base) / ring->offset;
++
++	return EIP93_RING_NUM - used - 1;
++}
++
++static unsigned int eip93_ring_free_descs(struct eip93_device *eip93)
++{
++	unsigned int free_rdr, free_cdr;
++
++	free_rdr = eip93_ring_free_slots(&eip93->ring->rdr);
++	free_cdr = eip93_ring_free_slots(&eip93->ring->cdr);
++
++	return free_rdr < free_cdr ? free_rdr : free_cdr;
++}
++
+ void *eip93_get_descriptor(struct eip93_device *eip93)
+ {
+ 	struct eip93_descriptor *cdesc;
+@@ -393,8 +421,10 @@ static int eip93_scatter_combine(struct eip93_device *eip93,
+ 	u32 src_addr, dst_addr, len, n;
  	bool nextin = false;
  	bool nextout = false;
++	unsigned long flags;
++	unsigned int needed;
  	int offsetout = 0;
 -	int err;
 +	int retry, err;
  
  	if (IS_ECB(rctx->flags))
  		rctx->sa_state_base = 0;
-@@ -491,16 +491,22 @@ static int eip93_scatter_combine(struct eip93_device *eip93,
+@@ -407,6 +437,45 @@ static int eip93_scatter_combine(struct eip93_device *eip93,
+ 		n = datalen;
+ 	}
+ 
++	/*
++	 * Reserve room for the whole chain before writing the first
++	 * descriptor: a chain that stops in the middle would leave the engine
++	 * waiting for the EIP93_DESC_LAST descriptor forever. Submit at most
++	 * src_nents + dst_nents descriptors plus one per split boundary and
++	 * hold the write lock for the whole chain so the reservation holds.
++	 */
++	if (rctx->sg_src == rctx->sg_dst) {
++		needed = rctx->src_nents;
++		if (rctx->dst_nents > needed)
++			needed = rctx->dst_nents;
++	} else {
++		needed = rctx->src_nents + rctx->dst_nents;
++	}
++	needed += 2;
++
++	if (needed > EIP93_RING_NUM - 1) {
++		dev_err_ratelimited(eip93->dev,
++				    "request needs %u descriptors, ring holds %u\n",
++				    needed, EIP93_RING_NUM - 1);
++		return -EBUSY;
++	}
++
++	spin_lock_irqsave(&eip93->ring->write_lock, flags);
++	for (retry = 0; retry < EIP93_RING_BUSY_RETRIES; retry++) {
++		if (eip93_ring_free_descs(eip93) >= needed)
++			break;
++
++		spin_unlock_irqrestore(&eip93->ring->write_lock, flags);
++		udelay(1);
++		spin_lock_irqsave(&eip93->ring->write_lock, flags);
++	}
++	if (retry == EIP93_RING_BUSY_RETRIES) {
++		spin_unlock_irqrestore(&eip93->ring->write_lock, flags);
++		dev_err_ratelimited(eip93->dev,
++				    "descriptor ring full, failing request\n");
++		return -EBUSY;
++	}
++
+ 	do {
+ 		if (nextin) {
+ 			sgsrc = sg_next(sgsrc);
+@@ -490,22 +559,21 @@ static int eip93_scatter_combine(struct eip93_device *eip93,
+ 			cdesc->user_id |= FIELD_PREP(EIP93_PE_USER_ID_DESC_FLAGS,
  						     EIP93_DESC_LAST);
  
- 		/*
+-		/*
 -		 * Loop - Delay - No need to rollback
 -		 * Maybe refine by slowing down at EIP93_RING_BUSY
-+		 * The ring may be full while the engine catches up. Crypto
-+		 * requests are often submitted from softirq, where sleeping is
-+		 * not allowed, so retry with a short busy delay and fail the
-+		 * request instead of sleeping here.
- 		 */
+-		 */
 -again:
 -		scoped_guard(spinlock_irqsave, &eip93->ring->write_lock)
 -			err = eip93_put_descriptor(eip93, cdesc);
-+		for (retry = 0; retry < EIP93_RING_BUSY_RETRIES; retry++) {
-+			scoped_guard(spinlock_irqsave, &eip93->ring->write_lock)
-+				err = eip93_put_descriptor(eip93, cdesc);
-+			if (!err)
-+				break;
-+			udelay(1);
-+		}
++		err = eip93_put_descriptor(eip93, cdesc);
  		if (err) {
 -			usleep_range(EIP93_RING_BUSY_DELAY,
 -				     EIP93_RING_BUSY_DELAY * 2);
 -			goto again;
-+			dev_err_ratelimited(eip93->dev,
-+					    "descriptor ring full, failing request\n");
-+			return -EBUSY;
++			/* The room for the whole chain was reserved above. */
++			WARN_ON_ONCE(1);
++			break;
  		}
  		/* Writing new descriptor count starts DMA action */
  		writel(1, eip93->base + EIP93_REG_PE_CD_COUNT);
+ 	} while (n);
+ 
++	spin_unlock_irqrestore(&eip93->ring->write_lock, flags);
++
++	if (err)
++		return -EBUSY;
++
+ 	return -EINPROGRESS;
+ }
+ 
 --- a/drivers/crypto/inside-secure/eip93/eip93-hash.c
 +++ b/drivers/crypto/inside-secure/eip93/eip93-hash.c
-@@ -215,7 +215,7 @@ static int eip93_send_hash_req(struct crypto_async_request *async, u8 *data,
+@@ -215,7 +215,8 @@ static int eip93_send_hash_req(struct crypto_async_request *async, u8 *data,
  	struct eip93_device *eip93 = ctx->eip93;
  	struct eip93_descriptor cdesc = { };
  	dma_addr_t src_addr;
 -	int ret;
++	int crypto_async_idr = -1;
 +	int retry, ret;
  
  	/* Map block data to DMA */
  	src_addr = dma_map_single(eip93->dev, data, len, DMA_TO_DEVICE);
-@@ -267,13 +267,18 @@ static int eip93_send_hash_req(struct crypto_async_request *async, u8 *data,
+@@ -238,8 +239,6 @@ static int eip93_send_hash_req(struct crypto_async_request *async, u8 *data,
+ 	cdesc.user_id |= FIELD_PREP(EIP93_PE_USER_ID_DESC_FLAGS, EIP93_DESC_HASH);
+ 
+ 	if (last) {
+-		int crypto_async_idr;
+-
+ 		if (rctx->finalize && !rctx->partial_hash) {
+ 			/* For last block, pass sa_record with CMD_HMAC enabled */
+ 			if (IS_HMAC(ctx->flags)) {
+@@ -251,7 +250,7 @@ static int eip93_send_hash_req(struct crypto_async_request *async, u8 *data,
+ 									   DMA_TO_DEVICE);
+ 				ret = dma_mapping_error(eip93->dev, rctx->sa_record_hmac_base);
+ 				if (ret)
+-					return ret;
++					goto unmap_src;
+ 
+ 				cdesc.sa_addr = rctx->sa_record_hmac_base;
+ 			}
+@@ -262,18 +261,29 @@ static int eip93_send_hash_req(struct crypto_async_request *async, u8 *data,
+ 		scoped_guard(spinlock_bh, &eip93->ring->idr_lock)
+ 			crypto_async_idr = idr_alloc(&eip93->ring->crypto_async_idr, async, 0,
+ 						     EIP93_RING_NUM - 1, GFP_ATOMIC);
++		if (crypto_async_idr < 0) {
++			ret = crypto_async_idr;
++			goto unmap_hmac;
++		}
+ 
+ 		cdesc.user_id |= FIELD_PREP(EIP93_PE_USER_ID_CRYPTO_IDR, (u16)crypto_async_idr) |
  				 FIELD_PREP(EIP93_PE_USER_ID_DESC_FLAGS, EIP93_DESC_LAST);
  	}
  
@@ -77,19 +204,46 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +			ret = eip93_put_descriptor(eip93, &cdesc);
 +		if (!ret)
 +			break;
++
 +		udelay(1);
 +	}
++
  	if (ret) {
 -		usleep_range(EIP93_RING_BUSY_DELAY,
 -			     EIP93_RING_BUSY_DELAY * 2);
 -		goto again;
 +		dev_err_ratelimited(eip93->dev,
 +				    "descriptor ring full, failing hash request\n");
-+		dma_unmap_single(eip93->dev, src_addr, len, DMA_TO_DEVICE);
-+		return -EBUSY;
++		ret = -EBUSY;
++		goto free_idr;
  	}
  
  	/* Writing new descriptor count starts DMA action */
+@@ -281,6 +291,24 @@ again:
+ 
+ 	*data_dma = src_addr;
+ 	return 0;
++
++free_idr:
++	if (crypto_async_idr >= 0) {
++		scoped_guard(spinlock_bh, &eip93->ring->idr_lock)
++			idr_remove(&eip93->ring->crypto_async_idr,
++				   crypto_async_idr);
++	}
++
++unmap_hmac:
++	if (last && rctx->finalize && !rctx->partial_hash &&
++	    IS_HMAC(ctx->flags))
++		dma_unmap_single(eip93->dev, rctx->sa_record_hmac_base,
++				 sizeof(rctx->sa_record_hmac), DMA_TO_DEVICE);
++
++unmap_src:
++	dma_unmap_single(eip93->dev, src_addr, len, DMA_TO_DEVICE);
++
++	return ret;
+ }
+ 
+ static int eip93_hash_init(struct ahash_request *req)
 --- a/drivers/crypto/inside-secure/eip93/eip93-main.h
 +++ b/drivers/crypto/inside-secure/eip93/eip93-main.h
 @@ -14,7 +14,7 @@

@@ -10,6 +10,14 @@ direction. Allocate a dedicated inbound record next to the outbound one,
 build it at setkey()/setauthsize()/setassoc() time and select it per
 request instead of mutating the shared record.
 
+Map both records once when the tfm is created and only resynchronise
+them with dma_sync_single_for_device() after setkey()/setauthsize()/
+setassoc() rewrote them. Mapping them per request overwrote (and leaked)
+the address kept in ctx->sa_record_base, and cra_exit() freed the inbound
+record before unmapping the outbound one. cra_exit() now unmaps both
+mappings before freeing the records and tolerates running after a failed
+cra_init().
+
 Origin: local, xr1710g XR-37
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 
@@ -17,30 +25,37 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 
 --- a/drivers/crypto/inside-secure/eip93/eip93-aead.c
 +++ b/drivers/crypto/inside-secure/eip93/eip93-aead.c
-@@ -77,6 +77,13 @@ static int eip93_aead_cra_init(struct crypto_tfm *tfm)
- 	if (!ctx->sa_record)
- 		return -ENOMEM;
+@@ -73,19 +73,22 @@ static int eip93_aead_cra_init(struct crypto_tfm *tfm)
+ 	ctx->type = tmpl->type;
+ 	ctx->set_assoc = true;
  
-+	ctx->sa_record_in = kzalloc_obj(*ctx->sa_record_in);
-+	if (!ctx->sa_record_in) {
-+		kfree(ctx->sa_record);
-+		ctx->sa_record = NULL;
-+		return -ENOMEM;
-+	}
-+
- 	return 0;
+-	ctx->sa_record = kzalloc_obj(*ctx->sa_record);
+-	if (!ctx->sa_record)
+-		return -ENOMEM;
+-
+-	return 0;
++	return eip93_sa_record_init(ctx);
  }
  
-@@ -84,6 +91,8 @@ static void eip93_aead_cra_exit(struct crypto_tfm *tfm)
+ static void eip93_aead_cra_exit(struct crypto_tfm *tfm)
  {
  	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
  
-+	kfree(ctx->sa_record_in);
+-	dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
+-			 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
++	if (ctx->sa_record_in_base)
++		dma_unmap_single(ctx->eip93->dev, ctx->sa_record_in_base,
++				 sizeof(*ctx->sa_record_in), DMA_TO_DEVICE);
 +
- 	dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
- 			 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
++	if (ctx->sa_record_base)
++		dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
++				 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
++
++	kfree(ctx->sa_record_in);
  	kfree(ctx->sa_record);
-@@ -156,6 +165,12 @@ static int eip93_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
+ }
+ 
+@@ -156,6 +159,14 @@ static int eip93_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
  
  	ctx->set_assoc = true;
  
@@ -50,10 +65,12 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	ctx->sa_record_in->sa_cmd1_word &= ~(EIP93_SA_CMD_COPY_PAD |
 +					     EIP93_SA_CMD_COPY_DIGEST);
 +
++	eip93_sa_record_sync(ctx);
++
  	return ret;
  }
  
-@@ -165,10 +180,17 @@ static int eip93_aead_setauthsize(struct crypto_aead *ctfm,
+@@ -165,10 +176,19 @@ static int eip93_aead_setauthsize(struct crypto_aead *ctfm,
  	struct crypto_tfm *tfm = crypto_aead_tfm(ctfm);
  	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
  
@@ -71,18 +88,16 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +			FIELD_PREP(EIP93_SA_CMD_DIGEST_LENGTH,
 +				   ctx->authsize / sizeof(u32));
 +	}
++
++	eip93_sa_record_sync(ctx);
  
  	return 0;
  }
-@@ -176,11 +198,15 @@ static int eip93_aead_setauthsize(struct crypto_aead *ctfm,
+@@ -176,11 +196,17 @@ static int eip93_aead_setauthsize(struct crypto_aead *ctfm,
  static void eip93_aead_setassoc(struct eip93_crypto_ctx *ctx,
  				struct aead_request *req)
  {
 -	struct sa_record *sa_record = ctx->sa_record;
--
--	sa_record->sa_cmd1_word &= ~EIP93_SA_CMD_HASH_CRYPT_OFFSET;
--	sa_record->sa_cmd1_word |= FIELD_PREP(EIP93_SA_CMD_HASH_CRYPT_OFFSET,
--					      req->assoclen / sizeof(u32));
 +	struct sa_record *sa_records[] = { ctx->sa_record, ctx->sa_record_in };
 +	unsigned int i;
 +
@@ -93,28 +108,38 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +				   req->assoclen / sizeof(u32));
 +	}
  
+-	sa_record->sa_cmd1_word &= ~EIP93_SA_CMD_HASH_CRYPT_OFFSET;
+-	sa_record->sa_cmd1_word |= FIELD_PREP(EIP93_SA_CMD_HASH_CRYPT_OFFSET,
+-					      req->assoclen / sizeof(u32));
++	eip93_sa_record_sync(ctx);
+ 
  	ctx->assoclen = req->assoclen;
  }
-@@ -191,10 +217,16 @@ static int eip93_aead_crypt(struct aead_request *req)
+@@ -191,13 +217,6 @@ static int eip93_aead_crypt(struct aead_request *req)
  	struct crypto_async_request *async = &req->base;
  	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
  	struct crypto_aead *aead = crypto_aead_reqtfm(req);
-+	struct sa_record *sa_record;
- 	int ret;
- 
+-	int ret;
+-
 -	ctx->sa_record_base = dma_map_single(ctx->eip93->dev, ctx->sa_record,
 -					     sizeof(*ctx->sa_record), DMA_TO_DEVICE);
-+	if (IS_DECRYPT(rctx->flags))
-+		sa_record = ctx->sa_record_in;
-+	else
-+		sa_record = ctx->sa_record;
-+
-+	ctx->sa_record_base = dma_map_single(ctx->eip93->dev, sa_record,
-+					     sizeof(*sa_record), DMA_TO_DEVICE);
- 	ret = dma_mapping_error(ctx->eip93->dev, ctx->sa_record_base);
- 	if (ret)
- 		return ret;
-@@ -240,10 +272,6 @@ static int eip93_aead_decrypt(struct aead_request *req)
+-	ret = dma_mapping_error(ctx->eip93->dev, ctx->sa_record_base);
+-	if (ret)
+-		return ret;
+ 
+ 	rctx->textsize = req->cryptlen;
+ 	rctx->blksize = ctx->blksize;
+@@ -207,7 +226,8 @@ static int eip93_aead_crypt(struct aead_request *req)
+ 	rctx->sg_dst = req->dst;
+ 	rctx->ivsize = crypto_aead_ivsize(aead);
+ 	rctx->desc_flags = EIP93_DESC_AEAD;
+-	rctx->sa_record_base = ctx->sa_record_base;
++	rctx->sa_record_base = IS_DECRYPT(rctx->flags) ?
++			       ctx->sa_record_in_base : ctx->sa_record_base;
+ 
+ 	if (IS_DECRYPT(rctx->flags))
+ 		rctx->textsize -= rctx->authsize;
+@@ -240,10 +260,6 @@ static int eip93_aead_decrypt(struct aead_request *req)
  	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(req->base.tfm);
  	struct eip93_cipher_reqctx *rctx = aead_request_ctx(req);
  
@@ -127,30 +152,42 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	if (ctx->set_assoc) {
 --- a/drivers/crypto/inside-secure/eip93/eip93-cipher.c
 +++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.c
-@@ -68,6 +68,13 @@ static int eip93_skcipher_cra_init(struct crypto_tfm *tfm)
- 	if (!ctx->sa_record)
- 		return -ENOMEM;
+@@ -64,17 +64,29 @@ static int eip93_skcipher_cra_init(struct crypto_tfm *tfm)
+ 	ctx->eip93 = tmpl->eip93;
+ 	ctx->type = tmpl->type;
  
-+	ctx->sa_record_in = kzalloc_obj(*ctx->sa_record_in);
-+	if (!ctx->sa_record_in) {
-+		kfree(ctx->sa_record);
-+		ctx->sa_record = NULL;
-+		return -ENOMEM;
-+	}
-+
- 	return 0;
+-	ctx->sa_record = kzalloc_obj(*ctx->sa_record);
+-	if (!ctx->sa_record)
+-		return -ENOMEM;
+-
+-	return 0;
++	return eip93_sa_record_init(ctx);
  }
  
-@@ -75,6 +82,8 @@ static void eip93_skcipher_cra_exit(struct crypto_tfm *tfm)
+ static void eip93_skcipher_cra_exit(struct crypto_tfm *tfm)
  {
  	struct eip93_crypto_ctx *ctx = crypto_tfm_ctx(tfm);
  
++	/*
++	 * cra_exit() also runs after a failed cra_init(), where the records
++	 * were never mapped.
++	 */
++	if (!ctx->sa_record_base) {
++		kfree(ctx->sa_record);
++		kfree(ctx->sa_record_in);
++		return;
++	}
++
++	if (ctx->sa_record_in_base)
++		dma_unmap_single(ctx->eip93->dev, ctx->sa_record_in_base,
++				 sizeof(*ctx->sa_record_in), DMA_TO_DEVICE);
 +	kfree(ctx->sa_record_in);
++	ctx->sa_record_in = NULL;
 +
  	dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
  			 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
  	kfree(ctx->sa_record);
-@@ -133,6 +142,10 @@ static int eip93_skcipher_setkey(struct crypto_skcipher *ctfm, const u8 *key,
+@@ -133,6 +145,12 @@ static int eip93_skcipher_setkey(struct crypto_skcipher *ctfm, const u8 *key,
  	ctx->sa_nonce = nonce;
  	sa_record->sa_nonce = nonce;
  
@@ -158,35 +195,22 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	memcpy(ctx->sa_record_in, sa_record, sizeof(*sa_record));
 +	ctx->sa_record_in->sa_cmd0_word |= EIP93_SA_CMD_DIRECTION_IN;
 +
++	eip93_sa_record_sync(ctx);
++
  	return 0;
  }
  
-@@ -162,6 +175,24 @@ static int eip93_skcipher_crypt(struct skcipher_request *req)
- 	if (ret)
- 		return ret;
+@@ -170,7 +188,8 @@ static int eip93_skcipher_crypt(struct skcipher_request *req)
+ 	rctx->ivsize = crypto_skcipher_ivsize(skcipher);
+ 	rctx->blksize = ctx->blksize;
+ 	rctx->desc_flags = EIP93_DESC_SKCIPHER;
+-	rctx->sa_record_base = ctx->sa_record_base;
++	rctx->sa_record_base = IS_DECRYPT(rctx->flags) ?
++			       ctx->sa_record_in_base : ctx->sa_record_base;
  
-+	if (IS_DECRYPT(rctx->flags)) {
-+		/*
-+		 * Use the inbound record: its command words are already built
-+		 * for this direction, so the record shared by outbound
-+		 * requests is not modified at all.
-+		 */
-+		dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
-+				 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
-+		ctx->sa_record_base =
-+			dma_map_single(ctx->eip93->dev, ctx->sa_record_in,
-+				       sizeof(*ctx->sa_record_in),
-+				       DMA_TO_DEVICE);
-+		ret = dma_mapping_error(ctx->eip93->dev,
-+					ctx->sa_record_base);
-+		if (ret)
-+			return ret;
-+	}
-+
- 	rctx->assoclen = 0;
- 	rctx->textsize = req->cryptlen;
- 	rctx->authsize = 0;
-@@ -189,13 +220,10 @@ static int eip93_skcipher_encrypt(struct skcipher_request *req)
+ 	return eip93_skcipher_send_req(async);
+ }
+@@ -189,13 +208,10 @@ static int eip93_skcipher_encrypt(struct skcipher_request *req)
  
  static int eip93_skcipher_decrypt(struct skcipher_request *req)
  {
@@ -202,10 +226,11 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
 --- a/drivers/crypto/inside-secure/eip93/eip93-cipher.h
 +++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
-@@ -17,6 +17,12 @@ struct eip93_crypto_ctx {
+@@ -17,6 +17,13 @@ struct eip93_crypto_ctx {
  	u32				sa_nonce;
  	int				blksize;
  	dma_addr_t			sa_record_base;
++	dma_addr_t			sa_record_in_base;
 +	/*
 +	 * The direction (and for AEAD the digest handling) is encoded in the
 +	 * SA command words, so inbound requests use a record of their own
@@ -215,3 +240,90 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	/* AEAD specific */
  	unsigned int			authsize;
  	unsigned int			assoclen;
+@@ -47,6 +54,9 @@ struct eip93_cipher_reqctx {
+ 
+ int check_valid_request(struct eip93_cipher_reqctx *rctx);
+ 
++int eip93_sa_record_init(struct eip93_crypto_ctx *ctx);
++void eip93_sa_record_sync(struct eip93_crypto_ctx *ctx);
++
+ void eip93_unmap_dma(struct eip93_device *eip93, struct eip93_cipher_reqctx *rctx,
+ 		     struct scatterlist *reqsrc, struct scatterlist *reqdst);
+ 
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
+@@ -65,6 +65,74 @@ int eip93_parse_ctrl_stat_err(struct eip93_device *eip93, int err)
+ 	}
+ }
+ 
++/*
++ * The per-direction SA records are mapped once here and only rewritten in
++ * place afterwards. Remapping them on every request would overwrite the
++ * mapping saved in ctx->sa_record_base and leak it.
++ */
++int eip93_sa_record_init(struct eip93_crypto_ctx *ctx)
++{
++	ctx->sa_record = kzalloc_obj(*ctx->sa_record);
++	if (!ctx->sa_record)
++		return -ENOMEM;
++
++	ctx->sa_record_in = kzalloc_obj(*ctx->sa_record_in);
++	if (!ctx->sa_record_in) {
++		kfree(ctx->sa_record);
++		ctx->sa_record = NULL;
++		return -ENOMEM;
++	}
++
++	ctx->sa_record_base = dma_map_single(ctx->eip93->dev, ctx->sa_record,
++					     sizeof(*ctx->sa_record),
++					     DMA_TO_DEVICE);
++	if (dma_mapping_error(ctx->eip93->dev, ctx->sa_record_base)) {
++		ctx->sa_record_base = 0;
++		goto free_records;
++	}
++
++	ctx->sa_record_in_base = dma_map_single(ctx->eip93->dev,
++						ctx->sa_record_in,
++						sizeof(*ctx->sa_record_in),
++						DMA_TO_DEVICE);
++	if (dma_mapping_error(ctx->eip93->dev, ctx->sa_record_in_base)) {
++		ctx->sa_record_in_base = 0;
++		dma_unmap_single(ctx->eip93->dev, ctx->sa_record_base,
++				 sizeof(*ctx->sa_record), DMA_TO_DEVICE);
++		ctx->sa_record_base = 0;
++		goto free_records;
++	}
++
++	return 0;
++
++free_records:
++	kfree(ctx->sa_record_in);
++	ctx->sa_record_in = NULL;
++	kfree(ctx->sa_record);
++	ctx->sa_record = NULL;
++
++	return -ENOMEM;
++}
++
++/*
++ * Push the records rewritten by setkey()/setauthsize()/setassoc() back to
++ * the device. The mappings themselves are created once, see
++ * eip93_sa_record_init().
++ */
++void eip93_sa_record_sync(struct eip93_crypto_ctx *ctx)
++{
++	if (ctx->sa_record_base)
++		dma_sync_single_for_device(ctx->eip93->dev, ctx->sa_record_base,
++					   sizeof(*ctx->sa_record),
++					   DMA_TO_DEVICE);
++
++	if (ctx->sa_record_in_base)
++		dma_sync_single_for_device(ctx->eip93->dev,
++					   ctx->sa_record_in_base,
++					   sizeof(*ctx->sa_record_in),
++					   DMA_TO_DEVICE);
++}
++
+ static void *eip93_ring_next_wptr(struct eip93_device *eip93,
+ 				  struct eip93_desc_ring *ring)
+ {

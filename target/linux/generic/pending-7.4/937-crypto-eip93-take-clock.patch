@@ -8,6 +8,10 @@ reset optionally so boards that do not describe them (MT7621 and other
 SoCs) keep working, and deassert the reset on probe and assert it again
 on remove.
 
+On the XR1710G boards the an7581.dtsi crypto node does not wire the
+clocks/resets properties yet, so both lookups stay optional here and the
+board enablement remains gated by HL-08.
+
 Origin: local, xr1710g XR-37
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 

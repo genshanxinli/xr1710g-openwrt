@@ -1,17 +1,30 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
-Date: Sat, 12 Dec 2026 09:44:00 +0800
-Subject: [PATCH] crypto: eip93: fix DMA map/unmap balance
+Date: Sat, 12 Dec 2026 09:45:00 +0800
+Subject: [PATCH] crypto: eip93: balance DMA mappings and request state
 
-The engine writes the IV and the digest back into sa_state, yet the
-buffer was mapped for the device and unmapped for the CPU (and the hash
-paths did the opposite), which breaks cache maintenance on non-coherent
-platforms. Map and unmap sa_state and sa_state_ctr bidirectional.
+Several failure paths leaked DMA mappings or request state:
 
-Also fix the error paths: free the source bounce buffer when the
-destination copy fails, keep the copies from leaking when
-sg_nents_for_len() fails, do not unmap never-mapped state on the early
-error labels, and store the allocation order used for the bounce pages
-instead of recomputing it from a length that can differ at free time.
+ * eip93_free_sg_copy() derived the page order from the buffer length, so a
+   bounce buffer allocated for a length crossing a page order boundary was
+   freed with the wrong order. Store the order used by
+   eip93_make_sg_copy() in the request context and free with it.
+
+ * eip93_send_req() mapped sa_state/sa_state_ctr as DMA_TO_DEVICE but the
+   engine writes the updated IV/counter back into them and results are read
+   back before unmapping; map them DMA_BIDIRECTIONAL consistently with the
+   result handler.
+
+ * a dma_map_sg() failure left the idr slot allocated forever. Remove the
+   slot on every send failure, and unwind the sg mappings, the bounce
+   buffers, the saved original scatterlists and the sa_state/sa_state_ctr
+   mappings, so a retried request never sees stale state.
+
+ * eip93_scatter_combine() failures after submission are impossible now
+   that the ring room is reserved up front, but the hash path could still
+   stop in the middle of a block chain. Track for every queued block whether
+   it was really mapped and, on a mid-chain failure, keep the blocks the
+   engine may still be reading allocated instead of freeing them under the
+   engine (use-after-free) and instead of unmapping a never-mapped address 0.
 
 Origin: local, xr1710g XR-37
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
@@ -20,10 +33,12 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 
 --- a/drivers/crypto/inside-secure/eip93/eip93-cipher.h
 +++ b/drivers/crypto/inside-secure/eip93/eip93-cipher.h
-@@ -45,6 +45,8 @@ struct eip93_cipher_reqctx {
+@@ -46,6 +46,10 @@ struct eip93_cipher_reqctx {
  	struct eip93_descriptor		*cdesc;
  	struct scatterlist		*sg_src;
  	struct scatterlist		*sg_dst;
++	struct scatterlist		*sg_src_orig;
++	struct scatterlist		*sg_dst_orig;
 +	unsigned int			sg_src_order;
 +	unsigned int			sg_dst_order;
  	int				src_nents;
@@ -31,8 +46,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	struct sa_state			*sa_state_ctr;
 --- a/drivers/crypto/inside-secure/eip93/eip93-common.c
 +++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
-@@ -137,12 +137,13 @@ void *eip93_get_descriptor(struct eip93_device *eip93)
- 	return ptr;
+@@ -233,12 +233,13 @@ static unsigned int eip93_ring_free_descs(struct eip93_device *eip93)
+ 	return eip93->ring->rdr.read;
  }
  
 -static void eip93_free_sg_copy(const int len, struct scatterlist **sg)
@@ -48,7 +63,17 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	kfree(*sg);
  	*sg = NULL;
  }
-@@ -270,27 +271,53 @@ int check_valid_request(struct eip93_cipher_reqctx *rctx)
+@@ -307,6 +308,9 @@ int check_valid_request(struct eip93_cipher_reqctx *rctx)
+ 	int src_nents, dst_nents;
+ 	int err = -EINVAL;
+ 
++	rctx->sg_src_orig = src;
++	rctx->sg_dst_orig = dst;
++
+ 	if (!IS_CTR(rctx->flags)) {
+ 		if (!IS_ALIGNED(textsize, blksize))
+ 			return err;
+@@ -366,27 +370,53 @@ int check_valid_request(struct eip93_cipher_reqctx *rctx)
  					 rctx->gfp);
  		if (err)
  			return err;
@@ -107,7 +132,16 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  }
  
  /*
-@@ -580,7 +607,7 @@ int eip93_send_req(struct crypto_async_request *async,
+@@ -660,7 +690,7 @@ int eip93_send_req(struct crypto_async_request *async,
+ 	u32 split = datalen;
+ 	u32 start, end, ctr, blocks;
+ 	u32 iv[AES_BLOCK_SIZE / sizeof(u32)];
+-	int crypto_async_idr;
++	int crypto_async_idr = -1;
+ 
+ 	rctx->sa_state_ctr = NULL;
+ 	rctx->sa_state = NULL;
+@@ -710,7 +740,7 @@ int eip93_send_req(struct crypto_async_request *async,
  
  			rctx->sa_state_ctr_base = dma_map_single(eip93->dev, rctx->sa_state_ctr,
  								 sizeof(*rctx->sa_state_ctr),
@@ -116,7 +150,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  			err = dma_mapping_error(eip93->dev, rctx->sa_state_ctr_base);
  			if (err)
  				goto free_sa_state_ctr;
-@@ -588,7 +615,8 @@ int eip93_send_req(struct crypto_async_request *async,
+@@ -718,7 +748,8 @@ int eip93_send_req(struct crypto_async_request *async,
  	}
  
  	rctx->sa_state_base = dma_map_single(eip93->dev, rctx->sa_state,
@@ -126,7 +160,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	err = dma_mapping_error(eip93->dev, rctx->sa_state_base);
  	if (err)
  		goto free_sa_state_ctr_dma;
-@@ -603,6 +631,10 @@ skip_iv:
+@@ -733,6 +764,10 @@ skip_iv:
  	scoped_guard(spinlock_bh, &eip93->ring->idr_lock)
  		crypto_async_idr = idr_alloc(&eip93->ring->crypto_async_idr, async, 0,
  					     EIP93_RING_NUM - 1, GFP_ATOMIC);
@@ -137,7 +171,38 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	cdesc.user_id = FIELD_PREP(EIP93_PE_USER_ID_CRYPTO_IDR, (u16)crypto_async_idr) |
  			FIELD_PREP(EIP93_PE_USER_ID_DESC_FLAGS, rctx->desc_flags);
-@@ -631,15 +663,17 @@ free_sa_state_ctr_dma:
+@@ -753,23 +788,53 @@ skip_iv:
+ 		goto free_sg_dma;
+ 	}
+ 
+-	return eip93_scatter_combine(eip93, rctx, datalen, split, offsetin);
++	err = eip93_scatter_combine(eip93, rctx, datalen, split, offsetin);
++	if (err == -EINPROGRESS)
++		return err;
++
++	/*
++	 * Nothing was submitted: the descriptor ring space is reserved before
++	 * the first descriptor is written, so the request can be unwound here.
++	 */
++	dma_unmap_sg(eip93->dev, dst, rctx->dst_nents, DMA_BIDIRECTIONAL);
++	if (src != dst)
++		dma_unmap_sg(eip93->dev, src, rctx->src_nents, DMA_TO_DEVICE);
++	goto free_copies;
+ 
+ free_sg_dma:
+ 	dma_unmap_sg(eip93->dev, dst, rctx->dst_nents, DMA_BIDIRECTIONAL);
++	if (src != dst)
++		dma_unmap_sg(eip93->dev, src, rctx->src_nents, DMA_TO_DEVICE);
++free_copies:
++	if (rctx->sg_dst != rctx->sg_dst_orig) {
++		eip93_free_sg_copy(&rctx->sg_dst, rctx->sg_dst_order);
++		rctx->sg_dst = rctx->sg_dst_orig;
++	}
++	if (rctx->sg_src != rctx->sg_src_orig) {
++		eip93_free_sg_copy(&rctx->sg_src, rctx->sg_src_order);
++		rctx->sg_src = rctx->sg_src_orig;
++	}
+ free_sa_state_ctr_dma:
  	if (rctx->sa_state_ctr)
  		dma_unmap_single(eip93->dev, rctx->sa_state_ctr_base,
  				 sizeof(*rctx->sa_state_ctr),
@@ -154,10 +219,16 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  free_sa_state:
  	kfree(rctx->sa_state);
 +	rctx->sa_state = NULL;
++
++	/* A failed send must never keep the idr slot of the request. */
++	if (crypto_async_idr >= 0) {
++		scoped_guard(spinlock_bh, &eip93->ring->idr_lock)
++			idr_remove(&eip93->ring->crypto_async_idr, crypto_async_idr);
++	}
  
  	return err;
  }
-@@ -663,7 +697,7 @@ void eip93_unmap_dma(struct eip93_device *eip93, struct eip93_cipher_reqctx *rct
+@@ -793,7 +858,7 @@ void eip93_unmap_dma(struct eip93_device *eip93, struct eip93_cipher_reqctx *rct
  		     DMA_TO_DEVICE);
  
  	if (rctx->sg_src != reqsrc)
@@ -166,7 +237,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	dma_unmap_sg(eip93->dev, rctx->sg_dst, rctx->dst_nents,
  		     DMA_BIDIRECTIONAL);
-@@ -684,7 +718,7 @@ process_tag:
+@@ -814,7 +879,7 @@ process_tag:
  	if (rctx->sg_dst != reqdst) {
  		sg_copy_from_buffer(reqdst, sg_nents(reqdst),
  				    sg_virt(rctx->sg_dst), len + authsize);
@@ -175,7 +246,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}
  }
  
-@@ -694,12 +728,12 @@ void eip93_handle_result(struct eip93_device *eip93, struct eip93_cipher_reqctx
+@@ -824,12 +889,12 @@ void eip93_handle_result(struct eip93_device *eip93, struct eip93_cipher_reqctx
  	if (rctx->sa_state_ctr)
  		dma_unmap_single(eip93->dev, rctx->sa_state_ctr_base,
  				 sizeof(*rctx->sa_state_ctr),
@@ -192,7 +263,49 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		memcpy(reqiv, rctx->sa_state->state_iv, rctx->ivsize);
 --- a/drivers/crypto/inside-secure/eip93/eip93-hash.c
 +++ b/drivers/crypto/inside-secure/eip93/eip93-hash.c
-@@ -67,7 +67,7 @@ void eip93_hash_handle_result(struct crypto_async_request *async, int err)
+@@ -18,7 +18,8 @@
+ #include "eip93-common.h"
+ #include "eip93-regs.h"
+ 
+-static void eip93_hash_free_data_blocks(struct ahash_request *req)
++static void eip93_hash_free_data_blocks(struct ahash_request *req,
++					bool complete)
+ {
+ 	struct eip93_hash_reqctx *rctx = ahash_request_ctx_dma(req);
+ 	struct crypto_ahash *ahash = crypto_ahash_reqtfm(req);
+@@ -27,17 +28,28 @@ static void eip93_hash_free_data_blocks(struct ahash_request *req)
+ 	struct mkt_hash_block *block, *tmp;
+ 
+ 	list_for_each_entry_safe(block, tmp, &rctx->blocks, list) {
+-		dma_unmap_single(eip93->dev, block->data_dma,
+-				 SHA256_BLOCK_SIZE, DMA_TO_DEVICE);
++		/*
++		 * On a mid-chain failure the engine may still be reading blocks
++		 * that were already queued: leave them allocated until the
++		 * request is completed.
++		 */
++		if (!complete && block->mapped)
++			continue;
++
++		if (block->mapped)
++			dma_unmap_single(eip93->dev, block->data_dma,
++					 SHA256_BLOCK_SIZE, DMA_TO_DEVICE);
+ 		kfree(block);
+ 	}
+ 	if (!list_empty(&rctx->blocks))
+ 		INIT_LIST_HEAD(&rctx->blocks);
+ 
+-	if (rctx->finalize)
++	if (complete && rctx->data_dma) {
+ 		dma_unmap_single(eip93->dev, rctx->data_dma,
+ 				 rctx->data_used,
+ 				 DMA_TO_DEVICE);
++		rctx->data_dma = 0;
++	}
+ }
+ 
+ static void eip93_hash_free_sa_record(struct ahash_request *req)
+@@ -67,7 +79,7 @@ void eip93_hash_handle_result(struct crypto_async_request *async, int err)
  	int i;
  
  	dma_unmap_single(eip93->dev, rctx->sa_state_base,
@@ -201,7 +314,39 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	/*
  	 * With partial_hash assume SHA256_DIGEST_SIZE buffer is passed.
-@@ -406,7 +406,7 @@ static int eip93_hash_update(struct ahash_request *req)
+@@ -90,7 +102,7 @@ void eip93_hash_handle_result(struct crypto_async_request *async, int err)
+ 	}
+ 
+ 	eip93_hash_free_sa_record(req);
+-	eip93_hash_free_data_blocks(req);
++	eip93_hash_free_data_blocks(req, true);
+ 
+ 	ahash_request_complete(req, err);
+ }
+@@ -319,6 +331,7 @@ static int eip93_hash_init(struct ahash_request *req)
+ 	struct sa_state *sa_state = &rctx->sa_state;
+ 
+ 	memset(sa_state->state_byte_cnt, 0, sizeof(u32) * 2);
++	rctx->data_dma = 0;
+ 	eip93_hash_init_sa_state_digest(ctx->flags & EIP93_HASH_MASK,
+ 					sa_state->state_i_digest);
+ 
+@@ -404,12 +417,13 @@ static int __eip93_hash_update(struct ahash_request *req, bool complete_req)
+ 					  SHA256_BLOCK_SIZE, wait_req);
+ 		if (ret)
+ 			goto free_blocks;
++		block->mapped = true;
+ 	}
+ 
+ 	return wait_req ? -EINPROGRESS : 0;
+ 
+ free_blocks:
+-	eip93_hash_free_data_blocks(req);
++	eip93_hash_free_data_blocks(req, false);
+ 
+ 	return ret;
+ }
+@@ -429,7 +443,7 @@ static int eip93_hash_update(struct ahash_request *req)
  
  	rctx->sa_state_base = dma_map_single(eip93->dev, sa_state,
  					     sizeof(*sa_state),
@@ -210,7 +355,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	ret = dma_mapping_error(eip93->dev, rctx->sa_state_base);
  	if (ret)
  		return ret;
-@@ -430,7 +430,7 @@ free_sa_record:
+@@ -453,7 +467,7 @@ free_sa_record:
  
  free_sa_state:
  	dma_unmap_single(eip93->dev, rctx->sa_state_base,
@@ -219,7 +364,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	return ret;
  }
-@@ -482,7 +482,7 @@ static int __eip93_hash_final(struct ahash_request *req, bool map_dma)
+@@ -505,7 +519,7 @@ static int __eip93_hash_final(struct ahash_request *req, bool map_dma)
  	if (map_dma) {
  		rctx->sa_state_base = dma_map_single(eip93->dev, sa_state,
  						     sizeof(*sa_state),
@@ -228,7 +373,15 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		ret = dma_mapping_error(eip93->dev, rctx->sa_state_base);
  		if (ret)
  			return ret;
-@@ -511,7 +511,7 @@ free_blocks:
+@@ -527,14 +541,14 @@ static int __eip93_hash_final(struct ahash_request *req, bool map_dma)
+ 	return -EINPROGRESS;
+ 
+ free_blocks:
+-	eip93_hash_free_data_blocks(req);
++	eip93_hash_free_data_blocks(req, false);
+ 
+ 	dma_unmap_single(eip93->dev, rctx->sa_record_base,
+ 			 sizeof(*sa_record), DMA_TO_DEVICE);
  
  free_sa_state:
  	dma_unmap_single(eip93->dev, rctx->sa_state_base,
@@ -237,7 +390,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	return ret;
  }
-@@ -534,7 +534,7 @@ static int eip93_hash_finup(struct ahash_request *req)
+@@ -557,7 +571,7 @@ static int eip93_hash_finup(struct ahash_request *req)
  	if (rctx->len + req->nbytes || IS_HMAC(ctx->flags)) {
  		rctx->sa_state_base = dma_map_single(eip93->dev, sa_state,
  						     sizeof(*sa_state),
@@ -246,7 +399,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		ret = dma_mapping_error(eip93->dev, rctx->sa_state_base);
  		if (ret)
  			return ret;
-@@ -558,7 +558,7 @@ free_sa_record:
+@@ -581,7 +595,7 @@ free_sa_record:
  			 sizeof(*sa_record), DMA_TO_DEVICE);
  free_sa_state:
  	dma_unmap_single(eip93->dev, rctx->sa_state_base,
@@ -255,3 +408,13 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	return ret;
  }
+--- a/drivers/crypto/inside-secure/eip93/eip93-hash.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-hash.h
+@@ -56,6 +56,7 @@ struct mkt_hash_block {
+ 	struct list_head	list;
+ 	u8			data[SHA256_BLOCK_SIZE] __aligned(sizeof(u32));
+ 	dma_addr_t		data_dma;
++	bool			mapped;
+ };
+ 
+ struct eip93_hash_export_state {

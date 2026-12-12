@@ -9,60 +9,92 @@ schedules a tasklet. Use devm_request_irq() instead.
 
 The result reaper also busy-spun on the descriptor ready bits without any
 bound. A stuck descriptor wedged the softirq that reaps the result ring.
-Poll with a bounded udelay() loop and fail the descriptor with
-dev_err_ratelimited() plus -EIO instead of spinning forever.
+Poll with a bounded udelay() loop and report the descriptor with
+dev_err_ratelimited().
+
+A request can be split over several descriptors but the reaper kept only
+the state of the last one: an error of an earlier chunk was overwritten
+by the next chunk, so a failed request was completed as successful, and a
+descriptor that did not become ready was retired anyway, handing buffers
+that the engine could still write back to the crypto API. Accumulate the
+first error over the whole chain, do not retire a descriptor the engine
+has not finished, and retry it from the tasklet. Keep draining the ring
+when the async request of a descriptor is already gone instead of
+returning with the result interrupt left disabled.
 
 Origin: local, xr1710g XR-37
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 
 ---
 
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
+@@ -137,6 +137,21 @@ void *eip93_get_descriptor(struct eip93_device *eip93)
+ 	return ptr;
+ }
+ 
++/**
++ * eip93_peek_descriptor - look at the next result descriptor
++ *
++ * Return the descriptor the engine is expected to have completed next without
++ * consuming it. The descriptor is only retired from the ring once the engine
++ * really finished it, so a result that is not ready yet can be retried later.
++ */
++void *eip93_peek_descriptor(struct eip93_device *eip93)
++{
++	if (eip93->ring->rdr.read == eip93->ring->rdr.write)
++		return ERR_PTR(-ENOENT);
++
++	return eip93->ring->rdr.read;
++}
++
+ static void eip93_free_sg_copy(const int len, struct scatterlist **sg)
+ {
+ 	if (!*sg || !len)
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.h
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.h
+@@ -10,6 +10,7 @@
+ #define _EIP93_COMMON_H_
+ 
+ void *eip93_get_descriptor(struct eip93_device *eip93);
++void *eip93_peek_descriptor(struct eip93_device *eip93);
+ int eip93_put_descriptor(struct eip93_device *eip93, struct eip93_descriptor *desc);
+ 
+ void eip93_set_sa_record(struct sa_record *sa_record, const unsigned int keylen,
 --- a/drivers/crypto/inside-secure/eip93/eip93-main.c
 +++ b/drivers/crypto/inside-secure/eip93/eip93-main.c
-@@ -188,7 +188,7 @@ static void eip93_handle_result_descriptor(struct eip93_device *eip93)
- 	struct crypto_async_request *async;
+@@ -189,7 +189,7 @@ static void eip93_handle_result_descriptor(struct eip93_device *eip93)
  	struct eip93_descriptor *rdesc;
  	u16 desc_flags, crypto_idr;
--	bool last_entry;
-+	bool last_entry, last_ready;
- 	int handled, left, err;
+ 	bool last_entry;
+-	int handled, left, err;
++	int handled, left, err, chain_err = 0;
  	u32 pe_ctrl_stat;
  	u32 pe_length;
-@@ -205,8 +205,12 @@ get_more:
- 	}
  
+@@ -207,31 +207,74 @@ get_more:
  	last_entry = false;
-+	last_ready = false;
  
  	while (left) {
 +		bool ready = false;
 +		int retry;
 +
  		scoped_guard(spinlock_irqsave, &eip93->ring->read_lock)
- 			rdesc = eip93_get_descriptor(eip93);
+-			rdesc = eip93_get_descriptor(eip93);
++			rdesc = eip93_peek_descriptor(eip93);
  		if (IS_ERR(rdesc)) {
-@@ -215,29 +219,50 @@ get_more:
- 			err = -EIO;
+ 			dev_err(eip93->dev, "Ndesc: %d nreq: %d\n",
+ 				handled, left);
+-			err = -EIO;
++			chain_err = -EIO;
  			break;
  		}
 -		/* make sure DMA is finished writing */
 -		do {
--			pe_ctrl_stat = READ_ONCE(rdesc->pe_ctrl_stat_word);
--			pe_length = READ_ONCE(rdesc->pe_length_word);
--		} while (FIELD_GET(EIP93_PE_CTRL_PE_READY_DES_TRING_OWN, pe_ctrl_stat) !=
--			 EIP93_PE_CTRL_PE_READY ||
--			 FIELD_GET(EIP93_PE_LENGTH_HOST_PE_READY, pe_length) !=
--			 EIP93_PE_LENGTH_PE_READY);
--
--		err = rdesc->pe_ctrl_stat_word & (EIP93_PE_CTRL_PE_EXT_ERR_CODE |
--						  EIP93_PE_CTRL_PE_EXT_ERR |
--						  EIP93_PE_CTRL_PE_SEQNUM_ERR |
--						  EIP93_PE_CTRL_PE_PAD_ERR |
--						  EIP93_PE_CTRL_PE_AUTH_ERR);
- 
- 		desc_flags = FIELD_GET(EIP93_PE_USER_ID_DESC_FLAGS, rdesc->user_id);
- 		crypto_idr = FIELD_GET(EIP93_PE_USER_ID_CRYPTO_IDR, rdesc->user_id);
- 
++
++		desc_flags = FIELD_GET(EIP93_PE_USER_ID_DESC_FLAGS, rdesc->user_id);
++		crypto_idr = FIELD_GET(EIP93_PE_USER_ID_CRYPTO_IDR, rdesc->user_id);
++
 +		/*
 +		 * Make sure DMA is finished writing. The engine normally completes
 +		 * the descriptor before the read pointer moves, so a short bounded
@@ -70,8 +102,12 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		 * softirq that reaps the result ring.
 +		 */
 +		for (retry = 0; retry < EIP93_PE_READY_RETRIES; retry++) {
-+			pe_ctrl_stat = READ_ONCE(rdesc->pe_ctrl_stat_word);
-+			pe_length = READ_ONCE(rdesc->pe_length_word);
+ 			pe_ctrl_stat = READ_ONCE(rdesc->pe_ctrl_stat_word);
+ 			pe_length = READ_ONCE(rdesc->pe_length_word);
+-		} while (FIELD_GET(EIP93_PE_CTRL_PE_READY_DES_TRING_OWN, pe_ctrl_stat) !=
+-			 EIP93_PE_CTRL_PE_READY ||
+-			 FIELD_GET(EIP93_PE_LENGTH_HOST_PE_READY, pe_length) !=
+-			 EIP93_PE_LENGTH_PE_READY);
 +			if (FIELD_GET(EIP93_PE_CTRL_PE_READY_DES_TRING_OWN,
 +				      pe_ctrl_stat) == EIP93_PE_CTRL_PE_READY &&
 +			    FIELD_GET(EIP93_PE_LENGTH_HOST_PE_READY,
@@ -81,32 +117,65 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +			}
 +			udelay(1);
 +		}
-+
-+		if (ready) {
-+			err = rdesc->pe_ctrl_stat_word &
-+			      (EIP93_PE_CTRL_PE_EXT_ERR_CODE |
-+			       EIP93_PE_CTRL_PE_EXT_ERR |
-+			       EIP93_PE_CTRL_PE_SEQNUM_ERR |
-+			       EIP93_PE_CTRL_PE_PAD_ERR |
-+			       EIP93_PE_CTRL_PE_AUTH_ERR);
-+		} else {
-+			err = -EIO;
+ 
+-		err = rdesc->pe_ctrl_stat_word & (EIP93_PE_CTRL_PE_EXT_ERR_CODE |
+-						  EIP93_PE_CTRL_PE_EXT_ERR |
+-						  EIP93_PE_CTRL_PE_SEQNUM_ERR |
+-						  EIP93_PE_CTRL_PE_PAD_ERR |
+-						  EIP93_PE_CTRL_PE_AUTH_ERR);
++		if (!ready) {
 +			dev_err_ratelimited(eip93->dev,
 +					    "descriptor 0x%x not ready after %dus (ctrl 0x%08x length 0x%08x)\n",
 +					    crypto_idr, EIP93_PE_READY_RETRIES,
 +					    pe_ctrl_stat, pe_length);
++			/*
++			 * Do not retire a descriptor the engine has not
++			 * finished: the buffers of the request it belongs to
++			 * may still be written by the engine. Leave it in the
++			 * ring, re-enable the result interrupt and retry from
++			 * the tasklet instead.
++			 */
++			eip93_irq_clear(eip93, EIP93_INT_RDR_THRESH);
++			eip93_irq_enable(eip93, EIP93_INT_RDR_THRESH);
++			tasklet_schedule(&eip93->ring->done_task);
++			return;
 +		}
+ 
+-		desc_flags = FIELD_GET(EIP93_PE_USER_ID_DESC_FLAGS, rdesc->user_id);
+-		crypto_idr = FIELD_GET(EIP93_PE_USER_ID_CRYPTO_IDR, rdesc->user_id);
++		/* The engine is done: retire the descriptor from the ring. */
++		scoped_guard(spinlock_irqsave, &eip93->ring->read_lock)
++			eip93_get_descriptor(eip93);
 +
++		/*
++		 * A request can be split over several descriptors. Keep the
++		 * first error of the chain so a later chunk can not turn a
++		 * failed request into a successful one.
++		 */
++		if (!chain_err)
++			chain_err = pe_ctrl_stat &
++				    (EIP93_PE_CTRL_PE_EXT_ERR_CODE |
++				     EIP93_PE_CTRL_PE_EXT_ERR |
++				     EIP93_PE_CTRL_PE_SEQNUM_ERR |
++				     EIP93_PE_CTRL_PE_PAD_ERR |
++				     EIP93_PE_CTRL_PE_AUTH_ERR);
+ 
  		writel(1, eip93->base + EIP93_REG_PE_RD_COUNT);
  		eip93_irq_clear(eip93, EIP93_INT_RDR_THRESH);
+@@ -248,14 +291,33 @@ get_more:
+ 	if (!last_entry)
+ 		goto get_more;
  
- 		handled++;
- 		left--;
-+		last_ready = ready;
- 
- 		if (desc_flags & EIP93_DESC_LAST) {
- 			last_entry = true;
-@@ -254,8 +279,16 @@ get_more:
++	/*
++	 * Hand the accumulated error of the completed chain to the crypto
++	 * request handlers, then start from a clean slate for the next one.
++	 */
++	err = chain_err;
++	chain_err = 0;
++
+ 	/* Get crypto async ref only for last descriptor */
+ 	scoped_guard(spinlock_bh, &eip93->ring->idr_lock) {
+ 		async = idr_find(&eip93->ring->crypto_async_idr, crypto_idr);
  		idr_remove(&eip93->ring->crypto_async_idr, crypto_idr);
  	}
  
@@ -116,16 +185,20 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		dev_err_ratelimited(eip93->dev,
 +				    "no async request for descriptor id %d\n",
 +				    crypto_idr);
-+		return;
++		/*
++		 * Keep draining the ring: get_more() re-enables the result
++		 * interrupt once the ring runs empty.
++		 */
++		goto get_more;
 +	}
 +
-+	/* Parse error in ctrl stat word, unless the poll already failed */
-+	if (last_ready)
++	/* Parse the error bits collected over the whole descriptor chain */
++	if (err > 0)
 +		err = eip93_parse_ctrl_stat_err(eip93, err);
  
  	if (desc_flags & EIP93_DESC_SKCIPHER)
  		eip93_skcipher_handle_result(async, err);
-@@ -441,9 +474,8 @@ static int eip93_crypto_probe(struct platform_device *pdev)
+@@ -441,9 +503,8 @@ static int eip93_crypto_probe(struct platform_device *pdev)
  	if (eip93->irq < 0)
  		return eip93->irq;
  

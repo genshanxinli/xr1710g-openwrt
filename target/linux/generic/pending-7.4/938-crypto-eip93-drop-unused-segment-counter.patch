@@ -1,0 +1,26 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:46:00 +0800
+Subject: [PATCH] crypto: eip93: drop the unused segment counter
+
+eip93_is_sg_aligned() counted segments in a local that was never read.
+Building the driver with W=1 fails on the unused-but-set-variable
+warning; drop the counter.
+
+Origin: local, xr1710g XR-37
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+
+---
+
+--- a/drivers/crypto/inside-secure/eip93/eip93-common.c
++++ b/drivers/crypto/inside-secure/eip93/eip93-common.c
+@@ -273,9 +273,7 @@
+ static bool eip93_is_sg_aligned(struct scatterlist *sg, u32 len,
+ 				const int blksize)
+ {
+-	int nents;
+-
+-	for (nents = 0; sg; sg = sg_next(sg), ++nents) {
++	for (; sg; sg = sg_next(sg)) {
+ 		if (!IS_ALIGNED(sg->offset, 4))
+ 			return false;
+ 
