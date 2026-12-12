@@ -1,0 +1,475 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 09:40:00 +0800
+Subject: [PATCH] net: pcs: airoha: add read-only AN7581 USXGMII RX eye monitor debugfs readout
+
+XR-19: expose the AN7581 PCS RX eye opening through debugfs so the
+USXGMII/10GBASE-R link quality can be sampled without vendor tooling.
+
+The node (/sys/kernel/debug/<pcs device>/eye) is created only for the
+AN7581 ETH and PON PCS instances and the measurement only runs when an
+admin explicitly reads the file: normal link-up, bring-up and calibration
+paths are untouched and no register access is added to them.
+
+A read holds RTNL for the duration of the sample, so it cannot interleave
+with a concurrent phylink config/link-up that reprograms the same PMA
+block, and it refuses to touch the serdes unless the port is in a USXGMII
+or 10GBASE-R mode with the link up. Link-status reads and the sample
+itself report regmap failures separately from link-down.
+
+Every PMA register reprogrammed for the one-shot sample is snapshotted
+first and written back verbatim afterwards, so the live link keeps the
+exact state it had before the read; a failed restore is reported once.
+
+The eye window, duration and counter thresholds are the values the vendor
+eye scan uses for the AN7583 USXGMII/10GBASE-R counter bank. The AN7581
+PMA exposes the same counter bank, but those window numbers were only
+validated on AN7583 silicon and still need AN7581 bench confirmation
+before the absolute openings are treated as calibrated data. The raw eye
+edges (EL/ER/EU/EB), the FEOS-folded DAC codes and the heo/veo openings
+are reported along with the HEO_RDY/VEO_RDY validity flags.
+
+Origin: local, xr1710g XR-19
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -4,6 +4,8 @@
+  * Author: Christian Marangi <ansuelsmth@gmail.com>
+  */
+ 
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
+ #include <linux/device.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/moduleparam.h>
+@@ -15,6 +17,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/rtnetlink.h>
+ 
+ #include "pcs-airoha.h"
+ 
+@@ -1269,6 +1272,128 @@ static int an7583_pcs_pcie_alloc_maps(struct platform_device *pdev,
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_DEBUG_FS)
++static int airoha_pcs_eye_link_state(struct airoha_pcs_priv *priv, int index)
++{
++	struct regmap *usxgmii_pcs = priv->maps[index].usxgmii_pcs;
++	u32 val;
++	int ret;
++
++	if (!usxgmii_pcs)
++		return -ENODEV;
++
++	switch (priv->interface) {
++	case PHY_INTERFACE_MODE_USXGMII:
++		ret = regmap_read(usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_STATS_0,
++				  &val);
++		if (ret)
++			return -EIO;
++		return val & MDIO_USXGMII_LINK ? 0 : -ENOLINK;
++	case PHY_INTERFACE_MODE_10GBASER:
++		ret = regmap_read(usxgmii_pcs,
++				  AIROHA_PCS_USXGMII_BASE_R_10GB_T_PCS_STUS_1,
++				  &val);
++		if (ret)
++			return -EIO;
++		return val & AIROHA_PCS_USXGMII_RX_LINK_STUS ? 0 : -ENOLINK;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int airoha_pcs_eye_show(struct seq_file *s, void *unused)
++{
++	struct airoha_pcs_port *port = s->private;
++	struct airoha_pcs_priv *priv = port->priv;
++	struct airoha_pcs_eye eye = { };
++	int ret;
++
++	seq_printf(s, "pcs: %s\n", dev_name(priv->dev));
++	seq_printf(s, "interface: %s\n",
++		   phy_modes(READ_ONCE(priv->interface)));
++
++	/* The sample snapshots and restores a block of PMA registers verbatim,
++	 * so it must not interleave with a concurrent phylink config/link-up,
++	 * which reprograms the same block under RTNL.
++	 */
++	rtnl_lock();
++	ret = airoha_pcs_eye_link_state(priv, port->index);
++	if (!ret)
++		ret = priv->data->eye_read(priv, port->index, &eye);
++	rtnl_unlock();
++
++	switch (ret) {
++	case 0:
++		break;
++	case -ENOLINK:
++		seq_puts(s, "state: link down\n");
++		return 0;
++	case -EOPNOTSUPP:
++		seq_puts(s, "state: unsupported\n");
++		return 0;
++	case -EIO:
++	case -ENODEV:
++		seq_puts(s, "state: regmap error\n");
++		return 0;
++	default:
++		seq_printf(s, "state: read failed (%d)\n", ret);
++		return 0;
++	}
++
++	seq_puts(s, "state: ok\n");
++	seq_printf(s, "heo: %d\n", eye.heo);
++	seq_printf(s, "veo: %d\n", eye.veo);
++	seq_printf(s, "eye_el: %d eye_er: %d\n", eye.eye_el, eye.eye_er);
++	seq_printf(s, "eye_eu: %d eye_eb: %d\n", eye.eye_eu, eye.eye_eb);
++	seq_printf(s, "dac_eye: %d dac_d0: %d dac_d1: %d dac_e0: %d dac_e1: %d\n",
++		   eye.dac_eye, eye.dac_d0, eye.dac_d1, eye.dac_e0,
++		   eye.dac_e1);
++	seq_printf(s, "feos: %d\n", eye.feos);
++	seq_printf(s, "heo_rdy: %u veo_rdy: %u\n",
++		   (unsigned int)eye.heo_rdy, (unsigned int)eye.veo_rdy);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_pcs_eye);
++
++static void airoha_pcs_eye_debugfs_remove(void *data)
++{
++	debugfs_remove_recursive(data);
++}
++
++static void airoha_pcs_eye_debugfs_init(struct airoha_pcs_priv *priv)
++{
++	const struct airoha_pcs_match_data *data = priv->data;
++	struct dentry *dir;
++	char name[16];
++	int index;
++
++	if (!data->eye_read)
++		return;
++
++	dir = debugfs_create_dir(dev_name(priv->dev), NULL);
++	if (IS_ERR_OR_NULL(dir))
++		return;
++
++	if (devm_add_action_or_reset(priv->dev, airoha_pcs_eye_debugfs_remove,
++				     dir))
++		return;
++
++	for (index = 0; index < data->num_port; index++) {
++		if (data->num_port == 1)
++			strscpy(name, "eye", sizeof(name));
++		else
++			scnprintf(name, sizeof(name), "eye%d", index);
++		debugfs_create_file(name, 0444, dir, &priv->ports[index],
++				    &airoha_pcs_eye_fops);
++	}
++}
++#else
++static void airoha_pcs_eye_debugfs_init(struct airoha_pcs_priv *priv)
++{
++}
++#endif
++
+ static int airoha_pcs_probe(struct platform_device *pdev)
+ {
+ 	const struct airoha_pcs_match_data *data;
+@@ -1401,6 +1526,8 @@ static int airoha_pcs_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 
++	airoha_pcs_eye_debugfs_init(priv);
++
+ 	provider = devm_fwnode_pcs_add_provider(dev, dev_fwnode(dev),
+ 						airoha_pcs_get, priv);
+ 	if (IS_ERR(provider))
+@@ -1418,6 +1545,9 @@ static const struct airoha_pcs_match_data an7581_pcs_eth = {
+ 	.bringup = an7581_pcs_bringup,
+ 	.link_up = an7581_pcs_phya_link_up,
+ 	.rxlock_workaround = an7581_pcs_rxlock_workaround,
++#if IS_ENABLED(CONFIG_PCS_AIROHA_AN7581)
++	.eye_read = an7581_pcs_eye_read,
++#endif
+ 	.post_config = an7581_pcs_jcpll_recal,
+ };
+ 
+@@ -1458,6 +1588,9 @@ static const struct airoha_pcs_match_data an7581_pcs_pon = {
+ 	.bringup = an7581_pcs_bringup,
+ 	.link_up = an7581_pcs_phya_link_up,
+ 	.rxlock_workaround = an7581_pcs_pon_rxlock_workaround,
++#if IS_ENABLED(CONFIG_PCS_AIROHA_AN7581)
++	.eye_read = an7581_pcs_eye_read,
++#endif
+ 	.post_config = an7581_pcs_pon_jcpll_recal,
+ };
+ 
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1639,6 +1639,26 @@ struct airoha_pcs_maps {
+ 	struct regmap *usxgmii_pcs;
+ };
+ 
++/* One RX eye-monitor sample, decoded the same way the vendor SDK reads the
++ * AN7581/AN7583 PMA eye counter bank.
++ */
++struct airoha_pcs_eye {
++	int heo;
++	int veo;
++	int eye_el;
++	int eye_er;
++	int eye_eu;
++	int eye_eb;
++	int dac_eye;
++	int dac_d0;
++	int dac_d1;
++	int dac_e0;
++	int dac_e1;
++	int feos;
++	bool heo_rdy;
++	bool veo_rdy;
++};
++
+ struct airoha_pcs_priv {
+ 	struct device *dev;
+ 	const struct airoha_pcs_match_data *data;
+@@ -1683,6 +1703,8 @@ struct airoha_pcs_match_data {
+ 		       int index, phy_interface_t interface);
+ 	void (*link_up)(struct airoha_pcs_priv *priv, int index);
+ 	int (*rxlock_workaround)(struct airoha_pcs_priv *priv, int index);
++	int (*eye_read)(struct airoha_pcs_priv *priv, int index,
++			struct airoha_pcs_eye *eye);
+ 	void (*post_config)(struct airoha_pcs_priv *priv,
+ 			    int index, phy_interface_t interface);
+ };
+@@ -1699,6 +1721,8 @@ int an7581_pcs_usb_bringup(struct airoha_pcs_priv *priv,
+ 
+ void an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index);
+ int an7581_pcs_rxlock_workaround(struct airoha_pcs_priv *priv, int index);
++int an7581_pcs_eye_read(struct airoha_pcs_priv *priv, int index,
++			struct airoha_pcs_eye *eye);
+ void an7581_pcs_jcpll_recal(struct airoha_pcs_priv *priv,
+ 			    int index, phy_interface_t interface);
+ #else
+@@ -1735,6 +1759,12 @@ static inline int an7581_pcs_rxlock_workaround(struct airoha_pcs_priv *priv,
+ 	return 0;
+ }
+ 
++static inline int an7581_pcs_eye_read(struct airoha_pcs_priv *priv, int index,
++				      struct airoha_pcs_eye *eye)
++{
++	return -EOPNOTSUPP;
++}
++
+ static inline void an7581_pcs_jcpll_recal(struct airoha_pcs_priv *priv,
+ 					  int index,
+ 					  phy_interface_t interface)
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -2004,6 +2004,202 @@ int an7581_pcs_usb_bringup(struct airoha_pcs_priv *priv,
+ 	return 0;
+ }
+ 
++/* Registers reprogrammed for a one-shot RX eye-monitor sample. They are
++ * snapshotted before the measurement and written back verbatim afterwards, so
++ * a debugfs read leaves the live link in exactly the state it found.
++ */
++static const u32 an7581_pcs_eye_ctrl_regs[] = {
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_1,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++	AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
++	AIROHA_PCS_PMA_RX_DEBUG_0,
++	AIROHA_PCS_PMA_RX_FLL_6,
++	AIROHA_PCS_PMA_RX_DISB_MODE_2,
++	AIROHA_PCS_PMA_RX_DISB_MODE_7,
++	AIROHA_PCS_PMA_RX_DISB_MODE_8,
++	AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++};
++
++int an7581_pcs_eye_read(struct airoha_pcs_priv *priv, int index,
++			struct airoha_pcs_eye *eye)
++{
++	struct regmap *pcs_pma = priv->pcs_pma[index];
++	u32 saved[ARRAY_SIZE(an7581_pcs_eye_ctrl_regs)];
++	int eo_buf[EO_BUF_MAX] = { };
++	u32 eye_el, eye_er, val;
++	int feos;
++	bool restore_failed = false;
++	int i, ret;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(an7581_pcs_eye_ctrl_regs); i++) {
++		ret = regmap_read(pcs_pma, an7581_pcs_eye_ctrl_regs[i], &saved[i]);
++		if (ret)
++			return ret;
++	}
++
++	/* Program the eye counter window and duration with the numbers the
++	 * vendor eye scan uses for the AN7583 USXGMII/10GBASE-R counter bank.
++	 * The AN7581 PMA exposes the same counter bank, but these window
++	 * values were only validated on AN7583 silicon: confirm them on the
++	 * bench before treating the absolute openings as calibrated data.
++	 */
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
++			   AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTFOREVER |
++			   AIROHA_PCS_PMA_CNTLEN,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, 0xff) |
++			   FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0xf8));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0,
++			   AIROHA_PCS_PMA_X_MAX | AIROHA_PCS_PMA_X_MIN,
++			   FIELD_PREP(AIROHA_PCS_PMA_X_MAX, 0x234) |
++			   FIELD_PREP(AIROHA_PCS_PMA_X_MIN, 0x1c0));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_1,
++			   AIROHA_PCS_PMA_INDEX_MODE, 0);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2,
++			   AIROHA_PCS_PMA_EYEDUR,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYEDUR, 0x44c));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3,
++			   AIROHA_PCS_PMA_EYE_NEXTPTS |
++			   AIROHA_PCS_PMA_EYE_NEXTPTS_TOGGLE |
++			   AIROHA_PCS_PMA_EYE_NEXTPTS_SEL,
++			   AIROHA_PCS_PMA_EYE_NEXTPTS);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0,
++			   AIROHA_PCS_PMA_EYECNT_VTH | AIROHA_PCS_PMA_EYECNT_HTH,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYECNT_VTH, 0x4) |
++			   FIELD_PREP(AIROHA_PCS_PMA_EYECNT_HTH, 0x4));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1,
++			   AIROHA_PCS_PMA_EO_VTH | AIROHA_PCS_PMA_EO_HTH,
++			   FIELD_PREP(AIROHA_PCS_PMA_EO_VTH, 0x4) |
++			   FIELD_PREP(AIROHA_PCS_PMA_EO_HTH, 0x4));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
++			   AIROHA_PCS_PMA_DATA_SHIFT, 0);
++
++	/* Run a single eye-top sampling cycle. */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
++			  AIROHA_PCS_PMA_DISB_EYE_RESET_PLU_O);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			  AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
++			  AIROHA_PCS_PMA_DISB_EYE_TOP_EN);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			  AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
++
++	usleep_range(5500, 6000);
++
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2,
++			AIROHA_PCS_PMA_DISB_DA_XPON_CDR_PR_PIEYE |
++			AIROHA_PCS_PMA_DISB_DA_XPON_RX_DAC_EYE);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7,
++			AIROHA_PCS_PMA_DISB_EYECNT_RX_RST_B);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++			AIROHA_PCS_PMA_DISB_EYEDUR_INIT_B);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++			AIROHA_PCS_PMA_DISB_EYEDUR_EN);
++
++	/* Latch the FLL values and toggle the read-back bank. */
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FLL_6,
++			AIROHA_PCS_PMA_LNX_SW_FLL_4_LATCH_EN |
++			AIROHA_PCS_PMA_LNX_SW_FLL_3_LATCH_EN |
++			AIROHA_PCS_PMA_LNX_SW_FLL_2_LATCH_EN |
++			AIROHA_PCS_PMA_LNX_SW_FLL_1_LATCH_EN);
++	usleep_range(50, 100);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FLL_6,
++			  AIROHA_PCS_PMA_LNX_SW_FLL_4_LATCH_EN |
++			  AIROHA_PCS_PMA_LNX_SW_FLL_3_LATCH_EN |
++			  AIROHA_PCS_PMA_LNX_SW_FLL_2_LATCH_EN |
++			  AIROHA_PCS_PMA_LNX_SW_FLL_1_LATCH_EN);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
++			  AIROHA_PCS_PMA_RO_TOGGLE);
++	usleep_range(100, 200);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
++			AIROHA_PCS_PMA_RO_TOGGLE);
++
++	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_5, &val);
++	if (ret)
++		goto restore;
++	eye->heo_rdy = !!(val & AIROHA_PCS_PMA_HEO_RDY);
++	eye->veo_rdy = !!(val & AIROHA_PCS_PMA_VEO_RDY);
++
++	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_10, &val);
++	if (ret)
++		goto restore;
++	eye_el = FIELD_GET(AIROHA_PCS_PMA_EYE_EL, val);
++	eye_er = FIELD_GET(AIROHA_PCS_PMA_EYE_ER, val);
++
++	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_11, &val);
++	if (ret)
++		goto restore;
++	eo_buf[EYE_EU] = FIELD_GET(AIROHA_PCS_PMA_EYE_EU, val);
++	eo_buf[EYE_EB] = FIELD_GET(AIROHA_PCS_PMA_EYE_EB, val);
++
++	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_ADD_RX2ANA_1, &val);
++	if (ret)
++		goto restore;
++	eo_buf[DAC_EYE] = FIELD_GET(AIROHA_PCS_PMA_RX_DAC_EYE, val);
++	eo_buf[DAC_D0] = FIELD_GET(AIROHA_PCS_PMA_RX_DAC_D0, val);
++	eo_buf[DAC_D1] = FIELD_GET(AIROHA_PCS_PMA_RX_DAC_D1, val);
++	eo_buf[DAC_E0] = FIELD_GET(AIROHA_PCS_PMA_RX_DAC_E0, val);
++
++	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_ADD_RX2ANA_2, &val);
++	if (ret)
++		goto restore;
++	eo_buf[FEOS] = FIELD_GET(AIROHA_PCS_PMA_RX_FEOS_OUT, val);
++	eo_buf[DAC_E1] = FIELD_GET(AIROHA_PCS_PMA_RX_DAC_E1, val);
++
++	/* Fold the raw codes around the FEOS reference, as the vendor readout
++	 * does, so the reported openings are symmetric. FEOS is folded with
++	 * the other codes and therefore reported folded, matching eye_eu/eb
++	 * and the DAC codes below.
++	 */
++	feos = eo_buf[FEOS];
++	for (i = 0; i < ARRAY_SIZE(eo_buf); i++) {
++		if (eo_buf[i] == feos && eo_buf[i] >= 32)
++			eo_buf[i] -= 64;
++		else if (eo_buf[i] >= 64)
++			eo_buf[i] -= 128;
++	}
++
++	eye->eye_el = eye_el;
++	eye->eye_er = eye_er;
++	eye->eye_eu = eo_buf[EYE_EU];
++	eye->eye_eb = eo_buf[EYE_EB];
++	eye->dac_eye = eo_buf[DAC_EYE];
++	eye->dac_d0 = eo_buf[DAC_D0];
++	eye->dac_d1 = eo_buf[DAC_D1];
++	eye->dac_e0 = eo_buf[DAC_E0];
++	eye->dac_e1 = eo_buf[DAC_E1];
++	eye->feos = eo_buf[FEOS];
++	eye->heo = eye_er > eye_el ? eye_er - eye_el : eye_el - eye_er;
++	eye->veo = eo_buf[EYE_EU] > eo_buf[EYE_EB] ?
++		   eo_buf[EYE_EU] - eo_buf[EYE_EB] :
++		   eo_buf[EYE_EB] - eo_buf[EYE_EU];
++
++restore:
++	for (i = 0; i < ARRAY_SIZE(an7581_pcs_eye_ctrl_regs); i++) {
++		if (regmap_write(pcs_pma, an7581_pcs_eye_ctrl_regs[i],
++				 saved[i]))
++			restore_failed = true;
++	}
++
++	if (restore_failed)
++		dev_warn_once(priv->dev,
++			      "failed to restore PMA state after eye monitor read\n");
++
++	return ret;
++}
++
+ void an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index)
+ {
+ 	struct regmap *pcs_pma = priv->pcs_pma[index];
