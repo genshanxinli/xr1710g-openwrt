@@ -1,9 +1,9 @@
 config cpufreq 'global'
-	# Opt-in AN7581 turbo boost (0 = stock 1200 MHz, 1 = enable turbo OPPs).
+	# AN7581 turbo boost (0 = stock 1200 MHz, 1 = enable turbo OPPs, default on).
 	# Live silicon characterization on fixed-Vcore (~0.94V) Gemtek XR1710G:
 	#   1350000 kHz (+150 MHz): sustained 4-core bit-exact PASS (45-47 C)
 	#   1400000 kHz (+200 MHz): 1-core PASS; 3/4-core load can trigger Vcore
 	#   droop timing errors depending on silicon bin. Raise max_freq to
 	#   1400000 only after stress-testing your unit.
-	option boost '0'
+	option boost '1'
 	option max_freq '1350000'

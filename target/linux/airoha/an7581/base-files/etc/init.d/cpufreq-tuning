@@ -30,14 +30,14 @@ freq_available() {
 }
 
 apply_boost() {
-	local boost="0"
+	local boost="1"
 	local max_freq="$DEFAULT_BOOST_MAX_KHZ"
 	local target="$NOMINAL_MAX_KHZ"
 
 	[ -w "$CPUFREQ_DIR/boost" ] || return 0
 
 	if command -v uci >/dev/null 2>&1; then
-		boost="$(uci -q get cpufreq.global.boost 2>/dev/null || echo 0)"
+		boost="$(uci -q get cpufreq.global.boost 2>/dev/null || echo 1)"
 		max_freq="$(uci -q get cpufreq.global.max_freq 2>/dev/null || echo "$DEFAULT_BOOST_MAX_KHZ")"
 	fi
 
