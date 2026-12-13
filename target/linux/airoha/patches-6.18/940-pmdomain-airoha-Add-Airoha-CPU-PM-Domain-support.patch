@@ -46,7 +46,7 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
  
 --- a/drivers/pmdomain/mediatek/airoha-cpu-pmdomain.c
 +++ b/drivers/pmdomain/mediatek/airoha-cpu-pmdomain.c
-@@ -3,22 +3,52 @@
+@@ -3,22 +3,56 @@
  #include <linux/arm-smccc.h>
  #include <linux/bitfield.h>
  #include <linux/clk-provider.h>
@@ -81,11 +81,15 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
 +#define CPUPLL_SDM_PCW_CHG		0x2b8
 +
 +#define CPUPLL_PCW_INT_MASK		GENMASK(30, 24)
++#define CPUPLL_PCW_FRAC_MASK		GENMASK(23, 0)
 +#define CPUPLL_XTAL_MHZ		50
 +#define CPUPLL_CHG_BIT			BIT(0)
 +#define CPUPLL_CHG_POSDIV_MASK		GENMASK(6, 4)
 +#define PLLRG_PROTECT_MASK		GENMASK(7, 0)
 +#define PLLRG_PROTECT_KEY		0x12
++
++#define AIROHA_CPU_SMC_MAX_OPP_STATE	14
++#define AIROHA_CPU_MAX_OPP_STATE	18
 +
 +/* MCUCFG clock switch register offsets */
 +#define MCUCFG_CK_SWITCH_UNLOCK	0x640
@@ -106,7 +110,7 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
  };
  
  static int airoha_cpu_pmdomain_clk_determine_rate(struct clk_hw *hw,
-@@ -27,19 +57,44 @@ static int airoha_cpu_pmdomain_clk_deter
+@@ -27,19 +61,44 @@ static int airoha_cpu_pmdomain_clk_deter
  	return 0;
  }
  
@@ -156,7 +160,7 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
  static int airoha_cpu_pmdomain_clk_is_enabled(struct clk_hw *hw)
  {
  	return true;
-@@ -51,18 +106,135 @@ static const struct clk_ops airoha_cpu_p
+@@ -51,18 +110,141 @@ static const struct clk_ops airoha_cpu_p
  	.determine_rate = airoha_cpu_pmdomain_clk_determine_rate,
  };
  
@@ -234,9 +238,9 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
 +	writel((val & ~PLLRG_PROTECT_MASK) | PLLRG_PROTECT_KEY,
 +	       base + PLLRG_PROTECT);
 +
-+	/* Write new PCW integer value */
++	/* Write new PCW integer value and clear fractional SDM bits */
 +	val = readl(base + CPUPLL_SDM_PCW);
-+	val &= ~CPUPLL_PCW_INT_MASK;
++	val &= ~(CPUPLL_PCW_INT_MASK | CPUPLL_PCW_FRAC_MASK);
 +	val |= FIELD_PREP(CPUPLL_PCW_INT_MASK, pcw_int);
 +	writel(val, base + CPUPLL_SDM_PCW);
 +
@@ -275,8 +279,14 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
 +	struct airoha_cpu_pmdomain_priv *priv =
 +		container_of(domain, struct airoha_cpu_pmdomain_priv, pd);
 +
-+	if (priv->use_smc)
++	if (state > AIROHA_CPU_MAX_OPP_STATE)
++		return -EINVAL;
++
++	if (priv->use_smc) {
++		if (state > AIROHA_CPU_SMC_MAX_OPP_STATE)
++			return -EOPNOTSUPP;
 +		return airoha_cpu_smc_set_freq(state);
++	}
 +
 +	return airoha_cpu_pll_set_freq(priv, state);
 +}
@@ -295,7 +305,7 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
  static int airoha_cpu_pmdomain_probe(struct platform_device *pdev)
  {
  	struct airoha_cpu_pmdomain_priv *priv;
-@@ -70,18 +242,45 @@ static int airoha_cpu_pmdomain_probe(str
+@@ -70,18 +252,45 @@ static int airoha_cpu_pmdomain_probe(str
  	const struct clk_init_data init = {
  		.name = "cpu",
  		.ops = &airoha_cpu_pmdomain_clk_ops,
@@ -343,7 +353,7 @@ Signed-off-by: Ulf Hansson <ulf.hansson@linaro.org>
  	ret = devm_clk_hw_register(dev, &priv->hw);
  	if (ret)
  		return ret;
-@@ -106,12 +305,10 @@ static int airoha_cpu_pmdomain_probe(str
+@@ -106,12 +315,10 @@ static int airoha_cpu_pmdomain_probe(str
  		goto err_add_provider;
  
  	platform_set_drvdata(pdev, priv);

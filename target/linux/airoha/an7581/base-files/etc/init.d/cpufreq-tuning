@@ -1,15 +1,69 @@
 #!/bin/sh /etc/rc.common
 # shellcheck disable=SC2034
-# Reduce AN7581 ondemand governor PLL transition churn on Gemtek XR1710G.
+# Tune AN7581 cpufreq governor and optional turbo boost on Gemtek XR1710G.
 
 START=50
 
-CPUFREQ_POLICY0="/sys/devices/system/cpu/cpufreq/policy0"
-ONDEMAND_DIR="/sys/devices/system/cpu/cpufreq/ondemand"
+CPUFREQ_DIR="/sys/devices/system/cpu/cpufreq"
+CPUFREQ_POLICY0="$CPUFREQ_DIR/policy0"
+ONDEMAND_DIR="$CPUFREQ_DIR/ondemand"
+NOMINAL_MAX_KHZ=1200000
+DEFAULT_BOOST_MAX_KHZ=1350000
+ABSOLUTE_MAX_KHZ=1400000
 
 write_attr() {
 	[ -w "$1" ] || return 0
 	printf '%s\n' "$2" > "$1" 2>/dev/null || true
+}
+
+freq_available() {
+	local target="$1"
+	local avail=""
+	local f
+
+	[ -r "$CPUFREQ_POLICY0/scaling_available_frequencies" ] || return 1
+	read -r avail < "$CPUFREQ_POLICY0/scaling_available_frequencies" 2>/dev/null || return 1
+	for f in $avail; do
+		[ "$f" = "$target" ] && return 0
+	done
+	return 1
+}
+
+apply_boost() {
+	local boost="0"
+	local max_freq="$DEFAULT_BOOST_MAX_KHZ"
+	local target="$NOMINAL_MAX_KHZ"
+
+	[ -w "$CPUFREQ_DIR/boost" ] || return 0
+
+	if command -v uci >/dev/null 2>&1; then
+		boost="$(uci -q get cpufreq.global.boost 2>/dev/null || echo 0)"
+		max_freq="$(uci -q get cpufreq.global.max_freq 2>/dev/null || echo "$DEFAULT_BOOST_MAX_KHZ")"
+	fi
+
+	case "$boost" in
+	1|true|yes|on)
+		case "$max_freq" in
+		''|*[!0-9]*) max_freq="$DEFAULT_BOOST_MAX_KHZ" ;;
+		esac
+		[ "$max_freq" -lt "$NOMINAL_MAX_KHZ" ] && max_freq="$NOMINAL_MAX_KHZ"
+		[ "$max_freq" -gt "$ABSOLUTE_MAX_KHZ" ] && max_freq="$ABSOLUTE_MAX_KHZ"
+
+		write_attr "$CPUFREQ_DIR/boost" 1
+		if freq_available "$max_freq"; then
+			target="$max_freq"
+		elif freq_available "$DEFAULT_BOOST_MAX_KHZ"; then
+			target="$DEFAULT_BOOST_MAX_KHZ"
+		else
+			target="$NOMINAL_MAX_KHZ"
+		fi
+		write_attr "$CPUFREQ_POLICY0/scaling_max_freq" "$target"
+		;;
+	*)
+		write_attr "$CPUFREQ_POLICY0/scaling_max_freq" "$NOMINAL_MAX_KHZ"
+		write_attr "$CPUFREQ_DIR/boost" 0
+		;;
+	esac
 }
 
 start() {
@@ -17,6 +71,8 @@ start() {
 	gemtek,xr1710g*) ;;
 	*) return 0 ;;
 	esac
+
+	apply_boost
 
 	[ -r "$CPUFREQ_POLICY0/scaling_governor" ] || return 0
 	read -r _gov < "$CPUFREQ_POLICY0/scaling_governor" 2>/dev/null || return 0
@@ -26,4 +82,8 @@ start() {
 	write_attr "$ONDEMAND_DIR/sampling_rate" 50000
 	write_attr "$ONDEMAND_DIR/sampling_down_factor" 5
 	write_attr "$ONDEMAND_DIR/up_threshold" 85
+}
+
+reload() {
+	start
 }
