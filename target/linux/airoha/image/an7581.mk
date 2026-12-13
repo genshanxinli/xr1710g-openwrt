@@ -136,7 +136,7 @@ define Device/gemtek_xr1710g-ubi
   PAGESIZE := 2048
   UBOOTENV_IN_UBI := 1
   KERNEL_IN_UBI := 1
-  KERNEL := kernel-bin | libdeflate-gzip
+  KERNEL := kernel-bin | lz4
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-an7581-gemtek_xr1710g-ubi-recovery.dtb with-initrd | pad-to 128k | append-metadata
   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
@@ -144,7 +144,7 @@ define Device/gemtek_xr1710g-ubi
   # 263 * 124 KiB UBI LEB ceiling below ramoops@86ff0000 (0x85000000 + 0x1ff0000).
   IMAGE_SIZE := 32612k
   IMAGE/sysupgrade.itb := append-kernel | \
-	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
+	fit lz4 $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
 	append-metadata | check-size
   ARTIFACTS := chainload-uboot.itb
   ARTIFACT/chainload-uboot.itb := an7581-chainloader gemtek_xr1710g | check-size 1024k

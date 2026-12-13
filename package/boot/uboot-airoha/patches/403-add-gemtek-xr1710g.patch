@@ -13,7 +13,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- /dev/null
 +++ b/configs/an7581_xr1710g_defconfig
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,113 @@
 +CONFIG_ARM=y
 +CONFIG_ARCH_AIROHA=y
 +CONFIG_AUTOBOOT_KEYED=y
@@ -119,7 +119,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +CONFIG_MTD_UBI_MODULE=y
 +CONFIG_MTD_UBI_WL_THRESHOLD=4096
 +CONFIG_MTD_UBI_BEB_LIMIT=20
-+# CONFIG_MTD_UBI_FASTMAP is not set
++CONFIG_MTD_UBI_FASTMAP=y
++CONFIG_MTD_UBI_FASTMAP_AUTOCONVERT=0
 +CONFIG_UBI_BLOCK=y
 +# CONFIG_UBIFS_SILENCE_MSG is not set
 +# CONFIG_UBIFS_SILENCE_DEBUG_DUMP is not set
@@ -144,10 +145,10 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +boot_tftp_forever=led $bootled_rec on ; while true ; do run boot_tftp ; sleep 1 ; done
 +bootconf=config-1
 +bootcmd=run boot_ubi
-+bootdelay=3
++bootdelay=1
 +bootmenu_confirm_return=askenv - Press ENTER to return to menu ; bootmenu 60
 +bootmenu_default=0
-+bootmenu_delay=3
++bootmenu_delay=1
 +bootmenu_title=      [0;34m( ( ( [1;39mOpenWrt[0;34m ) ) )
 +bootmenu_0=Run default boot command.=run bootcmd
 +bootmenu_1=Boot system via TFTP.=run boot_tftp ; run bootmenu_confirm_return
