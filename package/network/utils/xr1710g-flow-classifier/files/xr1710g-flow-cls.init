@@ -79,8 +79,8 @@ attach_device() {
 	local direction
 	local prio
 
-	config_get direction classifier direction both
-	config_get prio classifier prio 1000
+	config_get direction "$CLS_SEC" direction both
+	config_get prio "$CLS_SEC" prio 1000
 	case "$prio" in
 	''|*[!0-9]*) prio=1000 ;;
 	esac
@@ -99,11 +99,18 @@ attach_device() {
 	esac
 }
 
+find_classifier_section() {
+	[ -n "$CLS_SEC" ] || CLS_SEC="$1"
+}
+
 start_service() {
 	local enabled
 
+	CLS_SEC=""
 	config_load xr1710g-flow-cls
-	config_get_bool enabled classifier enabled 0
+	config_foreach find_classifier_section classifier
+	[ -n "$CLS_SEC" ] || CLS_SEC="classifier"
+	config_get_bool enabled "$CLS_SEC" enabled 0
 
 	# Whatever start decides, the filters applied by an earlier start are
 	# detach-able: either they are replaced by the new run or this is the
@@ -127,7 +134,7 @@ start_service() {
 
 	: > "$STATE_TMP"
 	XR_RC=0
-	config_list_foreach classifier device attach_device
+	config_list_foreach "$CLS_SEC" device attach_device
 	mv "$STATE_TMP" "$STATE_FILE"
 	return "$XR_RC"
 }
