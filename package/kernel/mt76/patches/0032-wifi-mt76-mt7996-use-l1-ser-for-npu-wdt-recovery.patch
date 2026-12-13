@@ -1,0 +1,284 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: use L1 SER for Airoha NPU WDT recovery and restore HIF1 on HIF2 AER
+
+Live NPU watchdog fault injection on AN7581 + MT7996 Dual-HIF revealed
+that queueing a full chip reset (mt7996_mac_full_reset -> mt7996_wfsys_reset)
+on AIROHA_NPU_WDT_RECOVER both wasted ~200 ms calling mt7996_npu_hw_stop()
+on a freshly rebooted NPU ("npu stop failed") and tripped PCIe Root Port
+CmpltTO (0x4000) on 0000:00:00.0 and 0002:00:00.0 even though MT7996
+WM/WA firmware had not crashed.
+
+Coordinate NPU WDT recovery with MT7996 via MediaTek's L1 SER from
+Ethernet/offload handshake (matching mt7996_mmio_wed_reset()):
+- On AIROHA_NPU_WDT_PREPARE: protect dev->recovery.hw_full_reset = true
+  under dev->mt76.lock to block concurrent resets while EN7581_NPU_RST
+  is pulsed.
+- On AIROHA_NPU_WDT_RECOVER: after airoha_npu_wlan_init_reserved_memory(),
+  set npu_wdt_recovering, clear hw_full_reset under dev->mt76.lock, and
+  trigger L1 SER via UNI_CMD_SER_SET_RECOVER_FROM_ETH, waiting up to
+  10 s for completion (falling back to full reset only if L1 SER fails
+  or times out, and returning NOTIFY_BAD if fallback still hits bus_hung).
+- In mt7996_mac_reset_work() L1 SER path: skip mt7996_npu_hw_stop() when
+  recovering from a freshly rebooted NPU, guard napi_disable/enable with
+  q_rx[i].ndesc, re-send HWRRO addr_elem/session descriptors and run
+  mt7996_rro_hw_init() before __mt7996_npu_hw_init(), and signal
+  npu_wdt_done on completion or abort.
+- In mt7996_hif_slot_reset(): mirror mt7996_pci_slot_reset() by restoring
+  HIF1 PCI config/bus-master state if HIF2 Secondary Bus Reset cleared
+  PCI_COMMAND_MEMORY on the shared MT7996 silicon.
+
+Origin: local, xr1710g XR-28
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2820,7 +2820,7 @@
+ 	struct mt7996_dev *dev;
+ 	struct mt7996_phy *phy;
+ 	int i, npu_err = 0;
+-	bool restart;
++	bool npu_wdt, restart;
+ 
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+ 	hw = mt76_hw(dev);
+@@ -2868,11 +2868,14 @@
+ 	    !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA))
+ 		return;
+ 
++	npu_wdt = atomic_read(&dev->npu_wdt_recovering);
++
+ 	dev_info(dev->mt76.dev,"\n%s L1 SER recovery start.",
+ 		 wiphy_name(hw->wiphy));
+ 
+ 	mt7996_wed_stop(dev);
+-	mt7996_npu_hw_stop(dev);
++	if (!npu_wdt)
++		mt7996_npu_hw_stop(dev);
+ 	ieee80211_stop_queues(mt76_hw(dev));
+ 
+ 	set_bit(MT76_RESET, &dev->mphy.state);
+@@ -2902,7 +2905,8 @@
+ 		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
+ 			continue;
+ 
+-		napi_disable(&dev->mt76.napi[i]);
++		if (dev->mt76.q_rx[i].ndesc)
++			napi_disable(&dev->mt76.napi[i]);
+ 	}
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
+@@ -2942,13 +2946,16 @@
+ 			if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
+ 				continue;
+ 
+-			napi_enable(&dev->mt76.napi[i]);
++			if (dev->mt76.q_rx[i].ndesc)
++				napi_enable(&dev->mt76.napi[i]);
+ 		}
+ 
+ 		mt76_worker_enable(&dev->mt76.tx_worker);
+ 		napi_enable(&dev->mt76.tx_napi);
+ 		mutex_unlock(&dev->mt76.mutex);
+ 		ieee80211_wake_queues(hw);
++		if (npu_wdt)
++			complete_all(&dev->npu_wdt_done);
+ 		return;
+ 	}
+ 
+@@ -2978,11 +2985,39 @@
+ 	}
+ 
+ 	if (mt76_npu_device_active(&dev->mt76)) {
+-		npu_err = __mt7996_npu_hw_init(dev);
++		if (npu_wdt && mt7996_has_hwrro(dev)) {
++			if (is_mt7996(&dev->mt76)) {
++				for (i = 0; i < ARRAY_SIZE(dev->wed_rro.addr_elem); i++) {
++					npu_err = mt76_npu_send_txrx_addr(&dev->mt76, 0, i,
++							dev->wed_rro.addr_elem[i].phy_addr,
++							0, 0);
++					if (npu_err) {
++						dev_err(dev->mt76.dev,
++							"NPU RRO addr_elem[%d] re-init failed: %d\n",
++							i, npu_err);
++						break;
++					}
++				}
++				if (!npu_err) {
++					npu_err = mt76_npu_send_txrx_addr(&dev->mt76, 1, 0,
++							dev->wed_rro.session.phy_addr,
++							0, 0);
++					if (npu_err)
++						dev_err(dev->mt76.dev,
++							"NPU RRO session addr re-init failed: %d\n",
++							npu_err);
++				}
++			}
++			if (!npu_err)
++				mt7996_rro_hw_init(dev);
++		}
++		if (!npu_err)
++			npu_err = __mt7996_npu_hw_init(dev);
+ 		if (npu_err)
+ 			dev_err(dev->mt76.dev,
+-				"NPU re-init after L1 SER failed: %d, escalating to full reset\n",
+-				npu_err);
++				"NPU re-init after L1 SER failed: %d%s\n",
++				npu_err,
++				npu_wdt ? "" : ", escalating to full reset");
+ 	}
+ 
+ 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
+@@ -3001,6 +3036,9 @@
+ 		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
+ 			continue;
+ 
++		if (!dev->mt76.q_rx[i].ndesc)
++			continue;
++
+ 		napi_enable(&dev->mt76.napi[i]);
+ 		if (npu_err && mt76_queue_is_npu_rx(&dev->mt76.q_rx[i]))
+ 			continue;
+@@ -3028,6 +3066,10 @@
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	if (npu_err) {
++		if (npu_wdt) {
++			complete_all(&dev->npu_wdt_done);
++			return;
++		}
+ 		spin_lock_bh(&dev->mt76.lock);
+ 		mt7996_mac_full_reset_queue(dev);
+ 		spin_unlock_bh(&dev->mt76.lock);
+@@ -3039,6 +3081,10 @@
+ 					     MT7996_WATCHDOG_TIME);
+ 	dev_info(dev->mt76.dev,"\n%s L1 SER recovery completed.",
+ 		 wiphy_name(dev->mt76.hw->wiphy));
++	if (npu_wdt) {
++		atomic_set(&dev->npu_wdt_recovering, 0);
++		complete_all(&dev->npu_wdt_done);
++	}
+ }
+ 
+ /* firmware coredump */
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -6,6 +6,7 @@
+ #ifndef __MT7996_H
+ #define __MT7996_H
+ 
++#include <linux/completion.h>
+ #include <linux/interrupt.h>
+ #include <linux/ktime.h>
+ #include <linux/notifier.h>
+@@ -588,6 +589,8 @@
+ 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
+ 	bool npu_del_sta_error;
+ 	struct notifier_block npu_wdt_nb;
++	struct completion npu_wdt_done;
++	atomic_t npu_wdt_recovering;
+ 	bool npu_wdt_registered;
+ 
+ 	bool ibf;
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -7,6 +7,7 @@
+ #include <linux/soc/airoha/airoha_offload.h>
+ 
+ #include "mt7996.h"
++#include "mcu.h"
+ 
+ static int mt7992_npu_txrx_offload_init(struct mt7996_dev *dev,
+ 					struct airoha_npu *npu)
+@@ -715,7 +716,9 @@
+ 
+ 	switch (action) {
+ 	case AIROHA_NPU_WDT_PREPARE:
++		spin_lock_bh(&dev->mt76.lock);
+ 		dev->recovery.hw_full_reset = true;
++		spin_unlock_bh(&dev->mt76.lock);
+ 		mt76_npu_disable_irqs(&dev->mt76);
+ 		if (npu) {
+ 			for (i = 0; i < 2; i++) {
+@@ -732,7 +735,11 @@
+ 	case AIROHA_NPU_WDT_FAILED:
+ 		dev_err(dev->mt76.dev,
+ 			"NPU WDT cluster reboot failed; leaving NPU IRQs disabled\n");
++		spin_lock_bh(&dev->mt76.lock);
+ 		dev->recovery.hw_full_reset = false;
++		spin_unlock_bh(&dev->mt76.lock);
++		atomic_set(&dev->npu_wdt_recovering, 0);
++		complete_all(&dev->npu_wdt_done);
+ 		return NOTIFY_OK;
+ 	case AIROHA_NPU_WDT_RECOVER:
+ 		err = airoha_npu_wlan_init_reserved_memory(npu);
+@@ -740,13 +747,39 @@
+ 			dev_err(dev->mt76.dev,
+ 				"NPU WDT reserved memory re-init failed: %d\n",
+ 				err);
++			spin_lock_bh(&dev->mt76.lock);
+ 			dev->recovery.hw_full_reset = false;
++			spin_unlock_bh(&dev->mt76.lock);
+ 			return NOTIFY_BAD;
+ 		}
++		reinit_completion(&dev->npu_wdt_done);
++		atomic_set(&dev->npu_wdt_recovering, 1);
++		spin_lock_bh(&dev->mt76.lock);
++		dev->recovery.hw_full_reset = false;
++		spin_unlock_bh(&dev->mt76.lock);
++
++		err = mt7996_mcu_set_ser(dev, UNI_CMD_SER_TRIGGER,
++					 UNI_CMD_SER_SET_RECOVER_FROM_ETH,
++					 dev->mphy.band_idx);
++		if (!err &&
++		    wait_for_completion_timeout(&dev->npu_wdt_done, 10 * HZ) &&
++		    !atomic_read(&dev->npu_wdt_recovering)) {
++			dev_info(dev->mt76.dev,
++				 "NPU WDT L1 SER recovery completed\n");
++			return NOTIFY_OK;
++		}
++
++		atomic_set(&dev->npu_wdt_recovering, 0);
++		dev_warn(dev->mt76.dev,
++			 "NPU WDT L1 SER recovery failed (err=%d); falling back to full reset\n",
++			 err);
+ 		spin_lock_bh(&dev->mt76.lock);
+ 		mt7996_mac_full_reset_queue(dev);
+ 		spin_unlock_bh(&dev->mt76.lock);
+ 		flush_work(&dev->reset_work);
++		if (atomic_read(&dev->mt76.bus_hung) ||
++		    atomic_read(&dev->recovery.reset_fail_count))
++			return NOTIFY_BAD;
+ 		return NOTIFY_OK;
+ 	default:
+ 		return NOTIFY_DONE;
+@@ -762,6 +795,8 @@
+ 	if (!npu)
+ 		return 0;
+ 
++	init_completion(&dev->npu_wdt_done);
++	atomic_set(&dev->npu_wdt_recovering, 0);
+ 	dev->npu_wdt_nb.notifier_call = mt7996_npu_wdt_notifier_cb;
+ 	dev->npu_wdt_nb.priority = 0;
+ 	err = airoha_npu_register_wdt_notifier(npu, &dev->npu_wdt_nb);
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -581,6 +581,19 @@
+ 		cancel_work_sync(&dev->dump_work);
+ 		cancel_work_sync(&dev->reset_work);
+ 		atomic_set(&dev->recovery.reset_fail_count, 0);
++
++		if (dev_is_pci(mdev->dev)) {
++			struct pci_dev *hif1_dev = to_pci_dev(mdev->dev);
++			u16 cmd = 0;
++
++			pci_read_config_word(hif1_dev, PCI_COMMAND, &cmd);
++			if (!(cmd & PCI_COMMAND_MEMORY) &&
++			    hif1_dev->state_saved) {
++				pci_restore_state(hif1_dev);
++				pci_save_state(hif1_dev);
++				pci_set_master(hif1_dev);
++			}
++		}
+ 	}
+ 
+ 	if (hif->regs) {
