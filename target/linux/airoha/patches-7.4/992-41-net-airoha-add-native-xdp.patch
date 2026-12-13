@@ -168,7 +168,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  		WRITE_ONCE(desc->tcp_ts_reply, 0);
  		val = FIELD_PREP(QDMA_DESC_LEN_MASK, e->dma_len);
-@@ -1018,6 +1034,167 @@
+@@ -1018,6 +1034,168 @@
  	return 0;
  }
  
@@ -321,6 +321,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +						false))
 +			return act;
 +		break;
++	case XDP_DROP:
 +	case XDP_ABORTED:
 +		break;
 +	default:
@@ -336,7 +337,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
  {
  	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
-@@ -1044,7 +1221,7 @@
+@@ -1044,7 +1222,7 @@
  
  		page = virt_to_head_page(e->buf);
  		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
@@ -345,7 +346,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		if (!len || data_len < len)
  			goto free_frag;
  
-@@ -1059,13 +1236,47 @@
+@@ -1059,13 +1237,48 @@
  		netdev = netdev_from_priv(dev);
  
  		if (!q->skb) { /* first buffer */
@@ -379,6 +380,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +					q->xdp_redirect = true;
 +
 +				/* the XDP action consumed the buffer */
++				done++;
 +				continue;
 +			}
 +
@@ -396,7 +398,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  			skb_mark_for_recycle(q->skb);
  			q->skb->dev = netdev;
  			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
-@@ -1088,7 +1299,7 @@
+@@ -1088,7 +1301,7 @@
  
  			skb_add_rx_frag(q->skb, nr_frags, page,
  					e->buf - page_address(page), len,
@@ -405,7 +407,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		}
  
  		if (FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))
-@@ -1147,6 +1358,11 @@
+@@ -1147,6 +1360,11 @@
  		done += cur;
  	} while (cur && done < budget);
  
@@ -417,7 +419,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	if (done < budget && napi_complete_done(napi, done)) {
  		struct airoha_qdma *qdma = q->qdma;
  		int i, qid = q - &qdma->q_rx[0];
-@@ -1181,11 +1397,17 @@
+@@ -1181,11 +1399,17 @@
  	};
  	struct airoha_eth *eth = qdma->eth;
  	int qid = q - &qdma->q_rx[0], thr;
@@ -435,7 +437,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	q->entry = devm_kzalloc(eth->dev, ndesc * sizeof(*q->entry),
  				GFP_KERNEL);
-@@ -1213,6 +1435,18 @@
+@@ -1213,6 +1437,18 @@
  	netif_napi_add_weight(qdma->napi_dev, &q->napi,
  			      airoha_qdma_rx_napi_poll, AIROHA_NAPI_WEIGHT);
  
@@ -454,7 +456,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
  	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
  			RX_RING_SIZE_MASK,
-@@ -1352,6 +1586,13 @@
+@@ -1352,6 +1588,13 @@
  		dma_unmap_single(eth->dev, e->dma_addr, e->dma_len,
  				 DMA_TO_DEVICE);
  		break;
@@ -468,7 +470,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	case AIROHA_DMA_UNMAPPED:
  	default:
  		break;
-@@ -1383,6 +1624,7 @@
+@@ -1383,6 +1626,7 @@
  	struct airoha_qdma *qdma;
  	struct airoha_eth *eth;
  	struct sk_buff *skb;
@@ -476,7 +478,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	u16 bql_qidx = 0;
  	u32 status, head;
  
-@@ -1405,6 +1647,7 @@
+@@ -1405,6 +1649,7 @@
  		u32 index, desc_ctrl;
  
  		skb = NULL;
@@ -484,7 +486,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  		if (val == 0xff)
  			break;
-@@ -1440,6 +1683,9 @@
+@@ -1440,6 +1685,9 @@
  
  		e = &q->entry[index];
  		skb = e->skb;
@@ -494,7 +496,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		e->skb = NULL;
  
  		airoha_unmap_xmit_buf(eth, e);
-@@ -1464,7 +1710,9 @@
+@@ -1464,7 +1712,9 @@
  unlock:
  		spin_unlock_bh(&q->lock);
  
@@ -505,7 +507,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
  			u16 qidx = skb_get_queue_mapping(skb);
  
-@@ -1624,10 +1872,15 @@
+@@ -1624,10 +1874,15 @@
  			struct airoha_queue_entry *e = &q->entry[j];
  			struct airoha_qdma_desc *desc = &q->desc[j];
  			struct sk_buff *skb = e->skb;
@@ -521,7 +523,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  			airoha_unmap_xmit_buf(qdma->eth, e);
  			list_add_tail(&e->list, &q->tx_list);
  
-@@ -1638,7 +1891,10 @@
+@@ -1638,7 +1893,10 @@
  			WRITE_ONCE(desc->msg1, 0);
  			WRITE_ONCE(desc->msg2, 0);
  
@@ -533,7 +535,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  				struct netdev_queue *txq;
  
  				txq = skb_get_tx_queue(skb->dev, skb);
-@@ -2117,6 +2373,7 @@
+@@ -2117,6 +2375,7 @@
  		netif_napi_del(&qdma->q_rx[i].napi);
  		airoha_qdma_cleanup_rx_queue(&qdma->q_rx[i]);
  		if (qdma->q_rx[i].page_pool) {
@@ -541,7 +543,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  			page_pool_destroy(qdma->q_rx[i].page_pool);
  			qdma->q_rx[i].page_pool = NULL;
  		}
-@@ -2801,6 +3058,9 @@
+@@ -2801,6 +3060,9 @@
  	struct airoha_gdm_dev *dev = netdev_priv(netdev);
  	struct airoha_gdm_port *port = dev->port;
  
@@ -551,7 +553,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	WRITE_ONCE(netdev->mtu, mtu);
  	if (port->users)
  		airoha_dev_set_xmit_frame_size(netdev);
-@@ -2890,7 +3150,7 @@
+@@ -2890,7 +3152,7 @@
  	struct airoha_qdma *qdma;
  
  	qdma = airoha_qdma_deref(dev);
@@ -560,7 +562,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		features &= ~NETIF_F_LRO;
  
  	return features;
-@@ -4271,6 +4531,108 @@
+@@ -4271,6 +4533,129 @@
  	}
  }
  
@@ -647,8 +649,29 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	changed = !!rcu_access_pointer(port->xdp_prog) != !!prog;
 +	old_prog = rcu_replace_pointer(port->xdp_prog, prog,
 +				       lockdep_rtnl_is_held());
-+	if (changed)
-+		WRITE_ONCE(qdma->xdp_users, qdma->xdp_users + (prog ? 1 : -1));
++	if (changed) {
++		int prev = qdma->xdp_users;
++		int next = prev + (prog ? 1 : -1);
++
++		WRITE_ONCE(qdma->xdp_users, next);
++		if (!prev || !next) {
++			for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
++				struct airoha_queue *q = &qdma->q_rx[i];
++
++				if (!q->ndesc || airoha_qdma_is_lro_queue(q))
++					continue;
++
++				if (next)
++					airoha_qdma_clear(qdma,
++							  REG_RX_SCATTER_CFG(i),
++							  RX_RING_SG_EN_MASK);
++				else
++					airoha_qdma_set(qdma,
++							REG_RX_SCATTER_CFG(i),
++							RX_RING_SG_EN_MASK);
++			}
++		}
++	}
 +
 +	if (old_prog)
 +		bpf_prog_put(old_prog);
@@ -669,7 +692,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static const struct net_device_ops airoha_netdev_ops = {
  	.ndo_init		= airoha_dev_init,
  	.ndo_open		= airoha_dev_open,
-@@ -4283,6 +4645,8 @@
+@@ -4283,6 +4668,8 @@
  	.ndo_get_stats64        = airoha_dev_get_stats64,
  	.ndo_set_mac_address	= airoha_dev_set_macaddr,
  	.ndo_setup_tc		= airoha_dev_tc_setup,
@@ -678,7 +701,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  };
  
  static const struct ethtool_ops airoha_ethtool_ops = {
-@@ -4542,6 +4906,9 @@
+@@ -4542,6 +4929,9 @@
  	netdev->watchdog_timeo = 5 * HZ;
  	netdev->hw_features = AIROHA_HW_FEATURES | NETIF_F_LRO;
  	netdev->features |= AIROHA_HW_FEATURES;
