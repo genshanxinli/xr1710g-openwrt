@@ -1,0 +1,42 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:40:00 +0800
+Subject: [PATCH] net: loopback: raise the GSO size limit to GSO_MAX_SIZE
+
+gen_lo_setup() calls netif_set_tso_max_size(dev, GSO_MAX_SIZE), but that
+helper only lowers the per-device ceiling: it never raises gso_max_size /
+gso_ipv4_max_size above the GSO_LEGACY_MAX_SIZE (64 KiB) default taken
+from alloc_netdev(). gso_within_dev_limits() then strips
+NETIF_F_GSO_MASK for any skb at or above 64 KiB, so bulk loopback traffic
+is segmented in software even though loopback advertises
+NETIF_F_GSO_SOFTWARE.
+
+Loopback has no descriptor or DMA limit, so lift both fields to
+GSO_MAX_SIZE (512 KiB). The official netif_set_gso_max_size() and
+netif_set_gso_ipv4_max_size() helpers live in the private net/core/dev.h,
+which drivers/net/loopback.c does not include, so write the fields
+directly; netif_set_tso_max_size() above still owns tso_max_size.
+
+Only the loopback and blackhole devices use gen_lo_setup(), so no WAN
+device, no hardware NIC and no offload path is affected.
+
+Origin: OpenW1700k@d9977a622a (fanboy)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+--- a/drivers/net/loopback.c
++++ b/drivers/net/loopback.c
+@@ -198,6 +198,14 @@
+ 	dev->priv_destructor	= dev_destructor;
+ 
+ 	netif_set_tso_max_size(dev, GSO_MAX_SIZE);
++
++	/* netif_set_tso_max_size() can only lower the ceiling, and the
++	 * setters for the two fields below live in the private
++	 * net/core/dev.h. Loopback has no descriptor or DMA limit, so let
++	 * it use the full GSO size instead of the 64 KiB default.
++	 */
++	WRITE_ONCE(dev->gso_max_size, GSO_MAX_SIZE);
++	WRITE_ONCE(dev->gso_ipv4_max_size, GSO_MAX_SIZE);
+ }
+ 
+ /* The loopback device is special. There is only one instance
