@@ -48,6 +48,19 @@
 	};
 };
 
+&scuclk {
+	/* Keep unpopulated eMMC and USB0 in reset; release EIP-93 crypto on XR1710G. */
+	airoha,assert-resets = <EN7581_EMMC_RST EN7581_USB_HOST_P0_RST>;
+};
+
+&{/soc/crypto@1fb70000} {
+	clocks = <&scuclk EN7523_CLK_CRYPTO>;
+	clock-names = "crypto";
+	resets = <&scuclk EN7581_CRYPTO_RST>;
+	reset-names = "crypto";
+	status = "okay";
+};
+
 &i2c0 {
 	hwmon@2e {
 		#address-cells = <1>;

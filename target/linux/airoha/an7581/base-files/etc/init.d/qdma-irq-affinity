@@ -4,7 +4,7 @@
 START=39
 
 QDMA_IRQ_NAME="${QDMA_IRQ_NAME:-airoha_eth}"
-OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-mt76-npu mt7996e-hif mt7996e}"
+OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-mt76-npu mt7996e-hif mt7996e 1fb70000.crypto}"
 LOG_TAG="qdma-irq-affinity"
 
 log() {
@@ -202,6 +202,9 @@ deterministic_cpu() {
 		0) [ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; } ;;
 		1) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
 		esac
+		;;
+	1fb70000.crypto)
+		[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
 		;;
 	mt7996e|mt7996e-hif)
 		dev=$(msi_function "$irq") || dev=""
