@@ -179,7 +179,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	    phydev->interface != PHY_INTERFACE_MODE_USXGMII)
  		goto out;
  
-@@ -3820,10 +3830,134 @@
+@@ -3820,10 +3830,135 @@
  	mutex_unlock(&phydev->lock);
  }
  
@@ -222,7 +222,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	    !phydev->attached_dev)
 +		goto out;
 +
-+	if (netif_carrier_ok(phydev->attached_dev)) {
++	if (priv->rtk_serdes_state != RTL826X_RTK_SERDES_PULSE &&
++	    netif_carrier_ok(phydev->attached_dev)) {
 +		if (priv->rtk_serdes_state == RTL826X_RTK_SERDES_RELEASE ||
 +		    priv->rtk_serdes_state == RTL826X_RTK_SERDES_CHECK_CARRIER)
 +			phydev_info(phydev,
