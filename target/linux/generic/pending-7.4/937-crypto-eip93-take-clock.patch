@@ -55,7 +55,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +
  	/*
  	 * The engine descriptor and buffer addresses are written into 32-bit
- 	 * registers and the crypto DMA master is only wired to the low DRAM
+ 	 * registers. Set an explicit 32-bit mask (not 31-bit, since ARM64
 @@ -526,6 +549,9 @@ static void eip93_crypto_remove(struct platform_device *pdev)
  
  	eip93_unregister_algs(algo_flags, ARRAY_SIZE(eip93_algs));

@@ -1,13 +1,13 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 09:44:00 +0800
-Subject: [PATCH] crypto: eip93: keep DMA mappings inside the 31-bit DMA window
+Subject: [PATCH] crypto: eip93: set explicit 32-bit DMA mask before allocations
 
 The engine descriptor words and the CDR/RDR base registers only carry
-32-bit DMA addresses, and the crypto DMA master of the SoCs using this
-block is only wired to the low DRAM window. Restrict the device DMA mask
-to 31 bits before the descriptor rings or any request buffer is
-allocated, so the DMA API never hands out an address the engine cannot
-reach.
+32-bit DMA addresses. On 64-bit SoCs such as Airoha AN7581 (where DRAM
+starts at 0x80000000, bit 31 set), a 31-bit mask fails with -EIO while a
+64-bit default mask would exceed the 32-bit hardware descriptor width.
+Set an explicit 32-bit DMA and coherent mask before allocating rings or
+mapping request buffers (still respecting any narrower DT dma-ranges).
 
 Origin: local, xr1710g XR-37
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
@@ -22,14 +22,14 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
 +	/*
 +	 * The engine descriptor and buffer addresses are written into 32-bit
-+	 * registers and the crypto DMA master is only wired to the low DRAM
-+	 * window, so everything handed to the engine must stay inside the
-+	 * 31-bit physical address range.
++	 * registers. Set an explicit 32-bit mask (not 31-bit, since ARM64
++	 * SoCs such as AN7581 map DRAM at 0x80000000..0xffffffff); any
++	 * narrower hardware bus window is enforced via DT dma-ranges.
 +	 */
-+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(31));
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 +	if (ret)
 +		return dev_err_probe(dev, ret,
-+				     "failed to set 31-bit DMA mask\n");
++				     "failed to set 32-bit DMA mask\n");
 +
  	eip93->base = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(eip93->base))
