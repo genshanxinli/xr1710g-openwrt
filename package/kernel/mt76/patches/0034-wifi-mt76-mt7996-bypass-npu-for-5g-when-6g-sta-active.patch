@@ -1,0 +1,310 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:10:00 +0800
+Subject: [PATCH] wifi: mt76: mt7996: bypass the NPU for 5 GHz flows while a 6 GHz station is active
+
+On MT7996 with the Airoha NPU, 5 GHz and 6 GHz offload both land on
+WDMA1: mt7996_net_fill_forward_path() pins the 6 GHz band to wdma_idx 1
+and the 5 GHz band follows the same queue. As soon as stations are active
+on both bands their downlink flows share that one queue and the 5 GHz
+aggregate collapses to a few hundred Mbps, even though the radio has no
+problem sending the same traffic on the host DMA path.
+
+Add an opt-in module parameter: when a 5 GHz and a 6 GHz station are live
+at the same time, refuse the NPU forward path for 5 GHz stations (their
+flows then use the host path), refresh the PPE bindings of the AP
+interfaces, and restore the offload once one of the two bands has no live
+station left. The parameter defaults to off because it trades 5 GHz NPU
+offload for stability, and that trade has to be bench validated before it
+can be enabled by default. Runtime writes of the parameter neither
+recompute the flag nor flush anything: they take effect on the next
+station add, removal or link change.
+
+The flowtable refresh is deferred to a work item, because
+nf_flow_table_cleanup() runs a full GC flush for every flowtable of the
+netns and the transition is detected from a mac80211 driver callback that
+holds the wiphy mutex. mt7996_npu_bypass_work is initialised in
+mt7996_register_device() and drained in mt7996_unregister_device() after
+ieee80211_unregister_hw(), so the station teardown can no longer queue it
+once it has been cancelled. The flag itself is still recomputed
+synchronously, with WRITE_ONCE() pairing the READ_ONCE() readers.
+
+The forward path is keyed on the station's deflink, so the decision is
+per station, not per link: a station whose deflink is on 5 GHz also loses
+its 6 GHz offload while the bypass is on, and a station whose deflink is
+on 6 GHz keeps its 5 GHz offload.
+
+The bypass state is derived from the allocated wcid table rather than
+from phy->num_sta: mt7996_mac_sta_remove_link() only decrements num_sta
+when flushing, and mt7996_mac_sta_change_links() passes flush=false and
+keeps the link allocation around for a later re-add, so a 5 GHz or 6 GHz
+link dropped by an MLD station would stay counted and the bypass could
+never be turned back off. The flag is still correct for single-link
+stations.
+
+dynamic_mlo_select (patch 0031) re-homes un-hinted MLO data frames across
+links, which the deflink-keyed forward path cannot follow, so warn once
+when both knobs are enabled. Patch 0031 keeps that parameter static in
+mt7996/mac.c; export it so mt7996/main.c can check both.
+
+Origin: OpenW1700k@99c95e66af (fanboy), reworked for mt76 2026-11-25
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -17,6 +17,11 @@
+ static bool wed_enable;
+ module_param(wed_enable, bool, 0644);
+ 
++bool npu_bypass_5g_with_6g;
++module_param(npu_bypass_5g_with_6g, bool, 0644);
++MODULE_PARM_DESC(npu_bypass_5g_with_6g,
++		 "Bypass the NPU for 5 GHz flows while a 6 GHz station is active (default: off)");
++
+ #define INVALID_REG_ADDR	0xffffffff
+ 
+ static const struct __base mt7996_reg_base[] = {
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -525,6 +525,7 @@
+ 	struct work_struct rc_work;
+ 	struct work_struct dump_work;
+ 	struct work_struct reset_work;
++	struct work_struct npu_bypass_work;
+ 	wait_queue_head_t reset_wait;
+ 	struct {
+ 		u32 state;
+@@ -587,6 +588,7 @@
+ 	} wed_rro;
+ 
+ 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
++	bool npu_bypass_5g;
+ 	bool npu_del_sta_error;
+ 	struct notifier_block npu_wdt_nb;
+ 	struct completion npu_wdt_done;
+@@ -783,6 +785,9 @@
+ 	for (int __i = 0; __i < ARRAY_SIZE((dev)->radio_phy); __i++)	\
+ 		if (((phy) = (dev)->radio_phy[__i]) != NULL)
+ 
++extern bool npu_bypass_5g_with_6g;
++extern bool dynamic_mlo_select;
++
+ extern const struct ieee80211_ops mt7996_ops;
+ extern struct pci_driver mt7996_pci_driver;
+ extern struct pci_driver mt7996_hif_driver;
+@@ -793,6 +798,7 @@
+ void mt7996_wfsys_reset(struct mt7996_dev *dev);
+ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
+ u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
++void mt7996_npu_bypass_work(struct work_struct *work);
+ int mt7996_register_device(struct mt7996_dev *dev);
+ void mt7996_unregister_device(struct mt7996_dev *dev);
+ int mt7996_global_wcid_init(struct mt7996_dev *dev);
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -935,7 +935,7 @@
+ 	return false;
+ }
+ 
+-static bool dynamic_mlo_select;
++bool dynamic_mlo_select;
+ module_param(dynamic_mlo_select, bool, 0644);
+ MODULE_PARM_DESC(dynamic_mlo_select,
+ 		 "Select normally un-hinted MLO data TX links by queued load");
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -7,6 +7,10 @@
+ #include "mcu.h"
+ #include "mac.h"
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++#include <net/netfilter/nf_flow_table.h>
++#endif
++
+ int mt7996_run(struct mt7996_phy *phy)
+ {
+ 	struct mt7996_dev *dev = phy->dev;
+@@ -1652,6 +1656,123 @@
+ 	return err;
+ }
+ 
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++static void mt7996_npu_bypass_flow_cleanup(void *data, u8 *mac,
++					   struct ieee80211_vif *vif)
++{
++	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
++
++	if (wdev && wdev->netdev)
++		nf_flow_table_cleanup(wdev->netdev);
++}
++
++static void mt7996_npu_bypass_flush_flows(struct mt7996_dev *dev)
++{
++	if (!mt76_npu_device_active(&dev->mt76))
++		return;
++
++	ieee80211_iterate_interfaces(dev->mt76.hw,
++				     IEEE80211_IFACE_ITER_NORMAL,
++				     mt7996_npu_bypass_flow_cleanup, NULL);
++}
++#else
++static void mt7996_npu_bypass_flush_flows(struct mt7996_dev *dev)
++{
++}
++#endif
++
++/* The NPU keeps the flows it offloaded until the PPE entry is torn down,
++ * so every bypass transition has to flush the flowtables of the radio. Defer
++ * it to a work item: nf_flow_table_cleanup() runs a full GC flush for every
++ * flowtable of the netns, and the transition is detected from a mac80211
++ * driver callback that holds the wiphy mutex.
++ */
++void mt7996_npu_bypass_work(struct work_struct *work)
++{
++	struct mt7996_dev *dev = container_of(work, struct mt7996_dev,
++					      npu_bypass_work);
++
++	mt7996_npu_bypass_flush_flows(dev);
++}
++
++/* 5 GHz and 6 GHz offload share WDMA1 on MT7996, so the 5 GHz downlink
++ * collapses once a 6 GHz station is active as well. The bypass keeps the
++ * 5 GHz flows on the host DMA path while both bands are in use.
++ */
++static bool mt7996_npu_bypass_5g_active(struct mt7996_dev *dev)
++{
++	return READ_ONCE(npu_bypass_5g_with_6g) && READ_ONCE(dev->npu_bypass_5g);
++}
++
++/* phy->num_sta is not usable here: mt7996_mac_sta_remove_link() only
++ * decrements it when flushing, and the flush=false path of
++ * mt7996_mac_sta_change_links() keeps the link allocation for a later
++ * re-add, so a 5 GHz or 6 GHz link dropped by an MLD station would stay
++ * counted. Walk the wcids that are live instead.
++ */
++static bool mt7996_npu_bypass_band_used(struct mt7996_dev *dev, u8 band_idx)
++{
++	unsigned int idx;
++
++	/* dev->mt76.wcid_mask is stored as u32 words; on the little-endian
++	 * targets this driver runs on its bit layout matches the unsigned
++	 * long bitmap for_each_set_bit() walks.
++	 */
++	for_each_set_bit(idx, (unsigned long *)dev->mt76.wcid_mask,
++			 MT7996_WTBL_STA) {
++		struct ieee80211_sta *sta;
++		struct mt76_wcid *wcid;
++
++		wcid = mt76_dereference(dev->mt76.wcid[idx], &dev->mt76);
++		if (!wcid || !wcid->sta || wcid->phy_idx != band_idx)
++			continue;
++
++		sta = wcid_to_sta(wcid);
++		if (!sta)
++			continue;
++
++		/* An MLO link reports its liveness through link_valid, while
++		 * a single-link station carries no per-link state at all. A
++		 * station whose valid_links has already dropped to 0 is being
++		 * torn down and is removed right after this check.
++		 */
++		if (!wcid->link_valid && sta->valid_links)
++			continue;
++
++		return true;
++	}
++
++	return false;
++}
++
++static void mt7996_npu_bypass_check(struct mt7996_dev *dev)
++{
++	bool bypass;
++
++	if (!READ_ONCE(npu_bypass_5g_with_6g))
++		return;
++
++	if (READ_ONCE(dynamic_mlo_select))
++		dev_warn_once(dev->mt76.dev,
++			      "npu_bypass_5g_with_6g is unreliable with dynamic_mlo_select\n");
++
++	mutex_lock(&dev->mt76.mutex);
++	bypass = dev->mt76.phys[MT_BAND1] && dev->mt76.phys[MT_BAND2] &&
++		 mt7996_npu_bypass_band_used(dev, MT_BAND1) &&
++		 mt7996_npu_bypass_band_used(dev, MT_BAND2);
++	if (bypass == READ_ONCE(dev->npu_bypass_5g)) {
++		mutex_unlock(&dev->mt76.mutex);
++		return;
++	}
++	WRITE_ONCE(dev->npu_bypass_5g, bypass);
++	mutex_unlock(&dev->mt76.mutex);
++
++	dev_dbg(dev->mt76.dev, "npu 5 GHz offload bypass %s\n",
++		bypass ? "enabled" : "disabled");
++
++	schedule_work(&dev->npu_bypass_work);
++}
++
+ static int
+ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 		   struct ieee80211_sta *sta)
+@@ -1679,6 +1800,8 @@
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
++	mt7996_npu_bypass_check(dev);
++
+ 	return err;
+ }
+ 
+@@ -2119,6 +2242,8 @@
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
++	mt7996_npu_bypass_check(dev);
++
+ 	return ret;
+ }
+ 
+@@ -2144,6 +2269,8 @@
+ 	for (i = 0; i < ARRAY_SIZE(msta->link); i++)
+ 		mt7996_mac_sta_remove_link(dev, sta, i, true);
+ 	mutex_unlock(&dev->mt76.mutex);
++
++	mt7996_npu_bypass_check(dev);
+ }
+ 
+ static void
+@@ -3437,6 +3564,11 @@
+ 	    !mt76_npu_device_active(&dev->mt76))
+ 		return -ENODEV;
+ 
++	if (!mtk_wed_device_active(wed) &&
++	    mt7996_npu_bypass_5g_active(dev) &&
++	    msta_link->wcid.phy_idx == MT_BAND1)
++		return -ENODEV;
++
+ 	path->type = DEV_PATH_MTK_WDMA;
+ 	path->dev = ctx->dev;
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1836,6 +1836,7 @@
+ 
+ 	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
+ 	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
++	INIT_WORK(&dev->npu_bypass_work, mt7996_npu_bypass_work);
+ 	mutex_init(&dev->dump_mutex);
+ 
+ 	ret = mt7996_init_hardware(dev);
+@@ -1907,6 +1908,10 @@
+ 	mt7996_unregister_thermal(&dev->phy);
+ 	mt7996_coredump_unregister(dev);
+ 	mt76_unregister_device(&dev->mt76);
++	/* after ieee80211_unregister_hw(), so the station teardown above cannot
++	 * queue the flowtable flush again once it has been drained
++	 */
++	cancel_work_sync(&dev->npu_bypass_work);
+ 	mt7996_wed_rro_free(dev);
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.napi); i++) {
+ 		if (dev->mt76.napi[i].dev)
