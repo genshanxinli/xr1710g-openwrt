@@ -1,0 +1,43 @@
+From: fanboy <fanboy@openwrt.org>
+Date: Fri, 27 Nov 2026 07:47:54 -1000
+Subject: [PATCH] net: airoha: reserve PSE pages for the WDMA queues of Wi-Fi flows
+
+CDM4 queues 0..1 are the WDMA NBQs that carry NPU-offloaded Wi-Fi flows:
+airoha_ppe_foe_entry_prepare() stores the WDMA index reported by
+DEV_PATH_MTK_WDMA in AIROHA_FOE_IB2_NBQ and points
+AIROHA_FOE_IB2_PSE_PORT at FE_PSE_PORT_CDM4. However,
+airoha_fe_pse_ports_init() only reserves OQ pages for queues 4..9 of that
+port and leaves 0..3 at the hardware default of zero reserved pages, so
+those two queues compete with the CDM3 statistics traffic of wired flows
+for the shared PSE SRAM pool and a burst that drains the pool backpressures
+the Wi-Fi receive path.
+
+Reserve PSE_QUEUE_RSV_PAGES (64 pages of 128 bytes, 8 KiB) for each of
+queues 0..1, matching the reserve already applied to queues 4..9 of the
+same port.
+
+Budget: CDM4 grows from 6x64 = 384 pages to 8x64 = 512 pages, i.e. 128
+pages (16 KiB) more. On AN7581 GDM3 is not wired (an7581.dtsi only
+instantiates the eth-mac nodes reg = <1>, <2> and <4>), so zeroing its
+OQ_RSV frees 6x64 = 384 pages, and the GDM2 reinvestment caps its six
+queues so that all_rsv stays at or below fq_limit - 0x400. At least
+0x400 = 1024 pages (128 KiB) of shared-pool slack therefore remains after
+tuning; the 128 pages added here leave 0x380 pages (112 KiB) of it, and
+every OQ_RSV watermark stays below fq_limit.
+
+Origin: openw1700k/kernel74 2f00123cdb
+Signed-off-by: fanboy <fanboy@openwrt.org>
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -515,6 +515,9 @@ static void airoha_fe_pse_ports_init(struct airoha_eth *eth)
+ 	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM3] - 1; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM3, q, 0);
+ 	/* CDM4 */
++	for (q = 0; q < 2; q++)
++		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
++					 pse_port_weight[FE_PSE_PORT_CDM4]);
+ 	for (q = 4; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+ 					 pse_port_weight[FE_PSE_PORT_CDM4]);
