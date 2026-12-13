@@ -1,0 +1,31 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:42:00 +0800
+Subject: [PATCH] net: tcp: raise the per-socket send buffer share limit
+
+tcp_init() caps the default TCP send buffer maximum
+(init_net.ipv4.sysctl_tcp_wmem[2]) at 4 MiB through
+max_wshare = min(4UL*1024*1024, limit), while max_rshare and
+sysctl_tcp_rmem[2] already use 32 MiB. Raise the send side to the same
+32 MiB so that a single socket can fill a 1 Gbps+ WAN link without an
+explicit SO_SNDBUF. The limit itself is unchanged, so the pressure
+threshold still bounds the result.
+
+On a 1 GiB router limit = nr_free_buffer_pages() << (PAGE_SHIFT - 7) is
+about 8 MiB when tcp_init() runs, so the effective cap becomes roughly
+8 MiB, not 32 MiB. The receive side is untouched.
+
+Origin: OpenW1700k@d9977a622a (fanboy)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -5400,7 +5400,7 @@
+ 	tcp_init_mem();
+ 	/* Set per-socket limits to no more than 1/128 the pressure threshold */
+ 	limit = nr_free_buffer_pages() << (PAGE_SHIFT - 7);
+-	max_wshare = min(4UL*1024*1024, limit);
++	max_wshare = min(32UL*1024*1024, limit);
+ 	max_rshare = min(32UL*1024*1024, limit);
+ 
+ 	init_net.ipv4.sysctl_tcp_wmem[0] = PAGE_SIZE;

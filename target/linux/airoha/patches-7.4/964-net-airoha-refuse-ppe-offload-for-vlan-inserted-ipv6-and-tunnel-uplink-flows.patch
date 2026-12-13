@@ -1,0 +1,54 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:50:00 +0800
+Subject: [PATCH] net: airoha: refuse PPE offload for VLAN-inserted IPv6 and tunnel uplink flows
+
+The AN7581 PPE black-holes hardware-offloaded flows that need a VLAN tag
+inserted on the WAN uplink. airoha_ppe_foe_entry_prepare() hardcodes
+pse_port = 2 for every egress device that is neither a LAN GDM device nor
+a DSA port, i.e. the GDM2 loopback path, and that loopback cannot insert
+a VLAN tag for routed IPv6 (PPE_PKT_TYPE_IPV6_ROUTE_3T/5T,
+PPE_PKT_TYPE_IPV6_6RD) or DS-Lite (PPE_PKT_TYPE_IPV4_DSLITE) flows.
+
+Refusing the offload with -EOPNOTSUPP keeps the affected flow on the
+software flowtable, which forwards it at line rate, instead of
+black-holing it in hardware. LAN-side IPv6 over a VLAN egresses straight
+to a PSE port and never touches the loopback, so it keeps being
+accelerated on both hardware revisions, and plain IPv4, untagged IPv6 and
+PPPoE flows are unaffected.
+
+The refusal is unconditional: correctness beats the offload of a few
+tagged tunnel flows, and the IPv4/PPPoE paths that carry most of the
+traffic keep their PPE entries.
+
+Origin: OpenW1700k@ddb5d0c8ac (Gilly1970), extended to DS-Lite and 6RD
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -439,10 +439,24 @@
+ 			if (dsa_port >= 0 || airoha_is_lan_gdm_dev(dev))
+ 				pse_port = port->id == 4 ? FE_PSE_PORT_GDM4
+ 							 : port->id;
+-			else
++			else {
++				/* The GDM2 loopback cannot insert a VLAN tag for
++				 * routed IPv6 and tunnel flows: the PPE black-holes
++				 * them. Keep them on the software flowtable, which
++				 * forwards at line rate.
++				 */
++				if ((type == PPE_PKT_TYPE_IPV4_DSLITE ||
++				     type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) &&
++				    data->vlan.num) {
++					dev_dbg_ratelimited(eth->dev,
++							    "ppe: refuse vlan-inserted uplink flow, type %d vlan %d\n",
++							    type, data->vlan.num);
++					return -EOPNOTSUPP;
++				}
+ 				pse_port = 2; /* uplink relies on GDM2
+ 					       * loopback
+ 					       */
++			}
+ 
+ 			/* For traffic forwarded to DSA devices select QoS
+ 			 * channel according to the DSA user port index, rely
