@@ -1,0 +1,44 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:55:00 +0800
+Subject: [PATCH] net: airoha: npu: use regmap_write_bits() for WDT W1C IRQ ack
+
+REG_WDT_TIMER_CTRL(c) uses BIT(21) (WDT_INTR_MASK) as a write-1-to-clear
+interrupt status bit. When the timer interrupt is asserted, reading
+REG_WDT_TIMER_CTRL(c) returns BIT(21) already set. Calling regmap_set_bits()
+computes tmp == orig with force_write=false in _regmap_update_bits() and
+elides the MMIO write altogether, leaving the level-triggered GICv3 IRQ
+permanently asserted (~700k IRQs/s storm verified on AN7581 silicon).
+
+Use regmap_write_bits() (force_write=true) in both airoha_npu_wdt_handler()
+and airoha_npu_wdt_work() so the W1C acknowledge write always reaches
+hardware.
+
+Origin: local, xr1710g XR-28
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -664,8 +664,8 @@ static void airoha_npu_wdt_work(struct w
+ 	}
+ 
+ 	for (i = 0; i < NPU_NUM_CORES; i++)
+-		regmap_set_bits(npu->regmap, REG_WDT_TIMER_CTRL(i),
+-				WDT_INTR_MASK);
++		regmap_write_bits(npu->regmap, REG_WDT_TIMER_CTRL(i),
++				  WDT_INTR_MASK, WDT_INTR_MASK);
+ 
+ 	regmap_write(npu->regmap, REG_CR_MBOX_INT_STATUS,
+ 		     MBOX_INT_STATUS_MASK);
+@@ -731,7 +731,8 @@ static irqreturn_t airoha_npu_wdt_handle
+ 	int c = core - &npu->cores[0];
+ 	u32 val;
+ 
+-	regmap_set_bits(npu->regmap, REG_WDT_TIMER_CTRL(c), WDT_INTR_MASK);
++	regmap_write_bits(npu->regmap, REG_WDT_TIMER_CTRL(c),
++			  WDT_INTR_MASK, WDT_INTR_MASK);
+ 	if (!regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &val) &&
+ 	    FIELD_GET(WDT_EN_MASK, val))
+ 		schedule_work(&core->wdt_work);

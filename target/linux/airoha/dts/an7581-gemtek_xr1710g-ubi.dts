@@ -61,6 +61,15 @@
 	status = "okay";
 };
 
+&cpu_thermal {
+	/*
+	 * Verified on XR1710G silicon (GIC_SPI 23): hardware trip IRQ fires at
+	 * 0.1 C accuracy with zero storm. Disable idle polling while retaining
+	 * 1000 ms passive polling from an7581.dtsi for step_wise progression.
+	 */
+	polling-delay = <0>;
+};
+
 &i2c0 {
 	hwmon@2e {
 		#address-cells = <1>;
