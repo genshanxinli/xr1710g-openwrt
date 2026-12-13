@@ -75,6 +75,9 @@
 };
 
 &phy5 {
+	/* Verified on XR1710G silicon (GPIO 22 INTB, level-low, zero storm). */
+	interrupt-parent = <&en7581_pinctrl>;
+	interrupts = <22 IRQ_TYPE_LEVEL_LOW>;
 	/* Vendor bootloader leaves SDS page 6 reg 3 at 0x88c6 on XR1710G. */
 	realtek,sds-mode = <0x88c6>;
 	/* Re-apply RTK SerDes tuning after copper AN so USXGMII PCS locks. */
@@ -103,6 +106,9 @@
 };
 
 &phy8 {
+	/* Verified on XR1710G silicon (GPIO 23 INTB, level-low, zero storm). */
+	interrupt-parent = <&en7581_pinctrl>;
+	interrupts = <23 IRQ_TYPE_LEVEL_LOW>;
 	/* Re-apply RTK SerDes tuning after copper AN so USXGMII PCS locks. */
 	realtek,patch-rtk-serdes;
 
