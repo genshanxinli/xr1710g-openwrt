@@ -171,11 +171,9 @@ $(eval $(call KernelPackage,libie))
 define KernelPackage/libeth
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Common Intel Ethernet library
-  KCONFIG:=CONFIG_LIBETH \
-    CONFIG_LIBETH_XDP
+  KCONFIG:=CONFIG_LIBETH
   HIDDEN:=1
-  FILES:=$(LINUX_DIR)/drivers/net/ethernet/intel/libeth/libeth.ko \
-    $(LINUX_DIR)/drivers/net/ethernet/intel/libeth/libeth_xdp.ko
+  FILES:=$(LINUX_DIR)/drivers/net/ethernet/intel/libeth/libeth.ko
 endef
 
 define KernelPackage/libeth/description
