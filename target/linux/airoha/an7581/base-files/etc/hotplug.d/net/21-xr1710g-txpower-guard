@@ -1,0 +1,24 @@
+#!/bin/sh
+# Refresh MT7996 firmware TX power if cold-boot TMAC=0 leaves an AP at 0 dBm.
+
+[ "$ACTION" = "add" ] || exit 0
+IFNAME="${INTERFACE:-${DEVICENAME:-}}"
+case "$IFNAME" in
+phy*-ap*|ap-mld*|phy*-mld*) ;;
+*) exit 0 ;;
+esac
+
+# shellcheck disable=SC1090,SC1091
+. "${IPKG_INSTROOT:-}/lib/functions.sh"
+[ "$(board_name)" = "gemtek,xr1710g-ubi" ] || exit 0
+command -v iw >/dev/null 2>&1 || exit 0
+
+_txp="$(iw dev "$IFNAME" info 2>/dev/null | sed -n 's/^[[:space:]]*txpower \([0-9.]*\) dBm.*/\1/p' | head -n 1)"
+case "$_txp" in
+0|0.0|0.00)
+	logger -t xr1710g-wifi "cold-boot txpower=0 dBm on $IFNAME; refreshing auto power limit"
+	iw dev "$IFNAME" set txpower auto 2>/dev/null || true
+	;;
+esac
+
+exit 0
