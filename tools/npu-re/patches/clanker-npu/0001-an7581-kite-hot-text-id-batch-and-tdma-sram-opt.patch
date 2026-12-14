@@ -1,0 +1,256 @@
+diff --git a/npu_config.h b/npu_config.h
+index 041cbb6..a0a28b5 100644
+--- a/npu_config.h
++++ b/npu_config.h
+@@ -77,13 +77,14 @@
+ 
+ /* Per-packet functions in one .text.hot block, small helpers forced
+  * inline. Hart 1's rx path: AN7552 kite, AN7583 eagle. */
+-#if (defined(AN7552) && defined(WIFI_KITE)) || \
++#if ((defined(AN7552) || defined(AN7581)) && defined(WIFI_KITE)) || \
+     (defined(AN7583) && defined(WIFI_EAGLE))
+ #define HAS_HOT_TEXT
+ #endif
+ 
+ /* Rx buffer ids and tx tokens move in batches, one mutex hold each */
+-#if defined(AN7583) && defined(WIFI_EAGLE)
++#if (defined(AN7583) && defined(WIFI_EAGLE)) || \
++    (defined(AN7581) && defined(WIFI_KITE))
+ #define HAS_ID_BATCH
+ #endif
+ 
+diff --git a/npu_internal.h b/npu_internal.h
+index 67a1f9d..bf38d5e 100644
+--- a/npu_internal.h
++++ b/npu_internal.h
+@@ -282,6 +282,7 @@ void buf_mgr_init(void);
+ #if defined(WIFI_KITE) && !defined(HAS_BME)
+ s32 buf_mgr_alloc(void);
+ void buf_mgr_free(u32 buf_id);
++void buf_mgr_free_n(const u16 *ids, u32 n);
+ #endif
+ int wifi_mail_dispatch(u32 base, u32 cnt);
+ void wifi_bridge_loop(void);
+diff --git a/npu_sram.c b/npu_sram.c
+index a41b044..ef1fb05 100644
+--- a/npu_sram.c
++++ b/npu_sram.c
+@@ -138,7 +138,7 @@ static const struct sram_size_ent sram_size_lo[] = {
+ 
+ #if defined(AN7581)
+ static const struct sram_size_ent sram_size_hi[] = {
+-	{ 138, 0x02BC0 }, { 129, 0x13FFF }, { 132, 0x11000 }, { 133, 0x01080 },
++	{ 138, 0x02BC0 }, { 129, 0x13FFF }, { 132, 0x08000 }, { 133, 0x01080 },
+ 	{ 130, 0x00004 }, { 137, 0x00004 },
+ };
+ #else
+diff --git a/npu_tdma.c b/npu_tdma.c
+index 9fd54a6..99307fe 100644
+--- a/npu_tdma.c
++++ b/npu_tdma.c
+@@ -458,10 +458,11 @@ void tdma_rx_init(void)
+ /* PLIC 95: frames the PPE did not forward, and forwarded frames' buffers
+  * (free only), come back on the buffer return FIFO; kite has no BME ring
+  * on AN7581. As the stock MT7916 image's handler (0x84009250). */
+-static void kite_ppe_return_isr(int src)
++static NPU_HOT void kite_ppe_return_isr(int src)
+ {
+ 	u32 n = REG32(PPE_WIFI_BUF_CNT) & 0xFFFF;
+-	u32 i = 0, v, info;
++	u32 i = 0, v, info, nf = 0;
++	u16 free_ids[16];
+ 
+ 	(void)src;
+ 	if (n == 0)
+@@ -469,14 +470,22 @@ static void kite_ppe_return_isr(int src)
+ 	v = REG32(PPE_WIFI_BUF_ID);
+ 	while (PPE_WIFI_BUF_VALID(v)) {
+ 		if (v & PPE_WIFI_BUF_FREE) {
+-			buf_id_free(0, 0, v & 0xFFFF);
++			free_ids[nf++] = (u16)(v & 0xFFFF);
++			if (nf == 16) {
++				buf_mgr_free_n(free_ids, nf);
++				nf = 0;
++			}
+ 			wifi_cnt_inc(2, 4);
+ 		} else {
+ 			info = REG32(PPE_WIFI_BUF_INFO);
+ 			if (pkt_forward_bme((s16)v, info & PPE_WIFI_BUF_WCID,
+ 					    (info >> 16) & 31) != 0) {
+ 				wifi_cnt_inc(2, 8);
+-				buf_id_free(0, 0, v & 0xFFFF);
++				free_ids[nf++] = (u16)(v & 0xFFFF);
++				if (nf == 16) {
++					buf_mgr_free_n(free_ids, nf);
++					nf = 0;
++				}
+ 				wifi_cnt_inc(2, 12);
+ 			} else {
+ 				wifi_cnt_inc(2, 8);
+@@ -487,6 +496,8 @@ static void kite_ppe_return_isr(int src)
+ 			break;
+ 		v = REG32(PPE_WIFI_BUF_ID);
+ 	}
++	if (nf > 0)
++		buf_mgr_free_n(free_ids, nf);
+ }
+ #endif
+ 
+@@ -503,6 +514,9 @@ static void tdma_tx_ring_fill(u32 base, u32 n)
+ 
+ /* TDMA TX init on AN7581, as the stock image's: 32-byte descriptors,
+  * one ring of 2048 on eagle, two of 1024 on kite */
++#define AN7581_KITE_TDMA_TX_DESC_NUM	512
++#define AN7581_KITE_TDMA_TX_RING_BYTES	(AN7581_KITE_TDMA_TX_DESC_NUM * 32)
++
+ void tdma_tx_init(void)
+ {
+ 	u32 ring = sram_buf_alloc(132);
+@@ -516,16 +530,16 @@ void tdma_tx_init(void)
+ 	REG32(TDMA_INT_CFG1) = 0x01010101;
+ 	REG32(TDMA_INT_CFG0) = 1;
+ #else
+-	REG32(TDMA_TX_RING0_CFG) = 1024;
+-	REG32(TDMA_TX_RING1_BASE) = (ring + 0x8000) & 0x1FFFFFFF;
+-	REG32(TDMA_TX_RING1_CFG) = 1024;
++	REG32(TDMA_TX_RING0_CFG) = AN7581_KITE_TDMA_TX_DESC_NUM;
++	REG32(TDMA_TX_RING1_BASE) = (ring + AN7581_KITE_TDMA_TX_RING_BYTES) & 0x1FFFFFFF;
++	REG32(TDMA_TX_RING1_CFG) = AN7581_KITE_TDMA_TX_DESC_NUM;
+ 	tdma_tx_ring0_base = ring;
+-	tdma_tx_ring_fill(ring, 1024);
++	tdma_tx_ring_fill(ring, AN7581_KITE_TDMA_TX_DESC_NUM);
+ 	REG32(TDMA_TX_RING0_IDX) = 0;
+ 	REG32(TDMA_INT_CFG1) = 0x01010101;
+ 	REG32(TDMA_INT_CFG0) = 1;
+-	tdma_tx_ring1_base = ring + 0x8000;
+-	tdma_tx_ring_fill(ring + 0x8000, 1024);
++	tdma_tx_ring1_base = ring + AN7581_KITE_TDMA_TX_RING_BYTES;
++	tdma_tx_ring_fill(ring + AN7581_KITE_TDMA_TX_RING_BYTES, AN7581_KITE_TDMA_TX_DESC_NUM);
+ 	REG32(TDMA_TX_RING1_IDX) = 0;
+ 	REG32(TDMA_INT_CFG1) = 0x02020202;
+ 	REG32(TDMA_INT_CFG0) = 17;
+@@ -677,13 +691,16 @@ NPU_HOT int tdma_tx_submit(u32 token, u32 pkt_len, u32 buf_addr, u32 band)
+ #ifdef WIFI_EAGLE
+ #define TDMA_TX_LAST		2047
+ #define tdma_tx_counting()	1
++#elif defined(AN7581)
++#define TDMA_TX_LAST		(AN7581_KITE_TDMA_TX_DESC_NUM - 1)
++#define tdma_tx_counting()	(wifi_debug_flags & 4)
+ #else
+ #define TDMA_TX_LAST		1023
+ #define tdma_tx_counting()	(wifi_debug_flags & 4)
+ #endif
+ 
+-int __attribute__((noinline)) tdma_tx_submit(u32 token, u32 pkt_len,
+-					     u32 buf_addr, u32 band)
++NPU_HOT int __attribute__((noinline)) tdma_tx_submit(u32 token, u32 pkt_len,
++						     u32 buf_addr, u32 band)
+ {
+ 	u32 base = (band != 0) ? tdma_tx_ring1_base : tdma_tx_ring0_base;
+ 	u32 sw_idx = tdma_tx_sw_idx[band];
+@@ -833,6 +850,18 @@ int __attribute__((noinline)) tdma_tx_submit(u32 token, u32 pkt_len,
+ 
+ /* The software rx id pool of kite without a BMGR (AN7581): 5600 ids,
+  * mutexes 28 and 29, SRAM type 138, as the stock image has it */
++#if defined(WIFI_KITE) && !defined(HAS_BME) && defined(HAS_ID_BATCH)
++#define BUF_MGR_BATCH	16
++static u16 buf_mgr_cache[MAX_CORE_NUM][BUF_MGR_BATCH];
++static u8 buf_mgr_cache_cnt[MAX_CORE_NUM];
++#endif
++
++#if defined(WIFI_KITE) && !defined(HAS_BME) && defined(HAS_ID_BATCH)
++#define BUF_MGR_BATCH	16
++static u16 buf_mgr_cache[MAX_CORE_NUM][BUF_MGR_BATCH];
++static u8 buf_mgr_cache_cnt[MAX_CORE_NUM];
++#endif
++
+ void buf_mgr_init(void)
+ {
+ 	u16 *pool;
+@@ -851,13 +880,45 @@ void buf_mgr_init(void)
+ 
+ 	buf_mgr_alloc_widx = 0;
+ 	buf_mgr_free_widx = 0;
++#if defined(WIFI_KITE) && !defined(HAS_BME) && defined(HAS_ID_BATCH)
++	for (i = 0; i < MAX_CORE_NUM; i++)
++		buf_mgr_cache_cnt[i] = 0;
++#endif
+ }
+ 
+ #if defined(WIFI_KITE) && !defined(HAS_BME)
+-/* one rx id from the pool, -1 when it is empty (the ring keeps one
+- * slot free), counted as the other id pools count */
+-s32 buf_mgr_alloc(void)
++NPU_HOT s32 buf_mgr_alloc(void)
+ {
++#ifdef HAS_ID_BATCH
++	u32 hart = get_hartid();
++	u32 n = 0;
++	u16 widx, next;
++
++	if (buf_mgr_cache_cnt[hart] > 0)
++		return (s32)buf_mgr_cache[hart][--buf_mgr_cache_cnt[hart]];
++
++	hw_mutex_lock(&buf_mgr_alloc_cfg);
++	widx = buf_mgr_alloc_widx;
++	while (n < BUF_MGR_BATCH) {
++		next = (widx + 1 == 5600) ? 0 : widx + 1;
++		if (next == buf_mgr_free_widx)
++			break;
++		buf_mgr_cache[hart][n++] = *(volatile u16 *)(buf_mgr_id_base + 2 * (u32)widx);
++		widx = next;
++	}
++	buf_mgr_alloc_widx = widx;
++	if (n == 0) {
++		if ((wifi_debug_flags & 4) && counter_base_tri)
++			(*(u32 *)(counter_base_tri + 0x20))++;
++		hw_mutex_unlock(&buf_mgr_alloc_cfg);
++		return -1;
++	}
++	if ((wifi_debug_flags & 4) && counter_base_tri)
++		(*(u32 *)(counter_base_tri + 0x1C)) += n;
++	hw_mutex_unlock(&buf_mgr_alloc_cfg);
++	buf_mgr_cache_cnt[hart] = (u8)(n - 1);
++	return (s32)buf_mgr_cache[hart][n - 1];
++#else
+ 	u16 next;
+ 	s32 id;
+ 
+@@ -875,19 +936,32 @@ s32 buf_mgr_alloc(void)
+ 	buf_mgr_alloc_widx = next;
+ 	hw_mutex_unlock(&buf_mgr_alloc_cfg);
+ 	return id;
++#endif
+ }
+ 
+-/* several harts free: read the write index only under the mutex */
+-void buf_mgr_free(u32 buf_id)
++NPU_HOT void buf_mgr_free_n(const u16 *ids, u32 n)
+ {
+ 	u16 widx;
++	u32 i;
+ 
++	if (n == 0)
++		return;
+ 	hw_mutex_lock(&buf_mgr_free_cfg);
+ 	widx = buf_mgr_free_widx;
+-	*(volatile u16 *)(buf_mgr_id_base + 2 * (u32)widx) = (u16)buf_id;
++	for (i = 0; i < n; i++) {
++		*(volatile u16 *)(buf_mgr_id_base + 2 * (u32)widx) = ids[i];
++		widx = (widx + 1 == 5600) ? 0 : widx + 1;
++	}
+ 	if ((wifi_debug_flags & 4) && counter_base_tri)
+-		(*(u32 *)(counter_base_tri + 0x18))++;
+-	buf_mgr_free_widx = (widx + 1 == 5600) ? 0 : widx + 1;
++		(*(u32 *)(counter_base_tri + 0x18)) += n;
++	buf_mgr_free_widx = widx;
+ 	hw_mutex_unlock(&buf_mgr_free_cfg);
+ }
++
++NPU_HOT void buf_mgr_free(u32 buf_id)
++{
++	u16 id = (u16)buf_id;
++
++	buf_mgr_free_n(&id, 1);
++}
+ #endif

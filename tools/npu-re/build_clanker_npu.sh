@@ -13,6 +13,15 @@ if [ ! -d "$SRC_DIR" ]; then
   exit 1
 fi
 
+PATCH_DIR="$ROOT_DIR/tools/npu-re/patches/clanker-npu"
+if [ -d "$SRC_DIR/.git" ] && [ -d "$PATCH_DIR" ]; then
+  git -C "$SRC_DIR" checkout -- .
+  git -C "$SRC_DIR" clean -fd
+  for p in "$PATCH_DIR"/*.patch; do
+    [ -f "$p" ] && git -C "$SRC_DIR" apply "$p"
+  done
+fi
+
 clang --target=riscv32-unknown-elf -march=rv32imc_zicsr_zifencei -mabi=ilp32 \
   -Os -ffreestanding -nostdlib -c "$BUILTINS_C" -o "$BUILTINS_O"
 
