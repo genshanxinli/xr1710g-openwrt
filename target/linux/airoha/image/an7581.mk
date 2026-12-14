@@ -128,6 +128,8 @@ define Device/gemtek_xr1710g-ubi
 		    kmod-sched-cake kmod-sched-dualpi2 kmod-sched-ets kmod-sched-bpf \
 		    kmod-sched-ctinfo kmod-sched-act-police kmod-sched-flower \
 		    kmod-ifb qosify tc-bpf -tc-tiny \
+		    kmod-veth kmod-nft-tproxy kmod-nft-queue kmod-nfnetlink-queue \
+		    kmod-tun ca-bundle curl ucode-mod-socket \
 		    wpad-mbedtls usteer ethtool-full \
 		    luci-ssl luci-app-airoha-fancontrol luci-app-mlo \
 		    luci-app-airoha-flowsense
