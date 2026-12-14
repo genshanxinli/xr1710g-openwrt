@@ -195,3 +195,8 @@
 	function-enumerator = <4>;
 	active-low;
 };
+
+&spi_nand {
+	/* 100 MHz Dual-RX with SIDLY phase calibration and automatic 66.67 MHz fallback (HL-05: quad stays disabled). */
+	spi-max-frequency = <100000000>;
+};

@@ -1,0 +1,330 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] spi: airoha-snfi: add 100 MHz SIDLY phase calibration and optional IRQ completion
+Origin: local, xr1710g phase5c-snfi-100mhz
+
+Extend Airoha EN7581 SNFI Dual-RX support on top of 992-39 while strictly
+keeping SPI quad mode disabled (HL-05: ctrl->mode_bits remains SPI_RX_DUAL):
+- Raise AIROHA_SNAND_MAX_CLK_HZ to 100 MHz (400 MHz / div=4) and run a
+  read-only JEDEC Read-ID (0x9f) sweep across all 8 REG_SPI_CTRL_SIDLY
+  phases (0..7) with 4x consistency passes per phase.
+- Select the midpoint of the widest contiguous passing SIDLY window and
+  automatically fall back to 66.67 MHz with the original SIDLY value if the
+  passing window is narrower than 2 phases.
+- Support optional IRQ-driven DMA completion (SPI_NFI_AHB_DONE_EN) via
+  platform_get_irq_optional() with transparent fallback to polling when no
+  IRQ is provided in DT.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/spi/spi-airoha-snfi.c	2026-12-14 08:32:11.596521302 +0000
++++ b/drivers/spi/spi-airoha-snfi.c	2026-12-14 08:32:11.618521302 +0000
+@@ -8,7 +8,9 @@
+ #include <linux/bitfield.h>
+ #include <linux/cache.h>
+ #include <linux/clk.h>
++#include <linux/completion.h>
+ #include <linux/delay.h>
++#include <linux/interrupt.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/errno.h>
+@@ -210,7 +212,12 @@
+ 
+ #define SPI_NAND_CACHE_SIZE			(SZ_4K + SZ_256)
+ #define SPI_MAX_TRANSFER_SIZE			511
+-#define AIROHA_SNAND_MAX_CLK_HZ			66666666U
++#define AIROHA_SNAND_SAFE_CLK_HZ		66666666U
++#define AIROHA_SNAND_MAX_CLK_HZ			100000000U
++#define AIROHA_SNAND_SIDLY_MASK			GENMASK(2, 0)
++#define AIROHA_SNAND_SIDLY_PHASES		8
++#define AIROHA_SNAND_SIDLY_MIN_WINDOW		2
++#define AIROHA_SNAND_SIDLY_READ_PASSES		4
+ 
+ enum airoha_snand_mode {
+ 	SPI_MODE_AUTO,
+@@ -234,8 +241,11 @@
+ 	struct regmap *regmap_ctrl;
+ 	struct regmap *regmap_nfi;
+ 	struct clk *spi_clk;
++	int irq;
++	struct completion dma_done;
+ 	enum airoha_snand_mode cur_mode;
+ 	u32 cur_speed_hz;
++	bool sidly_calibrated;
+ };
+ 
+ static int airoha_snand_set_fifo_op(struct airoha_snand_ctrl *as_ctrl,
+@@ -577,6 +587,44 @@
+ 	return 0;
+ }
+ 
++static irqreturn_t airoha_snand_irq_handler(int irq, void *data)
++{
++	struct airoha_snand_ctrl *as_ctrl = data;
++	u32 val = 0;
++
++	regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
++	if (!(val & SPI_NFI_AHB_DONE))
++		return IRQ_NONE;
++
++	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN, 0);
++	complete(&as_ctrl->dma_done);
++
++	return IRQ_HANDLED;
++}
++
++static int airoha_snand_wait_ahb_done(struct airoha_snand_ctrl *as_ctrl)
++{
++	u32 val;
++
++	if (as_ctrl->irq > 0) {
++		unsigned long rem;
++
++		rem = wait_for_completion_timeout(&as_ctrl->dma_done,
++						  msecs_to_jiffies(1000));
++		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN, 0);
++		if (rem)
++			return 0;
++		if (!regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val) &&
++		    (val & SPI_NFI_AHB_DONE))
++			return 0;
++		return -ETIMEDOUT;
++	}
++
++	return regmap_read_poll_timeout(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
++					val, (val & SPI_NFI_AHB_DONE), 0,
++					1 * USEC_PER_SEC);
++}
++
+ static ssize_t airoha_snand_dirmap_read(struct spi_mem_dirmap_desc *desc,
+ 					u64 offs, size_t len, void *buf)
+ {
+@@ -684,6 +732,13 @@
+ 					   DMA_BIDIRECTIONAL);
+ 	}
+ 
++	if (as_ctrl->irq > 0) {
++		reinit_completion(&as_ctrl->dma_done);
++		regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
++		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN,
++			     SPI_NFI_AHB_DONE_EN);
++	}
++
+ 	/* set dma addr */
+ 	err = regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR,
+ 			   dma_addr);
+@@ -755,9 +810,7 @@
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+-	err = regmap_read_poll_timeout(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
+-				       val, (val & SPI_NFI_AHB_DONE), 0,
+-				       1 * USEC_PER_SEC);
++	err = airoha_snand_wait_ahb_done(as_ctrl);
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+@@ -926,14 +979,19 @@
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
++	if (as_ctrl->irq > 0) {
++		reinit_completion(&as_ctrl->dma_done);
++		regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
++		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN,
++			     SPI_NFI_AHB_DONE_EN);
++	}
++
+ 	err = regmap_set_bits(as_ctrl->regmap_nfi, REG_SPI_NFI_CON,
+ 			      SPI_NFI_WR_TRIG);
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+-	err = regmap_read_poll_timeout(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
+-				       val, (val & SPI_NFI_AHB_DONE), 0,
+-				       1 * USEC_PER_SEC);
++	err = airoha_snand_wait_ahb_done(as_ctrl);
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+@@ -1071,7 +1129,7 @@
+ 	u32 target = min_t(u32, max_hz ?: 50000000U, AIROHA_SNAND_MAX_CLK_HZ);
+ 	unsigned int div;
+ 
+-	for (div = 6; div <= 40; div += 2) {
++	for (div = 4; div <= 40; div += 2) {
+ 		unsigned long rate = 400000000UL / div;
+ 
+ 		if (rate <= target)
+@@ -1081,6 +1139,110 @@
+ 	return 400000000UL / 40;
+ }
+ 
++static int airoha_snand_read_jedec_id(struct airoha_snand_ctrl *as_ctrl,
++				      u8 id[4])
++{
++	static const u8 cmd[2] = { 0x9f, 0x00 };
++	int err;
++
++	err = airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
++	if (err)
++		return err;
++
++	err = airoha_snand_set_cs(as_ctrl, SPI_CHIP_SEL_LOW);
++	if (err)
++		return err;
++
++	err = airoha_snand_write_data(as_ctrl, cmd, sizeof(cmd), 1);
++	if (!err)
++		err = airoha_snand_read_data(as_ctrl, id, 4, 1);
++
++	airoha_snand_set_cs(as_ctrl, SPI_CHIP_SEL_HIGH);
++	return err;
++}
++
++static int airoha_snand_calibrate_sidly(struct airoha_snand_ctrl *as_ctrl,
++					unsigned long target_rate)
++{
++	u8 ref_id[4], probe_id[4];
++	u32 orig_sidly = 0, pass_mask = 0;
++	int phase, pass, best_start = -1, best_len = 0;
++	int cur_start = -1, cur_len = 0, chosen;
++	int err;
++
++	err = regmap_read(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY, &orig_sidly);
++	if (err)
++		return err;
++
++	err = airoha_snand_read_jedec_id(as_ctrl, ref_id);
++	if (err)
++		return err;
++	if ((ref_id[0] == 0x00 && ref_id[1] == 0x00) ||
++	    (ref_id[0] == 0xff && ref_id[1] == 0xff))
++		return -EIO;
++
++	err = clk_set_rate(as_ctrl->spi_clk, target_rate);
++	if (err)
++		return err;
++
++	for (phase = 0; phase < AIROHA_SNAND_SIDLY_PHASES; phase++) {
++		bool ok = true;
++
++		err = regmap_update_bits(as_ctrl->regmap_ctrl,
++					 REG_SPI_CTRL_SIDLY,
++					 AIROHA_SNAND_SIDLY_MASK, phase);
++		if (err) {
++			ok = false;
++		} else {
++			for (pass = 0; pass < AIROHA_SNAND_SIDLY_READ_PASSES; pass++) {
++				if (airoha_snand_read_jedec_id(as_ctrl, probe_id) ||
++				    memcmp(probe_id, ref_id, sizeof(ref_id))) {
++					ok = false;
++					break;
++				}
++			}
++		}
++
++		if (ok) {
++			pass_mask |= BIT(phase);
++			if (cur_start < 0)
++				cur_start = phase;
++			cur_len++;
++			if (cur_len > best_len) {
++				best_start = cur_start;
++				best_len = cur_len;
++			}
++		} else {
++			cur_start = -1;
++			cur_len = 0;
++		}
++	}
++
++	if (best_len < AIROHA_SNAND_SIDLY_MIN_WINDOW) {
++		regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY,
++			     orig_sidly);
++		dev_warn(as_ctrl->dev,
++			 "SNFI %lu Hz SIDLY window too narrow (mask=0x%02x, len=%d), falling back to %u Hz\n",
++			 target_rate, pass_mask, best_len,
++			 AIROHA_SNAND_SAFE_CLK_HZ);
++		return -ERANGE;
++	}
++
++	chosen = best_start + (best_len / 2);
++	err = regmap_update_bits(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY,
++				 AIROHA_SNAND_SIDLY_MASK, chosen);
++	if (err) {
++		regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY,
++			     orig_sidly);
++		return err;
++	}
++
++	dev_info(as_ctrl->dev,
++		 "SNFI calibrated at %lu Hz: SIDLY phase=%d (pass_mask=0x%02x, window=%d, id=%*phN)\n",
++		 target_rate, chosen, pass_mask, best_len, 4, ref_id);
++	return 0;
++}
++
+ static int airoha_snand_setup(struct spi_device *spi)
+ {
+ 	struct airoha_snand_ctrl *as_ctrl;
+@@ -1122,13 +1284,26 @@
+ 
+ 	target_rate = airoha_snand_clamp_rate(spi->max_speed_hz);
+ 	if (target_rate != as_ctrl->cur_speed_hz) {
+-		err = clk_set_rate(as_ctrl->spi_clk, target_rate);
+-		if (err)
+-			dev_warn(as_ctrl->dev,
+-				 "failed to set SNFI clock to %lu Hz (%d), keeping boot rate\n",
+-				 target_rate, err);
+-		else
+-			as_ctrl->cur_speed_hz = target_rate;
++		if (target_rate > AIROHA_SNAND_SAFE_CLK_HZ &&
++		    !as_ctrl->sidly_calibrated) {
++			err = airoha_snand_calibrate_sidly(as_ctrl, target_rate);
++			if (!err) {
++				as_ctrl->sidly_calibrated = true;
++				as_ctrl->cur_speed_hz = target_rate;
++			} else {
++				target_rate = AIROHA_SNAND_SAFE_CLK_HZ;
++				if (!clk_set_rate(as_ctrl->spi_clk, target_rate))
++					as_ctrl->cur_speed_hz = target_rate;
++			}
++		} else {
++			err = clk_set_rate(as_ctrl->spi_clk, target_rate);
++			if (err)
++				dev_warn(as_ctrl->dev,
++					 "failed to set SNFI clock to %lu Hz (%d), keeping boot rate\n",
++					 target_rate, err);
++			else
++				as_ctrl->cur_speed_hz = target_rate;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1173,6 +1348,7 @@
+ 	as_ctrl = spi_controller_get_devdata(ctrl);
+ 	as_ctrl->dev = dev;
+ 	as_ctrl->cur_mode = SPI_MODE_AUTO;
++	init_completion(&as_ctrl->dma_done);
+ 
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base))
+@@ -1230,6 +1406,18 @@
+ 	if (err)
+ 		return err;
+ 
++	as_ctrl->irq = platform_get_irq_optional(pdev, 0);
++	if (as_ctrl->irq > 0) {
++		err = devm_request_irq(dev, as_ctrl->irq,
++				       airoha_snand_irq_handler, 0,
++				       dev_name(dev), as_ctrl);
++		if (err) {
++			dev_warn(dev, "SNFI IRQ %d request failed (%d), using polling\n",
++				 as_ctrl->irq, err);
++			as_ctrl->irq = 0;
++		}
++	}
++
+ 	return devm_spi_register_controller(dev, ctrl);
+ }
+ 
