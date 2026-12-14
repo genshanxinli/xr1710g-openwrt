@@ -1,17 +1,17 @@
-From e1230f844e386efcca5f2674c6d0177d99f985c8 Mon Sep 17 00:00:00 2001
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 20 Feb 2018 15:56:02 +0100
 Subject: [PATCH] netfilter: add xt_FLOWOFFLOAD target
 
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Origin: openwrt/generic/hack-7.4 (refreshed for linux-7.4-rc4: include <linux/netfilter/x_tables.h>)
 ---
  include/net/netfilter/nf_flow_table.h         |   5 +
  include/uapi/linux/netfilter/xt_FLOWOFFLOAD.h |  17 +
  net/netfilter/Kconfig                         |  10 +-
  net/netfilter/Makefile                        |   1 +
  net/netfilter/nf_flow_table_core.c            |   5 +-
- net/netfilter/xt_FLOWOFFLOAD.c                | 714 ++++++++++++++++++
- 6 files changed, 748 insertions(+), 4 deletions(-)
+ net/netfilter/xt_FLOWOFFLOAD.c                | 735 ++++++++++++++++++
+ 6 files changed, 769 insertions(+), 4 deletions(-)
  create mode 100644 include/uapi/linux/netfilter/xt_FLOWOFFLOAD.h
  create mode 100644 net/netfilter/xt_FLOWOFFLOAD.c
 
@@ -115,7 +115,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  {
 --- /dev/null
 +++ b/net/netfilter/xt_FLOWOFFLOAD.c
-@@ -0,0 +1,734 @@
+@@ -0,0 +1,735 @@
 +/*
 + * Copyright (C) 2018-2021 Felix Fietkau <nbd@nbd.name>
 + *
@@ -126,6 +126,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +#include <linux/module.h>
 +#include <linux/init.h>
 +#include <linux/netfilter.h>
++#include <linux/netfilter/x_tables.h>
 +#include <linux/netfilter/xt_FLOWOFFLOAD.h>
 +#include <linux/if_vlan.h>
 +#include <net/ip.h>
