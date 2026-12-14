@@ -15,7 +15,7 @@ diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/air
 index 4f846222f..37ac463e5 100644
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -11,14 +11,17 @@
+@@ -11,14 +11,18 @@
  #include <linux/moduleparam.h>
  #include <linux/platform_device.h>
  #include <linux/rhashtable.h>
@@ -26,6 +26,7 @@ index 4f846222f..37ac463e5 100644
  #include <net/route.h>
  #include <net/sch_generic.h>
 +#include <net/xfrm.h>
++#include <net/netfilter/nf_flow_table.h>
  
  #include "airoha_regs.h"
  #include "airoha_eth.h"
@@ -33,7 +34,7 @@ index 4f846222f..37ac463e5 100644
  
  /* Serialize airoha_gdm_dev flags, QDMA pointer and PPE CPU port
   * configuration.
-@@ -26,6 +29,25 @@
+@@ -26,6 +30,25 @@
  DEFINE_MUTEX(flow_offload_mutex);
  static DEFINE_SPINLOCK(ppe_lock);
  
@@ -59,7 +60,7 @@ index 4f846222f..37ac463e5 100644
  static const struct rhashtable_params airoha_flow_table_params = {
  	.head_offset = offsetof(struct airoha_flow_table_entry, node),
  	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
-@@ -126,6 +148,100 @@ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index)
+@@ -126,6 +149,100 @@ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index)
  	return airoha_fe_rr(eth, REG_PPE_GLO_CFG(index)) & PPE_GLO_CFG_EN_MASK;
  }
  
@@ -160,7 +161,7 @@ index 4f846222f..37ac463e5 100644
  static u32 airoha_ppe_get_timestamp(struct airoha_ppe *ppe)
  {
  	return airoha_fe_get(ppe->eth, REG_FE_FOE_TS,
-@@ -239,6 +355,12 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+@@ -239,6 +356,12 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
  				PPE_FLOW_CFG_IP6_6RD_MASK);
  	}
  
@@ -173,7 +174,7 @@ index 4f846222f..37ac463e5 100644
  	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
  		struct airoha_gdm_port *port = eth->ports[i];
  		int j;
-@@ -676,6 +798,133 @@ static int airoha_ppe_foe_entry_set_ipv6_tuple(struct airoha_foe_entry *hwe,
+@@ -676,6 +799,133 @@ static int airoha_ppe_foe_entry_set_ipv6_tuple(struct airoha_foe_entry *hwe,
  	return 0;
  }
  
@@ -307,7 +308,7 @@ index 4f846222f..37ac463e5 100644
  static u32 airoha_ppe_foe_get_entry_hash(struct airoha_ppe *ppe,
  					 struct airoha_foe_entry *hwe)
  {
-@@ -841,6 +1090,9 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
+@@ -841,6 +1091,9 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
  		meter = &hwe->ipv4.l2.meter;
  	}
  
@@ -317,7 +318,7 @@ index 4f846222f..37ac463e5 100644
  	pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2);
  	if (pse_port == FE_PSE_PORT_CDM4)
  		return;
-@@ -1036,6 +1288,79 @@ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
+@@ -1036,6 +1289,79 @@ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
  	return !memcmp(&e->data.d, &hwe->d, len - sizeof(hwe->ib1));
  }
  
@@ -397,7 +398,7 @@ index 4f846222f..37ac463e5 100644
  static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
  {
  	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
-@@ -1054,17 +1379,64 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+@@ -1054,17 +1380,64 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
  		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
  
  	return read_poll_timeout_atomic(airoha_fe_rr, val,
@@ -464,7 +465,7 @@ index 4f846222f..37ac463e5 100644
  	u32 ts = airoha_ppe_get_timestamp(ppe);
  	struct airoha_eth *eth = ppe->eth;
  	struct airoha_npu *npu;
-@@ -1090,6 +1462,7 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+@@ -1090,6 +1463,7 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
  		goto unlock;
  	}
  
@@ -472,7 +473,7 @@ index 4f846222f..37ac463e5 100644
  	/* Populate entry payload and stats rewrite before publishing ib1. */
  	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
  	if (!rx_wlan)
-@@ -1106,6 +1479,9 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+@@ -1106,6 +1480,9 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
  		    AIROHA_FOE_STATE_BIND)
  			atomic64_inc(&ppe->commit_ok);
  	} else {
@@ -482,7 +483,7 @@ index 4f846222f..37ac463e5 100644
  		atomic64_inc(&ppe->commit_fail);
  	}
  unlock:
-@@ -1114,68 +1490,268 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+@@ -1114,68 +1491,268 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
  	return err;
  }
  
@@ -776,7 +777,7 @@ index 4f846222f..37ac463e5 100644
  }
  
  static int
-@@ -1195,8 +1771,8 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+@@ -1195,8 +1772,8 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
  	f = kzalloc_obj(*f, GFP_ATOMIC);
  	if (!f)
  		return -ENOMEM;
@@ -786,7 +787,7 @@ index 4f846222f..37ac463e5 100644
  
  	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
  	hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
-@@ -1227,7 +1803,9 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+@@ -1227,7 +1804,9 @@ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
  	}
  
  	memcpy(&f->data, &hwe, sizeof(f->data));
@@ -796,7 +797,7 @@ index 4f846222f..37ac463e5 100644
  
  	return 0;
  }
-@@ -1335,10 +1913,11 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1335,10 +1914,11 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  					struct sk_buff *skb,
  					u32 hash, bool rx_wlan)
  {
@@ -810,7 +811,7 @@ index 4f846222f..37ac463e5 100644
  	struct hlist_node *n;
  	u32 index, state, ingress = airoha_ppe_foe_ingress(skb);
  
-@@ -1349,11 +1928,58 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1349,11 +1929,58 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  		goto unlock;
  
  	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
@@ -871,7 +872,7 @@ index 4f846222f..37ac463e5 100644
  		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
  			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
  			if (state != AIROHA_FOE_STATE_BIND) {
-@@ -1363,9 +1989,47 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1363,9 +1990,47 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  			continue;
  		}
  
@@ -920,7 +921,7 @@ index 4f846222f..37ac463e5 100644
  		if (e->hash != 0xffff && e->hash != hash) {
  			struct airoha_foe_entry *old_hwe;
  
-@@ -1384,9 +2048,21 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1384,9 +2049,21 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
  			}
  		}
  
@@ -944,7 +945,7 @@ index 4f846222f..37ac463e5 100644
  	}
  
  	if (commit_done)
-@@ -1431,24 +2107,83 @@ airoha_ppe_foe_l2_flow_commit_entry(struct airoha_ppe *ppe,
+@@ -1431,24 +2108,83 @@ airoha_ppe_foe_l2_flow_commit_entry(struct airoha_ppe *ppe,
  		goto unlock;
  	}
  
@@ -1035,7 +1036,7 @@ index 4f846222f..37ac463e5 100644
  
  	if (type == PPE_PKT_TYPE_BRIDGE)
  		return airoha_ppe_foe_l2_flow_commit_entry(ppe, e);
-@@ -1458,10 +2193,202 @@ static int airoha_ppe_foe_flow_commit_entry(struct airoha_ppe *ppe,
+@@ -1458,10 +2194,202 @@ static int airoha_ppe_foe_flow_commit_entry(struct airoha_ppe *ppe,
  	e->hash = 0xffff;
  
  	spin_lock_bh(&ppe_lock);
@@ -1240,7 +1241,7 @@ index 4f846222f..37ac463e5 100644
  }
  
  static int airoha_ppe_get_entry_idle_time(struct airoha_ppe *ppe, u32 ib1)
-@@ -1531,6 +2458,8 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+@@ -1531,6 +2459,8 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
  
  	if (e->hash == 0xffff)
  		goto unlock;
@@ -1249,7 +1250,7 @@ index 4f846222f..37ac463e5 100644
  
  	if (airoha_ppe_foe_get_ib1_locked(ppe, e->hash, &ib1))
  		goto unlock;
-@@ -1591,18 +2520,55 @@ static bool airoha_ppe_flow_is_shaped(const struct net_device *egress,
+@@ -1591,18 +2521,55 @@ static bool airoha_ppe_flow_is_shaped(const struct net_device *egress,
  	       airoha_ppe_ingress_is_shaped(egress, ingress_ifindex);
  }
  
@@ -1307,7 +1308,7 @@ index 4f846222f..37ac463e5 100644
  	bool has_prio = false;
  	bool tunnel = false;
  	bool enc = false;
-@@ -1611,9 +2577,32 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+@@ -1611,9 +2578,32 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  	u32 ingress_ifindex;
  	u32 prio = 0;
  
@@ -1343,7 +1344,7 @@ index 4f846222f..37ac463e5 100644
  
  	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
  		return -EOPNOTSUPP;
-@@ -1758,6 +2747,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+@@ -1758,6 +2748,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  				 * rewrite can be carried.
  				 */
  				return -EOPNOTSUPP;
@@ -1352,7 +1353,7 @@ index 4f846222f..37ac463e5 100644
  			}
  			break;
  		case FLOW_ACTION_TUNNEL_DECAP:
-@@ -1794,6 +2785,11 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+@@ -1794,6 +2786,11 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  			data.pppoe.sid = act->pppoe.sid;
  			data.pppoe.num++;
  			break;
@@ -1364,7 +1365,7 @@ index 4f846222f..37ac463e5 100644
  		default:
  			return -EOPNOTSUPP;
  		}
-@@ -1892,25 +2888,79 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+@@ -1892,25 +2889,79 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  	if (!e)
  		return -ENOMEM;
  
@@ -1450,7 +1451,7 @@ index 4f846222f..37ac463e5 100644
  free_entry:
  	kfree(e);
  
-@@ -1927,12 +2977,116 @@ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
+@@ -1927,12 +2978,116 @@ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
  	if (!e)
  		return -ENOENT;
  
@@ -1572,7 +1573,7 @@ index 4f846222f..37ac463e5 100644
  }
  
  void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
-@@ -2000,13 +3154,14 @@ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
+@@ -2000,13 +3155,14 @@ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
  }
  
  static int airoha_ppe_flow_offload_cmd(struct airoha_eth *eth,
@@ -1589,7 +1590,7 @@ index 4f846222f..37ac463e5 100644
  	case FLOW_CLS_DESTROY:
  		return airoha_ppe_flow_offload_destroy(eth, f);
  	case FLOW_CLS_STATS:
-@@ -2261,7 +3416,8 @@ static int airoha_ppe_npu_wdt_cb(struct notifier_block *nb,
+@@ -2261,7 +3417,8 @@ static int airoha_ppe_npu_wdt_cb(struct notifier_block *nb,
  	}
  }
  
@@ -1599,7 +1600,7 @@ index 4f846222f..37ac463e5 100644
  {
  	struct airoha_ppe *ppe = dev->priv;
  	struct airoha_eth *eth = ppe->eth;
-@@ -2312,7 +3468,7 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
+@@ -2312,7 +3469,7 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
  	else if (ppe->npu_failed || !eth->npu)
  		err = -ENODEV;
  	else
@@ -1608,7 +1609,7 @@ index 4f846222f..37ac463e5 100644
  	mutex_unlock(&flow_offload_mutex);
  
  	return err;
-@@ -2435,6 +3591,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -2435,6 +3592,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
  	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
  	ppe->dev.priv = ppe;
  	ppe->eth = eth;
@@ -1616,7 +1617,7 @@ index 4f846222f..37ac463e5 100644
  	mutex_init(&ppe->wdt_lock);
  	ppe->npu_wdt_nb.notifier_call = airoha_ppe_npu_wdt_cb;
  	ppe->npu_wdt_nb.priority = 10;
-@@ -2447,29 +3604,31 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -2447,29 +3605,31 @@ int airoha_ppe_init(struct airoha_eth *eth)
  	if (!ppe->foe)
  		return -ENOMEM;
  
@@ -1660,7 +1661,7 @@ index 4f846222f..37ac463e5 100644
  
  	err = rhashtable_init(&ppe->l2_flows, &airoha_l2_flow_table_params);
  	if (err)
-@@ -2485,6 +3644,10 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -2485,6 +3645,10 @@ int airoha_ppe_init(struct airoha_eth *eth)
  	rhashtable_destroy(&ppe->l2_flows);
  error_flow_table_destroy:
  	rhashtable_destroy(&eth->flow_table);
@@ -1671,7 +1672,7 @@ index 4f846222f..37ac463e5 100644
  
  	return err;
  }
-@@ -2537,4 +3700,6 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
+@@ -2537,4 +3701,6 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
  	debugfs_remove(eth->ppe->pse_debugfs_file);
  	debugfs_remove(eth->ppe->fe_debugfs_dir);
  	debugfs_remove(eth->ppe->debugfs_dir);
