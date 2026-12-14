@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=clanker-npu
-PKG_VERSION:=2026.12.14-735529c
+PKG_VERSION:=2026.12.14~735529c
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPL-2.0-or-later
