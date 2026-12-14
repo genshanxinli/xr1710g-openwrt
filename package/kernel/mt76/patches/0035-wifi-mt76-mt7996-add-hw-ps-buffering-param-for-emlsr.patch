@@ -1,0 +1,80 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:55:00 +0800
+Subject: [PATCH] wifi: mt76: mt7996: add hw_ps_buffering param to guard eMLSR MLO TX stall
+
+In mt76 after commit b0af99f2 ("MT_DRV_HW_PS_BUFFERING" + UNI PS_SYNC),
+MT7996 AP MLD setups can hit a TX deadlock with eMLSR clients (tracked in
+openwrt/mt76 #1195 and #1196): firmware holds frames queued to an inactive
+link until the peer switches back, exhausting the shared primary-WCID
+MT_MAX_NON_AQL_PKT (16) budget and stalling TX across all links.
+
+Add a boot/load-time module parameter hw_ps_buffering (bool, 0444, default
+false) so XR1710G avoids the eMLSR TX deadlock out of the box while allowing
+A/B benchmarking against upstream behavior via mt7996e.hw_ps_buffering=1:
+
+- In mt7996_mmio_probe(), duplicate drv_ops per device and clear
+  MT_DRV_HW_PS_BUFFERING when hw_ps_buffering is false.
+- In mt7996_mcu_rx_ps_sync(), return early when hw_ps_buffering is false so
+  firmware PS_SYNC events do not latch MT_WCID_FLAG_PS on inactive links.
+
+Origin: local, xr1710g Phase 5 Batch 1 (openwrt/mt76 #1195/#1196 workaround)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -22,6 +22,11 @@
+ MODULE_PARM_DESC(npu_bypass_5g_with_6g,
+ 		 "Bypass the NPU for 5 GHz flows while a 6 GHz station is active (default: off)");
+ 
++bool hw_ps_buffering;
++module_param(hw_ps_buffering, bool, 0444);
++MODULE_PARM_DESC(hw_ps_buffering,
++		 "Enable MT_DRV_HW_PS_BUFFERING and UNI PS_SYNC handling (default: off to prevent eMLSR MLO TX stall)");
++
+ #define INVALID_REG_ADDR	0xffffffff
+ 
+ static const struct __base mt7996_reg_base[] = {
+@@ -1062,11 +1067,19 @@
+ 		.vif_link_add = mt7996_vif_link_add,
+ 		.vif_link_remove = mt7996_vif_link_remove,
+ 	};
++	struct mt76_driver_ops *ops;
+ 	struct mt7996_dev *dev;
+ 	struct mt76_dev *mdev;
+ 	int ret;
+ 
+-	mdev = mt76_alloc_device(pdev, sizeof(*dev), &mt7996_ops, &drv_ops);
++	ops = devm_kmemdup(pdev, &drv_ops, sizeof(drv_ops), GFP_KERNEL);
++	if (!ops)
++		return ERR_PTR(-ENOMEM);
++
++	if (!hw_ps_buffering)
++		ops->drv_flags &= ~MT_DRV_HW_PS_BUFFERING;
++
++	mdev = mt76_alloc_device(pdev, sizeof(*dev), &mt7996_ops, ops);
+ 	if (!mdev)
+ 		return ERR_PTR(-ENOMEM);
+ 
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -787,6 +787,7 @@
+ 
+ extern bool npu_bypass_5g_with_6g;
+ extern bool dynamic_mlo_select;
++extern bool hw_ps_buffering;
+ 
+ extern const struct ieee80211_ops mt7996_ops;
+ extern struct pci_driver mt7996_pci_driver;
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1266,6 +1266,9 @@
+ 	struct tlv *tlv;
+ 	int len;
+ 
++	if (!hw_ps_buffering)
++		return;
++
+ 	if (skb->len < sizeof(*event))
+ 		return;
+ 
