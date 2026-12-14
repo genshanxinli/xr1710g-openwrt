@@ -1,0 +1,91 @@
+# XR1710G AN7581 PPE/NPU-Preserving dae Configuration Template
+# Deploy path: /etc/dae/config.dae (chmod 600 /etc/dae/config.dae)
+# Docs: https://github.com/daeuniverse/dae/blob/main/docs/en/README.md
+
+global {
+  # Bind LAN bridge for forwarded traffic and auto-detect WAN for router-local traffic.
+  lan_interface: br-lan
+  wan_interface: auto
+
+  log_level: info
+  allow_insecure: false
+
+  # Keep kernel parameters tuned automatically without breaking fw4 flowtable.
+  auto_config_kernel_parameter: true
+
+  # TPROXY listener port (must not collide with Lucky/SmartDNS/Tailscale/EasyTier).
+  tproxy_port: 12345
+  tproxy_port_protect: true
+
+  # Dial by domain where possible to avoid unnecessary local DNS resolution overhead.
+  dial_mode: domain
+
+  # Keep check intervals gentle to avoid background CPU spikes on router.
+  tcp_check_url: 'http://cp.cloudflare.com,1.1.1.1,2606:4700:4700::1111'
+  tcp_check_http_method: HEAD
+  udp_check_dns: 'dns.google:53,8.8.8.8,2001:4860:4860::8888'
+  check_interval: 30s
+  check_tolerance: 50ms
+}
+
+subscription {
+  # Replace with your actual subscription URL before enabling dae:
+  # my_sub: 'https://example.com/sub'
+}
+
+node {
+  # Optional standalone nodes:
+  # my_node: 'vless://...'
+}
+
+dns {
+  upstream {
+    # Hand domestic DNS to local SmartDNS (port 5353) for fastest-IP selection.
+    local_smartdns: 'udp://127.0.0.1:5353'
+    googledns: 'tcp+udp://dns.google:53'
+    alidns: 'udp://223.5.5.5:53'
+  }
+  routing {
+    request {
+      # Block HTTPS/SVCB records if not needed, route CN domains to local SmartDNS.
+      qtype(https) -> reject
+      qname(geosite:cn) -> local_smartdns
+      fallback: googledns
+    }
+    response {
+      upstream(googledns) -> accept
+      ip(geoip:private) && !qname(geosite:cn) -> googledns
+      fallback: accept
+    }
+  }
+}
+
+group {
+  proxy {
+    # Automatically select lowest moving-average latency node.
+    policy: min_moving_avg
+  }
+}
+
+routing {
+  ### 1. Local & Management Safety Guards (NEVER intercept router SSH / VPN daemons)
+  pname(dropbear, sshd, dnsmasq, smartdns, easytier-core, tailscaled, lucky) -> must_direct
+  dip(224.0.0.0/3, 'ff00::/8') -> direct
+
+  ### 2. VPN & Mesh Control/Data Plane Bypass (preserve kernel WireGuard / EasyTier / Tailscale)
+  # WireGuard default UDP 51820, EasyTier default 11010/11011, Tailscale UDP 41641 + CGNAT 100.64.0.0/10
+  l4proto(udp) && dport(51820, 11010, 11011, 41641) -> direct
+  dip(100.64.0.0/10) -> direct
+
+  ### 3. AN7581 PPE/NPU Hardware Offload Preservation
+  # Direct flows exit TC eBPF immediately so established flows hit AN7581 PPE hardware flowtable.
+  dip(geoip:private) -> direct
+  dip(geoip:cn) -> direct
+  domain(geosite:cn) -> direct
+
+  ### 4. Optional QUIC/HTTP3 block on proxied traffic to save router CPU/RAM
+  l4proto(udp) && dport(443) -> block
+
+  ### 5. Default international traffic -> proxy
+  fallback: proxy
+}

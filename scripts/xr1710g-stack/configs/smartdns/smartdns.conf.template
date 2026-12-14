@@ -1,0 +1,38 @@
+# XR1710G High-Performance SmartDNS Configuration Template
+# Deploy path: /etc/smartdns/smartdns.conf
+# Listens on 127.0.0.1:5353 so dnsmasq (port 53) and dae can query it cleanly.
+# Flash-friendly: cache persistence to SPI-NAND is explicitly disabled.
+
+server-name xr1710g-smartdns
+bind 127.0.0.1:5353
+bind [::1]:5353
+
+# Memory-only cache to avoid SPI-NAND write wear
+cache-size 4096
+cache-persist no
+prefetch-domain yes
+serve-expired yes
+serve-expired-ttl 259200
+serve-expired-reply-ttl 3
+
+# Low-latency speed checking
+speed-check-mode ping,tcp:80,tcp:443
+rr-ttl-min 60
+rr-ttl-max 86400
+dualstack-ip-selection yes
+dualstack-ip-selection-threshold 20
+
+# Minimal logging (no flash log file)
+log-level error
+log-console yes
+
+# Domestic fast upstreams (default group)
+server 223.5.5.5
+server 223.6.6.6
+server 119.29.29.29
+server-tls 223.5.5.5:853 -host-name dns.alidns.com
+server-tls 1.12.12.12:853 -host-name dot.pub
+
+# Overseas DoH/DoT upstreams (isolated group, queried explicitly when needed)
+server-tls 1.1.1.1:853 -host-name cloudflare-dns.com -group overseas -exclude-default-group
+server-tls 8.8.8.8:853 -host-name dns.google -group overseas -exclude-default-group

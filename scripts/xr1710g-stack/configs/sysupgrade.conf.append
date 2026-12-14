@@ -1,0 +1,17 @@
+# XR1710G High-Performance Overlay Stack Persistence List
+# Appended idempotently to /etc/sysupgrade.conf by deploy-stack.sh
+/etc/dae/
+/etc/easytier/
+/etc/tailscale/
+/etc/smartdns/
+/etc/config/lucky
+/etc/config/lucky.daji/
+/etc/config/banip
+/etc/apk/keys/daeuniverse.pem
+/etc/apk/repositories.d/daeuniverse.list
+/usr/lib/debug/boot/
+/usr/bin/easytier-core
+/usr/bin/easytier-cli
+/usr/bin/lucky
+/etc/init.d/easytier
+/etc/init.d/lucky

@@ -1,0 +1,35 @@
+# XR1710G EasyTier Mesh VPN Configuration Template
+# Deploy path: /etc/easytier/config.toml (chmod 600 /etc/easytier/config.toml)
+# Docs: https://easytier.cn/
+
+hostname = "xr1710g"
+ipv4 = "10.126.126.1"
+dhcp = false
+
+listeners = [
+  "udp://0.0.0.0:11010",
+  "tcp://0.0.0.0:11010",
+  "wg://0.0.0.0:11011",
+]
+
+[network_identity]
+network_name = "replace-with-your-mesh-name"
+network_secret = "replace-with-strong-secret"
+
+# Public bootstrap peer (replace with your own relay if desired)
+[[peer]]
+uri = "tcp://public.easytier.top:11010"
+
+# Expose XR1710G LAN subnet to the EasyTier mesh without hijacking default route
+[[proxy_network]]
+cidr = "192.168.111.0/24"
+
+[flags]
+# Prefer lowest-latency direct P2P path; keep KCP proxy off by default for minimal jitter
+latency_first = true
+disable_p2p = false
+enable_kcp_proxy = false
+enable_exit_node = false
+no_tun = false
+use_smoltcp = false
+multi_thread = true

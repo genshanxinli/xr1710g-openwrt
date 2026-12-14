@@ -127,7 +127,9 @@ define Device/gemtek_xr1710g-ubi
 		    kmod-crypto-hw-eip93 \
 		    kmod-sched-cake kmod-sched-dualpi2 kmod-sched-ets kmod-sched-bpf \
 		    kmod-sched-ctinfo kmod-sched-act-police kmod-sched-flower \
-		    kmod-ifb qosify tc-bpf -tc-tiny \
+		    kmod-ifb kmod-veth kmod-inet-diag kmod-tun \
+		    kmod-wireguard wireguard-tools luci-proto-wireguard \
+		    qosify tc-bpf -tc-tiny \
 		    wpad-mbedtls usteer ethtool-full \
 		    luci-ssl luci-app-airoha-fancontrol luci-app-mlo \
 		    luci-app-airoha-flowsense
