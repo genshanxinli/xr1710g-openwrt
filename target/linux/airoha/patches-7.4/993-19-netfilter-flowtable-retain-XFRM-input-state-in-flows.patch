@@ -1,0 +1,84 @@
+From: Jihong Min <hurryman2212@gmail.com>
+Date: Tue, 4 Aug 2026 16:29:39 +0900
+Subject: [PATCH] netfilter: flowtable: retain XFRM input state in flows
+
+Retain and release authenticated XFRM input state with flowtable entries.
+
+Assisted-by: Codex:gpt-5.6
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+---
+ net/netfilter/nf_flow_table_core.c | 32 ++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+Origin: backport, https://github.com/hurryman2212/OpenW1700k-test/commit/5a81eab57c
+
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index 5cca14347..ec9d0fab8 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -13,6 +13,7 @@
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
++#include <net/xfrm.h>
+ 
+ static DEFINE_MUTEX(flowtable_lock);
+ static LIST_HEAD(flowtables);
+@@ -94,6 +95,17 @@ static struct dst_entry *nft_route_dst_fetch(struct nf_flow_route *route,
+ 	return dst;
+ }
+ 
++static struct xfrm_state *
++nft_route_xfrm_fetch(struct nf_flow_route *route,
++		     enum flow_offload_tuple_dir dir)
++{
++	struct xfrm_state *x = route->tuple[dir].xfrm_input;
++
++	route->tuple[dir].xfrm_input = NULL;
++
++	return x;
++}
++
+ static int flow_offload_fill_route(struct flow_offload *flow,
+ 				   struct nf_flow_route *route,
+ 				   enum flow_offload_tuple_dir dir)
+@@ -122,6 +134,12 @@ static int flow_offload_fill_route(struct flow_offload *flow,
+ 
+ 	flow_tuple->tun = route->tuple[dir].in.tun;
+ 	flow_tuple->encap_num = route->tuple[dir].in.num_encaps;
++	flow_tuple->xfrm_input = nft_route_xfrm_fetch(route, dir);
++	flow_tuple->xfrm_input_flow_id =
++		route->tuple[dir].xfrm_input_flow_id;
++	flow_tuple->xfrm_policy_genid = route->tuple[dir].xfrm_policy_genid;
++	flow_tuple->xfrm_input_deferred =
++		route->tuple[dir].xfrm_input_deferred;
+ 	flow_tuple->needs_gso_segment = route->tuple[dir].out.needs_gso_segment;
+ 	flow_tuple->tun_num = route->tuple[dir].in.num_tuns;
+ 
+@@ -165,6 +183,18 @@ static void nft_flow_dst_release(struct flow_offload *flow,
+ 	dst_release(flow->tuplehash[dir].tuple.dst_cache);
+ }
+ 
++static void
++nft_flow_xfrm_release(struct flow_offload *flow,
++		      enum flow_offload_tuple_dir dir)
++{
++#if IS_ENABLED(CONFIG_XFRM)
++	struct xfrm_state *x = flow->tuplehash[dir].tuple.xfrm_input;
++
++	if (x)
++		xfrm_state_put(x);
++#endif
++}
++
+ void flow_offload_route_init(struct flow_offload *flow,
+ 			     struct nf_flow_route *route)
+ {
+@@ -260,6 +290,8 @@ static void flow_offload_route_release(struct flow_offload *flow)
+ {
+ 	nft_flow_dst_release(flow, FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	nft_flow_dst_release(flow, FLOW_OFFLOAD_DIR_REPLY);
++	nft_flow_xfrm_release(flow, FLOW_OFFLOAD_DIR_ORIGINAL);
++	nft_flow_xfrm_release(flow, FLOW_OFFLOAD_DIR_REPLY);
+ }
+ 
+ static void flow_offload_free_rcu(struct rcu_head *rcu_head)

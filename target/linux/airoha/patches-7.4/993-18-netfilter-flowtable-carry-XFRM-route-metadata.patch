@@ -1,0 +1,47 @@
+From: Jihong Min <hurryman2212@gmail.com>
+Date: Tue, 4 Aug 2026 16:29:39 +0900
+Subject: [PATCH] netfilter: flowtable: carry XFRM route metadata
+
+Carry XFRM input state and policy generation metadata in flow routes.
+
+Assisted-by: Codex:gpt-5.6
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+---
+ include/net/netfilter/nf_flow_table.h | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+Origin: backport, https://github.com/hurryman2212/OpenW1700k-test/commit/5a81eab57c
+
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index f64f3ef9f..2693560c6 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -16,6 +16,7 @@
+ struct nf_flowtable;
+ struct nf_flow_rule;
+ struct flow_offload;
++struct xfrm_state;
+ enum flow_offload_tuple_dir;
+ 
+ struct nf_flow_key {
+@@ -163,6 +164,10 @@ struct flow_offload_tuple {
+ 	u16				mtu;
+ 	u8				dscp:6,
+ 					dscp_valid:1;
++	struct xfrm_state		*xfrm_input;
++	u32				xfrm_input_flow_id;
++	u32				xfrm_policy_genid;
++	bool				xfrm_input_deferred;
+ 	u32				dst_cookie;
+ 	struct dst_entry		*dst_cache;
+ 
+@@ -227,6 +232,10 @@ static inline __s32 nf_flow_timeout_delta(unsigned int timeout)
+ struct nf_flow_route {
+ 	struct {
+ 		struct dst_entry		*dst;
++		struct xfrm_state		*xfrm_input;
++		u32				xfrm_input_flow_id;
++		u32				xfrm_policy_genid;
++		bool				xfrm_input_deferred;
+ 		struct {
+ 			u32			ifindex;
+ 			struct {
