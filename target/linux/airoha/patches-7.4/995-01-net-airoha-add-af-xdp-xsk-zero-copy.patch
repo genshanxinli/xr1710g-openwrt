@@ -1,0 +1,525 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: add AF_XDP (XSK) zero-copy support
+Origin: local, xr1710g phase5c-af-xdp-ebpf
+
+Extend the native XDP datapath (992-41) in airoha_eth with AF_XDP (XSK)
+zero-copy support guarded under CONFIG_XDP_SOCKETS:
+- Implement XDP_SETUP_XSK_POOL in airoha_netdev_bpf() with NAPI quiesce,
+  xsk_pool_dma_map/unmap, and MEM_TYPE_XSK_BUFF_POOL registration on
+  exclusive non-LRO, non-DSA GDM ports.
+- Implement .ndo_xsk_wakeup to schedule the bound RX queue NAPI.
+- Add zero-copy RX ring refill (xsk_buff_alloc) and RX processing
+  (XDP_REDIRECT directly into userspace UMEM, XDP_PASS fallback to skb)
+  plus zero-copy XSK TX draining (xsk_tx_peek_desc / xsk_tx_completed).
+- Advertise NETDEV_XDP_ACT_XSK_ZEROCOPY in netdev->xdp_features.
+- Zero overhead on the default page_pool path when q->xsk_pool is NULL.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-14 08:34:59.340520347 +0000
++++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-14 08:34:59.368520347 +0000
+@@ -18,6 +18,7 @@
+ #include <linux/soc/airoha/airoha_offload.h>
+ #include <net/dsa.h>
+ #include <net/xdp.h>
++#include <net/xdp_sock_drv.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+ #define AIROHA_MAX_NUM_GDM_DEVS		2
+@@ -213,16 +214,20 @@
+ 	AIROHA_DMA_MAP_XDP_NDO,
+ 	/* page_pool backed buffer handed to the TX ring by XDP_TX */
+ 	AIROHA_DMA_XDP_PAGE,
++	/* AF_XDP zero-copy UMEM TX descriptor */
++	AIROHA_DMA_XSK_TX,
+ };
+ 
+ struct airoha_queue_entry {
+ 	union {
+ 		void *buf;
++		struct xdp_buff *xsk_buff;
+ 		struct {
+ 			struct list_head list;
+ 			union {
+ 				struct sk_buff *skb;
+ 				struct xdp_frame *xdpf;
++				struct xsk_buff_pool *xsk_pool;
+ 			};
+ 			enum airoha_dma_map_type dma_type;
+ 		};
+@@ -257,6 +262,8 @@
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
+ 	struct xdp_rxq_info xdp_rxq;
++	struct xsk_buff_pool *xsk_pool;
++	struct net_device *xsk_netdev;
+ 	bool xdp_redirect;
+ 
+ 	struct list_head tx_list;
+--- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-14 08:34:59.344520347 +0000
++++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-14 08:34:59.369520347 +0000
+@@ -831,12 +831,74 @@
+ 	return airoha_fe_mc_vlan_clear(eth);
+ }
+ 
++#ifdef CONFIG_XDP_SOCKETS
++static int airoha_qdma_fill_rx_queue_xsk(struct airoha_queue *q)
++{
++	struct airoha_qdma *qdma = q->qdma;
++	struct xsk_buff_pool *pool = q->xsk_pool;
++	int qid = q - &qdma->q_rx[0];
++	u32 frame_len = xsk_pool_get_rx_frame_size(pool);
++	int nframes = 0;
++
++	while (q->queued < q->ndesc - 1) {
++		struct airoha_queue_entry *e = &q->entry[q->head];
++		struct airoha_qdma_desc *desc = &q->desc[q->head];
++		struct xdp_buff *xdp;
++		u32 val;
++
++		xdp = xsk_buff_alloc(pool);
++		if (!xdp)
++			break;
++
++		q->head = (q->head + 1) % q->ndesc;
++		q->queued++;
++		nframes++;
++
++		e->xsk_buff = xdp;
++		e->dma_addr = xsk_buff_xdp_get_dma(xdp);
++		e->headroom = xdp->data - xdp->data_hard_start;
++		e->frag_size = frame_len;
++		e->dma_len = frame_len;
++
++		WRITE_ONCE(desc->tcp_ts_reply, 0);
++		val = FIELD_PREP(QDMA_DESC_LEN_MASK, e->dma_len);
++		WRITE_ONCE(desc->ctrl, cpu_to_le32(val));
++		WRITE_ONCE(desc->addr, cpu_to_le32(e->dma_addr));
++		val = FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, q->head);
++		WRITE_ONCE(desc->data, cpu_to_le32(val));
++		WRITE_ONCE(desc->msg0, 0);
++		WRITE_ONCE(desc->msg1, 0);
++		WRITE_ONCE(desc->msg2, 0);
++		WRITE_ONCE(desc->msg3, 0);
++	}
++
++	if (nframes)
++		airoha_qdma_rmw(qdma, REG_RX_CPU_IDX(qid),
++				RX_RING_CPU_IDX_MASK,
++				FIELD_PREP(RX_RING_CPU_IDX_MASK, q->head));
++
++	if (xsk_uses_need_wakeup(pool)) {
++		if (q->queued < q->ndesc - 1)
++			xsk_set_rx_need_wakeup(pool);
++		else
++			xsk_clear_rx_need_wakeup(pool);
++	}
++
++	return nframes;
++}
++#endif
++
+ static int airoha_qdma_fill_rx_queue(struct airoha_queue *q)
+ {
+ 	struct airoha_qdma *qdma = q->qdma;
+ 	int qid = q - &qdma->q_rx[0];
+ 	int nframes = 0;
+ 
++#ifdef CONFIG_XDP_SOCKETS
++	if (unlikely(q->xsk_pool))
++		return airoha_qdma_fill_rx_queue_xsk(q);
++#endif
++
+ 	while (q->queued < q->ndesc - 1) {
+ 		struct airoha_queue_entry *e = &q->entry[q->head];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->head];
+@@ -1213,6 +1275,180 @@
+ 	return XDP_DROP;
+ }
+ 
++#ifdef CONFIG_XDP_SOCKETS
++static int airoha_qdma_xsk_tx_drain(struct airoha_queue *q, int budget)
++{
++	struct xsk_buff_pool *pool = q->xsk_pool;
++	struct net_device *netdev = q->xsk_netdev;
++	struct airoha_qdma *qdma = q->qdma;
++	struct airoha_gdm_dev *dev;
++	struct airoha_queue *txq;
++	struct xdp_desc xdesc;
++	int qid, sent = 0;
++
++	if (!pool || !netdev)
++		return 0;
++
++	dev = netdev_priv(netdev);
++	qid = airoha_qdma_get_txq(qdma, 0);
++	txq = &qdma->q_tx[qid];
++	if (unlikely(!txq->ndesc))
++		return 0;
++
++	spin_lock_bh(&txq->lock);
++	while (sent < budget && !txq->flushing &&
++	       txq->queued + 1 < txq->ndesc &&
++	       xsk_tx_peek_desc(pool, &xdesc)) {
++		struct airoha_queue_entry *e, *next;
++		struct airoha_qdma_desc *desc;
++		u16 index, next_index;
++		dma_addr_t addr;
++		u32 msg0, msg1;
++
++		addr = xsk_buff_raw_get_dma(pool, xdesc.addr);
++		xsk_buff_raw_dma_sync_for_device(pool, addr, xdesc.len);
++
++		e = list_first_entry(&txq->tx_list, struct airoha_queue_entry,
++				     list);
++		index = e - txq->entry;
++		list_move_tail(&e->list, &txq->tx_list);
++		next = list_first_entry(&txq->tx_list,
++					struct airoha_queue_entry, list);
++		next_index = next - txq->entry;
++
++		e->xsk_pool = pool;
++		e->dma_addr = addr;
++		e->dma_len = xdesc.len;
++		e->dma_type = AIROHA_DMA_XSK_TX;
++
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, dev->port->id);
++		msg1 = FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK,
++				  airoha_is_valid_gdm_port(qdma->eth, dev->port) ?
++				  dev->port->id + 1 : 0);
++
++		desc = &txq->desc[index];
++		WRITE_ONCE(desc->msg0, cpu_to_le32(msg0));
++		WRITE_ONCE(desc->msg1, cpu_to_le32(msg1));
++		WRITE_ONCE(desc->addr, cpu_to_le32(addr));
++		WRITE_ONCE(desc->data,
++			   cpu_to_le32(FIELD_PREP(QDMA_DESC_NEXT_ID_MASK,
++						  next_index)));
++		dma_wmb();
++		WRITE_ONCE(desc->ctrl,
++			   cpu_to_le32(FIELD_PREP(QDMA_DESC_LEN_MASK,
++						  xdesc.len)));
++
++		txq->queued++;
++		sent++;
++		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
++				TX_RING_CPU_IDX_MASK,
++				FIELD_PREP(TX_RING_CPU_IDX_MASK, next_index));
++	}
++	spin_unlock_bh(&txq->lock);
++
++	if (sent)
++		xsk_tx_release(pool);
++
++	if (xsk_uses_need_wakeup(pool))
++		xsk_set_tx_need_wakeup(pool);
++
++	return sent;
++}
++
++static int airoha_qdma_rx_process_xsk(struct airoha_queue *q, int budget)
++{
++	int qid = q - &q->qdma->q_rx[0], done = 0;
++	struct airoha_eth *eth = q->qdma->eth;
++
++	while (done < budget) {
++		struct airoha_queue_entry *e = &q->entry[q->tail];
++		struct airoha_qdma_desc *desc = &q->desc[q->tail];
++		struct xdp_buff *xdp = e->xsk_buff;
++		struct airoha_gdm_dev *dev;
++		struct net_device *netdev;
++		struct bpf_prog *prog;
++		u32 desc_ctrl, act = XDP_PASS;
++		int len;
++
++		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
++		if (!(desc_ctrl & QDMA_DESC_DONE_MASK))
++			break;
++
++		dma_rmb();
++
++		q->tail = (q->tail + 1) % q->ndesc;
++		q->queued--;
++
++		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
++		if (!len || len > e->dma_len || (desc_ctrl & QDMA_DESC_MORE_MASK)) {
++			xsk_buff_free(xdp);
++			continue;
++		}
++
++		dev = airoha_qdma_get_gdm_dev(eth, desc);
++		if (IS_ERR(dev)) {
++			xsk_buff_free(xdp);
++			continue;
++		}
++
++		netdev = netdev_from_priv(dev);
++		xdp->data_end = xdp->data + len;
++		xsk_buff_dma_sync_for_cpu(xdp);
++
++		rcu_read_lock();
++		prog = rcu_dereference(dev->port->xdp_prog);
++		if (prog)
++			act = bpf_prog_run_xdp(prog, xdp);
++		switch (act) {
++		case XDP_PASS: {
++			struct sk_buff *skb;
++			unsigned int pkt_len = xdp->data_end - xdp->data;
++
++			skb = napi_alloc_skb(&q->napi, pkt_len);
++			if (likely(skb)) {
++				skb_put_data(skb, xdp->data, pkt_len);
++				skb->dev = netdev;
++				skb->ip_summed = CHECKSUM_UNNECESSARY;
++				skb_record_rx_queue(skb, qid);
++				skb->protocol = eth_type_trans(skb, netdev);
++				napi_gro_receive(&q->napi, skb);
++			} else {
++				dev_core_stats_rx_dropped_inc(netdev);
++			}
++			xsk_buff_free(xdp);
++			break;
++		}
++		case XDP_REDIRECT:
++			if (xdp_do_redirect(netdev, xdp, prog)) {
++				xsk_buff_free(xdp);
++				dev_core_stats_rx_dropped_inc(netdev);
++			} else {
++				q->xdp_redirect = true;
++			}
++			break;
++		default:
++			bpf_warn_invalid_xdp_action(netdev, prog, act);
++			fallthrough;
++		case XDP_ABORTED:
++			trace_xdp_exception(netdev, prog, act);
++			fallthrough;
++		case XDP_DROP:
++		case XDP_TX:
++			xsk_buff_free(xdp);
++			break;
++		}
++		rcu_read_unlock();
++
++		done++;
++	}
++
++	airoha_qdma_xsk_tx_drain(q, budget);
++	airoha_qdma_fill_rx_queue_xsk(q);
++
++	return done;
++}
++#endif
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+@@ -1373,7 +1609,12 @@
+ 	int cur, done = 0;
+ 
+ 	do {
+-		cur = airoha_qdma_rx_process(q, budget - done);
++#ifdef CONFIG_XDP_SOCKETS
++		if (unlikely(q->xsk_pool))
++			cur = airoha_qdma_rx_process_xsk(q, budget - done);
++		else
++#endif
++			cur = airoha_qdma_rx_process(q, budget - done);
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
+@@ -1702,12 +1943,24 @@
+ 
+ 		e = &q->entry[index];
+ 		skb = e->skb;
+-		if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
+-		    e->dma_type == AIROHA_DMA_XDP_PAGE)
+-			xdpf = e->xdpf;
+-		e->skb = NULL;
+-
+-		airoha_unmap_xmit_buf(eth, e);
++#ifdef CONFIG_XDP_SOCKETS
++		if (e->dma_type == AIROHA_DMA_XSK_TX) {
++			struct xsk_buff_pool *xsk_pool = e->xsk_pool;
++
++			e->xsk_pool = NULL;
++			e->dma_type = AIROHA_DMA_UNMAPPED;
++			skb = NULL;
++			if (xsk_pool)
++				xsk_tx_completed(xsk_pool, 1);
++		} else
++#endif
++		{
++			if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
++			    e->dma_type == AIROHA_DMA_XDP_PAGE)
++				xdpf = e->xdpf;
++			e->skb = NULL;
++			airoha_unmap_xmit_buf(eth, e);
++		}
+ 		list_add_tail(&e->list, &q->tx_list);
+ 
+ 		WRITE_ONCE(desc->msg0, 0);
+@@ -4711,11 +4964,143 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_XDP_SOCKETS
++static int airoha_netdev_xsk_pool_setup(struct net_device *netdev,
++					struct xsk_buff_pool *pool,
++					u16 queue_id)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_gdm_port *port = dev->port;
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++	struct airoha_eth *eth = qdma->eth;
++	struct airoha_queue *q;
++	int err, i;
++
++	if (unlikely(netdev_uses_dsa(netdev)))
++		return -EOPNOTSUPP;
++
++	if (queue_id >= ARRAY_SIZE(qdma->q_rx))
++		return -EINVAL;
++
++	q = &qdma->q_rx[queue_id];
++	if (!q->ndesc || airoha_qdma_is_lro_queue(q))
++		return -EOPNOTSUPP;
++
++	for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
++		struct airoha_gdm_dev *iter = port->devs[i];
++
++		if (!iter || iter == dev)
++			continue;
++		if (netdev_from_priv(iter)->reg_state == NETREG_REGISTERED)
++			return -EBUSY;
++	}
++
++	if (pool) {
++		err = xsk_pool_dma_map(pool, eth->dev, DMA_ATTR_SKIP_CPU_SYNC);
++		if (err)
++			return err;
++	}
++
++	napi_disable(&q->napi);
++
++	while (q->queued) {
++		struct airoha_queue_entry *e = &q->entry[q->tail];
++
++		q->tail = (q->tail + 1) % q->ndesc;
++		q->queued--;
++		if (q->xsk_pool) {
++			xsk_buff_free(e->xsk_buff);
++			e->xsk_buff = NULL;
++		} else if (e->buf) {
++			page_pool_put_full_page(q->page_pool,
++						virt_to_head_page(e->buf),
++						false);
++			e->buf = NULL;
++		}
++	}
++
++	if (q->xsk_pool) {
++		xdp_rxq_info_unreg_mem_model(&q->xdp_rxq);
++		xsk_pool_dma_unmap(q->xsk_pool, DMA_ATTR_SKIP_CPU_SYNC);
++		q->xsk_pool = NULL;
++		q->xsk_netdev = NULL;
++	} else if (pool) {
++		xdp_rxq_info_unreg_mem_model(&q->xdp_rxq);
++	}
++
++	if (pool) {
++		err = xdp_rxq_info_reg_mem_model(&q->xdp_rxq,
++						 MEM_TYPE_XSK_BUFF_POOL, NULL);
++		if (err) {
++			xsk_pool_dma_unmap(pool, DMA_ATTR_SKIP_CPU_SYNC);
++			xdp_rxq_info_reg_mem_model(&q->xdp_rxq,
++						   MEM_TYPE_PAGE_POOL,
++						   q->page_pool);
++			airoha_qdma_fill_rx_queue(q);
++			napi_enable(&q->napi);
++			return err;
++		}
++		xsk_pool_set_rxq_info(pool, &q->xdp_rxq);
++		q->xsk_pool = pool;
++		q->xsk_netdev = netdev;
++	} else {
++		xdp_rxq_info_reg_mem_model(&q->xdp_rxq, MEM_TYPE_PAGE_POOL,
++					   q->page_pool);
++	}
++
++	airoha_qdma_fill_rx_queue(q);
++	napi_enable(&q->napi);
++
++	return 0;
++}
++
++static int airoha_netdev_xsk_wakeup(struct net_device *netdev, u32 queue_id,
++				    u32 flags)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma;
++	struct airoha_queue *q;
++
++	if (!netif_running(netdev))
++		return -ENETDOWN;
++
++	rcu_read_lock();
++	qdma = rcu_dereference(dev->qdma);
++	if (!qdma || queue_id >= ARRAY_SIZE(qdma->q_rx)) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++
++	q = &qdma->q_rx[queue_id];
++	if (!READ_ONCE(q->xsk_pool)) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++
++	if (napi_if_scheduled_mark_missed(&q->napi)) {
++		rcu_read_unlock();
++		return 0;
++	}
++
++	local_bh_disable();
++	napi_schedule(&q->napi);
++	local_bh_enable();
++	rcu_read_unlock();
++
++	return 0;
++}
++#endif
++
+ static int airoha_netdev_bpf(struct net_device *netdev, struct netdev_bpf *bpf)
+ {
+ 	switch (bpf->command) {
+ 	case XDP_SETUP_PROG:
+ 		return airoha_netdev_xdp_setup(netdev, bpf->prog, bpf->extack);
++#ifdef CONFIG_XDP_SOCKETS
++	case XDP_SETUP_XSK_POOL:
++		return airoha_netdev_xsk_pool_setup(netdev, bpf->xsk.pool,
++						    bpf->xsk.queue_id);
++#endif
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -4735,6 +5120,9 @@
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ 	.ndo_bpf		= airoha_netdev_bpf,
+ 	.ndo_xdp_xmit		= airoha_netdev_xdp_xmit,
++#ifdef CONFIG_XDP_SOCKETS
++	.ndo_xsk_wakeup		= airoha_netdev_xsk_wakeup,
++#endif
+ };
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {
+@@ -4997,6 +5385,9 @@
+ 	/* Multi-frag frames are rejected by the XDP TX path. */
+ 	netdev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+ 			       NETDEV_XDP_ACT_NDO_XMIT;
++#ifdef CONFIG_XDP_SOCKETS
++	netdev->xdp_features |= NETDEV_XDP_ACT_XSK_ZEROCOPY;
++#endif
+ 	netdev->vlan_features = AIROHA_HW_FEATURES;
+ 	SET_NETDEV_DEV(netdev, eth->dev);
+ 
