@@ -930,7 +930,8 @@ rtl8306_config_init(struct phy_device *pdev)
 
 
 static int
-rtl8306_fixup(struct phy_device *pdev)
+rtl8306_match_phy_device(struct phy_device *pdev,
+			 const struct phy_driver *phydrv)
 {
 	struct rtl_priv priv;
 	u16 chipid;
@@ -944,10 +945,12 @@ rtl8306_fixup(struct phy_device *pdev)
 	priv.page = -1;
 	priv.bus = pdev->mdio.bus;
 	chipid = rtl_get(&priv.dev, RTL_REG_CHIPID);
-	if (chipid == 0x5988)
-		pdev->phy_id = RTL8306_MAGIC;
+	if (chipid != 0x5988)
+		return 0;
 
-	return 0;
+	pdev->phy_id = RTL8306_MAGIC;
+
+	return 1;
 }
 
 static int
@@ -1035,9 +1038,8 @@ rtl8306_read_status(struct phy_device *pdev)
 
 
 static struct phy_driver rtl8306_driver = {
+	.match_phy_device = rtl8306_match_phy_device,
 	.name		= "Realtek RTL8306S",
-	.phy_id		= RTL8306_MAGIC,
-	.phy_id_mask	= 0xffffffff,
 	.features	= PHY_BASIC_FEATURES,
 	.probe		= &rtl8306_probe,
 	.remove		= &rtl8306_remove,
@@ -1050,7 +1052,6 @@ static struct phy_driver rtl8306_driver = {
 static int __init
 rtl_init(void)
 {
-	phy_register_fixup_for_id("MATCH ANY PHY", rtl8306_fixup);
 	return phy_drivers_register(&rtl8306_driver, 1, THIS_MODULE);
 }
 
