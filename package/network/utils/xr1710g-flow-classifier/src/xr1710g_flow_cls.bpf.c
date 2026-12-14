@@ -39,6 +39,8 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
+#include "xr1710g_flow_event.h"
+
 #ifndef XR_FLOW_ELEPHANT_BYTES
 #define XR_FLOW_ELEPHANT_BYTES (1024 * 1024)
 #endif
@@ -74,6 +76,8 @@ struct xr_flow_stat {
 	__u64 bytes;
 	__u64 packets;
 	__u64 last_seen_ns;
+	__u8 promoted;
+	__u8 pad[7];
 };
 
 struct {
@@ -82,6 +86,11 @@ struct {
 	__type(key, struct xr_flow_key);
 	__type(value, struct xr_flow_stat);
 } xr_flow_stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 64 * 1024);
+} xr_flow_events SEC(".maps");
 
 static __always_inline int xr_account(struct __sk_buff *skb,
 				      const struct xr_flow_key *key)
@@ -111,6 +120,27 @@ static __always_inline int xr_account(struct __sk_buff *skb,
 		/* Opt-in only: on AN7581 this also picks the HW TX queue. */
 		skb->priority = (XR_FLOW_DSCP & 0x3f) << 2;
 #endif
+		if (!stat->promoted) {
+			struct xr_flow_event *evt;
+
+			stat->promoted = 1;
+			evt = bpf_ringbuf_reserve(&xr_flow_events,
+						  sizeof(*evt), 0);
+			if (evt) {
+				evt->ts_ns = stat->last_seen_ns;
+				evt->bytes = stat->bytes;
+				evt->packets = stat->packets;
+				evt->saddr = key->saddr;
+				evt->daddr = key->daddr;
+				evt->sport = key->sport;
+				evt->dport = key->dport;
+				evt->family = key->family;
+				evt->proto = key->proto;
+				evt->event_type = XR_FLOW_EVT_ELEPHANT;
+				evt->pad = 0;
+				bpf_ringbuf_submit(evt, 0);
+			}
+		}
 	}
 
 	return TC_ACT_OK;

@@ -44,7 +44,7 @@ define Package/xr1710g-flow-classifier
   SECTION:=net
   CATEGORY:=Network
   TITLE:=XR-23 tc-bpf elephant/mouse flow classifier (opt-in)
-  DEPENDS:=+tc-bpf +kmod-sched-bpf +kmod-sched-core $(BPF_DEPENDS)
+  DEPENDS:=+tc-bpf +kmod-sched-bpf +kmod-sched-core +libbpf $(BPF_DEPENDS)
 endef
 
 define Package/xr1710g-flow-classifier/description
@@ -59,6 +59,9 @@ endef
 
 define Build/Compile
 	$(call CompileBPF,$(PKG_BUILD_DIR)/xr1710g_flow_cls.bpf.c,$(XR_FLOW_CFLAGS))
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS) \
+		-o $(PKG_BUILD_DIR)/xr1710g-flowsense-ringbuf \
+		$(PKG_BUILD_DIR)/xr1710g_flowsense_ringbuf.c -lbpf
 endef
 
 define Package/xr1710g-flow-classifier/conffiles
@@ -67,10 +70,13 @@ endef
 
 define Package/xr1710g-flow-classifier/install
 	$(INSTALL_DIR) $(1)/usr/lib/bpf
+	$(INSTALL_DIR) $(1)/usr/libexec
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/xr1710g_flow_cls.bpf.o \
 		$(1)/usr/lib/bpf/xr1710g_flow_cls.o
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/xr1710g-flowsense-ringbuf \
+		$(1)/usr/libexec/xr1710g-flowsense-ringbuf
 	$(INSTALL_BIN) ./files/xr1710g-flow-cls.init \
 		$(1)/etc/init.d/xr1710g-flow-cls
 	$(INSTALL_CONF) ./files/xr1710g-flow-cls.conf \
