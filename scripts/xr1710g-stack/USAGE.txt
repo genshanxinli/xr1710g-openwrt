@@ -1,0 +1,62 @@
+# XR1710G High-Performance Network Stack (`dae` + WireGuard + EasyTier + Tailscale + SmartDNS + Lucky + banIP)
+
+## 1. Design Principles & Hardware Constraints
+
+This experimental stack is tailored specifically to **Gemtek XR1710G** (`Airoha AN7581GT` + `MT7996E` Wi-Fi 7 + Dual 10G `RTL8261BE`, Linux `7.4-rc4`):
+
+- **AN7581 NPU/PPE Hardware Offload First**: Direct domestic, LAN, and VPN underlay flows must never be pulled through a userspace TUN proxy. `dae` splits direct vs. proxy traffic at the TC eBPF layer so established direct flows continue hitting the AN7581 PPE hardware flowtable.
+- **Strict SPI-NAND Layered Architecture**: XR1710G has no USB or eMMC. The SquashFS FIT image ceiling is **`IMAGE_SIZE := 32612k`** (~31.8 MiB), while `rootfs_data` provides **393.9 MiB** writable overlay. Therefore:
+  - **Layer 0 (Firmware / Kernel)**: Adds only the 6 minimal eBPF kernel options required by `dae` (`CONFIG_CGROUPS`, `CONFIG_CGROUP_BPF`, `CONFIG_KPROBES`, `CONFIG_KPROBE_EVENTS`, `CONFIG_BPF_EVENTS`, `CONFIG_BPF_STREAM_PARSER`) plus lightweight base modules (`kmod-veth`, `kmod-inet-diag`, `kmod-tun`, `kmod-wireguard`, `wireguard-tools`, `luci-proto-wireguard`).
+  - **Detached External BTF**: `CONFIG_DEBUG_INFO_BTF` stays **OFF** in-kernel so FIT image size is unaffected. Use `scripts/xr1710g-stack/build-vmlinux-btf.sh` to encode a detached raw BTF blob from `vmlinux` and deploy it to `/usr/lib/debug/boot/vmlinux-$(uname -r)` on `/overlay`.
+  - **Layer 1 (`/overlay` Applications)**: `dae`, `EasyTier`, `Tailscale`, `SmartDNS`, `Lucky`, and `banIP` live cleanly on `/overlay` with `/etc/sysupgrade.conf` persistence and one-command rollback.
+- **Redline Compliance (`HL-01`–`HL-08`)**: Zero `+crypto`/`libwolfsslcpu-crypto`, zero `mtd0`/`mtd3` edits, `IMAGE_SIZE := 32612k` preserved, `spi_quad` disabled, `CONFIG_CPU_MITIGATIONS=y` intact, `npu-dma >= 12 MiB` intact.
+
+## 2. Component Coexistence Matrix
+
+| Component | Role | Data Plane / Port | PPE/NPU & Coexistence Guard |
+| :--- | :--- | :--- | :--- |
+| **`dae`** | eBPF transparent proxy | TC eBPF + TPROXY `12345` | Direct CN/LAN/VPN rules exit TC eBPF immediately; `pname(dropbear, sshd, ...)` pinned to `must_direct` |
+| **WireGuard** | Point-to-point kernel VPN | Kernel UDP `51820` (ARM64 NEON ChaCha20) | Bypassed in `dae` (`dport(51820) -> direct`), zero userspace copy |
+| **EasyTier** | Decentralized Rust Mesh VPN | UDP/TCP `11010`, WG `11011`, TUN | `enable_exit_node = false`, bypassed in `dae` (`11010/11011 -> direct`) |
+| **Tailscale** | Zero-Trust Mesh VPN | UDP `41641`, `100.64.0.0/10` | Start with `--accept-dns=false --netfilter-mode=nodivert` so `fw4` flowtable and `dae` TPROXY marks stay intact |
+| **SmartDNS** | Ultra-fast C DNS resolver | `127.0.0.1:5353` | `cache-persist no` (zero SPI-NAND wear); serves domestic group for `dae` / `dnsmasq` |
+| **Lucky** | DDNS + STUN + SSL + reverse proxy | Admin `16601` (LAN) | `pname(lucky) -> must_direct`, config persisted in `/etc/config/lucky.daji` |
+| **banIP** | IP threat/abuse blocking | Pure `nftables` Set (`priority -100`) | Zero userspace packet copy, full PPE hardware offload compatibility |
+
+## 3. Build & Deployment Runbook (`192.168.111.1`)
+
+### Step 1: Read-Only Router Preflight (Zero Risk)
+```sh
+ssh root@192.168.111.1 'sh -s' < scripts/xr1710g-stack/preflight-router.sh
+```
+
+### Step 2: Capture Pre-Deploy PPE/NPU Baseline
+```sh
+ssh root@192.168.111.1 'sh -s baseline 223.5.5.5' < scripts/xr1710g-stack/bench-ppe-offload.sh
+```
+
+### Step 3: Build Firmware (If Kernel Options Are Missing) + Detached BTF
+On the build host (max `-j12`):
+```sh
+./scripts/build-preflight.sh
+python3 scripts/check-uboot-ubi.py
+make -j12 target/linux/compile
+sh scripts/xr1710g-stack/build-vmlinux-btf.sh
+```
+
+### Step 4: Deploy Overlay Stack Safely
+```sh
+scp -r scripts/xr1710g-stack root@192.168.111.1:/tmp/
+ssh root@192.168.111.1 'sh /tmp/xr1710g-stack/deploy-stack.sh'
+```
+- `dae` is installed with `enabled='0'` by default to guarantee Wi-Fi SSH safety.
+- Populate your subscription in `/etc/dae/config.dae`, copy the detached `vmlinux-$(uname -r)` BTF blob to `/usr/lib/debug/boot/`, verify with `dae validate -c /etc/dae/config.dae`, then enable and start `dae`.
+
+### Step 5: Verify PPE/NPU Offload & Rollback If Needed
+```sh
+ssh root@192.168.111.1 'sh -s post-deploy 223.5.5.5' < scripts/xr1710g-stack/bench-ppe-offload.sh
+```
+To roll back cleanly at any time without losing Wi-Fi/LAN SSH:
+```sh
+ssh root@192.168.111.1 'sh /tmp/xr1710g-stack/rollback-stack.sh'
+```
