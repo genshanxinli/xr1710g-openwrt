@@ -1438,6 +1438,314 @@ class TestPhase2EagleGates(unittest.TestCase):
                     f"{fn} must guard against eagle_stage_base[band] == 0",
                 )
 
+    # ------------------------------------------------------------------
+    # Gate 4: MT7996 Eagle RRO v3 IND, MSDU page rings, session/DEL_STA
+    # ------------------------------------------------------------------
+    def test_21_gate4_rro_ind_v3_8b_consumer(self):
+        """MT7996 RRO v3 ring 8 consumes 8-byte mt76_wed_rro_ind entries:
+        magic count in data1[31:29], seq_id/start_seq/ind_reason in data0,
+        ind_count in data1[12:0], addr_elem/session table lookup, and
+        CPU-index publish through eagle_ind_cmd_pcie_base + 8."""
+        defs = _build_defines()
+        dp_pre = _preprocess(EAGLE_DP_C, defs)
+        body = extract_function_body(dp_pre, "eagle_ind_cmd_v3_handle")
+
+        self.assertRegex(
+            body,
+            r"eagle_ind_cmd_desc_base\s*\+\s*8\s*\*",
+            "8-byte RRO_IND consumer must stride ring 8 descriptors by 8 bytes",
+        )
+        self.assertRegex(
+            body,
+            r">>\s*29|&\s*0x7u?\b",
+            "v3 IND consumer must read the 3-bit magic count/generation",
+        )
+        self.assertRegex(
+            body,
+            r"&\s*0x1fff|&\s*0x1FFFu?|0x1fff\b",
+            "v3 IND consumer must mask ind_count to 13 bits",
+        )
+        self.assertRegex(
+            body,
+            r"(?i)0xfff\b",
+            "v3 IND consumer must mask seq_id/start_seq to 12 bits",
+        )
+        self.assertRegex(
+            body,
+            r"ind_reason",
+            "v3 IND consumer must decode and handle ind_reason",
+        )
+        elem = extract_function_body(dp_pre, "eagle_rro_elem_addr")
+        self.assertRegex(
+            elem,
+            r"eagle_rro_addr_elem",
+            "v3 IND consumer must resolve addr_elem entries by seq_id",
+        )
+        self.assertRegex(
+            elem,
+            r"eagle_session_tbl",
+            "v3 IND consumer must use the particular session table",
+        )
+        dp_src = _strip_comments(_read(EAGLE_DP_C))
+        self.assertRegex(
+            dp_src,
+            r"seq_id\s*==\s*MT7996_RRO_MAX_SESSION",
+            "v3 IND consumer must recognise session ID 1024",
+        )
+        self.assertRegex(
+            body,
+            r"eagle_rro_elem_addr\s*\(",
+            "v3 IND consumer must look up the RRO element address",
+        )
+        self.assertRegex(
+            body,
+            r"\b1535\b",
+            "v3 IND consumer must wrap the ring at index 1535",
+        )
+        self.assertRegex(
+            body,
+            r"eagle_ind_cmd_pcie_base\s*\+\s*8",
+            "v3 IND consumer must publish CPU index at ind_cmd_pcie_base + 8",
+        )
+        self.assertRegex(
+            body,
+            r"&\s*0x7\b|%\s*8\b",
+            "v3 IND consumer must advance the 3-bit generation modulo 8",
+        )
+
+        dispatch = extract_function_body(dp_pre, "eagle_rxdmad_handle")
+        self.assertIn(
+            "eagle_ind_cmd_v3_handle",
+            dispatch,
+            "MT7996_EAGLE must dispatch eagle_rxdmad_handle to the 8B v3 consumer",
+        )
+
+        # MT7992 RRO v3.1 16-byte consumer stays intact.
+        out = []
+        for d in defs:
+            name = d[2:].split("=", 1)[0]
+            if name in ("MT7996_EAGLE", "EAGLE"):
+                continue
+            if name == "MT7996":
+                out.append("-DMT7992")
+                continue
+            out.append(d)
+        dp_7992 = _preprocess(EAGLE_DP_C, out)
+        body_7992 = extract_function_body(dp_7992, "eagle_rxdmad_handle")
+        self.assertRegex(
+            body_7992,
+            r"eagle_ind_cmd_desc_base\s*\+\s*16\s*\*",
+            "MT7992 16-byte RXDMAD_C consumer must keep 16-byte stride",
+        )
+        self.assertRegex(
+            body_7992,
+            r">>\s*28",
+            "MT7992 16-byte consumer must keep the 4-bit generation in data3",
+        )
+        self.assertNotIn(
+            "eagle_ind_cmd_v3_handle",
+            body_7992,
+            "MT7992 must not use the MT7996 8-byte v3 consumer",
+        )
+
+    def test_22_gate4_msdu_page_ring_refill_three_rings(self):
+        """MT7996 has three MSDU page rings (5/6/7). Refill consumes the
+        hardware dma_idx at ring_base + 0xc, allocates a page from the
+        DRAM/BSS page pool, writes the 16-byte page descriptor and
+        publishes the CPU index at eagle_msdu_pg_pcie_base_arr[i] + 8."""
+        defs = _build_defines()
+        dp_pre = _preprocess(EAGLE_DP_C, defs)
+        c_pre = _preprocess(EAGLE_C, defs)
+
+        fill = extract_function_body(dp_pre, "eagle_msdu_pg_ring_fill_one")
+        self.assertRegex(
+            fill,
+            r"eagle_msdu_pg_desc_base_arr\s*\[\s*idx\s*\]",
+            "page ring fill must use the per-ring descriptor base",
+        )
+        self.assertRegex(
+            fill,
+            r"16\s*\*|<<\s*4",
+            "page ring descriptor stride must be 16 bytes",
+        )
+        self.assertRegex(
+            fill,
+            r"eagle_msdu_pg_page_alloc\s*\(",
+            "page ring refill must allocate page ids from the page pool",
+        )
+        self.assertRegex(
+            fill,
+            r"eagle_dram_ba_node_addr",
+            "page descriptor address must come from the DRAM BA node pool",
+        )
+        self.assertRegex(
+            fill,
+            r"<<\s*7|<<\s*7u?\b",
+            "page descriptor address must use 128-byte page stride",
+        )
+        self.assertRegex(
+            fill,
+            r"0x00800100|0x800100",
+            "page descriptor control must be 0x00800100",
+        )
+        self.assertRegex(
+            fill,
+            r"<<\s*28",
+            "page descriptor must carry the 4-bit generation at +12[31:28]",
+        )
+        self.assertRegex(
+            fill,
+            r"eagle_msdu_pg_pcie_base_arr\s*\[\s*idx\s*\]\s*\+\s*8",
+            "page ring refill must publish CPU index at per-ring base + 8",
+        )
+
+        handler = extract_function_body(
+            dp_pre, "eagle_handle_rro_msdu_pg_ring"
+        )
+        self.assertRegex(
+            handler,
+            r"idx\s*<\s*3|idx\s*<\s*ARRAY_SIZE",
+            "MSDU page ring handler must poll all three rings",
+        )
+        self.assertRegex(
+            handler,
+            r"eagle_msdu_pg_pcie_base_arr\s*\[\s*idx\s*\]\s*\+\s*(?:0xc|12)",
+            "MSDU page ring handler must read hardware dma_idx at base + 0xc",
+        )
+        self.assertRegex(
+            handler,
+            r"eagle_msdu_pg_ring_fill_one\s*\(",
+            "MSDU page ring handler must call the per-ring refill",
+        )
+        self.assertNotIn(
+            "sram_buf_alloc",
+            fill + handler,
+            "MSDU page ring runtime state must stay in DRAM/BSS",
+        )
+
+        pool = extract_function_body(c_pre, "eagle_msdu_pg_pool_init")
+        self.assertRegex(
+            pool,
+            r"eagle_msdu_pg_page_map",
+            "pool init must reset the page free bitmap",
+        )
+        self.assertRegex(
+            pool,
+            r"eagle_msdu_pg_ring_next",
+            "pool init must reset the MSDU page ring cursors",
+        )
+
+        pg_init = extract_function_body(c_pre, "eagle_msdu_pg_ring_init")
+        self.assertRegex(
+            pg_init,
+            r"eagle_msdu_pg_page_alloc\s*\(",
+            "MSDU page ring init must allocate page ids via the page pool",
+        )
+        self.assertRegex(
+            pg_init,
+            r"eagle_msdu_pg_ring_next\s*\[\s*idx\s*\]\s*=\s*0",
+            "MSDU page ring init must reset the CPU cursor",
+        )
+        self.assertRegex(
+            pg_init,
+            r"eagle_msdu_pg_ring_gen\s*\[\s*idx\s*\]\s*=\s*0",
+            "MSDU page ring init must reset the generation",
+        )
+        self.assertRegex(
+            pg_init,
+            r"eagle_msdu_pg_ring_kick\s*\[\s*idx\s*\]\s*=\s*0",
+            "MSDU page ring init must reset the publish counter",
+        )
+
+        loop = extract_function_body(dp_pre, "eagle_rx_refill_loop")
+        self.assertIn(
+            "eagle_handle_rro_msdu_pg_ring",
+            loop,
+            "core 4 refill loop must run the MSDU page ring refill",
+        )
+
+        wifi_h = _strip_comments(_read(WIFI_H))
+        self.assertRegex(
+            wifi_h,
+            r"#define\s+EAGLE_MSDU_PG_PAGE_COUNT\s+0x2000|"
+            r"#define\s+EAGLE_MSDU_PG_PAGE_COUNT\s+8192",
+            "page pool must cover the 8192-page DRAM BA node pool",
+        )
+
+    def test_23_gate4_session_delete_del_sta_and_reinit_reset(self):
+        """MT7996 particular session is 1024; DEL_STA carries band_idx in
+        msg[0] and must clear (not set) ICV state; re-init resets all
+        RX/txdone/MSDU PG cursors."""
+        defs = _build_defines()
+        c_pre = _preprocess(EAGLE_C, defs)
+        wifi_h = _strip_comments(_read(WIFI_H))
+
+        self.assertRegex(
+            wifi_h,
+            r"#define\s+MT7996_RRO_MAX_SESSION\s+1024",
+            "MT7996_RRO_MAX_SESSION must be 1024",
+        )
+        self.assertRegex(
+            wifi_h,
+            r"#define\s+EAGLE_RRO_PARTICULAR_SESSION",
+            "particular session id must be selected per WiFi family",
+        )
+
+        eagle_c_src = _strip_comments(_read(EAGLE_C))
+        inode_src = extract_function_body(eagle_c_src, "eagle_inode_txrx_reg")
+        inode = extract_function_body(c_pre, "eagle_inode_txrx_reg")
+        self.assertRegex(
+            inode_src,
+            r"EAGLE_RRO_PARTICULAR_SESSION|MT7996_RRO_MAX_SESSION",
+            "session delete case 3 must use the family particular session id",
+        )
+        self.assertNotRegex(
+            inode_src,
+            r"arg\s*==\s*1\s*\)\s*\?",
+            "MT7996 session delete must not test particular session == 1",
+        )
+        self.assertRegex(
+            inode,
+            r"arg\s*>\s*1024",
+            "MT7996 session delete must reject session IDs above 1024",
+        )
+
+        delsta = extract_function_body(c_pre, "eagle_mail_set_del_sta")
+        self.assertNotRegex(
+            delsta,
+            r"msg\s*\[\s*0\s*\]\s*&\s*0x[fF]",
+            "MT7996 DEL_STA must not use band_idx as ICV action 0 (set bit)",
+        )
+        self.assertRegex(
+            delsta,
+            r"eagle_icv_err_mbox_handle\s*\(\s*1\s*,",
+            "MT7996 DEL_STA must take stock action 1 (clear ICV bit)",
+        )
+
+        rx_init = extract_function_body(c_pre, "eagle_rx_ring_init")
+        self.assertRegex(
+            rx_init,
+            r"eagle_rx_ring_ridx\s*\[\s*band\s*\]\s*=\s*0",
+            "rx ring re-init must reset eagle_rx_ring_ridx[band]",
+        )
+        self.assertRegex(
+            rx_init,
+            r"eagle_rx_ring_kick\s*\[\s*band\s*\]\s*=\s*0",
+            "rx ring re-init must reset eagle_rx_ring_kick[band]",
+        )
+        txdone = extract_function_body(c_pre, "eagle_txdone_ring_fill")
+        self.assertRegex(
+            txdone,
+            r"eagle_txdone_kick\s*=\s*0",
+            "txdone ring re-init must reset eagle_txdone_kick",
+        )
+        ind_init = extract_function_body(c_pre, "eagle_ind_cmd_ring_init")
+        self.assertRegex(
+            ind_init,
+            r"eagle_rxdmad_kick\s*=\s*0",
+            "ind cmd ring re-init must reset eagle_rxdmad_kick",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
