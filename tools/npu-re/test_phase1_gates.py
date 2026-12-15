@@ -34,9 +34,11 @@ class TestPhase1NpuOptimizations(unittest.TestCase):
         with open(SRAM_C_PATH, "r", encoding="utf-8") as f:
             entries, used = parse_an7581_kite_sram_bytes(f.read())
         free = 0x78000 - used
+        # Phase 2-3 Master Spec reserves type 140 (0x1E00 = 7680 B) for Tunnel Ext on KITE
+        # while keeping all 20 KITE baseline blocks untouched (110560 - 7680 = 102880 B).
         self.assertGreaterEqual(
-            free, 110560,
-            f"Expected >= 110560 B (~107.97 KB) free Buffer SRAM, got {free} B (used {used} B)",
+            free, 102880,
+            f"Expected >= 102880 B (100.47 KB) free Buffer SRAM, got {free} B (used {used} B)",
         )
         tdma_tx = dict(entries).get(132)
         self.assertEqual(tdma_tx, 0x8000, f"Expected TDMA TX ring (132) == 0x8000, got {tdma_tx}")

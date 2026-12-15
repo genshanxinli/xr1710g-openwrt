@@ -1,0 +1,1177 @@
+From: XR1710G NPU Moonshot <npu-moonshot@local>
+Subject: [PATCH] net: airoha: npu: add W3 selfheal and eMLSR support
+
+Add host-side support for the W3 single-hart selfheal and eMLSR shared
+ABI on the AN7581/AN7583 NPU firmware:
+
+- Parse Queue 8 extended notifications (CTRL3 bit 10 and 0x5733 magic),
+  validate W3 notify records, acknowledge them via W3 host_ack_seq, and
+  dispatch events to registered notifiers through a workqueue-safe ring.
+  Release the Q8 mailbox with MBQ_CTRL3 DONE after each handled event.
+  Export the event notifier and atomic-context-safe eMLSR table update API.
+- Decode the firmware generation/MLD fields from rec->b and the HART state/
+  bypass mask fields, and validate the W3 header magic/version/size and Q8
+  record sequence before use.
+- Serialize eMLSR updates with NPU reset/reload using a spinlock and
+  resetting flag; never zero firmware-owned eMLSR fields, reserve slot 255
+  for the 0xff wcid-map sentinel, and track host slot ownership.
+- Clear a stale MIB14 B6 fault-injection request on the WDT reload path.
+- Add MIB14 B6 fault injection debugfs (root-only, gated by the
+  w3_fault_inject module parameter), MIB15 selfheal control and MIB16
+  status reporting, and read-only eMLSR status debugfs.
+- Serialize selfheal, fault_inject and emlsr debugfs operations with
+  recovery_mutex, and reject manual reload while a MIB14 injection is
+  armed.
+
+Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -9,6 +9,7 @@
+ #include <linux/devcoredump.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/firmware.h>
++#include <linux/bitmap.h>
+ #include <linux/io.h>
+ #include <linux/ktime.h>
+ #include <linux/mutex.h>
+@@ -20,6 +21,9 @@
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/seq_file.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
+ #include <linux/wait.h>
+ 
+ #include "airoha_eth.h"
+@@ -52,6 +56,40 @@
+ #define NPU_NDBG_CNT_SRAM_ALLOCS	32
+ #define NPU_NDBG_CNT_SRAM_USED		33
+ 
++#define NPU_W3_OFFSET			0x7800
++#define NPU_W3_SIZE			0x0800
++#define NPU_W3_MAGIC			0x57334831 /* W3H1 */
++#define NPU_W3_VERSION			1
++#define NPU_W3_NOTIFY_MAGIC		0x57334e4f /* W3NO */
++#define NPU_W3_NOTIFY_SLOTS		12
++#define NPU_W3_MIB_MAGIC		0x5733
++#define NPU_W3_SELFHEAL_ARM		BIT(0)
++#define NPU_W3_SELFHEAL_CLEAR		BIT(1)
++#define NPU_W3_SELFHEAL_STRICT		BIT(2)
++#define NPU_W3_SELFHEAL_MASK		(NPU_W3_SELFHEAL_ARM | \
++					 NPU_W3_SELFHEAL_CLEAR | \
++					 NPU_W3_SELFHEAL_STRICT)
++#define NPU_W3_STATUS_BYPASS_MASK	GENMASK(7, 0)
++#define NPU_W3_STATUS_FLAGS		GENMASK(15, 8)
++#define NPU_W3_STATUS_VERSION		GENMASK(23, 16)
++#define NPU_W3_FAULT_MAGIC		0xb600
++#define NPU_W3_FAULT_MODE_STALL_SAFE	1
++#define NPU_W3_FAULT_MODE_TRAP_ILLEGAL	2
++#define NPU_W3_FAULT_MODE_TRAP_STALL	3
++#define NPU_EMLSR_OFFSET		0x8000
++#define NPU_EMLSR_SLOTS			256
++/* Slot 255 collides with the 0xff "untracked wcid" map sentinel. */
++#define NPU_EMLSR_USABLE_SLOTS		(NPU_EMLSR_SLOTS - 1)
++#define NPU_EMLSR_ENTRY_SIZE		32
++#define NPU_WCID_SLOT_OFFSET		0xa000
++#define NPU_WCID_SLOT_COUNT		1024
++#define NPU_WCID_SLOT_NONE		0xff
++#define NPU_EMLSR_CTL_ARMED		BIT(0)
++#define NPU_EMLSR_CTL_FLAGS		GENMASK(6, 0)
++#define NPU_EMLSR_CTL_GEN_MASK		GENMASK(23, 8)
++#define NPU_EMLSR_FW_STATE_MASK		GENMASK(7, 0)
++#define NPU_EVENT_RING_SIZE		16
++
+ #define NPU_PC_BASE_ADDR		0x305000
+ #define REG_PC_DBG(_n)			(0x305000 + ((_n) * 0x100))
+ 
+@@ -61,6 +99,10 @@
+ #define REG_CR_BOOT_CONFIG		(NPU_CLUSTER_BASE_ADDR + 0x004)
+ #define REG_CR_BOOT_BASE(_n)		(NPU_CLUSTER_BASE_ADDR + 0x020 + ((_n) << 2))
+ 
++static bool w3_fault_inject;
++module_param(w3_fault_inject, bool, 0644);
++MODULE_PARM_DESC(w3_fault_inject, "Enable NPU W3 B6 fault injection debugfs");
++
+ #define NPU_MBOX_BASE_ADDR		0x30c000
+ 
+ #define REG_CR_MBOX_INT_STATUS		(NPU_MBOX_BASE_ADDR + 0x000)
+@@ -192,6 +234,118 @@
+ 	bool busy;
+ };
+ 
++struct airoha_npu_w3_header {
++	u32 magic;
++	u32 version;
++	u32 size;
++	u32 flags;
++	u32 tick_ms;
++	u32 next_tick;
++	u32 bypass_mask;
++	u32 stall_mask;
++	u32 wd_beat;
++	u32 overrun;
++	u32 host_ack_seq;
++	u32 prod_seq;
++	u32 rsv[4];
++};
++
++struct airoha_npu_w3_hart {
++	u32 state;
++	u32 reason;
++	u32 last_beat;
++	u32 last_pc;
++	u32 live_pc;
++	u32 live_sp;
++	u32 live_ra;
++	u32 safe;
++	u32 trap_valid;
++	u32 mcause;
++	u32 mepc;
++	u32 mtval;
++	u32 ra;
++	u32 sp;
++	u32 bypass_seq;
++	u32 miss;
++};
++
++struct airoha_npu_w3_ring_ctl {
++	u32 head;
++	u32 tail;
++	u32 posted;
++	u32 drop;
++	u32 coalesce;
++	u32 q8_timeout;
++	u32 rsv[2];
++};
++
++struct airoha_npu_w3_notify {
++	u32 type;
++	u32 seq;
++	u32 tick;
++	u32 hart;
++	u32 a;
++	u32 b;
++	u32 c;
++	u32 d;
++	u32 mcause;
++	u32 mepc;
++	u32 mtval;
++	u32 ra;
++	u32 sp;
++	u32 magic;
++	u32 flags;
++	u32 rsv;
++};
++
++struct airoha_npu_w3_inject {
++	u32 cmd;
++	u32 seq;
++	u32 ack;
++	u32 result;
++	u32 rsv[4];
++};
++
++struct airoha_npu_w3_sh {
++	struct airoha_npu_w3_header header;
++	struct airoha_npu_w3_hart hs[NPU_NUM_CORES];
++	struct airoha_npu_w3_ring_ctl ring;
++	struct airoha_npu_w3_notify rec[NPU_W3_NOTIFY_SLOTS];
++	u32 active_mask[32];
++	struct airoha_npu_w3_inject inject[2];
++	u32 stats[24];
++	u32 rsv[96];
++} __packed;
++
++struct airoha_npu_emlsr_entry {
++	u32 host_ctl;
++	u32 host_meta;
++	u32 host_ba_epoch;
++	u32 host_ba_state;
++	u32 fw_sent;
++	u32 fw_done;
++	u32 fw_state;
++	u32 fw_progress;
++} __packed;
++
++_Static_assert(sizeof(struct airoha_npu_w3_sh) == NPU_W3_SIZE,
++	       "W3 shared block size mismatch");
++_Static_assert(offsetof(struct airoha_npu_w3_sh, hs) == 0x40,
++	       "W3 hart state offset mismatch");
++_Static_assert(offsetof(struct airoha_npu_w3_sh, ring) == 0x240,
++	       "W3 ring offset mismatch");
++_Static_assert(offsetof(struct airoha_npu_w3_sh, rec) == 0x260,
++	       "W3 notify offset mismatch");
++_Static_assert(offsetof(struct airoha_npu_w3_sh, active_mask) == 0x560,
++	       "W3 active mask offset mismatch");
++_Static_assert(offsetof(struct airoha_npu_w3_sh, inject) == 0x5e0,
++	       "W3 inject offset mismatch");
++_Static_assert(sizeof(struct airoha_npu_w3_notify) == 64,
++	       "W3 notify record size mismatch");
++_Static_assert(sizeof(struct airoha_npu_emlsr_entry) ==
++	       NPU_EMLSR_ENTRY_SIZE,
++	       "eMLSR entry size mismatch");
++
+ struct airoha_npu_priv {
+ 	struct airoha_npu npu;
+ 	struct airoha_npu_mbox mbox[NPU_NUM_CORES];
+@@ -200,12 +354,22 @@
+ 	struct resource fw_res;
+ 	struct reset_control *rst;
+ 	struct blocking_notifier_head wdt_notifier;
++	struct blocking_notifier_head event_notifier;
+ 	struct mutex recovery_mutex;
++	spinlock_t emlsr_lock;
++	unsigned long emlsr_alloc[BITS_TO_LONGS(NPU_EMLSR_USABLE_SLOTS)];
++	struct work_struct event_work;
++	spinlock_t event_lock;
++	struct airoha_npu_event event_ring[NPU_EVENT_RING_SIZE];
++	unsigned int event_head;
++	unsigned int event_tail;
+ 	atomic_t recovering;
+ 	phys_addr_t stats_phys;
+ 	size_t stats_size;
+ 	atomic64_t wdt_events;
+ 	atomic64_t core_wdt[NPU_NUM_CORES];
++	atomic64_t events_seen;
++	atomic64_t events_dropped;
+ 	u64 recovery_ok;
+ 	u64 recovery_fail;
+ 	int last_wdt_core;
+@@ -216,6 +380,49 @@
+ 	struct dentry *debugfs_dir;
+ };
+ 
++static u32 airoha_npu_w3_readl(struct airoha_npu_priv *priv, u32 offset)
++{
++	return readl(priv->base + NPU_W3_OFFSET + offset);
++}
++
++static void airoha_npu_w3_writel(struct airoha_npu_priv *priv, u32 offset,
++				 u32 val)
++{
++	writel(val, priv->base + NPU_W3_OFFSET + offset);
++}
++
++static bool airoha_npu_w3_valid(struct airoha_npu_priv *priv)
++{
++	u32 hdr = offsetof(struct airoha_npu_w3_sh, header);
++
++	if (!priv->base)
++		return false;
++
++	return airoha_npu_w3_readl(priv, hdr +
++				   offsetof(struct airoha_npu_w3_header, magic)) ==
++		       NPU_W3_MAGIC &&
++	       airoha_npu_w3_readl(priv, hdr +
++				   offsetof(struct airoha_npu_w3_header,
++					    version)) == NPU_W3_VERSION &&
++	       airoha_npu_w3_readl(priv, hdr +
++				   offsetof(struct airoha_npu_w3_header, size)) ==
++		       NPU_W3_SIZE;
++}
++
++static void airoha_npu_w3_active_mask_set(struct airoha_npu_priv *priv,
++					  unsigned int wcid, bool enable)
++{
++	u32 offset = offsetof(struct airoha_npu_w3_sh, active_mask) +
++		     (wcid / 32) * sizeof(u32);
++	u32 val = airoha_npu_w3_readl(priv, offset);
++
++	if (enable)
++		val |= BIT(wcid % 32);
++	else
++		val &= ~BIT(wcid % 32);
++	airoha_npu_w3_writel(priv, offset, val);
++}
++
+ /* Use 20 ms timeout for atomic/BH callers and 500 ms for blocking init calls.
+  * Blocking callers serialize on mbox->mutex and poll sleepably without holding
+  * core->lock or disabling BH; atomic callers contend on mbox->busy under a
+@@ -580,17 +787,179 @@
+ 	return 0;
+ }
+ 
+-static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
++static void airoha_npu_event_work(struct work_struct *work)
+ {
+-	struct airoha_npu *npu = npu_instance;
++	struct airoha_npu_priv *priv = container_of(work,
++						    struct airoha_npu_priv,
++						    event_work);
++	struct airoha_npu_event ev;
++	unsigned long flags;
+ 
++	for (;;) {
++		spin_lock_irqsave(&priv->event_lock, flags);
++		if (priv->event_tail == priv->event_head) {
++			spin_unlock_irqrestore(&priv->event_lock, flags);
++			break;
++		}
++		ev = priv->event_ring[priv->event_tail % NPU_EVENT_RING_SIZE];
++		priv->event_tail++;
++		spin_unlock_irqrestore(&priv->event_lock, flags);
++
++		blocking_notifier_call_chain(&priv->event_notifier, ev.type,
++					     &ev);
++	}
++}
++
++static void airoha_npu_queue_event(struct airoha_npu_priv *priv,
++				   const struct airoha_npu_event *ev)
++{
++	unsigned long flags;
++	bool queued = false;
++
++	spin_lock_irqsave(&priv->event_lock, flags);
++	if (priv->event_head - priv->event_tail >= NPU_EVENT_RING_SIZE) {
++		atomic64_inc(&priv->events_dropped);
++	} else {
++		priv->event_ring[priv->event_head % NPU_EVENT_RING_SIZE] = *ev;
++		priv->event_head++;
++		queued = true;
++	}
++	spin_unlock_irqrestore(&priv->event_lock, flags);
++
++	if (queued)
++		schedule_work(&priv->event_work);
++}
++
++static bool airoha_npu_w3_decode_event(const struct airoha_npu_w3_notify *rec,
++				       struct airoha_npu_event *ev)
++{
++	memset(ev, 0, sizeof(*ev));
++	if (rec->type > AIROHA_NPU_EVT_EMLSR_CLEAR)
++		return false;
++
++	ev->type = rec->type;
++	ev->seq = rec->seq;
++	ev->hart = rec->hart;
++	ev->flags = rec->flags;
++	ev->mcause = rec->mcause;
++	ev->mepc = rec->mepc;
++	ev->mtval = rec->mtval;
++	ev->ra = rec->ra;
++	ev->sp = rec->sp;
++
++	switch (rec->type) {
++	case AIROHA_NPU_EVT_EMLSR_STALL:
++	case AIROHA_NPU_EVT_EMLSR_CLEAR:
++		ev->wcid = FIELD_GET(GENMASK(11, 0), rec->a);
++		ev->link_id = FIELD_GET(GENMASK(15, 12), rec->a);
++		ev->band = FIELD_GET(GENMASK(19, 16), rec->a);
++		ev->reason = rec->a >> 20;
++		ev->gen = FIELD_GET(GENMASK(15, 0), rec->b);
++		ev->mld = FIELD_GET(GENMASK(27, 16), rec->b);
++		ev->tx_inflight = FIELD_GET(GENMASK(15, 0), rec->c);
++		ev->tx_done_delta = rec->c >> 16;
++		ev->ba_epoch = FIELD_GET(GENMASK(15, 0), rec->d);
++		ev->stall_ticks = rec->d >> 16;
++		break;
++	case AIROHA_NPU_EVT_HART_STATE:
++		ev->state = FIELD_GET(GENMASK(7, 0), rec->a);
++		ev->reason = rec->a >> 8;
++		ev->bypass_mask = rec->b;
++		ev->live_pc = rec->c;
++		ev->live_sp = rec->d;
++		break;
++	default:
++		return false;
++	}
++
++	return true;
++}
++
++static void airoha_npu_mbox_q8_ack(struct airoha_npu_priv *priv)
++{
+ 	/* clear mbox interrupt status */
+-	regmap_write(npu->regmap, REG_CR_MBOX_INT_STATUS,
++	regmap_write(priv->npu.regmap, REG_CR_MBOX_INT_STATUS,
+ 		     MBOX_INT_STATUS_MASK);
+-
+-	/* acknowledge npu */
+-	regmap_update_bits(npu->regmap, REG_CR_MBQ8_CTRL(3),
++	/* Release the Q8 mailbox: firmware mbox_notify_try() checks DONE
++	 * before posting the next notification.
++	 */
++	regmap_update_bits(priv->npu.regmap, REG_CR_MBQ8_CTRL(3),
+ 			   MBOX_MSG_STATUS | MBOX_MSG_DONE, MBOX_MSG_DONE);
++}
++
++static bool airoha_npu_handle_q8_event(struct airoha_npu_priv *priv)
++{
++	struct airoha_npu_w3_notify rec;
++	struct airoha_npu_event ev;
++	u32 ctrl0, ctrl1, ctrl3;
++	u32 slot, len;
++	u32 offset, hdr, ack_seq, prod_seq;
++
++	if (!priv->base || atomic_read(&priv->npu.resetting))
++		return false;
++
++	if (regmap_read(priv->npu.regmap, REG_CR_MBQ8_CTRL(0), &ctrl0) ||
++	    regmap_read(priv->npu.regmap, REG_CR_MBQ8_CTRL(1), &ctrl1) ||
++	    regmap_read(priv->npu.regmap, REG_CR_MBQ8_CTRL(3), &ctrl3))
++		return false;
++
++	if (!(ctrl3 & BIT(10)) ||
++	    FIELD_GET(MBOX_MSG_FUNC_ID, ctrl3) != NPU_FUNC_NOTIFY)
++		return false;
++	if ((ctrl0 >> 16) != NPU_W3_MIB_MAGIC ||
++	    ((ctrl0 >> 8) & 0xff) != 0)
++		return false;
++
++	slot = ctrl1 >> 16;
++	len = ctrl1 & 0xffff;
++	if (slot >= NPU_W3_NOTIFY_SLOTS || len != sizeof(rec))
++		return false;
++	if (!airoha_npu_w3_valid(priv))
++		return false;
++
++	memset(&rec, 0, sizeof(rec));
++	offset = offsetof(struct airoha_npu_w3_sh, rec) +
++		 slot * sizeof(struct airoha_npu_w3_notify);
++	memcpy_fromio(&rec, priv->base + NPU_W3_OFFSET + offset, len);
++	if (rec.magic != NPU_W3_NOTIFY_MAGIC ||
++	    !airoha_npu_w3_decode_event(&rec, &ev))
++		return false;
++
++	hdr = offsetof(struct airoha_npu_w3_sh, header);
++	ack_seq = airoha_npu_w3_readl(priv, hdr +
++				      offsetof(struct airoha_npu_w3_header,
++					       host_ack_seq));
++	prod_seq = airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						prod_seq));
++	/* Reject stale/duplicate records and records beyond the producer. */
++	if ((s32)(rec.seq - ack_seq) <= 0 || (s32)(rec.seq - prod_seq) > 0)
++		return false;
++
++	atomic64_inc(&priv->events_seen);
++	airoha_npu_queue_event(priv, &ev);
++
++	offset = hdr + offsetof(struct airoha_npu_w3_header, host_ack_seq);
++	writel(rec.seq, priv->base + NPU_W3_OFFSET + offset);
++	/* Ensure host_ack_seq is visible before releasing the Q8 slot. */
++	(void)readl(priv->base + NPU_W3_OFFSET + offset);
++
++	/* Clear interrupt status and set DONE only after host_ack_seq is
++	 * published, so firmware can post the next notification safely.
++	 */
++	airoha_npu_mbox_q8_ack(priv);
++	return true;
++}
++
++static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
++{
++	struct airoha_npu *npu = npu_instance;
++	struct airoha_npu_priv *priv = container_of(npu,
++						    struct airoha_npu_priv,
++						    npu);
++
++	if (!airoha_npu_handle_q8_event(priv))
++		airoha_npu_mbox_q8_ack(priv);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -602,12 +971,30 @@
+ 	struct airoha_npu *npu = &priv->npu;
+ 	ktime_t t0;
+ 	bool notifier_err = false;
++	unsigned long flags;
+ 	int i, err, ret = 0;
+ 
+ 	if (atomic_cmpxchg(&priv->recovering, 0, 1) != 0)
+ 		return -EBUSY;
+ 
+ 	mutex_lock(&priv->recovery_mutex);
++	if (from_wdt) {
++		/* Drop a stale B6 fault-injection request so it cannot
++		 * re-trigger automatically after WDT recovery reloads FW.
++		 */
++		regmap_write(npu->regmap, REG_CR_NPU_MIB(14), 0);
++		smp_mb();
++	}
++	if (!from_wdt) {
++		u32 mib14;
++
++		if (!regmap_read(npu->regmap, REG_CR_NPU_MIB(14), &mib14) &&
++		    (mib14 >> 16) == NPU_W3_FAULT_MAGIC) {
++			ret = -EBUSY;
++			goto out_unlock;
++		}
++	}
++
+ 	t0 = ktime_get();
+ 	if (from_wdt && wdt_val) {
+ 		priv->last_wdt_core = wdt_core;
+@@ -626,8 +1013,11 @@
+ 			 from_wdt ? "WDT" : "reload", err);
+ 	}
+ 
++	spin_lock_irqsave(&priv->emlsr_lock, flags);
+ 	atomic_set(&npu->resetting, 1);
++	bitmap_zero(priv->emlsr_alloc, NPU_EMLSR_USABLE_SLOTS);
+ 	smp_mb();
++	spin_unlock_irqrestore(&priv->emlsr_lock, flags);
+ 
+ 	for (i = 0; i < NPU_NUM_CORES; i++) {
+ 		bool busy;
+@@ -690,9 +1080,11 @@
+ 		goto out_unlock;
+ 	}
+ 
++	spin_lock_irqsave(&priv->emlsr_lock, flags);
+ 	smp_mb();
+ 	atomic_set(&npu->resetting, 0);
+ 	smp_mb();
++	spin_unlock_irqrestore(&priv->emlsr_lock, flags);
+ 
+ 	err = blocking_notifier_call_chain(&priv->wdt_notifier,
+ 					   AIROHA_NPU_WDT_RECOVER, npu);
+@@ -1164,6 +1556,151 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_npu_unregister_wdt_notifier);
+ 
++int airoha_npu_register_event_notifier(struct airoha_npu *npu,
++				       struct notifier_block *nb)
++{
++	struct airoha_npu_priv *priv;
++
++	if (!npu || !nb)
++		return -EINVAL;
++
++	priv = container_of(npu, struct airoha_npu_priv, npu);
++	return blocking_notifier_chain_register(&priv->event_notifier, nb);
++}
++EXPORT_SYMBOL_GPL(airoha_npu_register_event_notifier);
++
++void airoha_npu_unregister_event_notifier(struct airoha_npu *npu,
++					  struct notifier_block *nb)
++{
++	struct airoha_npu_priv *priv;
++
++	if (!npu || !nb)
++		return;
++
++	priv = container_of(npu, struct airoha_npu_priv, npu);
++	blocking_notifier_chain_unregister(&priv->event_notifier, nb);
++}
++EXPORT_SYMBOL_GPL(airoha_npu_unregister_event_notifier);
++
++int airoha_npu_emlsr_update(struct airoha_npu *npu, u16 wcid, u32 meta,
++			    u32 ctl, u32 ba_epoch, u32 ba_state)
++{
++	struct airoha_npu_priv *priv;
++	void __iomem *table, *map, *e;
++	bool armed = ctl & NPU_EMLSR_CTL_ARMED;
++	unsigned int s;
++	unsigned long flags;
++	u8 slot;
++	int ret = 0;
++
++	if (!npu || wcid >= NPU_WCID_SLOT_COUNT)
++		return -EINVAL;
++	if (ctl & ~(NPU_EMLSR_CTL_FLAGS | NPU_EMLSR_CTL_GEN_MASK))
++		return -EINVAL;
++
++	priv = container_of(npu, struct airoha_npu_priv, npu);
++	if (!priv->base)
++		return -ENODEV;
++
++	/* Atomic-context safe: callers include the mac80211 station reset
++	 * iterator, so this path must never sleep.
++	 */
++	spin_lock_irqsave(&priv->emlsr_lock, flags);
++	if (atomic_read(&priv->recovering) || atomic_read(&priv->npu.resetting)) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (!airoha_npu_w3_valid(priv)) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	table = priv->base + NPU_EMLSR_OFFSET;
++	map = priv->base + NPU_WCID_SLOT_OFFSET;
++	slot = readb(map + wcid);
++	/* Slot 255 is reserved for the 0xff untracked sentinel. */
++	if (slot >= NPU_EMLSR_USABLE_SLOTS)
++		slot = NPU_WCID_SLOT_NONE;
++
++	if (!armed) {
++		if (slot != NPU_WCID_SLOT_NONE) {
++			e = table + slot * NPU_EMLSR_ENTRY_SIZE;
++			airoha_npu_w3_active_mask_set(priv, wcid, false);
++			/* Clear active bit before disarming the slot. */
++			wmb();
++			writel(0, e + offsetof(struct airoha_npu_emlsr_entry,
++					       host_ctl));
++			/* Complete host_ctl clear before dropping the map. */
++			wmb();
++			__clear_bit(slot, priv->emlsr_alloc);
++		} else {
++			airoha_npu_w3_active_mask_set(priv, wcid, false);
++		}
++		writeb(NPU_WCID_SLOT_NONE, map + wcid);
++		/* Publish wcid map removal last. */
++		wmb();
++		goto out;
++	}
++
++	if (slot == NPU_WCID_SLOT_NONE) {
++		for (s = 0; s < NPU_EMLSR_USABLE_SLOTS; s++) {
++			e = table + s * NPU_EMLSR_ENTRY_SIZE;
++			if (test_bit(s, priv->emlsr_alloc))
++				continue;
++			if (readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					       host_ctl)) &
++			    NPU_EMLSR_CTL_ARMED)
++				continue;
++			/* Never reuse a slot while firmware still owns state
++			 * or is updating its fw_* fields. Those words are
++			 * host read-only and must not be cleared here.
++			 */
++			if (readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					       fw_sent)) ||
++			    readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					       fw_done)) ||
++			    readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					       fw_state)) ||
++			    readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					       fw_progress)))
++				continue;
++			__set_bit(s, priv->emlsr_alloc);
++			slot = s;
++			break;
++		}
++		if (s == NPU_EMLSR_USABLE_SLOTS) {
++			ret = -ENOSPC;
++			goto out;
++		}
++		e = table + slot * NPU_EMLSR_ENTRY_SIZE;
++		/* Publish the map entry while the slot is still unarmed. Only
++		 * the host-owned header is written; firmware owns fw_*.
++		 */
++		writeb(slot, map + wcid);
++		wmb();
++	}
++
++	e = table + slot * NPU_EMLSR_ENTRY_SIZE;
++	writel(meta, e + offsetof(struct airoha_npu_emlsr_entry, host_meta));
++	writel(ba_epoch, e + offsetof(struct airoha_npu_emlsr_entry,
++				      host_ba_epoch));
++	writel(ba_state, e + offsetof(struct airoha_npu_emlsr_entry,
++				      host_ba_state));
++	/* Publish host fields before publishing host_ctl. */
++	wmb();
++	writel(ctl, e + offsetof(struct airoha_npu_emlsr_entry, host_ctl));
++	/* Publish host_ctl before active mask. */
++	wmb();
++	airoha_npu_w3_active_mask_set(priv, wcid, true);
++	/* Publish active mask before returning to the caller. */
++	wmb();
++
++out:
++	spin_unlock_irqrestore(&priv->emlsr_lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_emlsr_update);
++
+ static const struct airoha_npu_soc_data en7581_npu_soc_data = {
+ 	.fw_rv32 = {
+ 		.name = NPU_EN7581_FIRMWARE_RV32,
+@@ -1386,6 +1923,378 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_npu_ndbg);
+ 
++static int airoha_npu_selfheal_show(struct seq_file *m, void *private)
++{
++	struct airoha_npu_priv *priv = m->private;
++	struct airoha_npu *npu = &priv->npu;
++	u32 hdr = offsetof(struct airoha_npu_w3_sh, header);
++	u32 hs = offsetof(struct airoha_npu_w3_sh, hs);
++	u32 ring = offsetof(struct airoha_npu_w3_sh, ring);
++	u32 inj = offsetof(struct airoha_npu_w3_sh, inject);
++	u32 mib15 = 0, mib16 = 0;
++	u32 magic, version, size;
++	int err = 0, i;
++
++	mutex_lock(&priv->recovery_mutex);
++	if (!priv->base || atomic_read(&priv->recovering) ||
++	    atomic_read(&npu->resetting)) {
++		err = -EBUSY;
++		goto out;
++	}
++
++	regmap_read(npu->regmap, REG_CR_NPU_MIB(15), &mib15);
++	regmap_read(npu->regmap, REG_CR_NPU_MIB(16), &mib16);
++	seq_printf(m,
++		   "mib15: 0x%08x mib16: 0x%08x bypass_mask=0x%02x w3_flags=0x%02x fw_version=%u\n",
++		   mib15, mib16,
++		   (u32)FIELD_GET(NPU_W3_STATUS_BYPASS_MASK, mib16),
++		   (u32)FIELD_GET(NPU_W3_STATUS_FLAGS, mib16),
++		   (u32)FIELD_GET(NPU_W3_STATUS_VERSION, mib16));
++
++	magic = airoha_npu_w3_readl(priv, hdr +
++				    offsetof(struct airoha_npu_w3_header, magic));
++	version = airoha_npu_w3_readl(priv, hdr +
++				      offsetof(struct airoha_npu_w3_header,
++					       version));
++	size = airoha_npu_w3_readl(priv, hdr +
++				   offsetof(struct airoha_npu_w3_header, size));
++	if (!airoha_npu_w3_valid(priv)) {
++		seq_printf(m, "w3: not present (magic=0x%08x version=%u size=0x%x)\n",
++			   magic, version, size);
++		goto out;
++	}
++
++	seq_printf(m,
++		   "w3: magic=0x%08x version=%u size=0x%x flags=0x%08x tick_ms=%u next_tick=%u bypass_mask=0x%08x stall_mask=0x%08x\n",
++		   magic, version, size,
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						flags)),
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						tick_ms)),
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						next_tick)),
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						bypass_mask)),
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						stall_mask)));
++	seq_printf(m,
++		   "w3: wd_beat=%u overrun=%u host_ack_seq=%u prod_seq=%u host_seen=%lld host_dropped=%lld\n",
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						wd_beat)),
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						overrun)),
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						host_ack_seq)),
++		   airoha_npu_w3_readl(priv, hdr +
++				       offsetof(struct airoha_npu_w3_header,
++						prod_seq)),
++		   atomic64_read(&priv->events_seen),
++		   atomic64_read(&priv->events_dropped));
++
++	seq_printf(m, "ring: head=%u tail=%u posted=%u drop=%u coalesce=%u q8_timeout=%u\n",
++		   airoha_npu_w3_readl(priv, ring +
++				       offsetof(struct airoha_npu_w3_ring_ctl,
++						head)),
++		   airoha_npu_w3_readl(priv, ring +
++				       offsetof(struct airoha_npu_w3_ring_ctl,
++						tail)),
++		   airoha_npu_w3_readl(priv, ring +
++				       offsetof(struct airoha_npu_w3_ring_ctl,
++						posted)),
++		   airoha_npu_w3_readl(priv, ring +
++				       offsetof(struct airoha_npu_w3_ring_ctl,
++						drop)),
++		   airoha_npu_w3_readl(priv, ring +
++				       offsetof(struct airoha_npu_w3_ring_ctl,
++						coalesce)),
++		   airoha_npu_w3_readl(priv, ring +
++				       offsetof(struct airoha_npu_w3_ring_ctl,
++						q8_timeout)));
++
++	for (i = 0; i < NPU_NUM_CORES; i++) {
++		u32 h = hs + i * sizeof(struct airoha_npu_w3_hart);
++
++		seq_printf(m,
++			   "hart%d: state=%u reason=0x%08x last_beat=%u last_pc=0x%08x live_pc=0x%08x live_sp=0x%08x live_ra=0x%08x safe=%u trap_valid=%u mcause=0x%08x mepc=0x%08x mtval=0x%08x ra=0x%08x sp=0x%08x bypass_seq=%u miss=%u\n",
++			   i,
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							state)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							reason)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							last_beat)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							last_pc)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							live_pc)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							live_sp)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							live_ra)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							safe)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							trap_valid)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							mcause)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							mepc)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							mtval)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							ra)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							sp)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							bypass_seq)),
++			   airoha_npu_w3_readl(priv, h +
++					       offsetof(struct airoha_npu_w3_hart,
++							miss)));
++	}
++
++	for (i = 0; i < 2; i++) {
++		u32 in = inj + i * sizeof(struct airoha_npu_w3_inject);
++
++		seq_printf(m, "inject[%d]: cmd=0x%08x seq=%u ack=%u result=0x%08x\n",
++			   i,
++			   airoha_npu_w3_readl(priv, in +
++					       offsetof(struct airoha_npu_w3_inject,
++							cmd)),
++			   airoha_npu_w3_readl(priv, in +
++					       offsetof(struct airoha_npu_w3_inject,
++							seq)),
++			   airoha_npu_w3_readl(priv, in +
++					       offsetof(struct airoha_npu_w3_inject,
++							ack)),
++			   airoha_npu_w3_readl(priv, in +
++					       offsetof(struct airoha_npu_w3_inject,
++							result)));
++	}
++
++out:
++	mutex_unlock(&priv->recovery_mutex);
++	return err;
++}
++
++static ssize_t airoha_npu_selfheal_write(struct file *file,
++					 const char __user *user_buf,
++					 size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_npu_priv *priv = m->private;
++	char buf[32];
++	u32 ctl, word;
++	int err;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	strim(buf);
++
++	if (sysfs_streq(buf, "arm"))
++		ctl = NPU_W3_SELFHEAL_ARM;
++	else if (sysfs_streq(buf, "clear"))
++		ctl = NPU_W3_SELFHEAL_CLEAR;
++	else if (sysfs_streq(buf, "strict"))
++		ctl = NPU_W3_SELFHEAL_STRICT;
++	else if (kstrtou32(buf, 0, &ctl) || !ctl ||
++		 (ctl & ~NPU_W3_SELFHEAL_MASK))
++		return -EINVAL;
++
++	word = (NPU_W3_MIB_MAGIC << 16) | ctl;
++	mutex_lock(&priv->recovery_mutex);
++	if (!priv->base || atomic_read(&priv->recovering) ||
++	    atomic_read(&priv->npu.resetting))
++		err = -EBUSY;
++	else
++		err = regmap_write(priv->npu.regmap, REG_CR_NPU_MIB(15),
++				   word);
++	mutex_unlock(&priv->recovery_mutex);
++
++	if (err)
++		return err;
++	return count;
++}
++
++static int airoha_npu_selfheal_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, airoha_npu_selfheal_show, inode->i_private);
++}
++
++static const struct file_operations airoha_npu_selfheal_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_npu_selfheal_open,
++	.read = seq_read,
++	.write = airoha_npu_selfheal_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static ssize_t airoha_npu_fault_inject_write(struct file *file,
++					     const char __user *user_buf,
++					     size_t count, loff_t *ppos)
++{
++	struct airoha_npu_priv *priv = file->private_data;
++	char buf[32], cmd[16];
++	unsigned int hart, mode, dur_ms, dur;
++	u32 word;
++	int err;
++
++	if (!w3_fault_inject)
++		return -EOPNOTSUPP;
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	strim(buf);
++
++	if (sysfs_streq(buf, "0") || sysfs_streq(buf, "clear")) {
++		word = 0;
++	} else if (sscanf(buf, "%u %15s %u %c", &hart, cmd, &dur_ms) == 3) {
++		if ((hart != 5 && hart != 6) || dur_ms > 25500)
++			return -EINVAL;
++		if (!strcmp(cmd, "stall"))
++			mode = NPU_W3_FAULT_MODE_STALL_SAFE;
++		else if (!strcmp(cmd, "trap"))
++			mode = NPU_W3_FAULT_MODE_TRAP_ILLEGAL;
++		else if (!strcmp(cmd, "trap_stall"))
++			mode = NPU_W3_FAULT_MODE_TRAP_STALL;
++		else
++			return -EINVAL;
++		dur = dur_ms ? DIV_ROUND_UP(dur_ms, 100) : 0;
++		word = (NPU_W3_FAULT_MAGIC << 16) |
++		       (mode << 12) | (hart << 8) | dur;
++	} else {
++		return -EINVAL;
++	}
++
++	mutex_lock(&priv->recovery_mutex);
++	if (!priv->base || atomic_read(&priv->recovering) ||
++	    atomic_read(&priv->npu.resetting))
++		err = -EBUSY;
++	else
++		err = regmap_write(priv->npu.regmap, REG_CR_NPU_MIB(14),
++				   word);
++	mutex_unlock(&priv->recovery_mutex);
++
++	if (err)
++		return err;
++	return count;
++}
++
++static const struct file_operations airoha_npu_fault_inject_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = airoha_npu_fault_inject_write,
++	.llseek = noop_llseek,
++};
++
++static int airoha_npu_emlsr_show(struct seq_file *m, void *private)
++{
++	struct airoha_npu_priv *priv = m->private;
++	struct airoha_npu *npu = &priv->npu;
++	s16 slot_wcid[NPU_EMLSR_SLOTS];
++	void __iomem *table, *map;
++	u32 mib16 = 0;
++	unsigned int entries = 0, armed = 0;
++	int slot, wcid, err = 0;
++
++	memset(slot_wcid, -1, sizeof(slot_wcid));
++	mutex_lock(&priv->recovery_mutex);
++	if (!priv->base || atomic_read(&priv->recovering) ||
++	    atomic_read(&npu->resetting)) {
++		err = -EBUSY;
++		goto out;
++	}
++
++	table = priv->base + NPU_EMLSR_OFFSET;
++	map = priv->base + NPU_WCID_SLOT_OFFSET;
++	if (!airoha_npu_w3_valid(priv)) {
++		seq_puts(m, "emlsr: W3 header unavailable\n");
++		goto out;
++	}
++	regmap_read(npu->regmap, REG_CR_NPU_MIB(16), &mib16);
++	for (wcid = 0; wcid < NPU_WCID_SLOT_COUNT; wcid++) {
++		u8 slot_idx = readb(map + wcid);
++
++		if (slot_idx < NPU_EMLSR_USABLE_SLOTS &&
++		    slot_wcid[slot_idx] < 0)
++			slot_wcid[slot_idx] = wcid;
++	}
++
++	seq_printf(m,
++		   "emlsr: slots=%u wcid_map=%u mib16=0x%08x bypass_mask=0x%02x w3_flags=0x%02x fw_version=%u\n",
++		   NPU_EMLSR_SLOTS, NPU_WCID_SLOT_COUNT, mib16,
++		   (u32)FIELD_GET(NPU_W3_STATUS_BYPASS_MASK, mib16),
++		   (u32)FIELD_GET(NPU_W3_STATUS_FLAGS, mib16),
++		   (u32)FIELD_GET(NPU_W3_STATUS_VERSION, mib16));
++
++	for (slot = 0; slot < NPU_EMLSR_USABLE_SLOTS; slot++) {
++		void __iomem *e = table + slot * NPU_EMLSR_ENTRY_SIZE;
++		u32 ctl = readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					     host_ctl));
++		u32 fw_state = readl(e + offsetof(struct airoha_npu_emlsr_entry,
++						  fw_state));
++
++		if (!(ctl & NPU_EMLSR_CTL_ARMED) &&
++		    !(fw_state & NPU_EMLSR_FW_STATE_MASK) &&
++		    slot_wcid[slot] < 0)
++			continue;
++		entries++;
++		if (ctl & NPU_EMLSR_CTL_ARMED)
++			armed++;
++
++		seq_printf(m,
++			   "slot=%d wcid=%d ctl=0x%08x meta=0x%08x ba_epoch=0x%08x ba_state=0x%08x sent=%u done=%u fw_state=0x%08x fw_progress=0x%08x\n",
++			   slot, slot_wcid[slot], ctl,
++			   readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					      host_meta)),
++			   readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					      host_ba_epoch)),
++			   readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					      host_ba_state)),
++			   readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					      fw_sent)),
++			   readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					      fw_done)),
++			   fw_state,
++			   readl(e + offsetof(struct airoha_npu_emlsr_entry,
++					      fw_progress)));
++	}
++	seq_printf(m, "emlsr: entries=%u armed=%u\n", entries, armed);
++
++out:
++	mutex_unlock(&priv->recovery_mutex);
++	return err;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_npu_emlsr);
++
+ static void airoha_npu_remove_debugfs(void *data)
+ {
+ 	debugfs_remove_recursive(data);
+@@ -1412,11 +2321,19 @@
+ 	npu = &priv->npu;
+ 	priv->base = base;
+ 	BLOCKING_INIT_NOTIFIER_HEAD(&priv->wdt_notifier);
++	BLOCKING_INIT_NOTIFIER_HEAD(&priv->event_notifier);
+ 	mutex_init(&priv->recovery_mutex);
++	spin_lock_init(&priv->emlsr_lock);
++	spin_lock_init(&priv->event_lock);
+ 	atomic_set(&priv->recovering, 0);
+ 	atomic_set(&npu->resetting, 0);
+ 	priv->last_wdt_core = -1;
+ 
++	err = devm_work_autocancel(dev, &priv->event_work,
++				   airoha_npu_event_work);
++	if (err)
++		return err;
++
+ 	priv->rst = devm_reset_control_get_optional_exclusive(dev, "npu");
+ 	if (IS_ERR(priv->rst))
+ 		return dev_err_probe(dev, PTR_ERR(priv->rst),
+@@ -1532,6 +2449,14 @@
+ 				    &airoha_npu_reload_fops);
+ 		debugfs_create_file("ndbg", 0400, priv->debugfs_dir, priv,
+ 				    &airoha_npu_ndbg_fops);
++		debugfs_create_file("selfheal", 0644, priv->debugfs_dir, priv,
++				    &airoha_npu_selfheal_fops);
++		debugfs_create_file("emlsr", 0444, priv->debugfs_dir, priv,
++				    &airoha_npu_emlsr_fops);
++		if (w3_fault_inject)
++			debugfs_create_file("fault_inject", 0200,
++					    priv->debugfs_dir, priv,
++					    &airoha_npu_fault_inject_fops);
+ 		err = devm_add_action_or_reset(dev, airoha_npu_remove_debugfs,
+ 					       priv->debugfs_dir);
+ 		if (err)
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -220,6 +220,38 @@
+ 	AIROHA_NPU_WDT_FAILED,
+ };
+ 
++enum airoha_npu_event_type {
++	AIROHA_NPU_EVT_HART_STATE,
++	AIROHA_NPU_EVT_EMLSR_STALL,
++	AIROHA_NPU_EVT_EMLSR_CLEAR,
++};
++
++struct airoha_npu_event {
++	u32 type;
++	u32 seq;
++	u32 hart;
++	u32 state;
++	u32 wcid;
++	u32 link_id;
++	u32 band;
++	u32 reason;
++	u32 gen;
++	u32 mld;
++	u32 flags;
++	u32 bypass_mask;
++	u32 tx_inflight;
++	u32 tx_done_delta;
++	u32 ba_epoch;
++	u32 stall_ticks;
++	u32 mcause;
++	u32 mepc;
++	u32 mtval;
++	u32 ra;
++	u32 sp;
++	u32 live_pc;
++	u32 live_sp;
++};
++
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ struct airoha_npu *airoha_npu_get(struct device *dev);
+ void airoha_npu_put(struct airoha_npu *npu);
+@@ -227,6 +259,12 @@
+ 				     struct notifier_block *nb);
+ void airoha_npu_unregister_wdt_notifier(struct airoha_npu *npu,
+ 					struct notifier_block *nb);
++int airoha_npu_register_event_notifier(struct airoha_npu *npu,
++				       struct notifier_block *nb);
++void airoha_npu_unregister_event_notifier(struct airoha_npu *npu,
++					  struct notifier_block *nb);
++int airoha_npu_emlsr_update(struct airoha_npu *npu, u16 wcid, u32 meta,
++			    u32 ctl, u32 ba_epoch, u32 ba_state);
+ 
+ static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
+ {
+@@ -295,6 +333,24 @@
+ {
+ }
+ 
++static inline int airoha_npu_register_event_notifier(struct airoha_npu *npu,
++						     struct notifier_block *nb)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void airoha_npu_unregister_event_notifier(struct airoha_npu *npu,
++							struct notifier_block *nb)
++{
++}
++
++static inline int airoha_npu_emlsr_update(struct airoha_npu *npu, u16 wcid,
++					  u32 meta, u32 ctl, u32 ba_epoch,
++					  u32 ba_state)
++{
++	return -EOPNOTSUPP;
++}
++
+ static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
+ {
+ 	return -EOPNOTSUPP;

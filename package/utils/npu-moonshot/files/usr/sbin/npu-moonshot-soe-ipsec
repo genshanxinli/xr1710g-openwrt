@@ -1,0 +1,901 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Path B helper: precheck, install and roll back a narrowly scoped IPv4 ESP
+# tunnel packet-offload configuration on the Airoha EN7581 SOE (0x1fbfa000).
+#
+# This helper deliberately does not implement PPPoE, GRE, IPv6, transport mode,
+# ESN, dynamic NAT-T ports, mark/if_id or non-infinite lifetimes.
+
+set -eu
+
+NPU_MOONSHOT_LIB="${NPU_MOONSHOT_LIB:-/usr/share/npu-moonshot/common.sh}"
+if [ ! -r "$NPU_MOONSHOT_LIB" ]; then
+	if ! npu_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd); then
+		npu_script_dir=""
+	fi
+	if [ -n "$npu_script_dir" ] && [ -r "$npu_script_dir/../share/npu-moonshot/common.sh" ]; then
+		NPU_MOONSHOT_LIB="$npu_script_dir/../share/npu-moonshot/common.sh"
+	fi
+fi
+if [ ! -r "$NPU_MOONSHOT_LIB" ]; then
+	printf '%s: error: cannot read common library: %s\n' "${0##*/}" "$NPU_MOONSHOT_LIB" >&2
+	exit 1
+fi
+# shellcheck source=../share/npu-moonshot/common.sh
+. "$NPU_MOONSHOT_LIB"
+
+DRY_RUN=0
+CMD=""
+STATE_FILE=""
+
+DEV=""
+LOCAL_IP=""
+REMOTE_IP=""
+SPI_OUT=""
+SPI_IN=""
+TS_LOCAL=""
+TS_REMOTE=""
+KEY_OUT_FILE=""
+KEY_IN_FILE=""
+AUTH_KEY_OUT_FILE=""
+AUTH_KEY_IN_FILE=""
+ALG="gcm"
+ICV_BITS=""
+AUTH_ALG="sha256"
+REPLAY_WINDOW="64"
+NAT_T=0
+SET_HW_OFFLOAD=0
+
+KEY_OUT=""
+KEY_IN=""
+AUTH_KEY_OUT=""
+AUTH_KEY_IN=""
+SPI_OUT_HEX=""
+SPI_IN_HEX=""
+AUTH_ALG_STR=""
+
+PRE_FAIL=0
+PRE_WARN=0
+
+ADDED_OUT_STATE=0
+ADDED_IN_STATE=0
+ADDED_IN_POLICY=0
+ADDED_OUT_POLICY=0
+
+usage() {
+	cat <<'EOF'
+Usage: npu-moonshot-soe-ipsec [GLOBAL] COMMAND [OPTIONS]
+
+Path B precheck/install/rollback for Airoha EN7581 SOE IPv4 ESP packet
+offload. XFRM SA state is bound to an IPoE WAN device (normally wan/gdm2 or a
+DSA user port). Router Flash is never written.
+
+Commands:
+  precheck [OPTIONS]   Validate configuration, keys, SOE device and conflicts.
+  install  [OPTIONS]   Precheck, install two SAs + inbound software policy +
+                       outbound offload policy transactionally, then verify.
+  rollback [OPTIONS]   Delete only the managed policies and SAs (idempotent).
+                       Reads values from --state-file when not supplied.
+  status [OPTIONS]     Show the saved state and XFRM state (keys hidden).
+
+Global options (before or after COMMAND):
+  --dry-run             Print redacted actions without changing XFRM/state.
+  --state-file FILE     State path (default: /var/run/npu-moonshot/soe-ipsec.state).
+  -h, --help            Show this help.
+
+Configuration options:
+  --dev DEV             IPoE WAN netdev (default: required for precheck/install).
+  --local-ip IPv4       Local outer tunnel endpoint address.
+  --remote-ip IPv4      Remote outer tunnel endpoint address.
+  --ts-local CIDR       Local inner traffic selector (IPv4, e.g. 10.0.0.0/24).
+  --ts-remote CIDR      Remote inner traffic selector (IPv4, e.g. 10.1.0.0/24).
+  --spi-out SPI         Outbound SPI (default 0x100).
+  --spi-in SPI          Inbound SPI (default 0x200).
+  --replay-window N     Inbound replay window: 0, 64, 128, 192 or 256
+                        (default 64). The outbound SA always uses window 0,
+                        as required by XFRM/iproute2 for output SAs.
+  --nat-t               Use fixed RFC 3948 ESP-in-UDP on ports 4500/4500.
+  --alg gcm|cbc         AEAD rfc4106(gcm(aes)) (default) or cbc(aes)+HMAC.
+  --icv-bits N          64/96/128 for GCM; 96 (SHA-1) or 128 (SHA-256) for CBC.
+  --auth-alg sha1|sha256 CBC authentication hash (default sha256).
+  --key-out-file FILE   Outbound key: GCM key+salt, or cbc(aes) key for CBC.
+  --key-in-file FILE    Inbound key with the same format.
+  --auth-key-out-file FILE  Outbound HMAC key (CBC mode only).
+  --auth-key-in-file FILE   Inbound HMAC key (CBC mode only).
+  --set-hw-offload      install: run `ethtool -K DEV esp-hw-offload on` if off.
+
+Key files contain text hex (optional 0x prefix, whitespace ignored).
+  GCM: 20/28/36 bytes (AES-128/192/256 + 4-byte salt), ICV 64/96/128.
+  CBC: cbc(aes) key 16/24/32 bytes; hmac(sha1) 20-byte key/96-bit ICV, or
+       hmac(sha256) 32-byte key/128-bit ICV.
+
+Unsupported by design: PPPoE/ppp netdevs, GRE, IPv6 outer/inner, transport
+mode, ESN, dynamic NAT-T ports, mark/if_id, multiple SAs, nonzero lifetimes.
+
+Environment (testing): NPU_SYSROOT, NPU_MOONSHOT_LIB.
+EOF
+}
+
+pre_pass() {
+	printf 'PASS: %s\n' "$*"
+}
+
+pre_fail() {
+	PRE_FAIL=$((PRE_FAIL + 1))
+	printf 'FAIL: %s\n' "$*"
+}
+
+pre_warn() {
+	PRE_WARN=$((PRE_WARN + 1))
+	printf 'WARN: %s\n' "$*"
+}
+
+canonical_ipv4() {
+	npu_ipv4_to_int "$1" >/dev/null 2>&1 || return 1
+	printf '%s\n' "$1"
+}
+
+validate_device() {
+	npu_valid_ifname "$DEV" || npu_die "invalid --dev name: $DEV"
+	case "$DEV" in
+	ppp* | wg* | tun* | tap* | gre* | gretap* | ip6tnl* | sit* | ifb* | br* | bond* | veth* | dummy*)
+		npu_die "--dev $DEV is not a supported SOE binding; use IPoE wan/gdm2 or a DSA user port (pppoe-wan is unsupported)"
+		;;
+	esac
+}
+
+validate_keys() {
+	npu_is_gcm=0
+	case "$ALG" in
+	gcm) npu_is_gcm=1 ;;
+	cbc) npu_is_gcm=0 ;;
+	esac
+	[ -r "$KEY_OUT_FILE" ] || npu_die "cannot read --key-out-file: $KEY_OUT_FILE"
+	[ -r "$KEY_IN_FILE" ] || npu_die "cannot read --key-in-file: $KEY_IN_FILE"
+	npu_warn_if_key_readable "$KEY_OUT_FILE"
+	npu_warn_if_key_readable "$KEY_IN_FILE"
+	KEY_OUT=$(npu_read_hex_key "$KEY_OUT_FILE") ||
+		npu_die "invalid hex key in --key-out-file: $KEY_OUT_FILE"
+	KEY_IN=$(npu_read_hex_key "$KEY_IN_FILE") ||
+		npu_die "invalid hex key in --key-in-file: $KEY_IN_FILE"
+	npu_key_out_len=$(((${#KEY_OUT} - 2) / 2))
+	npu_key_in_len=$(((${#KEY_IN} - 2) / 2))
+	if [ "$npu_is_gcm" = "1" ]; then
+		case "$npu_key_out_len" in
+		20 | 28 | 36) ;;
+		*) npu_die "GCM outbound key must be 20, 28 or 36 bytes (AES key + 4-byte salt); got $npu_key_out_len" ;;
+		esac
+		case "$npu_key_in_len" in
+		20 | 28 | 36) ;;
+		*) npu_die "GCM inbound key must be 20, 28 or 36 bytes (AES key + 4-byte salt); got $npu_key_in_len" ;;
+		esac
+		if [ -n "$AUTH_KEY_OUT_FILE" ] || [ -n "$AUTH_KEY_IN_FILE" ]; then
+			npu_die "--auth-key-*-file is valid only with --alg cbc"
+		fi
+		case "$ICV_BITS" in
+		"" | 64 | 96 | 128) ICV_BITS="${ICV_BITS:-128}" ;;
+		*) npu_die "GCM --icv-bits must be 64, 96 or 128" ;;
+		esac
+		return 0
+	fi
+	if [ -z "$AUTH_KEY_OUT_FILE" ] || [ -z "$AUTH_KEY_IN_FILE" ]; then
+		npu_die "CBC mode requires --auth-key-out-file and --auth-key-in-file"
+	fi
+	[ -r "$AUTH_KEY_OUT_FILE" ] || npu_die "cannot read --auth-key-out-file: $AUTH_KEY_OUT_FILE"
+	[ -r "$AUTH_KEY_IN_FILE" ] || npu_die "cannot read --auth-key-in-file: $AUTH_KEY_IN_FILE"
+	npu_warn_if_key_readable "$AUTH_KEY_OUT_FILE"
+	npu_warn_if_key_readable "$AUTH_KEY_IN_FILE"
+	AUTH_KEY_OUT=$(npu_read_hex_key "$AUTH_KEY_OUT_FILE") ||
+		npu_die "invalid hex key in --auth-key-out-file: $AUTH_KEY_OUT_FILE"
+	AUTH_KEY_IN=$(npu_read_hex_key "$AUTH_KEY_IN_FILE") ||
+		npu_die "invalid hex key in --auth-key-in-file: $AUTH_KEY_IN_FILE"
+	npu_auth_out_len=$(((${#AUTH_KEY_OUT} - 2) / 2))
+	npu_auth_in_len=$(((${#AUTH_KEY_IN} - 2) / 2))
+	case "$npu_key_out_len" in 16 | 24 | 32) ;; *) npu_die "CBC outbound cbc(aes) key must be 16, 24 or 32 bytes" ;; esac
+	case "$npu_key_in_len" in 16 | 24 | 32) ;; *) npu_die "CBC inbound cbc(aes) key must be 16, 24 or 32 bytes" ;; esac
+	case "$AUTH_ALG" in
+	sha1)
+		AUTH_ALG_STR='hmac(sha1)'
+		if [ "$npu_auth_out_len" -ne 20 ] || [ "$npu_auth_in_len" -ne 20 ]; then
+			npu_die "hmac(sha1) keys must be 20 bytes"
+		fi
+		npu_expected_icv=96
+		;;
+	sha256)
+		AUTH_ALG_STR='hmac(sha256)'
+		if [ "$npu_auth_out_len" -ne 32 ] || [ "$npu_auth_in_len" -ne 32 ]; then
+			npu_die "hmac(sha256) keys must be 32 bytes"
+		fi
+		npu_expected_icv=128
+		;;
+	*)
+		npu_die "--auth-alg must be sha1 or sha256"
+		;;
+	esac
+	if [ -z "$ICV_BITS" ]; then
+		ICV_BITS="$npu_expected_icv"
+	elif [ "$ICV_BITS" != "$npu_expected_icv" ]; then
+		npu_die "CBC --icv-bits for $AUTH_ALG must be $npu_expected_icv"
+	fi
+}
+
+validate_static_config() {
+	npu_mode_rollback="${1:-0}"
+	[ -n "$DEV" ] || npu_die "--dev is required"
+	[ -n "$LOCAL_IP" ] || npu_die "--local-ip is required"
+	[ -n "$REMOTE_IP" ] || npu_die "--remote-ip is required"
+	validate_device
+	LOCAL_IP=$(canonical_ipv4 "$LOCAL_IP") || npu_die "invalid IPv4 --local-ip"
+	REMOTE_IP=$(canonical_ipv4 "$REMOTE_IP") || npu_die "invalid IPv4 --remote-ip"
+	[ "$LOCAL_IP" != "$REMOTE_IP" ] || npu_die "local and remote outer addresses must differ"
+	[ -n "$SPI_OUT" ] || SPI_OUT="0x100"
+	[ -n "$SPI_IN" ] || SPI_IN="0x200"
+	npu_spi_out_dec=$(npu_u32_value "$SPI_OUT") || npu_die "invalid --spi-out: $SPI_OUT"
+	npu_spi_in_dec=$(npu_u32_value "$SPI_IN") || npu_die "invalid --spi-in: $SPI_IN"
+	[ "$npu_spi_out_dec" -ne 0 ] || npu_die "--spi-out must be nonzero"
+	[ "$npu_spi_in_dec" -ne 0 ] || npu_die "--spi-in must be nonzero"
+	[ "$npu_spi_out_dec" -ne "$npu_spi_in_dec" ] || npu_die "outbound and inbound SPIs must differ"
+	SPI_OUT_HEX=$(npu_hex32 "$npu_spi_out_dec")
+	SPI_IN_HEX=$(npu_hex32 "$npu_spi_in_dec")
+	if [ "$npu_mode_rollback" = "1" ]; then
+		[ -n "$TS_LOCAL" ] || npu_die "--ts-local is required when no state file provides it"
+		[ -n "$TS_REMOTE" ] || npu_die "--ts-remote is required when no state file provides it"
+	fi
+	[ -n "$TS_LOCAL" ] || npu_die "--ts-local is required"
+	[ -n "$TS_REMOTE" ] || npu_die "--ts-remote is required"
+	case "$TS_LOCAL" in *:*) npu_die "--ts-local must be IPv4" ;; esac
+	case "$TS_REMOTE" in *:*) npu_die "--ts-remote must be IPv4" ;; esac
+	TS_LOCAL=$(npu_normalize_cidr "$TS_LOCAL") || npu_die "invalid IPv4 --ts-local: $TS_LOCAL"
+	TS_REMOTE=$(npu_normalize_cidr "$TS_REMOTE") || npu_die "invalid IPv4 --ts-remote: $TS_REMOTE"
+	[ "$npu_mode_rollback" = "1" ] && return 0
+	[ -n "$KEY_OUT_FILE" ] || npu_die "--key-out-file is required"
+	[ -n "$KEY_IN_FILE" ] || npu_die "--key-in-file is required"
+	case "$REPLAY_WINDOW" in
+	0 | 64 | 128 | 192 | 256) ;;
+	*) npu_die "--replay-window must be 0, 64, 128, 192 or 256" ;;
+	esac
+	case "$ALG" in
+	gcm | aead | 'rfc4106(gcm(aes))') ALG="gcm" ;;
+	cbc | cbcmac | authenc) ALG="cbc" ;;
+	*) npu_die "--alg must be gcm or cbc" ;;
+	esac
+	validate_keys
+}
+
+load_state_file() {
+	[ -f "$STATE_FILE" ] || return 0
+	[ -r "$STATE_FILE" ] || npu_die "state file is not readable: $STATE_FILE"
+	while IFS='=' read -r npu_skey npu_sval || [ -n "${npu_skey:-}" ]; do
+		npu_sval=$(printf '%s' "${npu_sval:-}" | tr -d '\r')
+		case "$npu_skey" in
+		DEV) [ -n "$DEV" ] || DEV="$npu_sval" ;;
+		LOCAL_IP) [ -n "$LOCAL_IP" ] || LOCAL_IP="$npu_sval" ;;
+		REMOTE_IP) [ -n "$REMOTE_IP" ] || REMOTE_IP="$npu_sval" ;;
+		SPI_OUT) [ -n "$SPI_OUT" ] || SPI_OUT="$npu_sval" ;;
+		SPI_IN) [ -n "$SPI_IN" ] || SPI_IN="$npu_sval" ;;
+		TS_LOCAL) [ -n "$TS_LOCAL" ] || TS_LOCAL="$npu_sval" ;;
+		TS_REMOTE) [ -n "$TS_REMOTE" ] || TS_REMOTE="$npu_sval" ;;
+		esac
+	done <"$STATE_FILE"
+}
+
+save_state_file() {
+	npu_state_dir=$(dirname "$STATE_FILE")
+	mkdir -p -m 0700 "$npu_state_dir"
+	npu_tmp=$(umask 077; printf '%s/.soe-ipsec.tmp.%s\n' "$npu_state_dir" "$$")
+	(
+		umask 077
+		{
+			printf 'VERSION=1\n'
+			printf 'DEV=%s\n' "$DEV"
+			printf 'LOCAL_IP=%s\n' "$LOCAL_IP"
+			printf 'REMOTE_IP=%s\n' "$REMOTE_IP"
+			printf 'SPI_OUT=%s\n' "$SPI_OUT_HEX"
+			printf 'SPI_IN=%s\n' "$SPI_IN_HEX"
+			printf 'TS_LOCAL=%s\n' "$TS_LOCAL"
+			printf 'TS_REMOTE=%s\n' "$TS_REMOTE"
+			printf 'ALG=%s\n' "$ALG"
+			printf 'REPLAY_WINDOW=%s\n' "$REPLAY_WINDOW"
+			printf 'NAT_T=%s\n' "$NAT_T"
+		} >"$npu_tmp"
+		chmod 600 "$npu_tmp"
+		mv -f "$npu_tmp" "$STATE_FILE"
+	) || {
+		rm -f "$npu_tmp"
+		return 1
+	}
+}
+
+lock_state() {
+	npu_state_dir=$(dirname "$STATE_FILE")
+	mkdir -p -m 0700 "$npu_state_dir"
+	npu_require_cmd flock
+	exec 9>"$npu_state_dir/soe-ipsec.lock"
+	if ! flock -n 9; then
+		npu_die "another npu-moonshot-soe-ipsec operation is in progress"
+	fi
+}
+
+check_device_netdev() {
+	if [ -d "$(npu_path "/sys/class/net/$DEV")" ]; then
+		pre_pass "netdev $DEV exists"
+	else
+		pre_fail "netdev $DEV does not exist"
+	fi
+}
+
+check_soe_device_tree() {
+	npu_dt="$(npu_path /sys/firmware/devicetree/base/soe@1fbfa000)"
+	if [ -d "$npu_dt" ]; then
+		if [ -r "$npu_dt/compatible" ]; then
+			if tr '\000' ' ' <"$npu_dt/compatible" | grep -q 'airoha,en7581-soe'; then
+				pre_pass "SOE DT node $NPU_SOE_BASE ($NPU_SOE_SIZE) present with compatible airoha,en7581-soe"
+			else
+				pre_fail "SOE DT node soe@1fbfa000 has an unexpected compatible string"
+			fi
+		else
+		pre_pass "SOE DT node $NPU_SOE_BASE ($NPU_SOE_SIZE) present"
+		fi
+	else
+		pre_fail "SOE DT node $(npu_path /sys/firmware/devicetree/base/soe@1fbfa000) is missing"
+	fi
+}
+
+check_kernel_support() {
+	if ! npu_have ip; then
+		pre_fail "ip command is missing; install ip-full"
+		return 0
+	fi
+	if ip xfrm state help 2>&1 | grep -q 'offload'; then
+		pre_pass "iproute2 supports XFRM offload syntax"
+	else
+		pre_fail "iproute2 lacks XFRM offload support; install ip-full"
+	fi
+	if [ -e "$(npu_path /sys/module/esp4_offload)" ] ||
+		{ [ -r "$(npu_path /proc/modules)" ] && grep -q '^esp4_offload ' "$(npu_path /proc/modules)"; }; then
+		pre_pass "esp4_offload is available"
+	else
+		pre_fail "esp4_offload is not loaded/built-in"
+	fi
+	if [ -e "$(npu_path /sys/module/nf_flow_table)" ] &&
+		[ -e "$(npu_path /sys/module/nf_flow_table_inet)" ]; then
+		pre_pass "nf_flow_table and nf_flow_table_inet are available"
+	else
+		pre_warn "nf_flow_table/nf_flow_table_inet not visible; confirm flowtable modules"
+	fi
+	if [ -r "$(npu_path /sys/class/net/$DEV/device/driver)" ] ||
+		[ -L "$(npu_path /sys/class/net/$DEV/device/driver)" ]; then
+		npu_drv=$(basename "$(readlink "$(npu_path /sys/class/net/$DEV/device/driver)" 2>/dev/null || printf 'unknown')")
+		case "$npu_drv" in
+		*airoha*) pre_pass "device driver is $npu_drv" ;;
+		*) pre_warn "device driver is $npu_drv (expected airoha_eth or DSA proxy)" ;;
+		esac
+	fi
+}
+
+check_ethtool_offload() {
+	if ! npu_have ethtool; then
+		pre_fail "ethtool is missing"
+		return 0
+	fi
+	if ! npu_ethtool=$(ethtool -k "$DEV" 2>/dev/null); then
+		pre_fail "ethtool -k $DEV failed"
+		return 0
+	fi
+	if printf '%s\n' "$npu_ethtool" | grep -Eq '^[[:space:]]*esp-hw-offload:[[:space:]]*on([[:space:]]|$)'; then
+		pre_pass "esp-hw-offload is on for $DEV"
+	elif [ "$npu_install_mode" = "1" ] && [ "$SET_HW_OFFLOAD" = "1" ] && [ "$DRY_RUN" = "1" ]; then
+		pre_pass "esp-hw-offload is off for $DEV; dry-run would enable it with ethtool -K"
+	elif [ "$npu_install_mode" = "1" ] && [ "$SET_HW_OFFLOAD" = "1" ]; then
+		if ethtool -K "$DEV" esp-hw-offload on >/dev/null 2>&1 &&
+			ethtool -k "$DEV" 2>/dev/null | grep -Eq '^[[:space:]]*esp-hw-offload:[[:space:]]*on([[:space:]]|$)'; then
+			pre_pass "esp-hw-offload enabled on $DEV"
+		else
+			pre_fail "could not enable esp-hw-offload on $DEV"
+		fi
+	else
+		pre_fail "esp-hw-offload is off for $DEV (use --set-hw-offload with install to enable)"
+	fi
+}
+
+check_route_and_conflicts() {
+	if npu_have ip; then
+		npu_default_route=$(ip -4 route show default 2>/dev/null || true)
+		case "$npu_default_route" in
+		*" dev ppp"*)
+			pre_fail "IPv4 default route uses PPPoE (${npu_default_route}); Path B P1 requires IPoE WAN"
+			;;
+		*)
+			pre_pass "IPv4 default route does not use PPPoE"
+			;;
+		esac
+		npu_conflict=$(ip xfrm state list src "$LOCAL_IP" dst "$REMOTE_IP" proto esp spi "$SPI_OUT_HEX" 2>/dev/null || true)
+		if [ -n "$npu_conflict" ]; then
+			pre_fail "outbound SA conflict exists for $LOCAL_IP -> $REMOTE_IP SPI $SPI_OUT_HEX"
+		else
+			pre_pass "no outbound SA conflict for SPI $SPI_OUT_HEX"
+		fi
+		npu_conflict=$(ip xfrm state list src "$REMOTE_IP" dst "$LOCAL_IP" proto esp spi "$SPI_IN_HEX" 2>/dev/null || true)
+		if [ -n "$npu_conflict" ]; then
+			pre_fail "inbound SA conflict exists for $REMOTE_IP -> $LOCAL_IP SPI $SPI_IN_HEX"
+		else
+			pre_pass "no inbound SA conflict for SPI $SPI_IN_HEX"
+		fi
+		npu_conflict=$(ip xfrm policy list src "$TS_LOCAL" dst "$TS_REMOTE" dir out 2>/dev/null || true)
+		if [ -n "$npu_conflict" ]; then
+			pre_fail "outbound XFRM policy conflict exists for $TS_LOCAL -> $TS_REMOTE"
+		else
+			pre_pass "no outbound policy conflict for $TS_LOCAL -> $TS_REMOTE"
+		fi
+		npu_conflict=$(ip xfrm policy list src "$TS_REMOTE" dst "$TS_LOCAL" dir in 2>/dev/null || true)
+		if [ -n "$npu_conflict" ]; then
+			pre_fail "inbound XFRM policy conflict exists for $TS_REMOTE -> $TS_LOCAL"
+		else
+			pre_pass "no inbound policy conflict for $TS_REMOTE -> $TS_LOCAL"
+		fi
+	fi
+}
+
+run_hardware_precheck() {
+	npu_install_mode="${1:-0}"
+	PRE_FAIL=0
+	PRE_WARN=0
+	printf 'SOE IPv4 ESP packet-offload precheck: dev=%s local=%s remote=%s\n' \
+		"$DEV" "$LOCAL_IP" "$REMOTE_IP"
+	check_device_netdev
+	check_soe_device_tree
+	check_kernel_support
+	check_ethtool_offload
+	check_route_and_conflicts
+	printf 'Summary: warn=%s fail=%s\n' "$PRE_WARN" "$PRE_FAIL"
+	if [ "$PRE_FAIL" -gt 0 ]; then
+		return 1
+	fi
+	return 0
+}
+
+add_out_state() {
+	set -- xfrm state add src "$LOCAL_IP" dst "$REMOTE_IP" proto esp spi "$SPI_OUT_HEX" \
+		mode tunnel replay-window 0
+	if [ "$ALG" = "gcm" ]; then
+		set -- "$@" aead 'rfc4106(gcm(aes))' "$KEY_OUT" "$ICV_BITS"
+	else
+		set -- "$@" auth-trunc "$AUTH_ALG_STR" "$AUTH_KEY_OUT" "$ICV_BITS" \
+			enc 'cbc(aes)' "$KEY_OUT"
+	fi
+	if [ "$NAT_T" = "1" ]; then
+		set -- "$@" encap espinudp 4500 4500 0.0.0.0
+	fi
+	set -- "$@" offload packet dev "$DEV" dir out
+	if [ "$DRY_RUN" = "1" ]; then
+		if [ "$ALG" = "gcm" ]; then
+			npu_alg_desc="aead rfc4106(gcm(aes)) 0x<redacted> $ICV_BITS"
+		else
+			npu_alg_desc="auth-trunc $AUTH_ALG_STR 0x<redacted> $ICV_BITS enc cbc(aes) 0x<redacted>"
+		fi
+		if [ "$NAT_T" = "1" ]; then
+			npu_encap_desc=" encap espinudp 4500 4500 0.0.0.0"
+		else
+			npu_encap_desc=""
+		fi
+		printf 'ip xfrm state add src %s dst %s proto esp spi %s mode tunnel replay-window 0 %s%s offload packet dev %s dir out\n' \
+			"$LOCAL_IP" "$REMOTE_IP" "$SPI_OUT_HEX" \
+			"$npu_alg_desc" "$npu_encap_desc" "$DEV"
+		return 0
+	fi
+	ip "$@"
+}
+
+add_in_state() {
+	set -- xfrm state add src "$REMOTE_IP" dst "$LOCAL_IP" proto esp spi "$SPI_IN_HEX" \
+		mode tunnel replay-window "$REPLAY_WINDOW"
+	if [ "$ALG" = "gcm" ]; then
+		set -- "$@" aead 'rfc4106(gcm(aes))' "$KEY_IN" "$ICV_BITS"
+	else
+		set -- "$@" auth-trunc "$AUTH_ALG_STR" "$AUTH_KEY_IN" "$ICV_BITS" \
+			enc 'cbc(aes)' "$KEY_IN"
+	fi
+	if [ "$NAT_T" = "1" ]; then
+		set -- "$@" encap espinudp 4500 4500 0.0.0.0
+	fi
+	set -- "$@" offload packet dev "$DEV" dir in
+	if [ "$DRY_RUN" = "1" ]; then
+		if [ "$ALG" = "gcm" ]; then
+			npu_alg_desc="aead rfc4106(gcm(aes)) 0x<redacted> $ICV_BITS"
+		else
+			npu_alg_desc="auth-trunc $AUTH_ALG_STR 0x<redacted> $ICV_BITS enc cbc(aes) 0x<redacted>"
+		fi
+		if [ "$NAT_T" = "1" ]; then
+			npu_encap_desc=" encap espinudp 4500 4500 0.0.0.0"
+		else
+			npu_encap_desc=""
+		fi
+		printf 'ip xfrm state add src %s dst %s proto esp spi %s mode tunnel replay-window %s %s%s offload packet dev %s dir in\n' \
+			"$REMOTE_IP" "$LOCAL_IP" "$SPI_IN_HEX" "$REPLAY_WINDOW" \
+			"$npu_alg_desc" "$npu_encap_desc" "$DEV"
+		return 0
+	fi
+	ip "$@"
+}
+
+add_in_policy() {
+	set -- xfrm policy add src "$TS_REMOTE" dst "$TS_LOCAL" dir in \
+		tmpl src "$REMOTE_IP" dst "$LOCAL_IP" proto esp mode tunnel
+	if [ "$DRY_RUN" = "1" ]; then
+		printf 'ip %s\n' "$*"
+		return 0
+	fi
+	ip "$@"
+}
+
+add_out_policy() {
+	set -- xfrm policy add src "$TS_LOCAL" dst "$TS_REMOTE" dir out \
+		tmpl src "$LOCAL_IP" dst "$REMOTE_IP" proto esp mode tunnel \
+		offload packet dev "$DEV"
+	if [ "$DRY_RUN" = "1" ]; then
+		printf 'ip %s\n' "$*"
+		return 0
+	fi
+	ip "$@"
+}
+
+cleanup_created() {
+	[ "$DRY_RUN" = "0" ] || return 0
+	if [ "$ADDED_OUT_POLICY" = "1" ]; then
+		ip xfrm policy delete src "$TS_LOCAL" dst "$TS_REMOTE" dir out >/dev/null 2>&1 || true
+		ADDED_OUT_POLICY=0
+	fi
+	if [ "$ADDED_IN_POLICY" = "1" ]; then
+		ip xfrm policy delete src "$TS_REMOTE" dst "$TS_LOCAL" dir in >/dev/null 2>&1 || true
+		ADDED_IN_POLICY=0
+	fi
+	if [ "$ADDED_IN_STATE" = "1" ]; then
+		ip xfrm state delete src "$REMOTE_IP" dst "$LOCAL_IP" proto esp spi "$SPI_IN_HEX" >/dev/null 2>&1 || true
+		ADDED_IN_STATE=0
+	fi
+	if [ "$ADDED_OUT_STATE" = "1" ]; then
+		ip xfrm state delete src "$LOCAL_IP" dst "$REMOTE_IP" proto esp spi "$SPI_OUT_HEX" >/dev/null 2>&1 || true
+		ADDED_OUT_STATE=0
+	fi
+}
+
+verify_installed() {
+	if [ "$DRY_RUN" = "1" ]; then
+		return 0
+	fi
+	npu_out=$(ip xfrm state list src "$LOCAL_IP" dst "$REMOTE_IP" proto esp spi "$SPI_OUT_HEX" 2>/dev/null || true)
+	if printf '%s\n' "$npu_out" | grep -Fq "crypto offload parameters: dev $DEV dir out mode packet"; then
+		pre_pass "outbound SA $SPI_OUT_HEX is packet-offloaded on $DEV"
+	else
+		npu_err "outbound SA verification failed: missing packet offload on $DEV dir out"
+		return 1
+	fi
+	npu_out=$(ip xfrm state list src "$REMOTE_IP" dst "$LOCAL_IP" proto esp spi "$SPI_IN_HEX" 2>/dev/null || true)
+	if printf '%s\n' "$npu_out" | grep -Fq "crypto offload parameters: dev $DEV dir in mode packet"; then
+		pre_pass "inbound SA $SPI_IN_HEX is packet-offloaded on $DEV"
+	else
+		npu_err "inbound SA verification failed: missing packet offload on $DEV dir in"
+		return 1
+	fi
+	npu_out=$(ip xfrm policy list src "$TS_LOCAL" dst "$TS_REMOTE" dir out 2>/dev/null || true)
+	if printf '%s\n' "$npu_out" | grep -F 'crypto offload parameters:' |
+		grep -F "dev $DEV" | grep -Fq 'mode packet'; then
+		pre_pass "outbound policy is packet-offloaded on $DEV"
+	else
+		npu_err "outbound policy verification failed: missing packet offload binding on $DEV"
+		return 1
+	fi
+	npu_out=$(ip xfrm policy list src "$TS_REMOTE" dst "$TS_LOCAL" dir in 2>/dev/null || true)
+	if [ -n "$npu_out" ] && ! printf '%s\n' "$npu_out" | grep -Fq 'crypto offload parameters:'; then
+		pre_pass "inbound policy remains in software"
+	else
+		npu_err "inbound policy verification failed: expected a software-only policy"
+		return 1
+	fi
+	return 0
+}
+
+cmd_precheck() {
+	validate_static_config 0
+	if ! run_hardware_precheck 0; then
+		exit 1
+	fi
+}
+
+cmd_install() {
+	validate_static_config 0
+	if [ "$DRY_RUN" = "0" ]; then
+		npu_require_root
+		lock_state
+		if [ -e "$STATE_FILE" ]; then
+			npu_die "state file exists ($STATE_FILE); run rollback before a new install"
+		fi
+	fi
+	if ! run_hardware_precheck 1; then
+		exit 1
+	fi
+	npu_info "installing IPv4 ESP packet-offload on $DEV"
+	if ! add_out_state; then
+		cleanup_created
+		npu_die "failed to add outbound SA"
+	fi
+	ADDED_OUT_STATE=1
+	if ! add_in_state; then
+		cleanup_created
+		npu_die "failed to add inbound SA"
+	fi
+	ADDED_IN_STATE=1
+	if ! add_in_policy; then
+		cleanup_created
+		npu_die "failed to add inbound software policy"
+	fi
+	ADDED_IN_POLICY=1
+	if ! add_out_policy; then
+		cleanup_created
+		npu_die "failed to add outbound packet-offload policy"
+	fi
+	ADDED_OUT_POLICY=1
+	if ! verify_installed; then
+		cleanup_created
+		npu_die "post-install verification failed; managed entries rolled back"
+	fi
+	if [ "$DRY_RUN" = "1" ]; then
+		npu_info "dry-run complete; no XFRM or state file changes made"
+		return 0
+	fi
+	if ! save_state_file; then
+		cleanup_created
+		npu_die "could not write state file; managed entries rolled back"
+	fi
+	if [ "$NAT_T" = "1" ]; then
+		npu_info "installed SOE NAT-T UDP/4500 ESP offload: out SPI $SPI_OUT_HEX, in SPI $SPI_IN_HEX, dev=$DEV"
+	else
+		npu_info "installed SOE native ESP offload: out SPI $SPI_OUT_HEX, in SPI $SPI_IN_HEX, dev=$DEV"
+	fi
+}
+
+remove_cmd() {
+	npu_desc=$1
+	shift
+	if [ "$DRY_RUN" = "1" ]; then
+		printf 'ip %s\n' "$*"
+		return 0
+	fi
+	if npu_out=$(ip "$@" 2>&1); then
+		return 0
+	fi
+	case "$npu_out" in
+	*"No such"* | *"not found"* | *"Cannot find"* | *"No such file"*)
+		return 0
+		;;
+	esac
+	npu_err "$npu_desc failed: $npu_out"
+	return 1
+}
+
+cmd_rollback() {
+	if [ -z "$STATE_FILE" ]; then
+		STATE_FILE="$(npu_path /var/run/npu-moonshot/soe-ipsec.state)"
+	fi
+	if [ ! -f "$STATE_FILE" ] && [ -z "$DEV" ] && [ -z "$LOCAL_IP" ] &&
+		[ -z "$REMOTE_IP" ] && [ -z "$TS_LOCAL" ] && [ -z "$TS_REMOTE" ]; then
+		npu_info "no state file at $STATE_FILE and no selectors supplied; nothing to roll back"
+		return 0
+	fi
+	if [ "$DRY_RUN" = "0" ]; then
+		npu_require_root
+		lock_state
+	fi
+	if [ -f "$STATE_FILE" ]; then
+		load_state_file
+	fi
+	validate_static_config 1
+	npu_rb_fail=0
+	remove_cmd "outbound policy delete" xfrm policy delete \
+		src "$TS_LOCAL" dst "$TS_REMOTE" dir out || npu_rb_fail=1
+	remove_cmd "inbound policy delete" xfrm policy delete \
+		src "$TS_REMOTE" dst "$TS_LOCAL" dir in || npu_rb_fail=1
+	remove_cmd "outbound SA delete" xfrm state delete \
+		src "$LOCAL_IP" dst "$REMOTE_IP" proto esp spi "$SPI_OUT_HEX" || npu_rb_fail=1
+	remove_cmd "inbound SA delete" xfrm state delete \
+		src "$REMOTE_IP" dst "$LOCAL_IP" proto esp spi "$SPI_IN_HEX" || npu_rb_fail=1
+	if [ "$DRY_RUN" = "1" ]; then
+		npu_info "dry-run complete; no XFRM or state file changes made"
+		return 0
+	fi
+	if [ "$npu_rb_fail" -ne 0 ]; then
+		npu_die "rollback incomplete; keeping state file $STATE_FILE for retry"
+	fi
+	if [ -e "$STATE_FILE" ]; then
+		rm -f "$STATE_FILE"
+	fi
+	npu_info "SOE XFRM policy/SA rollback complete"
+}
+
+cmd_status() {
+	if [ -z "$STATE_FILE" ]; then
+		STATE_FILE="$(npu_path /var/run/npu-moonshot/soe-ipsec.state)"
+	fi
+	printf 'state_file=%s\n' "$STATE_FILE"
+	if [ -f "$STATE_FILE" ]; then
+		printf 'state_present=1\n'
+		sed -n 's/^\([A-Z_][A-Z0-9_]*\)=/\1=/p' "$STATE_FILE"
+	else
+		printf 'state_present=0\n'
+	fi
+	if npu_have ip; then
+		printf '%s\n' '--- xfrm state (keys hidden) ---'
+		ip -s xfrm state list nokeys 2>/dev/null || true
+		printf '%s\n' '--- xfrm policy ---'
+		ip xfrm policy list 2>/dev/null || true
+	else
+		npu_warn "ip command not available; XFRM live status unavailable"
+	fi
+}
+
+parse_command_options() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--dry-run) DRY_RUN=1; shift ;;
+		--state-file)
+			[ $# -ge 2 ] || npu_usage_error "--state-file requires a path"
+			STATE_FILE="$2"
+			shift 2
+			;;
+		--state-file=*)
+			STATE_FILE="${1#*=}"
+			shift
+			;;
+		--dev)
+			[ $# -ge 2 ] || npu_usage_error "--dev requires a netdev name"
+			DEV="$2"
+			shift 2
+			;;
+		--dev=*) DEV="${1#*=}"; shift ;;
+		--local-ip)
+			[ $# -ge 2 ] || npu_usage_error "--local-ip requires an IPv4 address"
+			LOCAL_IP="$2"
+			shift 2
+			;;
+		--local-ip=*) LOCAL_IP="${1#*=}"; shift ;;
+		--remote-ip)
+			[ $# -ge 2 ] || npu_usage_error "--remote-ip requires an IPv4 address"
+			REMOTE_IP="$2"
+			shift 2
+			;;
+		--remote-ip=*) REMOTE_IP="${1#*=}"; shift ;;
+		--ts-local)
+			[ $# -ge 2 ] || npu_usage_error "--ts-local requires an IPv4 CIDR"
+			TS_LOCAL="$2"
+			shift 2
+			;;
+		--ts-local=*) TS_LOCAL="${1#*=}"; shift ;;
+		--ts-remote)
+			[ $# -ge 2 ] || npu_usage_error "--ts-remote requires an IPv4 CIDR"
+			TS_REMOTE="$2"
+			shift 2
+			;;
+		--ts-remote=*) TS_REMOTE="${1#*=}"; shift ;;
+		--spi-out)
+			[ $# -ge 2 ] || npu_usage_error "--spi-out requires a value"
+			SPI_OUT="$2"
+			shift 2
+			;;
+		--spi-out=*) SPI_OUT="${1#*=}"; shift ;;
+		--spi-in)
+			[ $# -ge 2 ] || npu_usage_error "--spi-in requires a value"
+			SPI_IN="$2"
+			shift 2
+			;;
+		--spi-in=*) SPI_IN="${1#*=}"; shift ;;
+		--replay-window)
+			[ $# -ge 2 ] || npu_usage_error "--replay-window requires a value"
+			REPLAY_WINDOW="$2"
+			shift 2
+			;;
+		--replay-window=*) REPLAY_WINDOW="${1#*=}"; shift ;;
+		--alg)
+			[ $# -ge 2 ] || npu_usage_error "--alg requires gcm or cbc"
+			ALG="$2"
+			shift 2
+			;;
+		--alg=*) ALG="${1#*=}"; shift ;;
+		--icv-bits)
+			[ $# -ge 2 ] || npu_usage_error "--icv-bits requires a value"
+			ICV_BITS="$2"
+			shift 2
+			;;
+		--icv-bits=*) ICV_BITS="${1#*=}"; shift ;;
+		--auth-alg)
+			[ $# -ge 2 ] || npu_usage_error "--auth-alg requires sha1 or sha256"
+			AUTH_ALG="$2"
+			shift 2
+			;;
+		--auth-alg=*) AUTH_ALG="${1#*=}"; shift ;;
+		--key-out-file)
+			[ $# -ge 2 ] || npu_usage_error "--key-out-file requires a path"
+			KEY_OUT_FILE="$2"
+			shift 2
+			;;
+		--key-out-file=*) KEY_OUT_FILE="${1#*=}"; shift ;;
+		--key-in-file)
+			[ $# -ge 2 ] || npu_usage_error "--key-in-file requires a path"
+			KEY_IN_FILE="$2"
+			shift 2
+			;;
+		--key-in-file=*) KEY_IN_FILE="${1#*=}"; shift ;;
+		--auth-key-out-file)
+			[ $# -ge 2 ] || npu_usage_error "--auth-key-out-file requires a path"
+			AUTH_KEY_OUT_FILE="$2"
+			shift 2
+			;;
+		--auth-key-out-file=*) AUTH_KEY_OUT_FILE="${1#*=}"; shift ;;
+		--auth-key-in-file)
+			[ $# -ge 2 ] || npu_usage_error "--auth-key-in-file requires a path"
+			AUTH_KEY_IN_FILE="$2"
+			shift 2
+			;;
+		--auth-key-in-file=*) AUTH_KEY_IN_FILE="${1#*=}"; shift ;;
+		--nat-t) NAT_T=1; shift ;;
+		--no-nat-t) NAT_T=0; shift ;;
+		--set-hw-offload) SET_HW_OFFLOAD=1; shift ;;
+		-h | --help) usage; exit 0 ;;
+		--) shift; break ;;
+		*) npu_usage_error "unknown option: $1" ;;
+		esac
+	done
+}
+
+main() {
+	[ $# -gt 0 ] || {
+		usage >&2
+		exit 2
+	}
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--dry-run) DRY_RUN=1; shift ;;
+		--state-file)
+			[ $# -ge 2 ] || npu_usage_error "--state-file requires a path"
+			STATE_FILE="$2"
+			shift 2
+			;;
+		--state-file=*)
+			STATE_FILE="${1#*=}"
+			shift
+			;;
+		-h | --help | help)
+			usage
+			exit 0
+			;;
+		--) shift; break ;;
+		-*) npu_usage_error "unknown global option: $1" ;;
+		*)
+			CMD="$1"
+			shift
+			break
+			;;
+		esac
+	done
+	if [ -z "$CMD" ]; then
+		if [ $# -gt 0 ]; then
+			CMD="$1"
+			shift
+		else
+			npu_usage_error "command required"
+		fi
+	fi
+	if [ -z "$STATE_FILE" ]; then
+		STATE_FILE="$(npu_path /var/run/npu-moonshot/soe-ipsec.state)"
+	fi
+	parse_command_options "$@"
+	case "$CMD" in
+	precheck) cmd_precheck ;;
+	install) cmd_install ;;
+	rollback) cmd_rollback ;;
+	status) cmd_status ;;
+	*) npu_usage_error "unknown command: $CMD" ;;
+	esac
+}
+
+main "$@"

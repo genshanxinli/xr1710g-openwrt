@@ -1,0 +1,787 @@
+From: XR1710G NPU Moonshot <npu-moonshot@local>
+Subject: [PATCH] wifi: mt76: mt7996: add eMLSR NPU stall observer and reroute hooks
+
+Add the host-side eMLSR hooks for the Airoha NPU W3/Q8 event notifier:
+
+- Subscribe to the NPU event notifier and queue a work item for
+  AIROHA_NPU_EVT_EMLSR_STALL / AIROHA_NPU_EVT_EMLSR_CLEAR events. The
+  notifier stores events in a bounded per-device ring (no last-event
+  overwrite); the work drains the ring, validates wcid/link_id/MLD and the
+  16-bit generation carried in host_ctl/rec->b, marks the affected
+  mt7996_sta_link degraded or clears it, and on stall flushes the
+  flowtables through mt7996_npu_flush_flows() so offloaded flows fall back
+  to the host TX path.
+- Add a 50 ms delayed work BA observer that keeps the NPU W3 eMLSR table
+  armed for eMLSR links (msta->emlsr), reporting link generation, band,
+  link_id, TX-pending/PS state and BA watermark changes through
+  airoha_npu_emlsr_update(). The generation is bumped on metadata/BA
+  changes and packed into host_ctl bits 23:8. NO_BA_OBSERVER is set
+  because this driver does not expose a live BA window head, so firmware
+  only uses the TX-Done path instead of raising false BA stalls. The slot
+  is disarmed before wcid teardown and a per-wcid disarm flag plus a
+  global epoch prevent the BA worker from re-arming a disarmed or reused
+  wcid.
+- Unregister the event notifier before cancelling the work items, and
+  keep the eMLSR path non-sleeping (the kernel update is spinlock based).
+- Reroute TX away from a degraded link in mt7996_tx_prepare_skb() and
+  skip degraded links in the dynamic MLO selector, using only the
+  deflink/seclink pair that mt7996_get_tx_wcid() supports. If no healthy
+  sibling exists the original link is kept so firmware pause supplies
+  lossless backpressure.
+
+The notifier/BA update ABI is optional kernel header surface. All
+references are compiled out unless MT7996_NPU_EMLSR_HOOKS is enabled by
+AIROHA_NPU_W3_EVENT_NOTIFIER, the capability macro published by the NPU
+patch once the W3/Q8 event notifier ABI exists. This keeps mt7996
+building against kernels without that notifier.
+
+Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+---
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -13,6 +13,25 @@
+ #include "../mt76_connac.h"
+ #include "regs.h"
+ 
++#if defined(CONFIG_MT7996_NPU)
++#include <linux/soc/airoha/airoha_offload.h>
++#endif
++
++/*
++ * Optional Airoha NPU W3/Q8 eMLSR event notifier and W3 table update ABI.
++ * Kernel trees without the NPU W3 selfheal/event patch do not define these
++ * hooks, so compile the whole observer out instead of referencing missing
++ * symbols/headers.
++ */
++#if defined(CONFIG_MT7996_NPU) && defined(AIROHA_NPU_W3_EVENT_NOTIFIER)
++#define MT7996_NPU_EMLSR_HOOKS	1
++#else
++#define MT7996_NPU_EMLSR_HOOKS	0
++#endif
++
++#define MT7996_NPU_EMLSR_POLL_MS	50
++#define MT7996_NPU_EMLSR_EVENT_RING	16
++
+ #define MT7996_MAX_RADIOS		3
+ #define MT7996_MAX_INTERFACES		19	/* per-band */
+ #define MT7996_MAX_WMM_SETS		4
+@@ -311,6 +330,17 @@
+ 
+ 	unsigned long changed;
+ 
++	bool npu_emlsr_degraded;
++	u32 npu_emlsr_reason;
++	u32 npu_emlsr_stall_ticks;
++	u32 npu_emlsr_gen;
++	u32 npu_emlsr_ba_epoch;
++	u32 npu_emlsr_ba_sig;
++	u32 npu_emlsr_meta;
++	u32 npu_emlsr_state_gen;
++	bool npu_emlsr_armed;
++	bool npu_emlsr_disarmed;
++
+ 	struct mt76_connac_sta_key_conf bip;
+ 
+ 	struct {
+@@ -327,6 +357,33 @@
+ 	bool amsdu;
+ };
+ 
++/* Layout-compatible copy of the NPU W3/Q8 eMLSR event payload. */
++struct mt7996_npu_emlsr_event {
++	u32 type;
++	u32 seq;
++	u32 hart;
++	u32 state;
++	u32 wcid;
++	u32 link_id;
++	u32 band;
++	u32 reason;
++	u32 gen;
++	u32 mld;
++	u32 flags;
++	u32 bypass_mask;
++	u32 tx_inflight;
++	u32 tx_done_delta;
++	u32 ba_epoch;
++	u32 stall_ticks;
++	u32 mcause;
++	u32 mepc;
++	u32 mtval;
++	u32 ra;
++	u32 sp;
++	u32 live_pc;
++	u32 live_sp;
++};
++
+ struct mt7996_sta {
+ 	struct mt7996_sta_link deflink; /* must be first */
+ 	struct mt7996_sta_link __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
+@@ -344,6 +401,7 @@
+ 	struct mt7996_sta_ba ba_tx[IEEE80211_NUM_TIDS];
+ 	struct mt7996_sta_ba ba_rx[IEEE80211_NUM_TIDS];
+ 
++	bool emlsr;
+ 	struct mt7996_vif *vif;
+ };
+ 
+@@ -594,6 +652,17 @@
+ 	struct completion npu_wdt_done;
+ 	atomic_t npu_wdt_recovering;
+ 	bool npu_wdt_registered;
++	struct notifier_block npu_emlsr_nb;
++	struct work_struct npu_emlsr_work;
++	struct delayed_work npu_emlsr_ba_work;
++	struct mt7996_npu_emlsr_event
++		npu_emlsr_ring[MT7996_NPU_EMLSR_EVENT_RING];
++	unsigned int npu_emlsr_head;
++	unsigned int npu_emlsr_tail;
++	u32 npu_emlsr_dropped;
++	u32 npu_emlsr_epoch;
++	spinlock_t npu_emlsr_lock;
++	bool npu_emlsr_registered;
+ 
+ 	bool ibf;
+ 	u8 fw_debug_wm;
+@@ -800,6 +869,7 @@
+ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
+ u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
+ void mt7996_npu_bypass_work(struct work_struct *work);
++void mt7996_npu_flush_flows(struct mt7996_dev *dev);
+ int mt7996_register_device(struct mt7996_dev *dev);
+ void mt7996_unregister_device(struct mt7996_dev *dev);
+ int mt7996_global_wcid_init(struct mt7996_dev *dev);
+@@ -1127,6 +1197,8 @@
+ void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx, u16 wcid_idx);
+ int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev);
+ void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev);
++int mt7996_npu_emlsr_register(struct mt7996_dev *dev);
++void mt7996_npu_emlsr_unregister(struct mt7996_dev *dev);
+ #else
+ static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+ {
+@@ -1166,6 +1238,15 @@
+ static inline void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev)
+ {
+ }
++
++static inline int mt7996_npu_emlsr_register(struct mt7996_dev *dev)
++{
++	return 0;
++}
++
++static inline void mt7996_npu_emlsr_unregister(struct mt7996_dev *dev)
++{
++}
+ #endif /* CONFIG_MT7996_NPU */
+ 
+ #endif
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1473,6 +1473,16 @@
+ 	INIT_LIST_HEAD(&msta_link->wcid.poll_list);
+ 	msta_link->sta = msta;
+ 	msta_link->connected = false;
++	msta_link->npu_emlsr_degraded = false;
++	msta_link->npu_emlsr_reason = 0;
++	msta_link->npu_emlsr_stall_ticks = 0;
++	msta_link->npu_emlsr_gen = 0;
++	msta_link->npu_emlsr_ba_epoch = 0;
++	msta_link->npu_emlsr_ba_sig = 0;
++	msta_link->npu_emlsr_meta = 0;
++	msta_link->npu_emlsr_state_gen = 0;
++	msta_link->npu_emlsr_armed = false;
++	msta_link->npu_emlsr_disarmed = false;
+ 	msta_link->wcid.tx_info = 0;
+ 	msta_link->wcid.sta = 1;
+ 	msta_link->wcid.idx = idx;
+@@ -1681,6 +1691,15 @@
+ }
+ #endif
+ 
++/* Reroute hook: called from the eMLSR stall work after the NPU flags a
++ * stalled wcid. Flush the flowtables so the affected offloaded flows fall
++ * back to the host TX path and can be steered onto the healthy sibling link.
++ */
++void mt7996_npu_flush_flows(struct mt7996_dev *dev)
++{
++	mt7996_npu_bypass_flush_flows(dev);
++}
++
+ /* The NPU keeps the flows it offloaded until the PPE entry is torn down,
+  * so every bypass transition has to flush the flowtables of the radio. Defer
+  * it to a work item: nf_flow_table_cleanup() runs a full GC flush for every
+@@ -1793,6 +1812,7 @@
+ 	msta->peer_mld_links = 0;
+ 	msta->ba_tx_mask = 0;
+ 	msta->ba_rx_mask = 0;
++	WRITE_ONCE(msta->emlsr, false);
+ 	msta->vif = mvif;
+ 	err = mt7996_mac_sta_add_links(dev, vif, sta, links);
+ 	if (!err)
+@@ -3710,10 +3730,14 @@
+ 		       struct ieee80211_eml_params *eml_params)
+ {
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	int ret;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7996_mcu_set_emlsr_mode(dev, vif, sta, eml_params);
++	if (!ret)
++		WRITE_ONCE(msta->emlsr,
++			   !!(eml_params->control & IEEE80211_EML_CTRL_EMLSR_MODE));
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return ret;
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -985,7 +985,8 @@
+ 			continue;
+ 
+ 		msta_link = mt7996_sta_link(msta, link_id);
+-		if (!msta_link || !READ_ONCE(msta_link->wcid.link_valid))
++		if (!msta_link || !READ_ONCE(msta_link->wcid.link_valid) ||
++		    READ_ONCE(msta_link->npu_emlsr_degraded))
+ 			continue;
+ 
+ 		load = mt7996_mlo_link_load(dev, &msta_link->wcid);
+@@ -1002,6 +1003,49 @@
+ 	return best;
+ }
+ 
++/* Avoid a link that the NPU W3 eMLSR observer marked as stalled. Only the
++ * deflink/seclink pair is usable here because mt7996_get_tx_wcid() maps any
++ * other MLD link back to the deflink. If the sibling is also unusable, keep
++ * the original link: the firmware pause provides lossless backpressure.
++ */
++static u8 mt7996_npu_emlsr_reroute_link(struct mt7996_sta *msta,
++					struct ieee80211_sta *sta,
++					u8 link_id)
++{
++	struct mt7996_sta_link *msta_link;
++	unsigned int i;
++	u8 links[2];
++
++	if (!msta || !sta || !sta->mlo ||
++	    link_id >= IEEE80211_MLD_MAX_NUM_LINKS)
++		return link_id;
++
++	links[0] = msta->deflink_id;
++	links[1] = msta->seclink_id;
++
++	msta_link = mt7996_sta_link(msta, link_id);
++	if (!msta_link || !READ_ONCE(msta_link->npu_emlsr_degraded))
++		return link_id;
++
++	for (i = 0; i < ARRAY_SIZE(links); i++) {
++		struct mt7996_sta_link *alt_link;
++		u8 alt = links[i];
++
++		if (alt >= IEEE80211_MLD_MAX_NUM_LINKS || alt == link_id ||
++		    !rcu_dereference(sta->link[alt]))
++			continue;
++
++		alt_link = mt7996_sta_link(msta, alt);
++		if (!alt_link || !READ_ONCE(alt_link->wcid.link_valid) ||
++		    READ_ONCE(alt_link->npu_emlsr_degraded))
++			continue;
++
++		return alt;
++	}
++
++	return link_id;
++}
++
+ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			  struct ieee80211_sta *sta,
+@@ -1057,6 +1101,9 @@
+ 	    IEEE80211_LINK_UNSPECIFIED)
+ 		link_id = mt7996_mlo_select_link(dev, msta, sta, tx_info->skb);
+ 
++	if (msta && sta && sta->mlo)
++		link_id = mt7996_npu_emlsr_reroute_link(msta, sta, link_id);
++
+ 	if (link_id != wcid->link_id && link_id != IEEE80211_LINK_UNSPECIFIED) {
+ 		if (msta) {
+ 			struct mt7996_sta_link *msta_link =
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -6,9 +6,22 @@
+ #include <linux/kernel.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ 
++#include <linux/jiffies.h>
++#include <linux/string.h>
++
+ #include "mt7996.h"
+ #include "mcu.h"
+ 
++#if MT7996_NPU_EMLSR_HOOKS
++#define MT7996_NPU_EM_ARMED		BIT(0)
++#define MT7996_NPU_EM_EMLSR		BIT(1)
++#define MT7996_NPU_EM_ACTIVE		BIT(2)
++#define MT7996_NPU_EM_PENDING		BIT(3)
++#define MT7996_NPU_EM_EXPECT_PAUSE	BIT(4)
++#define MT7996_NPU_EM_REQUEST_REROUTE	BIT(5)
++#define MT7996_NPU_EM_NO_BA_OBSERVER	BIT(6)
++#endif
++
+ static int mt7992_npu_txrx_offload_init(struct mt7996_dev *dev,
+ 					struct airoha_npu *npu)
+ {
+@@ -249,6 +262,34 @@
+ 	if (!mt76_npu_device_active(mdev))
+ 		return;
+ 
++#if MT7996_NPU_EMLSR_HOOKS
++	if (wcid_idx < MT76_N_WCIDS) {
++		struct mt7996_sta_link *msta_link;
++		struct mt76_wcid *wcid;
++		unsigned long flags;
++
++		/* Atomic context: the kernel eMLSR update is spinlock based
++		 * and safe here. Serialize with the BA worker through
++		 * npu_emlsr_lock and invalidate its in-flight snapshot with
++		 * npu_emlsr_epoch so it cannot re-arm this wcid.
++		 */
++		rcu_read_lock();
++		wcid = rcu_dereference(mdev->wcid[wcid_idx]);
++		npu = rcu_dereference(mdev->mmio.npu);
++		spin_lock_irqsave(&dev->npu_emlsr_lock, flags);
++		if (wcid && wcid->idx == wcid_idx) {
++			msta_link = container_of(wcid, struct mt7996_sta_link,
++						 wcid);
++			WRITE_ONCE(msta_link->npu_emlsr_disarmed, true);
++		}
++		dev->npu_emlsr_epoch++;
++		if (npu)
++			airoha_npu_emlsr_update(npu, wcid_idx, 0, 0, 0, 0);
++		spin_unlock_irqrestore(&dev->npu_emlsr_lock, flags);
++		rcu_read_unlock();
++	}
++#endif
++
+ 	/* Skip mailbox wait when a reset has already stopped the NPU. */
+ 	if (test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
+ 	    dev->recovery.hw_full_reset)
+@@ -703,6 +744,396 @@
+ 	return err;
+ }
+ 
++#if MT7996_NPU_EMLSR_HOOKS
++_Static_assert(sizeof(struct mt7996_npu_emlsr_event) ==
++	       sizeof(struct airoha_npu_event),
++	       "mt7996 NPU eMLSR event size mismatch");
++_Static_assert(offsetof(struct mt7996_npu_emlsr_event, wcid) ==
++	       offsetof(struct airoha_npu_event, wcid),
++	       "mt7996 NPU eMLSR wcid offset mismatch");
++_Static_assert(offsetof(struct mt7996_npu_emlsr_event, link_id) ==
++	       offsetof(struct airoha_npu_event, link_id),
++	       "mt7996 NPU eMLSR link_id offset mismatch");
++_Static_assert(offsetof(struct mt7996_npu_emlsr_event, reason) ==
++	       offsetof(struct airoha_npu_event, reason),
++	       "mt7996 NPU eMLSR reason offset mismatch");
++_Static_assert(offsetof(struct mt7996_npu_emlsr_event, gen) ==
++	       offsetof(struct airoha_npu_event, gen),
++	       "mt7996 NPU eMLSR gen offset mismatch");
++_Static_assert(offsetof(struct mt7996_npu_emlsr_event, mld) ==
++	       offsetof(struct airoha_npu_event, mld),
++	       "mt7996 NPU eMLSR mld offset mismatch");
++
++static int mt7996_npu_emlsr_event_cb(struct notifier_block *nb,
++				     unsigned long action, void *data)
++{
++	struct mt7996_dev *dev = container_of(nb, struct mt7996_dev,
++					      npu_emlsr_nb);
++	const struct airoha_npu_event *kev = data;
++	struct mt7996_npu_emlsr_event ev;
++	unsigned long flags;
++	u32 type;
++	bool dropped = false;
++
++	if (!kev)
++		return NOTIFY_DONE;
++
++	type = action ? (u32)action : kev->type;
++	if (type != AIROHA_NPU_EVT_EMLSR_STALL &&
++	    type != AIROHA_NPU_EVT_EMLSR_CLEAR)
++		return NOTIFY_DONE;
++
++	if (!rcu_access_pointer(dev->mt76.mmio.npu))
++		return NOTIFY_DONE;
++
++	memcpy(&ev, kev, sizeof(ev));
++	ev.type = type;
++	spin_lock_irqsave(&dev->npu_emlsr_lock, flags);
++	/* Bounded ring: on overflow, drop the oldest event and keep the
++	 * newest so the final per-link state is still applied.
++	 */
++	if (dev->npu_emlsr_head - dev->npu_emlsr_tail >=
++	    MT7996_NPU_EMLSR_EVENT_RING) {
++		dev->npu_emlsr_tail++;
++		dev->npu_emlsr_dropped++;
++		dropped = true;
++	}
++	dev->npu_emlsr_ring[dev->npu_emlsr_head %
++			    MT7996_NPU_EMLSR_EVENT_RING] = ev;
++	dev->npu_emlsr_head++;
++	spin_unlock_irqrestore(&dev->npu_emlsr_lock, flags);
++
++	if (dropped)
++		dev_warn_ratelimited(dev->mt76.dev,
++				     "NPU eMLSR event ring full; dropped %u events\n",
++				     dev->npu_emlsr_dropped);
++	schedule_work(&dev->npu_emlsr_work);
++
++	return NOTIFY_OK;
++}
++
++static void mt7996_npu_emlsr_handle_event(struct mt7996_dev *dev,
++					  const struct mt7996_npu_emlsr_event *ev)
++{
++	struct mt7996_sta_link *msta_link;
++	struct mt7996_sta *msta;
++	struct ieee80211_sta *sta;
++	struct mt76_wcid *wcid;
++	u32 gen, state_gen;
++	bool reroute = false;
++
++	if (ev->wcid >= MT76_N_WCIDS)
++		return;
++
++	rcu_read_lock();
++	wcid = rcu_dereference(dev->mt76.wcid[ev->wcid]);
++	if (!wcid || !wcid->sta || !wcid->link_valid ||
++	    wcid->idx != ev->wcid)
++		goto out;
++
++	if (ev->link_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    wcid->link_id != ev->link_id)
++		goto out;
++
++	sta = wcid_to_sta(wcid);
++	if (!sta || !sta->mlo)
++		goto out;
++
++	msta = (struct mt7996_sta *)sta->drv_priv;
++	msta_link = mt7996_sta_link(msta, ev->link_id);
++	if (!msta_link || msta_link->wcid.idx != ev->wcid ||
++	    !READ_ONCE(msta_link->wcid.link_valid))
++		goto out;
++	if (READ_ONCE(msta_link->npu_emlsr_disarmed))
++		goto out;
++	if ((ev->mld & 0xfff) != (msta->fw_mld_idx & 0xfff))
++		goto out;
++
++	gen = READ_ONCE(msta_link->npu_emlsr_gen) & 0xffff;
++	if ((ev->gen & 0xffff) != gen)
++		goto out;
++
++	if (ev->type == AIROHA_NPU_EVT_EMLSR_STALL) {
++		WRITE_ONCE(msta_link->npu_emlsr_state_gen, gen);
++		WRITE_ONCE(msta_link->npu_emlsr_degraded, true);
++		WRITE_ONCE(msta_link->npu_emlsr_reason, ev->reason);
++		WRITE_ONCE(msta_link->npu_emlsr_stall_ticks, ev->stall_ticks);
++		reroute = true;
++	} else if (ev->type == AIROHA_NPU_EVT_EMLSR_CLEAR) {
++		state_gen = READ_ONCE(msta_link->npu_emlsr_state_gen) &
++			    0xffff;
++		/* A CLEAR from an older generation must not clear a newer
++		 * STALL.
++		 */
++		if ((s16)((ev->gen & 0xffff) - state_gen) < 0)
++			goto out;
++		WRITE_ONCE(msta_link->npu_emlsr_state_gen, gen);
++		WRITE_ONCE(msta_link->npu_emlsr_degraded, false);
++		WRITE_ONCE(msta_link->npu_emlsr_reason, 0);
++		WRITE_ONCE(msta_link->npu_emlsr_stall_ticks, 0);
++	}
++out:
++	rcu_read_unlock();
++
++	if (reroute) {
++		dev_warn_ratelimited(dev->mt76.dev,
++				     "NPU eMLSR stall wcid=%u link=%u reason=%u ticks=%u; rerouting flows\n",
++				     ev->wcid, ev->link_id, ev->reason,
++				     ev->stall_ticks);
++		mt7996_npu_flush_flows(dev);
++	}
++}
++
++static void mt7996_npu_emlsr_work(struct work_struct *work)
++{
++	struct mt7996_dev *dev = container_of(work, struct mt7996_dev,
++					      npu_emlsr_work);
++	struct mt7996_npu_emlsr_event ev;
++	unsigned long flags;
++
++	for (;;) {
++		spin_lock_irqsave(&dev->npu_emlsr_lock, flags);
++		if (dev->npu_emlsr_tail == dev->npu_emlsr_head) {
++			spin_unlock_irqrestore(&dev->npu_emlsr_lock, flags);
++			break;
++		}
++		ev = dev->npu_emlsr_ring[dev->npu_emlsr_tail %
++					 MT7996_NPU_EMLSR_EVENT_RING];
++		dev->npu_emlsr_tail++;
++		spin_unlock_irqrestore(&dev->npu_emlsr_lock, flags);
++
++		mt7996_npu_emlsr_handle_event(dev, &ev);
++	}
++}
++
++struct mt7996_npu_emlsr_upd {
++	u16 wcid;
++	u32 meta;
++	u32 ctl;
++	u32 epoch;
++	u32 ba_state;
++};
++
++static void mt7996_npu_emlsr_ba_work(struct work_struct *work)
++{
++	struct mt7996_dev *dev = container_of(to_delayed_work(work),
++					      struct mt7996_dev,
++					      npu_emlsr_ba_work);
++	struct airoha_npu *npu;
++	unsigned int idx = 0;
++
++	if (!mt76_npu_device_active(&dev->mt76))
++		return;
++
++	while (idx < MT7996_WTBL_STA) {
++		struct mt7996_npu_emlsr_upd upd[16];
++		unsigned int count = 0, i;
++		unsigned long flags;
++		u32 epoch_guard;
++
++		/* Snapshot a bounded batch under RCU. airoha_npu_emlsr_update()
++		 * is atomic-context safe (spinlock based), so applying it while
++		 * still under RCU keeps the NPU pointer lifetime valid.
++		 */
++		rcu_read_lock();
++		npu = rcu_dereference(dev->mt76.mmio.npu);
++		if (!npu) {
++			rcu_read_unlock();
++			break;
++		}
++		epoch_guard = READ_ONCE(dev->npu_emlsr_epoch);
++
++		for (; idx < MT7996_WTBL_STA && count < ARRAY_SIZE(upd);
++		     idx++) {
++			struct mt7996_sta_link *msta_link;
++			struct mt7996_sta *msta;
++			struct ieee80211_sta *sta;
++			struct mt76_wcid *wcid;
++			u16 ba_mask, ba_mask2;
++			u32 meta, ctl, epoch, ba_state, sig;
++			u32 meta_old, gen, ssn0, buf0;
++			bool stable = false, ba_changed = false;
++			int tid, tries;
++
++			if (!test_bit(idx, (unsigned long *)dev->mt76.wcid_mask))
++				continue;
++
++			wcid = rcu_dereference(dev->mt76.wcid[idx]);
++			if (!wcid || !wcid->sta || !wcid->link_valid ||
++			    wcid->idx != idx)
++				continue;
++
++			sta = wcid_to_sta(wcid);
++			if (!sta || !sta->mlo)
++				continue;
++
++			msta_link = container_of(wcid, struct mt7996_sta_link,
++						 wcid);
++			msta = msta_link->sta;
++			if (!msta || !READ_ONCE(msta->emlsr) ||
++			    READ_ONCE(msta_link->npu_emlsr_disarmed))
++				continue;
++
++			/* Consistent READ_ONCE snapshot of the BA state: retry
++			 * if the TX BA mask changed while copying.
++			 */
++			ba_mask = 0;
++			sig = 0;
++			ssn0 = 0;
++			buf0 = 0;
++			for (tries = 0; tries < 3 && !stable; tries++) {
++				ba_mask = READ_ONCE(msta->ba_tx_mask);
++				ssn0 = READ_ONCE(msta->ba_tx[0].ssn);
++				buf0 = READ_ONCE(msta->ba_tx[0].buf_size);
++				sig = ba_mask;
++				for (tid = 0; tid < IEEE80211_NUM_TIDS;
++				     tid++) {
++					u16 ssn = 0, buf_size = 0;
++
++					if (ba_mask & BIT(tid)) {
++						ssn = READ_ONCE(
++							msta->ba_tx[tid].ssn);
++						buf_size = READ_ONCE(
++							msta->ba_tx[tid].buf_size);
++					}
++					sig = sig * 33 + ssn;
++					sig = sig * 33 + buf_size;
++				}
++				smp_rmb();
++				ba_mask2 = READ_ONCE(msta->ba_tx_mask);
++				if (ba_mask == ba_mask2)
++					stable = true;
++			}
++			if (!stable)
++				continue;
++
++			epoch = READ_ONCE(msta_link->npu_emlsr_ba_epoch);
++			if (sig != READ_ONCE(msta_link->npu_emlsr_ba_sig)) {
++				WRITE_ONCE(msta_link->npu_emlsr_ba_sig, sig);
++				epoch++;
++				WRITE_ONCE(msta_link->npu_emlsr_ba_epoch,
++					   epoch);
++				ba_changed = true;
++			}
++
++			ba_state = ba_mask ?
++				(ssn0 | (buf0 << 16)) : 0;
++			meta = (msta->fw_mld_idx & 0xfff) |
++			       ((u32)(wcid->link_id & 0xf) << 12) |
++			       ((u32)(wcid->phy_idx & 0x3) << 16);
++			gen = READ_ONCE(msta_link->npu_emlsr_gen);
++			meta_old = READ_ONCE(msta_link->npu_emlsr_meta);
++			if (!READ_ONCE(msta_link->npu_emlsr_armed) ||
++			    meta_old != meta || ba_changed) {
++				gen = (gen + 1) & 0xffff;
++				if (!gen)
++					gen = 1;
++				WRITE_ONCE(msta_link->npu_emlsr_gen, gen);
++				WRITE_ONCE(msta_link->npu_emlsr_meta, meta);
++				WRITE_ONCE(msta_link->npu_emlsr_armed, true);
++			}
++			ctl = MT7996_NPU_EM_ARMED | MT7996_NPU_EM_EMLSR |
++			      MT7996_NPU_EM_NO_BA_OBSERVER;
++			ctl |= (gen & 0xffff) << 8;
++			if (!test_bit(MT_WCID_FLAG_PS, &wcid->flags) &&
++			    msta_link->connected)
++				ctl |= MT7996_NPU_EM_ACTIVE;
++			if (!skb_queue_empty(&wcid->tx_pending) ||
++			    ba_mask)
++				ctl |= MT7996_NPU_EM_PENDING;
++			if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
++			    wcid->sta_disabled)
++				ctl |= MT7996_NPU_EM_EXPECT_PAUSE;
++			if (READ_ONCE(msta_link->npu_emlsr_degraded))
++				ctl |= MT7996_NPU_EM_REQUEST_REROUTE;
++
++			upd[count].wcid = wcid->idx;
++			upd[count].meta = meta;
++			upd[count].ctl = ctl;
++			upd[count].epoch = epoch;
++			upd[count].ba_state = ba_state;
++			count++;
++		}
++
++		if (count) {
++			spin_lock_irqsave(&dev->npu_emlsr_lock, flags);
++			/* Any del_sta between snapshot and apply invalidates
++			 * this batch so a stale slot is never re-armed.
++			 */
++			if (READ_ONCE(dev->npu_emlsr_epoch) == epoch_guard) {
++				for (i = 0; i < count; i++)
++					airoha_npu_emlsr_update(
++						npu, upd[i].wcid, upd[i].meta,
++						upd[i].ctl, upd[i].epoch,
++						upd[i].ba_state);
++			}
++			spin_unlock_irqrestore(&dev->npu_emlsr_lock, flags);
++		}
++		rcu_read_unlock();
++	}
++
++	if (READ_ONCE(dev->npu_emlsr_registered))
++		queue_delayed_work(system_wq, &dev->npu_emlsr_ba_work,
++				   msecs_to_jiffies(MT7996_NPU_EMLSR_POLL_MS));
++}
++#endif /* MT7996_NPU_EMLSR_HOOKS */
++
++int mt7996_npu_emlsr_register(struct mt7996_dev *dev)
++{
++#if MT7996_NPU_EMLSR_HOOKS
++	struct airoha_npu *npu;
++	int err;
++
++	spin_lock_init(&dev->npu_emlsr_lock);
++	INIT_WORK(&dev->npu_emlsr_work, mt7996_npu_emlsr_work);
++	INIT_DELAYED_WORK(&dev->npu_emlsr_ba_work,
++			  mt7996_npu_emlsr_ba_work);
++	dev->npu_emlsr_head = 0;
++	dev->npu_emlsr_tail = 0;
++	dev->npu_emlsr_dropped = 0;
++	dev->npu_emlsr_epoch = 0;
++	dev->npu_emlsr_nb.notifier_call = mt7996_npu_emlsr_event_cb;
++	dev->npu_emlsr_nb.priority = 0;
++
++	/* mt76 keeps an airoha_npu reference from mt76_npu_init() until
++	 * mt76_npu_deinit(), which runs after this unregister path.
++	 */
++	npu = rcu_access_pointer(dev->mt76.mmio.npu);
++	if (!npu)
++		return 0;
++
++	err = airoha_npu_register_event_notifier(npu, &dev->npu_emlsr_nb);
++	if (err)
++		return err;
++
++	WRITE_ONCE(dev->npu_emlsr_registered, true);
++	queue_delayed_work(system_wq, &dev->npu_emlsr_ba_work,
++			   msecs_to_jiffies(MT7996_NPU_EMLSR_POLL_MS));
++#endif
++	return 0;
++}
++
++void mt7996_npu_emlsr_unregister(struct mt7996_dev *dev)
++{
++#if MT7996_NPU_EMLSR_HOOKS
++	struct airoha_npu *npu;
++
++	if (!READ_ONCE(dev->npu_emlsr_registered))
++		return;
++
++	/* Unregister the notifier first: blocking_notifier_chain_unregister()
++	 * synchronizes with in-flight callbacks, so no event can re-queue the
++	 * work after this returns. Then drain both work items.
++	 */
++	npu = rcu_access_pointer(dev->mt76.mmio.npu);
++	if (npu)
++		airoha_npu_unregister_event_notifier(npu, &dev->npu_emlsr_nb);
++	WRITE_ONCE(dev->npu_emlsr_registered, false);
++	cancel_delayed_work_sync(&dev->npu_emlsr_ba_work);
++	cancel_work_sync(&dev->npu_emlsr_work);
++#endif
++}
++
+ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
+ 					unsigned long action, void *data)
+ {
+@@ -800,8 +1231,12 @@
+ 	dev->npu_wdt_nb.notifier_call = mt7996_npu_wdt_notifier_cb;
+ 	dev->npu_wdt_nb.priority = 0;
+ 	err = airoha_npu_register_wdt_notifier(npu, &dev->npu_wdt_nb);
+-	if (!err)
++	if (!err) {
+ 		dev->npu_wdt_registered = true;
++		if (mt7996_npu_emlsr_register(dev))
++			dev_warn(dev->mt76.dev,
++				 "NPU eMLSR event hooks unavailable\n");
++	}
+ 
+ 	return err;
+ }
+@@ -813,6 +1248,7 @@
+ 	if (!dev->npu_wdt_registered)
+ 		return;
+ 
++	mt7996_npu_emlsr_unregister(dev);
+ 	npu = rcu_access_pointer(dev->mt76.mmio.npu);
+ 	if (npu)
+ 		airoha_npu_unregister_wdt_notifier(npu, &dev->npu_wdt_nb);

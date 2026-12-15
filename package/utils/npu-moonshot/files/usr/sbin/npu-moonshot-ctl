@@ -1,0 +1,1258 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Unified operator helper for NPU moonshot debugfs, MIB13 AQM, MIB14
+# fault-inject (through the kernel debugfs gate), FastTable CIDR/banIP sync
+# and AOT operator status.
+
+set -eu
+
+NPU_MOONSHOT_LIB="${NPU_MOONSHOT_LIB:-/usr/share/npu-moonshot/common.sh}"
+if [ ! -r "$NPU_MOONSHOT_LIB" ]; then
+	if ! npu_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd); then
+		npu_script_dir=""
+	fi
+	if [ -n "$npu_script_dir" ] && [ -r "$npu_script_dir/../share/npu-moonshot/common.sh" ]; then
+		NPU_MOONSHOT_LIB="$npu_script_dir/../share/npu-moonshot/common.sh"
+	fi
+fi
+if [ ! -r "$NPU_MOONSHOT_LIB" ]; then
+	printf '%s: error: cannot read common library: %s\n' "${0##*/}" "$NPU_MOONSHOT_LIB" >&2
+	exit 1
+fi
+# shellcheck source=../share/npu-moonshot/common.sh
+. "$NPU_MOONSHOT_LIB"
+
+DEBUGFS="${NPU_MOONSHOT_DEBUGFS:-/sys/kernel/debug}"
+while [ "${DEBUGFS%/}" != "$DEBUGFS" ]; do
+	DEBUGFS="${DEBUGFS%/}"
+done
+[ -n "$DEBUGFS" ] || DEBUGFS="/"
+
+DRY_RUN=0
+FT_TRANSPORT="${NPU_MOONSHOT_FT_TRANSPORT:-/usr/libexec/npu-moonshot-fasttab-transport}"
+AOT_TRANSPORT="${NPU_MOONSHOT_AOT_TRANSPORT:-/usr/libexec/npu-moonshot-aot-status}"
+FT_TMPDIR=""
+
+usage() {
+	cat <<'EOF'
+Usage: npu-moonshot-ctl [GLOBAL] COMMAND [ARGS]
+
+Global options (place before COMMAND):
+  --debugfs DIR   debugfs mount point (default /sys/kernel/debug, or
+                  $NPU_MOONSHOT_DEBUGFS).
+  --dry-run       Do not write MIB/debugfs/transport; print planned actions.
+  -h, --help      Show this help.
+
+Debugfs reads:
+  telemetry | hist | tr471 | selfheal | emlsr | ndbg
+                  Print the named /sys/kernel/debug/airoha_npu node.
+  read NODE       Same as above for a whitelisted node name.
+  print NODE ...  Same as above for one or more nodes.
+  show            Print all available read-only nodes with section headers.
+  tr471 [start [KEY=VALUE ...] | stop | clear]
+                  Read TR-471 state, or write one of the three accepted actions.
+                  start accepts optional configuration overrides (see README):
+                  mode, frame_len, count, rate_pps, rate_bps, burst, test_id,
+                  channel, tmpl_addr, tmpl_len, seq_off, patch_cnt,
+                  patch_off0, patch_val0, patch_off1, patch_val1, timeout_ms.
+  list            Show which known debugfs nodes are present/readable.
+  status          Show debugfs availability and control transports.
+
+MIB13 AQM (AQM/L4S runtime switch, 0xA5 magic + epoch + flags):
+  aqm status
+  aqm on [EN,BRIDGE_L4S,STA_DROP,STA_ECN,CLASSIC_ECN,DEBUG]
+                  Enable AQM. With no list, preserve existing flags and set EN
+                  (EN only when MIB13 is unconfigured); with a list, set EN plus
+                  the listed flags.
+  aqm off         Clear EN while preserving the other flag bits.
+  aqm flags LIST  Replace the full flag set with LIST (comma-separated).
+  Flags may also be passed as a space-separated quoted list. Each changed
+  write increments the 8-bit epoch and is read back/verified.
+  Transport precedence: $NPU_MOONSHOT_MIB_HELPER, /usr/libexec/npu-moonshot-mib,
+  then `devmem ADDR 32 [VALUE]` + /dev/mem (when available).
+  Helper protocol: "read 13" prints a hex/decimal 32-bit word to stdout;
+  "write 13 0xVALUE" writes it and returns 0/nonzero.
+
+MIB14 fault-inject (only through the root-only kernel debugfs gate):
+  fault-inject clear
+  fault-inject HART stall|trap|trap-stall [DURATION_MS]
+  fault-inject --hart 5|6 --mode stall|trap|trap-stall --duration 500
+  HART must be 5 or 6. DURATION_MS is 0..25500 in 100 ms steps (MIB14 stores
+  ceil(ms/100) in its 8-bit duration field; 0 means immediate). The debugfs node
+  /sys/kernel/debug/airoha_npu/fault_inject must exist; this tool never
+  bypasses that test gate with direct MMIO.
+
+FastTable sync:
+  ft status [--transport FILE]
+  ft sync [--banip] [--banip-dump FILE] [--cidr-file FILE]
+          [--cidr DOMAIN:CIDR] [--domain DOMAIN] [--allow-direct]
+          [--no-enable] [--max-entries N] [--transport FILE] [--dry-run]
+      Collect IPv4 CIDRs from the live inet banIP nft table and/or files,
+      validate/deduplicate, enforce capacity/prefix-length limits, and emit a
+      fail-closed full-replace plan: set-enabled 0, set-direct 0, flush 0,
+      inserts, optional set-direct 1, set-enabled 1. The default max is 800
+      entries (conservative for a 16 KiB table); max 8 IPv4 prefix lengths per
+      domain. IPv6/range entries are skipped with a warning. DIRECT requires
+      --allow-direct and is refused if any banIP entries were skipped.
+      Without --dry-run an executable transport must be available at
+      --transport, $NPU_MOONSHOT_FT_TRANSPORT, or
+      /usr/libexec/npu-moonshot-fasttab-transport.
+  CIDR file lines: "DOMAIN CIDR" or "CIDR" (uses --domain, default acl_src);
+  domains: acl_src (alias src), acl_dst (alias dst), direct (alias dir).
+  Transport protocol (each invoked as: TRANSPORT OPCODE ARG...):
+      info
+      stats
+      set-enabled 0|1
+      set-direct 0|1
+      flush 0
+      insert v4 DOMAIN PLEN NETWORK
+      delete v4 DOMAIN PLEN NETWORK
+  Exit 0 = success, nonzero = failure. A failed apply triggers
+  "set-direct 0" and "set-enabled 0" (fail closed to the host path).
+
+AOT operator status:
+  aot status [--transport FILE]
+      Read /sys/kernel/debug/airoha_npu/operator (or aot) when present;
+      otherwise report operator/AOT lines from telemetry/selfheal; otherwise
+      call $NPU_MOONSHOT_AOT_TRANSPORT (or --transport) with "status", or
+      /usr/libexec/npu-moonshot-aot-status if executable. No direct SRAM peek.
+
+Root is required for mutations. Router Flash is never accessed.
+EOF
+}
+
+debugfs_node() {
+	npu_debugfs_node "$DEBUGFS" "$1"
+}
+
+node_read() {
+	npu_node="$1"
+	npu_path_node="$(debugfs_node "$npu_node")"
+	if [ ! -e "$npu_path_node" ]; then
+		npu_die "debugfs node not available: $npu_path_node"
+	fi
+	if [ ! -r "$npu_path_node" ]; then
+		npu_die "debugfs node is not readable: $npu_path_node"
+	fi
+	if ! cat "$npu_path_node"; then
+		npu_die "failed to read debugfs node: $npu_path_node"
+	fi
+}
+
+node_write() {
+	npu_node="$1"
+	npu_text="$2"
+	npu_path_node="$(debugfs_node "$npu_node")"
+	if [ "$DRY_RUN" = "1" ]; then
+		printf 'dry-run: write "%s" to %s\n' "$npu_text" "$npu_path_node"
+		return 0
+	fi
+	if [ ! -e "$npu_path_node" ]; then
+		npu_die "debugfs node not available: $npu_path_node"
+	fi
+	npu_require_root
+	acquire_lock
+	if [ ! -w "$npu_path_node" ]; then
+		npu_die "debugfs node is not writable: $npu_path_node"
+	fi
+	if ! printf '%s\n' "$npu_text" >"$npu_path_node"; then
+		npu_die "failed to write debugfs node: $npu_path_node"
+	fi
+	npu_info "wrote \"$npu_text\" to $npu_path_node"
+}
+
+acquire_lock() {
+	npu_runtime_dir="$(npu_path /var/run/npu-moonshot)"
+	mkdir -p -m 0700 "$npu_runtime_dir"
+	npu_require_cmd flock
+	exec 9>"$npu_runtime_dir/ctl.lock"
+	if ! flock -n 9; then
+		npu_die "another npu-moonshot-ctl operation is in progress"
+	fi
+}
+
+node_state() {
+	npu_path_node="$(debugfs_node "$1")"
+	if [ -e "$npu_path_node" ]; then
+		if [ -r "$npu_path_node" ]; then
+			printf 'present=readable'
+		elif [ -w "$npu_path_node" ]; then
+			printf 'present=writable'
+		else
+			printf 'present=unreadable'
+		fi
+	else
+		printf 'present=missing'
+	fi
+}
+
+cmd_list() {
+	for npu_node in telemetry hist tr471 selfheal emlsr ndbg stats fault_inject operator aot; do
+		printf '%-14s %s path=%s\n' "$npu_node" "$(node_state "$npu_node")" \
+			"$(debugfs_node "$npu_node")"
+	done
+}
+
+mib_helper_path() {
+	if [ -n "${NPU_MOONSHOT_MIB_HELPER:-}" ]; then
+		printf '%s\n' "$NPU_MOONSHOT_MIB_HELPER"
+	elif [ -x /usr/libexec/npu-moonshot-mib ]; then
+		printf '%s\n' "/usr/libexec/npu-moonshot-mib"
+	else
+		printf '\n'
+	fi
+}
+
+mib_parse_word() {
+	npu_raw_word=$(printf '%s\n' "$1" | awk 'NF { print $1; exit }')
+	[ -n "$npu_raw_word" ] || return 1
+	npu_u32_value "$npu_raw_word"
+}
+
+mib_read() {
+	npu_helper=$(mib_helper_path)
+	if [ -n "$npu_helper" ]; then
+		if [ ! -x "$npu_helper" ]; then
+			npu_die "MIB helper is not executable: $npu_helper"
+		fi
+		if ! npu_out=$("$npu_helper" read 13 2>/dev/null); then
+			npu_die "MIB helper read 13 failed: $npu_helper"
+		fi
+		mib_parse_word "$npu_out" || npu_die "MIB helper returned an invalid 32-bit word"
+		return 0
+	fi
+	npu_devmem="${NPU_MOONSHOT_DEVMEM:-}"
+	npu_devmem_custom=0
+	if [ -n "$npu_devmem" ]; then
+		npu_devmem_custom=1
+	elif npu_have devmem; then
+		npu_devmem="$(command -v devmem)"
+	fi
+	if [ -z "$npu_devmem" ]; then
+		npu_die "no MIB transport: set NPU_MOONSHOT_MIB_HELPER, install /usr/libexec/npu-moonshot-mib, or provide devmem + /dev/mem"
+	fi
+	if [ "$npu_devmem_custom" = "0" ] && [ ! -e "$(npu_path /dev/mem)" ]; then
+		npu_die "/dev/mem is unavailable; cannot read MIB13 without a kernel helper"
+	fi
+	if ! npu_out=$("$npu_devmem" "$NPU_MIB_AQM_ADDR" 32 2>/dev/null); then
+		npu_die "devmem read of MIB13 ($NPU_MIB_AQM_ADDR) failed"
+	fi
+	mib_parse_word "$npu_out" || npu_die "devmem returned an invalid MIB13 word"
+}
+
+mib_write() {
+	npu_value_hex=$(npu_hex32 "$1")
+	npu_helper=$(mib_helper_path)
+	if [ -n "$npu_helper" ]; then
+		if [ ! -x "$npu_helper" ]; then
+			npu_die "MIB helper is not executable: $npu_helper"
+		fi
+		if ! "$npu_helper" write 13 "$npu_value_hex"; then
+			npu_die "MIB helper write 13 $npu_value_hex failed"
+		fi
+		return 0
+	fi
+	npu_devmem="${NPU_MOONSHOT_DEVMEM:-}"
+	npu_devmem_custom=0
+	if [ -n "$npu_devmem" ]; then
+		npu_devmem_custom=1
+	elif npu_have devmem; then
+		npu_devmem="$(command -v devmem)"
+	fi
+	[ -n "$npu_devmem" ] ||
+		npu_die "no MIB transport available for MIB13 write"
+	if [ "$npu_devmem_custom" = "0" ] && [ ! -e "$(npu_path /dev/mem)" ]; then
+		npu_die "/dev/mem is unavailable; cannot write MIB13 without a kernel helper"
+	fi
+	if ! "$npu_devmem" "$NPU_MIB_AQM_ADDR" 32 "$npu_value_hex" >/dev/null 2>&1; then
+		npu_die "devmem write of MIB13 ($NPU_MIB_AQM_ADDR) failed"
+	fi
+}
+
+aqm_flags_to_names() {
+	npu_flags_out=""
+	if [ $(( $1 & 1 )) -ne 0 ]; then npu_flags_out="$npu_flags_out EN"; fi
+	if [ $(( $1 & 2 )) -ne 0 ]; then npu_flags_out="$npu_flags_out BRIDGE_L4S"; fi
+	if [ $(( $1 & 4 )) -ne 0 ]; then npu_flags_out="$npu_flags_out STA_DROP"; fi
+	if [ $(( $1 & 8 )) -ne 0 ]; then npu_flags_out="$npu_flags_out STA_ECN"; fi
+	if [ $(( $1 & 16 )) -ne 0 ]; then npu_flags_out="$npu_flags_out CLASSIC_ECN"; fi
+	if [ $(( $1 & 32 )) -ne 0 ]; then npu_flags_out="$npu_flags_out DEBUG"; fi
+	npu_flags_out=$(printf '%s' "$npu_flags_out" | sed 's/^ //')
+	[ -n "$npu_flags_out" ] || npu_flags_out="none"
+	printf '%s\n' "$npu_flags_out"
+}
+
+# Sets AQM_FLAGS_DEC; returns nonzero on an unknown/missing flag token.
+aqm_parse_flags() {
+	AQM_FLAGS_DEC=0
+	npu_flag_tokens=$(printf '%s' "$1" | tr ',' ' ')
+	if [ -z "$(npu_trim "$npu_flag_tokens")" ]; then
+		npu_err "at least one AQM flag is required"
+		return 1
+	fi
+	set -f
+	# Intentional word splitting after replacing commas with spaces.
+	# shellcheck disable=SC2086
+	set -- $npu_flag_tokens
+	set +f
+	for npu_flag in "$@"; do
+		npu_flag_uc=$(printf '%s' "$npu_flag" | tr '[:lower:]' '[:upper:]')
+		case "$npu_flag_uc" in
+		EN) AQM_FLAGS_DEC=$((AQM_FLAGS_DEC | 1)) ;;
+		BRIDGE_L4S) AQM_FLAGS_DEC=$((AQM_FLAGS_DEC | 2)) ;;
+		STA_DROP) AQM_FLAGS_DEC=$((AQM_FLAGS_DEC | 4)) ;;
+		STA_ECN) AQM_FLAGS_DEC=$((AQM_FLAGS_DEC | 8)) ;;
+		CLASSIC_ECN) AQM_FLAGS_DEC=$((AQM_FLAGS_DEC | 16)) ;;
+		DEBUG) AQM_FLAGS_DEC=$((AQM_FLAGS_DEC | 32)) ;;
+		*)
+			npu_err "unknown AQM flag: $npu_flag"
+			return 1
+			;;
+		esac
+	done
+	return 0
+}
+
+cmd_aqm_status() {
+	npu_raw=$(mib_read) || exit 1
+	npu_hex=$(npu_hex32 "$npu_raw")
+	npu_magic=$(((npu_raw >> 24) & 255))
+	npu_epoch=$(((npu_raw >> 16) & 255))
+	npu_reserved=$(((npu_raw >> 8) & 255))
+	npu_flags=$((npu_raw & 255))
+	npu_valid=1
+	if [ "$npu_magic" -ne 165 ] || [ "$npu_reserved" -ne 0 ]; then
+		npu_valid=0
+	fi
+	npu_enabled=0
+	if [ "$npu_valid" = "1" ] && [ $((npu_flags & 1)) -ne 0 ]; then
+		npu_enabled=1
+	fi
+	npu_names=$(aqm_flags_to_names "$npu_flags")
+	printf 'mib13=%s valid=%s magic=0x%02X epoch=%s reserved=0x%02X flags=0x%02X flags_set="%s" enabled=%s\n' \
+		"$npu_hex" "$npu_valid" "$npu_magic" "$npu_epoch" "$npu_reserved" \
+		"$npu_flags" "$npu_names" "$npu_enabled"
+}
+
+cmd_aqm() {
+	npu_sub=""
+	npu_flags_arg=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--dry-run) DRY_RUN=1; shift ;;
+		status | off)
+			[ -z "$npu_sub" ] || npu_usage_error "multiple AQM subcommands"
+			npu_sub="$1"
+			shift
+			;;
+		on | flags)
+			[ -z "$npu_sub" ] || npu_usage_error "multiple AQM subcommands"
+			npu_sub="$1"
+			shift
+			;;
+		--flags)
+			[ $# -ge 2 ] || npu_usage_error "--flags requires a flag list"
+			npu_flags_arg="$2"
+			shift 2
+			;;
+		--flags=*) npu_flags_arg="${1#*=}"; shift ;;
+		-h | --help) usage; exit 0 ;;
+		-*) npu_usage_error "unknown option for aqm: $1" ;;
+		*)
+			if [ -z "$npu_flags_arg" ]; then
+				npu_flags_arg="$1"
+				shift
+			else
+				npu_usage_error "unexpected AQM argument: $1"
+			fi
+			;;
+		esac
+	done
+	[ -n "$npu_sub" ] || npu_usage_error "aqm requires status, on, off or flags"
+	if [ "$npu_sub" = "status" ]; then
+		[ -z "$npu_flags_arg" ] || npu_usage_error "aqm status takes no flag list"
+		cmd_aqm_status
+		return 0
+	fi
+	if [ "$DRY_RUN" = "0" ]; then
+		npu_require_root
+		acquire_lock
+	fi
+	npu_raw=$(mib_read) || exit 1
+	npu_old_valid=0
+	npu_old_epoch=0
+	npu_old_flags=0
+	if [ $(((npu_raw >> 24) & 255)) -eq 165 ] && [ $(((npu_raw >> 8) & 255)) -eq 0 ]; then
+		npu_old_valid=1
+		npu_old_epoch=$(((npu_raw >> 16) & 255))
+		npu_old_flags=$((npu_raw & 255))
+	fi
+	npu_new_flags="$npu_old_flags"
+	case "$npu_sub" in
+	on)
+		if [ -z "$npu_flags_arg" ]; then
+			if [ "$npu_old_valid" = "1" ]; then
+				npu_new_flags=$((npu_old_flags | 1))
+			else
+				npu_new_flags=1
+			fi
+		else
+			aqm_parse_flags "$npu_flags_arg" || exit 1
+			npu_new_flags=$((AQM_FLAGS_DEC | 1))
+		fi
+		;;
+	off)
+		[ -z "$npu_flags_arg" ] || npu_usage_error "aqm off takes no flag list"
+		npu_new_flags=$((npu_old_flags & ~1))
+		;;
+	flags)
+		[ -n "$npu_flags_arg" ] || npu_usage_error "aqm flags requires a flag list"
+		aqm_parse_flags "$npu_flags_arg" || exit 1
+		npu_new_flags="$AQM_FLAGS_DEC"
+		;;
+	esac
+	if [ "$npu_old_valid" = "1" ] && [ "$npu_old_flags" -eq "$npu_new_flags" ]; then
+		npu_info "MIB13 AQM already configured with flags=0x$(printf '%02X' "$npu_new_flags") ($(aqm_flags_to_names "$npu_new_flags")); no write needed"
+		return 0
+	fi
+	if [ "$npu_old_valid" = "1" ]; then
+		npu_new_epoch=$(((npu_old_epoch + 1) & 255))
+	else
+		npu_new_epoch=1
+	fi
+	npu_new_word=$(((165 << 24) | (npu_new_epoch << 16) | (npu_new_flags & 255)))
+	npu_new_hex=$(npu_hex32 "$npu_new_word")
+	if [ "$DRY_RUN" = "1" ]; then
+		printf 'dry-run: MIB13 would change %s -> %s (epoch=%s flags=0x%02X %s)\n' \
+			"$(npu_hex32 "$npu_raw")" "$npu_new_hex" "$npu_new_epoch" \
+			"$npu_new_flags" "$(aqm_flags_to_names "$npu_new_flags")"
+		return 0
+	fi
+	if ! mib_write "$npu_new_word"; then
+		npu_die "MIB13 write failed"
+	fi
+	if ! npu_readback=$(mib_read); then
+		npu_die "MIB13 readback failed"
+	fi
+	if [ "$npu_readback" -ne "$npu_new_word" ]; then
+		npu_die "MIB13 readback mismatch: wrote $npu_new_hex, read $(npu_hex32 "$npu_readback")"
+	fi
+	npu_info "MIB13 AQM updated: $(npu_hex32 "$npu_raw") -> $npu_new_hex (epoch=$npu_new_epoch flags=0x$(printf '%02X' "$npu_new_flags") $(aqm_flags_to_names "$npu_new_flags"))"
+}
+
+cmd_fault_inject() {
+	FI_HART=""
+	FI_MODE=""
+	FI_DURATION="0"
+	FI_DURATION_SET=0
+	FI_CLEAR=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--dry-run) DRY_RUN=1; shift ;;
+		clear)
+			FI_CLEAR=1
+			shift
+			;;
+		--hart)
+			[ $# -ge 2 ] || npu_usage_error "--hart requires 5 or 6"
+			FI_HART="$2"
+			shift 2
+			;;
+		--hart=*) FI_HART="${1#*=}"; shift ;;
+		--mode)
+			[ $# -ge 2 ] || npu_usage_error "--mode requires stall, trap or trap-stall"
+			FI_MODE="$2"
+			shift 2
+			;;
+		--mode=*) FI_MODE="${1#*=}"; shift ;;
+		--duration)
+			[ $# -ge 2 ] || npu_usage_error "--duration requires milliseconds"
+			FI_DURATION="$2"
+			FI_DURATION_SET=1
+			shift 2
+			;;
+		--duration=*) FI_DURATION="${1#*=}"; FI_DURATION_SET=1; shift ;;
+		-h | --help) usage; exit 0 ;;
+		-*) npu_usage_error "unknown option for fault-inject: $1" ;;
+		*)
+			if [ -z "$FI_HART" ]; then
+				FI_HART="$1"
+			elif [ -z "$FI_MODE" ]; then
+				FI_MODE="$1"
+			elif [ "$FI_DURATION_SET" = "0" ]; then
+				FI_DURATION="$1"
+				FI_DURATION_SET=1
+			else
+				npu_usage_error "unexpected fault-inject argument: $1"
+			fi
+			shift
+			;;
+		esac
+	done
+	if [ "$FI_CLEAR" = "1" ]; then
+		if [ -n "$FI_HART" ] || [ -n "$FI_MODE" ] || [ "$FI_DURATION_SET" != "0" ]; then
+			npu_usage_error "fault-inject clear takes no other arguments"
+		fi
+		node_write fault_inject 0
+		return 0
+	fi
+	case "$FI_HART" in
+	5 | 6) ;;
+	*) npu_usage_error "fault-inject hart must be 5 or 6" ;;
+	esac
+	case "$FI_MODE" in
+	stall) FI_MODE="stall" ;;
+	trap) FI_MODE="trap" ;;
+	trap-stall | trap_stall) FI_MODE="trap_stall" ;;
+	*) npu_usage_error "fault-inject mode must be stall, trap or trap-stall" ;;
+	esac
+	npu_is_uint "$FI_DURATION" || npu_usage_error "fault-inject duration must be an unsigned millisecond value"
+	if [ "${#FI_DURATION}" -gt 5 ] || [ "$FI_DURATION" -gt 25500 ]; then
+		npu_usage_error "fault-inject duration must be 0..25500 ms"
+	fi
+	node_write fault_inject "$FI_HART $FI_MODE $FI_DURATION"
+}
+
+ft_domain_canonical() {
+	case "${1:-}" in
+	acl_src | acl-src | src | 1) printf '%s\n' "acl_src" ;;
+	acl_dst | acl-dst | dst | 2) printf '%s\n' "acl_dst" ;;
+	direct | dir | 0) printf '%s\n' "direct" ;;
+	*) return 1 ;;
+	esac
+}
+
+# Add one CIDR to entries.raw. Returns 0 ok, 2 unsupported IPv6/range, 1 invalid.
+ft_add_entry() {
+	npu_dom=$(ft_domain_canonical "$1") || return 1
+	npu_cidr_in="$2"
+	case "$npu_cidr_in" in
+	*:*) return 2 ;;
+	*-*) return 2 ;;
+	esac
+	npu_cidr=$(npu_normalize_cidr "$npu_cidr_in") || return 1
+	printf '%s %s\n' "$npu_dom" "$npu_cidr" >>"$FT_TMPDIR/entries.raw"
+}
+
+ft_read_cidr_file() {
+	npu_cf_file="$1"
+	npu_cf_domain="$2"
+	[ -r "$npu_cf_file" ] || npu_die "CIDR file is not readable: $npu_cf_file"
+	while IFS= read -r npu_line || [ -n "${npu_line:-}" ]; do
+		npu_line="${npu_line%%#*}"
+		npu_line=$(printf '%s' "$npu_line" | tr -d '\r')
+		npu_line=$(npu_trim "$npu_line")
+		[ -n "$npu_line" ] || continue
+		set -f
+		# shellcheck disable=SC2086
+		set -- $npu_line
+		set +f
+		case $# in
+		1)
+			npu_l_dom="$npu_cf_domain"
+			npu_l_cidr="$1"
+			;;
+		2)
+			npu_l_dom="$1"
+			npu_l_cidr="$2"
+			;;
+		*)
+			npu_die "invalid CIDR file line in $npu_cf_file: $npu_line"
+			;;
+		esac
+		npu_l_dom=$(ft_domain_canonical "$npu_l_dom") ||
+			npu_die "invalid domain in $npu_cf_file: $npu_l_dom"
+		if ft_add_entry "$npu_l_dom" "$npu_l_cidr"; then
+			continue
+		else
+			npu_rc=$?
+		fi
+		if [ "$npu_rc" -eq 2 ]; then
+			npu_die "unsupported CIDR (IPv4 only) in $npu_cf_file: $npu_l_cidr"
+		fi
+		npu_die "invalid IPv4 CIDR in $npu_cf_file: $npu_l_cidr"
+	done <"$npu_cf_file"
+}
+
+ft_parse_banip_dump() {
+	npu_dump="$1"
+	npu_roles="$FT_TMPDIR/banip.roles"
+	npu_sets="$FT_TMPDIR/banip.sets"
+	npu_comb="$FT_TMPDIR/banip.comb"
+	[ -r "$npu_dump" ] || npu_die "banIP dump is not readable: $npu_dump"
+	awk '
+		/^[ \t]*chain[ \t]+[^ \t{]+[ \t]*\{/ {
+			in_chain = 1
+			chain = $2
+			gsub(/[ \t{]/, "", chain)
+			next
+		}
+		in_chain && /^[ \t]*}/ {
+			in_chain = 0
+			chain = ""
+			next
+		}
+		in_chain {
+			line = $0
+			if (line ~ /!=/ || line ~ /accept/)
+				next
+			if (line !~ /(drop|reject|goto[ \t]+_reject)/)
+				next
+			if (line ~ /ip[ \t]+saddr[ \t]+@/) {
+				rest = line
+				while (match(rest, /@[A-Za-z0-9_.:-]+/)) {
+					name = substr(rest, RSTART + 1, RLENGTH - 1)
+					print name, "acl_src"
+					rest = substr(rest, RSTART + RLENGTH)
+				}
+			}
+			if (line ~ /ip[ \t]+daddr[ \t]+@/) {
+				rest = line
+				while (match(rest, /@[A-Za-z0-9_.:-]+/)) {
+					name = substr(rest, RSTART + 1, RLENGTH - 1)
+					print name, "acl_dst"
+					rest = substr(rest, RSTART + RLENGTH)
+				}
+			}
+		}
+	' "$npu_dump" | sort -u >"$npu_roles"
+
+	awk '
+		function finish_set() {
+			gsub(/[ \t]+/, " ", buffer)
+			sub(/^ /, "", buffer)
+			sub(/ $/, "", buffer)
+			norm = stype
+			gsub(/[ \t]+/, " ", norm)
+			sub(/^ /, "", norm)
+			sub(/ $/, "", norm)
+			cat = "other"
+			if (norm == "ipv4_addr" || norm == "ether_addr . ipv4_addr")
+				cat = "ipv4"
+			else if (norm == "ipv6_addr" || norm == "ether_addr . ipv6_addr")
+				cat = "v6"
+			print name "\t" cat "\t" buffer
+			in_set = 0
+			in_elements = 0
+			name = ""
+			stype = ""
+			buffer = ""
+		}
+		/^[ \t]*set[ \t]+[^ \t{]+[ \t]*\{/ {
+			in_set = 1
+			in_elements = 0
+			name = $2
+			gsub(/[ \t{]/, "", name)
+			stype = ""
+			buffer = ""
+			next
+		}
+		in_set && /^[ \t]*type[ \t]+/ {
+			line = $0
+			sub(/^[ \t]*type[ \t]+/, "", line)
+			sub(/[ \t]*;.*/, "", line)
+			sub(/[ \t]*$/, "", line)
+			stype = line
+			next
+		}
+		in_set && /elements[ \t]*=[ \t]*\{/ {
+			in_elements = 1
+			line = $0
+			sub(/.*elements[ \t]*=[ \t]*\{/, "", line)
+			if (index(line, "}")) {
+				sub(/\}.*/, "", line)
+				in_elements = 0
+			}
+			buffer = buffer " " line
+			next
+		}
+		in_elements {
+			line = $0
+			if (index(line, "}")) {
+				sub(/\}.*/, "", line)
+				in_elements = 0
+			}
+			buffer = buffer " " line
+			next
+		}
+		in_set && /^[ \t]*}/ {
+			finish_set()
+			next
+		}
+	' "$npu_dump" >"$npu_sets"
+
+	awk '
+		NR == FNR {
+			roles[$1] = (roles[$1] == "" ? $2 : roles[$1] " " $2)
+			next
+		}
+		{
+			name = $1
+			if (!(name in roles))
+				next
+			cat = $2
+			n = split(roles[name], rs, " ")
+			if (cat != "ipv4") {
+				for (i = 1; i <= n; i++)
+					if (rs[i] != "")
+						print "!skip", "set " name " type " cat " is not syncable"
+				next
+			}
+			content = ""
+			for (i = 3; i <= NF; i++)
+				content = content (i == 3 ? "" : " ") $i
+			n_el = split(content, elems, ",")
+			for (e = 1; e <= n_el; e++) {
+				token = elems[e]
+				gsub(/^[ \t]+|[ \t]+$/, "", token)
+				if (token == "")
+					continue
+				if (token ~ / \. /)
+					sub(/^.* \. /, "", token)
+				sub(/[ \t].*$/, "", token)
+				if (token == "")
+					continue
+				for (i = 1; i <= n; i++) {
+					if (rs[i] != "")
+						print rs[i], token
+				}
+			}
+		}
+	' "$npu_roles" "$npu_sets" >"$npu_comb"
+
+	while read -r npu_bdom npu_btoken || [ -n "${npu_bdom:-}" ]; do
+		[ -n "$npu_bdom" ] || continue
+		if [ "$npu_bdom" = "!skip" ]; then
+			printf 'banIP: %s\n' "$npu_btoken" >>"$FT_TMPDIR/skipped"
+			continue
+		fi
+		if ft_add_entry "$npu_bdom" "$npu_btoken"; then
+			continue
+		else
+			npu_rc=$?
+		fi
+		if [ "$npu_rc" -eq 2 ]; then
+			printf 'banIP: skipped non-IPv4/range entry %s (%s)\n' "$npu_btoken" "$npu_bdom" >>"$FT_TMPDIR/skipped"
+		else
+			printf 'banIP: skipped malformed entry %s (%s)\n' "$npu_btoken" "$npu_bdom" >>"$FT_TMPDIR/skipped"
+		fi
+	done <"$npu_comb"
+}
+
+ft_transport_apply() {
+	npu_transport="$1"
+	npu_plan="$2"
+	if [ ! -f "$npu_transport" ] || [ ! -x "$npu_transport" ]; then
+		npu_die "FastTable transport is not executable: $npu_transport"
+	fi
+	if ! "$npu_transport" info >/dev/null; then
+		npu_die "FastTable transport info probe failed; no changes made"
+	fi
+	while read -r npu_op npu_a npu_b npu_c npu_d || [ -n "${npu_op:-}" ]; do
+		[ -n "$npu_op" ] || continue
+		npu_ok=1
+		case "$npu_op" in
+		set-enabled | set-direct)
+			if ! "$npu_transport" "$npu_op" "$npu_a"; then npu_ok=0; fi
+			;;
+		flush)
+			if ! "$npu_transport" flush "$npu_a"; then npu_ok=0; fi
+			;;
+		insert)
+			if ! "$npu_transport" insert "$npu_a" "$npu_b" "$npu_c" "$npu_d"; then npu_ok=0; fi
+			;;
+		*)
+			npu_ok=0
+			;;
+		esac
+		if [ "$npu_ok" != "1" ]; then
+			"$npu_transport" set-direct 0 >/dev/null 2>&1 || true
+			"$npu_transport" set-enabled 0 >/dev/null 2>&1 || true
+			npu_die "FastTable transport failed on '$npu_op'; table left disabled for host fallback"
+		fi
+	done <"$npu_plan"
+}
+
+cmd_ft_status() {
+	npu_transport="$FT_TRANSPORT"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--transport)
+			[ $# -ge 2 ] || npu_usage_error "--transport requires a path"
+			npu_transport="$2"
+			shift 2
+			;;
+		--transport=*) npu_transport="${1#*=}"; shift ;;
+		-h | --help) usage; exit 0 ;;
+		*) npu_usage_error "unknown option for ft status: $1" ;;
+		esac
+	done
+	if [ ! -x "$npu_transport" ]; then
+		npu_die "FastTable transport is not executable: $npu_transport"
+	fi
+	printf '%s\n' '--- fasttab info ---'
+	if ! "$npu_transport" info; then
+		npu_die "FastTable transport info failed"
+	fi
+	printf '%s\n' '--- fasttab stats ---'
+	if ! "$npu_transport" stats; then
+		npu_die "FastTable transport stats failed"
+	fi
+}
+
+cmd_ft_sync() {
+	FT_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/npu-moonshot-ft.XXXXXX") ||
+		npu_die "mktemp failed; cannot create FastTable work directory"
+	FT_USE_BANIP=0
+	FT_BANIP_DUMP=""
+	FT_DEFAULT_DOMAIN="acl_src"
+	FT_ALLOW_DIRECT=0
+	FT_NO_ENABLE=0
+	FT_MAX_ENTRIES=800
+	FT_CIDR_FILES="$FT_TMPDIR/cidr-files"
+	FT_EXTRA_CIDRS="$FT_TMPDIR/extra-cidrs"
+	: >"$FT_CIDR_FILES"
+	: >"$FT_EXTRA_CIDRS"
+	: >"$FT_TMPDIR/entries.raw"
+	: >"$FT_TMPDIR/skipped"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--banip) FT_USE_BANIP=1; shift ;;
+		--banip-dump)
+			[ $# -ge 2 ] || npu_usage_error "--banip-dump requires a file"
+			FT_BANIP_DUMP="$2"
+			shift 2
+			;;
+		--banip-dump=*) FT_BANIP_DUMP="${1#*=}"; shift ;;
+		--cidr-file)
+			[ $# -ge 2 ] || npu_usage_error "--cidr-file requires a file"
+			printf '%s\n' "$2" >>"$FT_CIDR_FILES"
+			shift 2
+			;;
+		--cidr-file=*)
+			printf '%s\n' "${1#*=}" >>"$FT_CIDR_FILES"
+			shift
+			;;
+		--cidr)
+			[ $# -ge 2 ] || npu_usage_error "--cidr requires [DOMAIN:]CIDR"
+			printf '%s\n' "$2" >>"$FT_EXTRA_CIDRS"
+			shift 2
+			;;
+		--cidr=*)
+			printf '%s\n' "${1#*=}" >>"$FT_EXTRA_CIDRS"
+			shift
+			;;
+		--domain)
+			[ $# -ge 2 ] || npu_usage_error "--domain requires a domain"
+			FT_DEFAULT_DOMAIN="$2"
+			shift 2
+			;;
+		--domain=*) FT_DEFAULT_DOMAIN="${1#*=}"; shift ;;
+		--allow-direct) FT_ALLOW_DIRECT=1; shift ;;
+		--no-enable) FT_NO_ENABLE=1; shift ;;
+		--max-entries)
+			[ $# -ge 2 ] || npu_usage_error "--max-entries requires a positive integer"
+			FT_MAX_ENTRIES="$2"
+			shift 2
+			;;
+		--max-entries=*) FT_MAX_ENTRIES="${1#*=}"; shift ;;
+		--transport)
+			[ $# -ge 2 ] || npu_usage_error "--transport requires a path"
+			FT_TRANSPORT="$2"
+			shift 2
+			;;
+		--transport=*)
+			FT_TRANSPORT="${1#*=}"
+			shift
+			;;
+		--dry-run) DRY_RUN=1; shift ;;
+		-h | --help) usage; exit 0 ;;
+		*) npu_usage_error "unknown option for ft sync: $1" ;;
+		esac
+	done
+	FT_DEFAULT_DOMAIN=$(ft_domain_canonical "$FT_DEFAULT_DOMAIN") ||
+		npu_usage_error "invalid --domain (use acl_src, acl_dst or direct)"
+	npu_is_uint "$FT_MAX_ENTRIES" || npu_usage_error "--max-entries must be a positive integer"
+	[ "$FT_MAX_ENTRIES" -gt 0 ] || npu_usage_error "--max-entries must be positive"
+	[ "$FT_MAX_ENTRIES" -le 65536 ] || npu_usage_error "--max-entries is unreasonably large"
+	if [ "$FT_USE_BANIP" = "1" ] && [ -n "$FT_BANIP_DUMP" ]; then
+		npu_usage_error "use either --banip or --banip-dump, not both"
+	fi
+	if [ -n "$FT_BANIP_DUMP" ]; then
+		FT_USE_BANIP=1
+	fi
+	if [ "$FT_USE_BANIP" = "0" ] &&
+		[ ! -s "$FT_CIDR_FILES" ] && [ ! -s "$FT_EXTRA_CIDRS" ]; then
+		npu_usage_error "ft sync requires --banip, --banip-dump, --cidr-file or --cidr"
+	fi
+
+	if [ "$FT_USE_BANIP" = "1" ]; then
+		if [ -n "$FT_BANIP_DUMP" ]; then
+			npu_dump="$FT_BANIP_DUMP"
+		else
+			npu_require_cmd nft
+			npu_dump="$FT_TMPDIR/banip.dump"
+			if ! nft list table inet banIP >"$npu_dump" 2>/dev/null; then
+				npu_die "cannot read nft table inet banIP"
+			fi
+		fi
+		npu_before=$(wc -l <"$FT_TMPDIR/entries.raw" | tr -d '[:space:]')
+		ft_parse_banip_dump "$npu_dump"
+		npu_after=$(wc -l <"$FT_TMPDIR/entries.raw" | tr -d '[:space:]')
+		if [ "$npu_after" -le "$npu_before" ]; then
+			npu_die "banIP import produced no IPv4 entries; refusing an incomplete FastTable sync"
+		fi
+	fi
+	while IFS= read -r npu_file || [ -n "${npu_file:-}" ]; do
+		[ -n "$npu_file" ] || continue
+		ft_read_cidr_file "$npu_file" "$FT_DEFAULT_DOMAIN"
+	done <"$FT_CIDR_FILES"
+	while IFS= read -r npu_cspec || [ -n "${npu_cspec:-}" ]; do
+		[ -n "$npu_cspec" ] || continue
+		case "$npu_cspec" in
+		*:*)
+			npu_cdom="${npu_cspec%%:*}"
+			npu_ccidr="${npu_cspec#*:}"
+			;;
+		*)
+			npu_cdom="$FT_DEFAULT_DOMAIN"
+			npu_ccidr="$npu_cspec"
+			;;
+		esac
+		npu_cdom=$(ft_domain_canonical "$npu_cdom") ||
+			npu_usage_error "invalid --cidr domain: $npu_cdom"
+		if ft_add_entry "$npu_cdom" "$npu_ccidr"; then
+			continue
+		else
+			npu_rc=$?
+		fi
+		if [ "$npu_rc" -eq 2 ]; then
+			npu_die "unsupported --cidr (IPv4 only): $npu_ccidr"
+		fi
+		npu_die "invalid IPv4 --cidr: $npu_ccidr"
+	done <"$FT_EXTRA_CIDRS"
+
+	awk 'NF && !seen[$0]++' "$FT_TMPDIR/entries.raw" >"$FT_TMPDIR/entries"
+	npu_count=$(wc -l <"$FT_TMPDIR/entries" | tr -d '[:space:]')
+	if [ "$npu_count" -eq 0 ]; then
+		npu_die "no IPv4 CIDRs collected; refusing to flush FastTable with an empty set"
+	fi
+	if [ "$npu_count" -gt "$FT_MAX_ENTRIES" ]; then
+		npu_die "CIDR count $npu_count exceeds --max-entries $FT_MAX_ENTRIES (ENOSPC; reduce or raise explicitly)"
+	fi
+	npu_lens_bad=$(awk '
+		{
+			dom = $1
+			sub(/^.*\//, "", $2)
+			key = dom SUBSEP $2
+			if (!seen[key]++) {
+				counts[dom]++
+				plens[dom] = plens[dom] " " $2
+			}
+		}
+		END {
+			for (d in counts)
+				if (counts[d] > 8)
+					print d " has " counts[d] " IPv4 prefix lengths (max 8):" plens[d]
+		}
+	' "$FT_TMPDIR/entries")
+	if [ -n "$npu_lens_bad" ]; then
+		npu_die "FastTable prefix-length limit exceeded: $npu_lens_bad"
+	fi
+	npu_direct_count=$(awk '$1 == "direct" { c++ } END { print c + 0 }' "$FT_TMPDIR/entries")
+	npu_skip_count=$(wc -l <"$FT_TMPDIR/skipped" | tr -d '[:space:]')
+	if [ "$npu_direct_count" -gt 0 ] && [ "$FT_ALLOW_DIRECT" != "1" ]; then
+		npu_die "direct CIDRs present ($npu_direct_count); refusing without --allow-direct (ACL coverage must be confirmed)"
+	fi
+	if [ "$FT_ALLOW_DIRECT" = "1" ] && [ "$npu_skip_count" -gt 0 ]; then
+		npu_die "refusing --allow-direct because $npu_skip_count banIP entries were skipped; FastTable ACL would be incomplete"
+	fi
+
+	npu_plan="$FT_TMPDIR/plan"
+	{
+		printf 'set-enabled 0\n'
+		printf 'set-direct 0\n'
+		printf 'flush 0\n'
+		awk '{
+			n = split($2, a, "/")
+			print "insert v4 " $1 " " a[2] " " a[1]
+		}' "$FT_TMPDIR/entries"
+		if [ "$npu_direct_count" -gt 0 ] && [ "$FT_ALLOW_DIRECT" = "1" ] && [ "$FT_NO_ENABLE" = "0" ]; then
+			printf 'set-direct 1\n'
+		fi
+		if [ "$FT_NO_ENABLE" = "0" ]; then
+			printf 'set-enabled 1\n'
+		fi
+	} >"$npu_plan"
+
+	while IFS= read -r npu_skip_line || [ -n "${npu_skip_line:-}" ]; do
+		[ -n "$npu_skip_line" ] || continue
+		npu_warn "skipped $npu_skip_line"
+	done <"$FT_TMPDIR/skipped"
+	npu_acl_src=$(awk '$1 == "acl_src" { c++ } END { print c + 0 }' "$FT_TMPDIR/entries")
+	npu_acl_dst=$(awk '$1 == "acl_dst" { c++ } END { print c + 0 }' "$FT_TMPDIR/entries")
+	printf 'FastTable plan: total=%s acl_src=%s acl_dst=%s direct=%s skipped=%s max_entries=%s\n' \
+		"$npu_count" "$npu_acl_src" "$npu_acl_dst" "$npu_direct_count" \
+		"$npu_skip_count" "$FT_MAX_ENTRIES" >&2
+	if [ "$DRY_RUN" = "1" ]; then
+		cat "$npu_plan"
+		return 0
+	fi
+	npu_require_root
+	npu_transport="$FT_TRANSPORT"
+	if [ ! -f "$npu_transport" ] || [ ! -x "$npu_transport" ]; then
+		npu_die "FastTable transport is not executable: $npu_transport"
+	fi
+	acquire_lock
+	ft_transport_apply "$npu_transport" "$npu_plan"
+	npu_info "FastTable sync applied: total=$npu_count acl_src=$npu_acl_src acl_dst=$npu_acl_dst direct=$npu_direct_count"
+}
+
+cmd_ft() {
+	[ $# -gt 0 ] || npu_usage_error "ft requires status or sync"
+	npu_ft_sub="$1"
+	shift
+	case "$npu_ft_sub" in
+	status) cmd_ft_status "$@" ;;
+	sync) cmd_ft_sync "$@" ;;
+	-h | --help) usage ;;
+	*) npu_usage_error "unknown ft command: $npu_ft_sub" ;;
+	esac
+}
+
+cmd_aot() {
+	npu_aot_transport="$AOT_TRANSPORT"
+	npu_aot_sub=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		status)
+			[ -z "$npu_aot_sub" ] || npu_usage_error "multiple aot subcommands"
+			npu_aot_sub="status"
+			shift
+			;;
+		--transport)
+			[ $# -ge 2 ] || npu_usage_error "--transport requires a path"
+			npu_aot_transport="$2"
+			shift 2
+			;;
+		--transport=*) npu_aot_transport="${1#*=}"; shift ;;
+		-h | --help) usage; exit 0 ;;
+		*) npu_usage_error "unknown option for aot: $1" ;;
+		esac
+	done
+	[ "$npu_aot_sub" = "status" ] || npu_usage_error "aot requires status"
+	for npu_node in operator aot; do
+		npu_path_node="$(debugfs_node "$npu_node")"
+		if [ -e "$npu_path_node" ]; then
+			if [ ! -r "$npu_path_node" ]; then
+				npu_die "AOT operator debugfs node is not readable: $npu_path_node"
+			fi
+			printf 'source=%s\n' "$npu_path_node"
+			if ! cat "$npu_path_node"; then
+				npu_die "failed to read AOT operator debugfs node: $npu_path_node"
+			fi
+			return 0
+		fi
+	done
+	for npu_node in telemetry selfheal; do
+		npu_path_node="$(debugfs_node "$npu_node")"
+		[ -r "$npu_path_node" ] || continue
+		npu_aot_lines=$(awk 'tolower($0) ~ /(^|[^a-z0-9_])(aot|operator)([^a-z0-9_]|$)/' "$npu_path_node" 2>/dev/null || true)
+		if [ -n "$npu_aot_lines" ]; then
+			printf 'source=%s\n' "$npu_path_node"
+			printf '%s\n' "$npu_aot_lines"
+			return 0
+		fi
+	done
+	if [ -f "$npu_aot_transport" ] && [ -x "$npu_aot_transport" ]; then
+		if ! "$npu_aot_transport" status; then
+			npu_die "AOT operator status helper failed: $npu_aot_transport"
+		fi
+		return 0
+	fi
+	npu_die "AOT operator status unavailable: no operator/aot debugfs data and no executable status helper at $npu_aot_transport"
+}
+
+cmd_show() {
+	npu_shown=0
+	for npu_node in telemetry hist tr471 selfheal emlsr ndbg; do
+		npu_path_node="$(debugfs_node "$npu_node")"
+		[ -r "$npu_path_node" ] || continue
+		printf '===== %s (%s) =====\n' "$npu_node" "$npu_path_node"
+		if cat "$npu_path_node"; then
+			npu_shown=$((npu_shown + 1))
+		else
+			npu_warn "failed to read $npu_path_node"
+		fi
+	done
+	if [ "$npu_shown" -eq 0 ]; then
+		npu_die "no readable NPU debugfs nodes under $(debugfs_node '')"
+	fi
+}
+
+cmd_status() {
+	printf 'helper_version=%s\n' "$NPU_MOONSHOT_LIB_VERSION"
+	printf 'debugfs=%s\n' "$DEBUGFS"
+	printf 'debugfs_dir=%s\n' "$(debugfs_node '')"
+	printf 'mib_base=%s\n' "$NPU_MIB_BASE"
+	printf 'mib13_addr=%s\n' "$NPU_MIB_AQM_ADDR"
+	printf 'mib14_addr=%s\n' "$NPU_MIB_FAULT_ADDR"
+	for npu_node in telemetry hist tr471 selfheal emlsr ndbg fault_inject operator aot; do
+		printf '%s=%s\n' "$npu_node" "$(node_state "$npu_node")"
+	done
+	npu_helper=$(mib_helper_path)
+	if [ -n "$npu_helper" ]; then
+		printf 'mib_transport=helper:%s\n' "$npu_helper"
+	elif [ -n "${NPU_MOONSHOT_DEVMEM:-}" ]; then
+		printf 'mib_transport=devmem:%s\n' "$NPU_MOONSHOT_DEVMEM"
+	elif npu_have devmem && [ -e "$(npu_path /dev/mem)" ]; then
+		printf 'mib_transport=devmem\n'
+	else
+		printf 'mib_transport=unavailable\n'
+	fi
+	if [ -f "$FT_TRANSPORT" ] && [ -x "$FT_TRANSPORT" ]; then
+		printf 'ft_transport=%s\n' "$FT_TRANSPORT"
+	else
+		printf 'ft_transport=unavailable\n'
+	fi
+	if [ -f "$AOT_TRANSPORT" ] && [ -x "$AOT_TRANSPORT" ]; then
+		printf 'aot_transport=%s\n' "$AOT_TRANSPORT"
+	else
+		printf 'aot_transport=unavailable\n'
+	fi
+}
+
+main() {
+	[ $# -gt 0 ] || {
+		usage >&2
+		exit 2
+	}
+	npu_cmd=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--debugfs)
+			[ $# -ge 2 ] || npu_usage_error "--debugfs requires a directory"
+			DEBUGFS="$2"
+			shift 2
+			;;
+		--debugfs=*)
+			DEBUGFS="${1#*=}"
+			shift
+			;;
+		--dry-run)
+			DRY_RUN=1
+			shift
+			;;
+		-h | --help | help)
+			usage
+			exit 0
+			;;
+		--)
+			shift
+			if [ $# -gt 0 ]; then
+				npu_cmd="$1"
+				shift
+			fi
+			break
+			;;
+		-*)
+			npu_usage_error "unknown global option: $1"
+			;;
+		*)
+			npu_cmd="$1"
+			shift
+			break
+			;;
+		esac
+	done
+	[ -n "$npu_cmd" ] || npu_usage_error "command required"
+	case "$npu_cmd" in
+	list) [ $# -eq 0 ] || npu_usage_error "list takes no arguments"; cmd_list ;;
+	status) [ $# -eq 0 ] || npu_usage_error "status takes no arguments"; cmd_status ;;
+	show) [ $# -eq 0 ] || npu_usage_error "show takes no arguments"; cmd_show ;;
+	telemetry) [ $# -eq 0 ] || npu_usage_error "telemetry takes no arguments"; node_read telemetry ;;
+	hist) [ $# -eq 0 ] || npu_usage_error "hist takes no arguments"; node_read hist ;;
+	selfheal) [ $# -eq 0 ] || npu_usage_error "selfheal takes no arguments"; node_read selfheal ;;
+	emlsr) [ $# -eq 0 ] || npu_usage_error "emlsr takes no arguments"; node_read emlsr ;;
+	ndbg) [ $# -eq 0 ] || npu_usage_error "ndbg takes no arguments"; node_read ndbg ;;
+	tr471) cmd_tr471 "$@" ;;
+	read)
+		[ $# -eq 1 ] || npu_usage_error "read requires exactly one node name"
+		case "$1" in
+		telemetry | hist | tr471 | selfheal | emlsr | ndbg | stats) node_read "$1" ;;
+		*) npu_usage_error "read only supports telemetry, hist, tr471, selfheal, emlsr, ndbg, stats" ;;
+		esac
+		;;
+	print)
+		[ $# -ge 1 ] || npu_usage_error "print requires at least one node name"
+		for npu_print_node in "$@"; do
+			case "$npu_print_node" in
+			telemetry | hist | tr471 | selfheal | emlsr | ndbg | stats)
+				node_read "$npu_print_node"
+				;;
+			*) npu_usage_error "print does not support node: $npu_print_node" ;;
+			esac
+		done
+		;;
+	aqm) cmd_aqm "$@" ;;
+	fault-inject | fault_inject) cmd_fault_inject "$@" ;;
+	ft | fasttab) cmd_ft "$@" ;;
+	aot | operator) cmd_aot "$@" ;;
+	*) npu_usage_error "unknown command: $npu_cmd" ;;
+	esac
+}
+
+cmd_tr471() {
+	if [ $# -eq 0 ]; then
+		node_read tr471
+		return 0
+	fi
+	case "$1" in
+	-h | --help) usage; exit 0 ;;
+	stop | clear)
+		[ $# -eq 1 ] || npu_usage_error "tr471 $1 takes no arguments"
+		node_write tr471 "$1"
+		return 0
+		;;
+	start)
+		shift
+		npu_tr471_text="start"
+		while [ $# -gt 0 ]; do
+			case "$1" in
+			mode=* | frame_len=* | len=* | count=* | rate_pps=* | \
+			rate_bps=* | burst=* | test_id=* | id=* | channel=* | \
+			tmpl_addr=* | tmpl_len=* | seq_off=* | patch_cnt=* | \
+			patch_off0=* | patch_val0=* | patch_off1=* | \
+			patch_val1=* | timeout_ms=*)
+				npu_tr471_key="${1%%=*}"
+				npu_tr471_val="${1#*=}"
+				if ! npu_tr471_num=$(npu_u32_value "$npu_tr471_val"); then
+					npu_usage_error "invalid tr471 value: $1"
+				fi
+				npu_tr471_text="$npu_tr471_text $npu_tr471_key=$npu_tr471_num"
+				;;
+			*)
+				npu_usage_error "invalid tr471 start option: $1"
+				;;
+			esac
+			shift
+		done
+		node_write tr471 "$npu_tr471_text"
+		return 0
+		;;
+	*)
+		npu_usage_error "tr471 accepts only start, stop or clear"
+		;;
+	esac
+}
+
+cleanup_temp() {
+	if [ -n "${FT_TMPDIR:-}" ] && [ -d "$FT_TMPDIR" ]; then
+		rm -rf "$FT_TMPDIR"
+	fi
+}
+
+trap cleanup_temp 0 1 2 15
+
+main "$@"

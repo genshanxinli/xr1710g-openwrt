@@ -1,0 +1,966 @@
+From: XR1710G NPU Moonshot <npu-moonshot@local>
+Subject: [PATCH] net: airoha: npu: add telemetry, hist and tr471 debugfs
+
+Add three root-only debugfs snapshots under /sys/kernel/debug/airoha_npu/:
+
+- telemetry: reads TLM_CTL at local SRAM offset 0xE400, verifies the
+  NTEL magic plus layout 1, fixed 0x400 size, 0x6400 region size, hart
+  count <= 8, 16 lanes, 16 buckets and 24 drop slots, snapshots the
+  Hart 6 aggregates through the agg_epoch seqlock and samples the last
+  record of each lane from the DRAM TLM_RING at 0x841A0000..0x841A3FFF.
+- hist: prints the 16 microsecond latency buckets from the same stable
+  aggregate snapshot.
+- tr471: verifies TLM_CTL and the DRAM TR471 control page at
+  0x841A4000..0x841A4FFF (TR71 magic, layout 1, size 0x1000), then reads
+  the configuration, TX/RX counters, RTT summary and RTT histogram with
+  result_epoch seqlock retries. The node is 0600 and accepts
+  "start [key=value ...]", "stop" and "clear"; start validates and writes
+  the firmware configuration words before bumping cmd_gen.
+
+All three reads share the recovery_mutex via mutex_trylock(); the tr471
+write path serializes with recovery_mutex. All reject
+recovering/resetting states with -EBUSY before touching the pages. The
+DRAM window is derived from the existing npu_binary firmware mapping
+with explicit resource bounds checks; no new ioremap or Flash access is
+added. Output is ASCII only and every loop is bounded by the validated
+fixed ABI constants.
+
+Also publish AIROHA_NPU_W3_EVENT_NOTIFIER in airoha_offload.h once the
+W3/Q8 event notifier and eMLSR update ABI are present, so mt7996 can
+compile its optional observer out against kernels without that ABI.
+
+Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -46,6 +46,106 @@
+ 
+ #define REG_NPU_LOCAL_SRAM		0x0
+ 
++#define NPU_TLM_CTL_OFFSET		0xe400
++#define NPU_TLM_CTL_MAGIC		0x4e54454c /* "NTEL" */
++#define NPU_TLM_CTL_LAYOUT		1
++#define NPU_TLM_CTL_SIZE		0x400
++#define NPU_TLM_REGION_SIZE		0x6400
++#define NPU_TLM_HARTS			8
++#define NPU_TLM_LANES			16
++#define NPU_TLM_BUCKETS			16
++#define NPU_TLM_DROP_SLOTS		24
++#define NPU_TLM_RING_RECORDS		64
++#define NPU_TLM_RING_RECORD_SIZE	16
++#define NPU_TLM_RING_PHYS		0x841a0000ULL
++#define NPU_TLM_RING_SIZE		0x4000
++#define NPU_TR471_PHYS			0x841a4000ULL
++#define NPU_TR471_SIZE			0x1000
++#define NPU_TR471_MAGIC			0x54523731 /* "TR71" */
++#define NPU_TR471_LAYOUT		1
++
++/* TLM_CTL fixed layout 1 (Data SRAM 0x3E90E400..0x3E90E7FF). */
++#define NPU_TLM_CTL_MAGIC_OFF		0x000
++#define NPU_TLM_CTL_LAYOUT_OFF		0x004
++#define NPU_TLM_CTL_SIZE_OFF		0x008
++#define NPU_TLM_CTL_REGION_OFF		0x00c
++#define NPU_TLM_CTL_HARTS_OFF		0x010
++#define NPU_TLM_CTL_LANES_OFF		0x014
++#define NPU_TLM_CTL_BUCKETS_OFF		0x018
++#define NPU_TLM_CTL_DROP_SLOTS_OFF	0x01c
++#define NPU_TLM_CTL_CLOCK_HZ_OFF	0x020
++#define NPU_TLM_CTL_HIST_SHIFT_OFF	0x024
++#define NPU_TLM_CTL_FLAGS_OFF		0x028
++#define NPU_TLM_CTL_AGG_EPOCH_OFF	0x02c
++#define NPU_TLM_CTL_HEARTBEAT_OFF	0x030
++#define NPU_TLM_CTL_RING_LOST_OFF	0x034
++#define NPU_TLM_CTL_RX_PKTS_OFF		0x040
++#define NPU_TLM_CTL_RX_BYTES_OFF	0x048
++#define NPU_TLM_CTL_TX_PKTS_OFF		0x050
++#define NPU_TLM_CTL_TX_BYTES_OFF	0x058
++#define NPU_TLM_CTL_AGG_DROP_OFF	0x060
++#define NPU_TLM_CTL_AGG_HIST_OFF	0x120
++#define NPU_TLM_CTL_WM_OFF		0x1a0
++#define NPU_TLM_CTL_RING_OFF		0x200
++#define NPU_TLM_CTL_RING_STRIDE		0x010
++
++/* TR471 fixed layout (DRAM 0x841A4000..0x841A4FFF). */
++#define NPU_TR471_MAGIC_OFF		0x000
++#define NPU_TR471_LAYOUT_OFF		0x004
++#define NPU_TR471_SIZE_OFF		0x008
++#define NPU_TR471_STATE_OFF		0x00c
++#define NPU_TR471_ERROR_OFF		0x010
++#define NPU_TR471_CMD_GEN_OFF		0x014
++#define NPU_TR471_ACK_GEN_OFF		0x018
++#define NPU_TR471_RESULT_EPOCH_OFF	0x01c
++#define NPU_TR471_CMD_OFF		0x020
++#define NPU_TR471_CMD_ERROR_OFF		0x024
++#define NPU_TR471_CMD_START		1
++#define NPU_TR471_CMD_STOP		2
++#define NPU_TR471_CMD_CLEAR		3
++#define NPU_TR471_MODE_OFF		0x040
++#define NPU_TR471_FRAME_LEN_OFF		0x044
++#define NPU_TR471_COUNT_OFF		0x048
++#define NPU_TR471_RATE_PPS_OFF		0x04c
++#define NPU_TR471_RATE_BPS_OFF		0x050
++#define NPU_TR471_BURST_OFF		0x054
++#define NPU_TR471_TEST_ID_OFF		0x058
++#define NPU_TR471_CHANNEL_OFF		0x05c
++#define NPU_TR471_TMPL_ADDR_OFF		0x060
++#define NPU_TR471_TMPL_LEN_OFF		0x064
++#define NPU_TR471_SEQ_OFF_OFF		0x068
++#define NPU_TR471_PATCH_CNT_OFF		0x06c
++#define NPU_TR471_PATCH_OFF0_OFF	0x070
++#define NPU_TR471_PATCH_VAL0_OFF	0x074
++#define NPU_TR471_PATCH_OFF1_OFF	0x078
++#define NPU_TR471_PATCH_VAL1_OFF	0x07c
++#define NPU_TR471_TIMEOUT_MS_OFF	0x080
++#define NPU_TR471_FRAME_MIN		64
++#define NPU_TR471_FRAME_MAX		1518
++#define NPU_TR471_MAX_COUNT		0x7fffffff
++#define NPU_TR471_MAX_BURST		32
++#define NPU_TR471_MAX_CHANNEL		7
++#define NPU_TR471_MAX_TMPL_LEN		2048
++#define NPU_TR471_MAX_PATCH		2
++#define NPU_TR471_MAX_TIMEOUT_MS	2000
++#define NPU_TR471_TX_SUBMITTED_OFF	0x0c0
++#define NPU_TR471_TX_BACKPRESSURE_OFF	0x0c8
++#define NPU_TR471_WINDOW_STALL_OFF	0x0d0
++#define NPU_TR471_RX_MATCHED_OFF	0x0d8
++#define NPU_TR471_RX_GAP_OFF		0x0e0
++#define NPU_TR471_RX_DUP_OFF		0x0e8
++#define NPU_TR471_RX_LATE_OFF		0x0f0
++#define NPU_TR471_RX_OOO_OFF		0x0f8
++#define NPU_TR471_RX_ERRORS_OFF		0x100
++#define NPU_TR471_MIN_RTT_OFF		0x108
++#define NPU_TR471_AVG_RTT_OFF		0x10c
++#define NPU_TR471_MAX_RTT_OFF		0x110
++#define NPU_TR471_JITTER_MAX_OFF	0x114
++#define NPU_TR471_FRAME_LOSS_OFF	0x118
++#define NPU_TR471_CAP_HW_TS_OFF		0x11c
++#define NPU_TR471_HIST_RTT_OFF		0x1c0
++#define NPU_TR471_HIST_STRIDE		0x008
++
+ #define NPU_NDBG_OFFSET			0x6800
+ #define NPU_NDBG_MAGIC			0x4e444247 /* "NDBG" */
+ #define NPU_NDBG_VERSION_WORDS		12
+@@ -1767,6 +1867,790 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_npu_stats);
+ 
++struct airoha_npu_tlm_ring {
++	u32 head;
++	u32 tail;
++	u32 lost;
++	u32 reserved;
++};
++
++struct airoha_npu_tlm_agg {
++	u32 gen;
++	u32 heartbeat;
++	u64 ring_lost;
++	u64 rx_pkts;
++	u64 rx_bytes;
++	u64 tx_pkts;
++	u64 tx_bytes;
++	u64 drop[NPU_TLM_DROP_SLOTS];
++	u64 hist[NPU_TLM_BUCKETS];
++	u32 wm[8];
++	struct airoha_npu_tlm_ring ring[NPU_TLM_LANES];
++	u32 clock_hz;
++	u32 hist_shift;
++	u32 flags;
++	u32 harts;
++};
++
++struct airoha_npu_tr471_snap {
++	u32 state;
++	u32 error;
++	u32 cmd_gen;
++	u32 ack_gen;
++	u32 gen;
++	u32 mode;
++	u32 frame_len;
++	u32 count;
++	u32 rate_pps;
++	u32 rate_bps;
++	u32 burst;
++	u32 test_id;
++	u32 channel;
++	u32 tmpl_addr;
++	u32 tmpl_len;
++	u32 seq_off;
++	u32 patch_cnt;
++	u32 patch_off0;
++	u32 patch_val0;
++	u32 patch_off1;
++	u32 patch_val1;
++	u32 timeout_ms;
++	u32 cmd;
++	u32 cmd_error;
++	u64 tx_submitted;
++	u64 tx_backpressure;
++	u64 window_stall;
++	u64 rx_matched;
++	u64 rx_gap;
++	u64 rx_dup;
++	u64 rx_late;
++	u64 rx_ooo;
++	u64 rx_errors;
++	u32 min_rtt_us;
++	u32 avg_rtt_us;
++	u32 max_rtt_us;
++	u32 jitter_max_us;
++	u32 frame_loss_ppm;
++	u32 cap_hw_ts;
++	u64 hist_rtt[NPU_TLM_BUCKETS];
++};
++
++static const char * const airoha_npu_hist_labels[NPU_TLM_BUCKETS] = {
++	"0..1", "1..2", "2..4", "4..8", "8..16", "16..32",
++	"32..64", "64..128", "128..256", "256..512", "512..1024",
++	"1024..2048", "2048..4096", "4096..8192", "8192..16384",
++	">=16384",
++};
++
++static int airoha_npu_tlm_dbg_lock(struct airoha_npu_priv *priv)
++{
++	if (!priv->base)
++		return -ENODEV;
++	if (!mutex_trylock(&priv->recovery_mutex))
++		return -EBUSY;
++	if (atomic_read(&priv->recovering) ||
++	    atomic_read(&priv->npu.resetting)) {
++		mutex_unlock(&priv->recovery_mutex);
++		return -EBUSY;
++	}
++	return 0;
++}
++
++static void airoha_npu_tlm_dbg_unlock(struct airoha_npu_priv *priv)
++{
++	mutex_unlock(&priv->recovery_mutex);
++}
++
++static void __iomem *airoha_npu_dram_ptr(struct airoha_npu_priv *priv,
++					 phys_addr_t phys, size_t size)
++{
++	resource_size_t off;
++
++	if (!priv->fw_addr || !size || phys < priv->fw_res.start ||
++	    phys > priv->fw_res.end)
++		return NULL;
++	if (size - 1 > priv->fw_res.end - phys)
++		return NULL;
++	off = phys - priv->fw_res.start;
++
++	return priv->fw_addr + off;
++}
++
++static u64 airoha_npu_read64(void __iomem *addr)
++{
++	u32 lo = readl(addr);
++	u32 hi = readl(addr + 4);
++
++	return ((u64)hi << 32) | lo;
++}
++
++static int airoha_npu_tlm_validate(struct seq_file *m, const char *tag,
++				   void __iomem *ctl)
++{
++	u32 magic, layout, size, region, harts, lanes, buckets, drops;
++
++	magic = readl(ctl + NPU_TLM_CTL_MAGIC_OFF);
++	if (magic != NPU_TLM_CTL_MAGIC) {
++		seq_printf(m, "%s: not present (magic=0x%08x)\n", tag, magic);
++		return 1;
++	}
++
++	layout = readl(ctl + NPU_TLM_CTL_LAYOUT_OFF);
++	size = readl(ctl + NPU_TLM_CTL_SIZE_OFF);
++	region = readl(ctl + NPU_TLM_CTL_REGION_OFF);
++	harts = readl(ctl + NPU_TLM_CTL_HARTS_OFF);
++	lanes = readl(ctl + NPU_TLM_CTL_LANES_OFF);
++	buckets = readl(ctl + NPU_TLM_CTL_BUCKETS_OFF);
++	drops = readl(ctl + NPU_TLM_CTL_DROP_SLOTS_OFF);
++	if (layout != NPU_TLM_CTL_LAYOUT || size != NPU_TLM_CTL_SIZE ||
++	    region != NPU_TLM_REGION_SIZE || !harts || harts > NPU_TLM_HARTS ||
++	    lanes != NPU_TLM_LANES || buckets != NPU_TLM_BUCKETS ||
++	    drops != NPU_TLM_DROP_SLOTS) {
++		seq_printf(m,
++			   "%s: invalid layout/size (layout=%u size=0x%x region=0x%x harts=%u lanes=%u buckets=%u drop_slots=%u)\n",
++			   tag, layout, size, region, harts, lanes, buckets, drops);
++		return 1;
++	}
++
++	return 0;
++}
++
++static int airoha_npu_tlm_snapshot(void __iomem *ctl,
++				   struct airoha_npu_tlm_agg *agg)
++{
++	u32 i;
++	int tries;
++
++	for (tries = 0; tries < 3; tries++) {
++		u32 e1, e2;
++
++		e1 = readl(ctl + NPU_TLM_CTL_AGG_EPOCH_OFF);
++		if (e1 & 1)
++			continue;
++
++		agg->clock_hz = readl(ctl + NPU_TLM_CTL_CLOCK_HZ_OFF);
++		agg->hist_shift = readl(ctl + NPU_TLM_CTL_HIST_SHIFT_OFF);
++		agg->flags = readl(ctl + NPU_TLM_CTL_FLAGS_OFF);
++		agg->harts = readl(ctl + NPU_TLM_CTL_HARTS_OFF);
++		agg->heartbeat = readl(ctl + NPU_TLM_CTL_HEARTBEAT_OFF);
++		agg->ring_lost = airoha_npu_read64(ctl +
++						   NPU_TLM_CTL_RING_LOST_OFF);
++		agg->rx_pkts = airoha_npu_read64(ctl + NPU_TLM_CTL_RX_PKTS_OFF);
++		agg->rx_bytes = airoha_npu_read64(ctl +
++						  NPU_TLM_CTL_RX_BYTES_OFF);
++		agg->tx_pkts = airoha_npu_read64(ctl + NPU_TLM_CTL_TX_PKTS_OFF);
++		agg->tx_bytes = airoha_npu_read64(ctl +
++						  NPU_TLM_CTL_TX_BYTES_OFF);
++		for (i = 0; i < NPU_TLM_DROP_SLOTS; i++)
++			agg->drop[i] = airoha_npu_read64(ctl +
++					NPU_TLM_CTL_AGG_DROP_OFF + i * 8);
++		for (i = 0; i < NPU_TLM_BUCKETS; i++)
++			agg->hist[i] = airoha_npu_read64(ctl +
++					NPU_TLM_CTL_AGG_HIST_OFF + i * 8);
++		for (i = 0; i < ARRAY_SIZE(agg->wm); i++)
++			agg->wm[i] = readl(ctl + NPU_TLM_CTL_WM_OFF + i * 4);
++		for (i = 0; i < NPU_TLM_LANES; i++) {
++			void __iomem *ring = ctl + NPU_TLM_CTL_RING_OFF +
++					     i * NPU_TLM_CTL_RING_STRIDE;
++
++			agg->ring[i].head = readl(ring + 0);
++			agg->ring[i].tail = readl(ring + 4);
++			agg->ring[i].lost = readl(ring + 8);
++			agg->ring[i].reserved = readl(ring + 12);
++		}
++
++		rmb();
++		e2 = readl(ctl + NPU_TLM_CTL_AGG_EPOCH_OFF);
++		if (e1 == e2) {
++			agg->gen = e1;
++			return 0;
++		}
++	}
++
++	return -EAGAIN;
++}
++
++static int airoha_npu_tr471_snapshot(void __iomem *tr,
++				     struct airoha_npu_tr471_snap *snap)
++{
++	u32 i;
++	int tries;
++
++	for (tries = 0; tries < 3; tries++) {
++		u32 e1, e2;
++
++		e1 = readl(tr + NPU_TR471_RESULT_EPOCH_OFF);
++		if (e1 & 1)
++			continue;
++
++		snap->state = readl(tr + NPU_TR471_STATE_OFF);
++		snap->error = readl(tr + NPU_TR471_ERROR_OFF);
++		snap->cmd_gen = readl(tr + NPU_TR471_CMD_GEN_OFF);
++		snap->ack_gen = readl(tr + NPU_TR471_ACK_GEN_OFF);
++		snap->mode = readl(tr + NPU_TR471_MODE_OFF);
++		snap->frame_len = readl(tr + NPU_TR471_FRAME_LEN_OFF);
++		snap->count = readl(tr + NPU_TR471_COUNT_OFF);
++		snap->rate_pps = readl(tr + NPU_TR471_RATE_PPS_OFF);
++		snap->rate_bps = readl(tr + NPU_TR471_RATE_BPS_OFF);
++		snap->burst = readl(tr + NPU_TR471_BURST_OFF);
++		snap->test_id = readl(tr + NPU_TR471_TEST_ID_OFF);
++		snap->channel = readl(tr + NPU_TR471_CHANNEL_OFF);
++		snap->tmpl_addr = readl(tr + NPU_TR471_TMPL_ADDR_OFF);
++		snap->tmpl_len = readl(tr + NPU_TR471_TMPL_LEN_OFF);
++		snap->seq_off = readl(tr + NPU_TR471_SEQ_OFF_OFF);
++		snap->patch_cnt = readl(tr + NPU_TR471_PATCH_CNT_OFF);
++		snap->patch_off0 = readl(tr + NPU_TR471_PATCH_OFF0_OFF);
++		snap->patch_val0 = readl(tr + NPU_TR471_PATCH_VAL0_OFF);
++		snap->patch_off1 = readl(tr + NPU_TR471_PATCH_OFF1_OFF);
++		snap->patch_val1 = readl(tr + NPU_TR471_PATCH_VAL1_OFF);
++		snap->timeout_ms = readl(tr + NPU_TR471_TIMEOUT_MS_OFF);
++		snap->cmd = readl(tr + NPU_TR471_CMD_OFF);
++		snap->cmd_error = readl(tr + NPU_TR471_CMD_ERROR_OFF);
++		snap->tx_submitted = airoha_npu_read64(tr +
++						NPU_TR471_TX_SUBMITTED_OFF);
++		snap->tx_backpressure = airoha_npu_read64(tr +
++						NPU_TR471_TX_BACKPRESSURE_OFF);
++		snap->window_stall = airoha_npu_read64(tr +
++						NPU_TR471_WINDOW_STALL_OFF);
++		snap->rx_matched = airoha_npu_read64(tr +
++						NPU_TR471_RX_MATCHED_OFF);
++		snap->rx_gap = airoha_npu_read64(tr + NPU_TR471_RX_GAP_OFF);
++		snap->rx_dup = airoha_npu_read64(tr + NPU_TR471_RX_DUP_OFF);
++		snap->rx_late = airoha_npu_read64(tr + NPU_TR471_RX_LATE_OFF);
++		snap->rx_ooo = airoha_npu_read64(tr + NPU_TR471_RX_OOO_OFF);
++		snap->rx_errors = airoha_npu_read64(tr +
++						NPU_TR471_RX_ERRORS_OFF);
++		snap->min_rtt_us = readl(tr + NPU_TR471_MIN_RTT_OFF);
++		snap->avg_rtt_us = readl(tr + NPU_TR471_AVG_RTT_OFF);
++		snap->max_rtt_us = readl(tr + NPU_TR471_MAX_RTT_OFF);
++		snap->jitter_max_us = readl(tr + NPU_TR471_JITTER_MAX_OFF);
++		snap->frame_loss_ppm = readl(tr + NPU_TR471_FRAME_LOSS_OFF);
++		snap->cap_hw_ts = readl(tr + NPU_TR471_CAP_HW_TS_OFF);
++		for (i = 0; i < NPU_TLM_BUCKETS; i++)
++			snap->hist_rtt[i] = airoha_npu_read64(tr +
++					NPU_TR471_HIST_RTT_OFF +
++					i * NPU_TR471_HIST_STRIDE);
++
++		rmb();
++		e2 = readl(tr + NPU_TR471_RESULT_EPOCH_OFF);
++		if (e1 == e2) {
++			snap->gen = e1;
++			return 0;
++		}
++	}
++
++	return -EAGAIN;
++}
++
++static int airoha_npu_telemetry_show(struct seq_file *m, void *private)
++{
++	struct airoha_npu_priv *priv = m->private;
++	struct airoha_npu_tlm_agg agg;
++	void __iomem *ctl, *ring;
++	int err, i;
++
++	err = airoha_npu_tlm_dbg_lock(priv);
++	if (err)
++		return err;
++
++	ctl = priv->base + NPU_TLM_CTL_OFFSET;
++	err = airoha_npu_tlm_validate(m, "telemetry", ctl);
++	if (err) {
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
++
++	ring = airoha_npu_dram_ptr(priv, NPU_TLM_RING_PHYS,
++				   NPU_TLM_RING_SIZE);
++	if (!ring) {
++		seq_puts(m, "telemetry: DRAM ring window unavailable\n");
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
++
++	err = airoha_npu_tlm_snapshot(ctl, &agg);
++	if (err) {
++		airoha_npu_tlm_dbg_unlock(priv);
++		return err;
++	}
++
++	seq_printf(m,
++		   "telemetry: NTEL layout=%u size=0x%x region=0x%x gen=%u stable=1\n",
++		   NPU_TLM_CTL_LAYOUT, NPU_TLM_CTL_SIZE,
++		   NPU_TLM_REGION_SIZE, agg.gen);
++	seq_printf(m, "clock_hz: %u sample_shift: %u flags: 0x%x harts: %u\n",
++		   agg.clock_hz, agg.hist_shift, agg.flags, agg.harts);
++	seq_printf(m,
++		   "packets: rx=%llu rx_bytes=%llu tx=%llu tx_bytes=%llu\n",
++		   (unsigned long long)agg.rx_pkts,
++		   (unsigned long long)agg.rx_bytes,
++		   (unsigned long long)agg.tx_pkts,
++		   (unsigned long long)agg.tx_bytes);
++	seq_printf(m, "rings: lost_total=%llu heartbeat=%u\n",
++		   (unsigned long long)agg.ring_lost, agg.heartbeat);
++
++	for (i = 0; i < NPU_TLM_DROP_SLOTS; i++)
++		seq_printf(m, "rro_drop[%d]: %llu\n", i,
++			   (unsigned long long)agg.drop[i]);
++	for (i = 0; i < ARRAY_SIZE(agg.wm); i++)
++		seq_printf(m, "wm[%d]: %u\n", i, agg.wm[i]);
++
++	for (i = 0; i < NPU_TLM_LANES; i++) {
++		const struct airoha_npu_tlm_ring *r = &agg.ring[i];
++
++		seq_printf(m, "ring[%u]: head=%u tail=%u lost=%u\n",
++			   i, r->head, r->tail, r->lost);
++		if (r->head != r->tail) {
++			u32 idx = (r->head - 1) & (NPU_TLM_RING_RECORDS - 1);
++			void __iomem *rec;
++			u32 v[4] = { 0 }, v2[4] = { 0 };
++			int tries;
++
++			rec = ring + i * NPU_TLM_RING_RECORDS *
++					NPU_TLM_RING_RECORD_SIZE +
++			      idx * NPU_TLM_RING_RECORD_SIZE;
++			/* Producer may overwrite the last record concurrently;
++			 * take a bounded double-read so the four words match.
++			 */
++			for (tries = 0; tries < 4; tries++) {
++				u32 k;
++
++				for (k = 0; k < ARRAY_SIZE(v); k++)
++					v[k] = readl(rec + k * 4);
++				rmb();
++				for (k = 0; k < ARRAY_SIZE(v2); k++)
++					v2[k] = readl(rec + k * 4);
++				if (!memcmp(v, v2, sizeof(v)))
++					break;
++				memcpy(v, v2, sizeof(v));
++			}
++			seq_printf(m,
++				   "ring[%u].last: ts=%u meta=0x%08x a=0x%08x b=0x%08x\n",
++				   i, v[0], v[1], v[2], v[3]);
++		}
++	}
++
++	airoha_npu_tlm_dbg_unlock(priv);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_npu_telemetry);
++
++static int airoha_npu_hist_show(struct seq_file *m, void *private)
++{
++	struct airoha_npu_priv *priv = m->private;
++	struct airoha_npu_tlm_agg agg;
++	void __iomem *ctl;
++	u64 samples = 0;
++	int err, i;
++
++	err = airoha_npu_tlm_dbg_lock(priv);
++	if (err)
++		return err;
++
++	ctl = priv->base + NPU_TLM_CTL_OFFSET;
++	err = airoha_npu_tlm_validate(m, "hist", ctl);
++	if (err) {
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
++
++	err = airoha_npu_tlm_snapshot(ctl, &agg);
++	if (err) {
++		airoha_npu_tlm_dbg_unlock(priv);
++		return err;
++	}
++
++	for (i = 0; i < NPU_TLM_BUCKETS; i++)
++		samples += agg.hist[i];
++
++	seq_printf(m, "hist: unit=us gen=%u stable=1 samples=%llu\n",
++		   agg.gen, (unsigned long long)samples);
++	for (i = 0; i < NPU_TLM_BUCKETS; i++)
++		seq_printf(m, "bucket[%d] %s: %llu\n", i,
++			   airoha_npu_hist_labels[i],
++			   (unsigned long long)agg.hist[i]);
++
++	airoha_npu_tlm_dbg_unlock(priv);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_npu_hist);
++
++static int airoha_npu_tr471_show(struct seq_file *m, void *private)
++{
++	struct airoha_npu_priv *priv = m->private;
++	struct airoha_npu_tr471_snap snap;
++	void __iomem *ctl, *tr;
++	u32 magic, layout, size;
++	int err, i;
++
++	err = airoha_npu_tlm_dbg_lock(priv);
++	if (err)
++		return err;
++
++	ctl = priv->base + NPU_TLM_CTL_OFFSET;
++	err = airoha_npu_tlm_validate(m, "tr471", ctl);
++	if (err) {
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
++
++	tr = airoha_npu_dram_ptr(priv, NPU_TR471_PHYS, NPU_TR471_SIZE);
++	if (!tr) {
++		seq_puts(m, "tr471: DRAM window unavailable\n");
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
++
++	magic = readl(tr + NPU_TR471_MAGIC_OFF);
++	if (magic != NPU_TR471_MAGIC) {
++		seq_printf(m, "tr471: not present (magic=0x%08x)\n", magic);
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
++
++	layout = readl(tr + NPU_TR471_LAYOUT_OFF);
++	size = readl(tr + NPU_TR471_SIZE_OFF);
++	if (layout != NPU_TR471_LAYOUT || size != NPU_TR471_SIZE) {
++		seq_printf(m, "tr471: invalid layout/size (layout=%u size=0x%x)\n",
++			   layout, size);
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
++
++	err = airoha_npu_tr471_snapshot(tr, &snap);
++	if (err) {
++		airoha_npu_tlm_dbg_unlock(priv);
++		return err;
++	}
++
++	seq_printf(m,
++		   "tr471: TR71 layout=%u size=0x%x state=%u error=%u cmd_gen=%u ack=%u epoch=%u\n",
++		   NPU_TR471_LAYOUT, NPU_TR471_SIZE, snap.state, snap.error,
++		   snap.cmd_gen, snap.ack_gen, snap.gen);
++	seq_printf(m,
++		   "config: mode=%u size=%u count=%u rate_pps=%u rate_bps=%u burst=%u id=0x%08x channel=%u tmpl=0x%08x/%u\n",
++		   snap.mode, snap.frame_len, snap.count, snap.rate_pps,
++		   snap.rate_bps, snap.burst, snap.test_id, snap.channel,
++		   snap.tmpl_addr, snap.tmpl_len);
++	seq_printf(m,
++		   "config2: seq_off=%u patch_cnt=%u patch0=0x%x/0x%x patch1=0x%x/0x%x timeout_ms=%u\n",
++		   snap.seq_off, snap.patch_cnt, snap.patch_off0,
++		   snap.patch_val0, snap.patch_off1, snap.patch_val1,
++		   snap.timeout_ms);
++	seq_printf(m, "command: cmd=%u cmd_error=%u\n", snap.cmd,
++		   snap.cmd_error);
++	seq_printf(m,
++		   "tx: submitted=%llu backpressure=%llu window_stall=%llu\n",
++		   (unsigned long long)snap.tx_submitted,
++		   (unsigned long long)snap.tx_backpressure,
++		   (unsigned long long)snap.window_stall);
++	seq_printf(m,
++		   "rx: matched=%llu gap=%llu dup=%llu late=%llu ooo=%llu error=%llu\n",
++		   (unsigned long long)snap.rx_matched,
++		   (unsigned long long)snap.rx_gap,
++		   (unsigned long long)snap.rx_dup,
++		   (unsigned long long)snap.rx_late,
++		   (unsigned long long)snap.rx_ooo,
++		   (unsigned long long)snap.rx_errors);
++	seq_printf(m,
++		   "latency_rtt_us: min=%u avg=%u max=%u jitter_max=%u\n",
++		   snap.min_rtt_us, snap.avg_rtt_us, snap.max_rtt_us,
++		   snap.jitter_max_us);
++	for (i = 0; i < NPU_TLM_BUCKETS; i++)
++		seq_printf(m, "hist_rtt[%d]: %llu\n", i,
++			   (unsigned long long)snap.hist_rtt[i]);
++	seq_printf(m, "result: frame_loss_ppm=%u cap_hw_ts=%u\n",
++		   snap.frame_loss_ppm, snap.cap_hw_ts);
++
++	airoha_npu_tlm_dbg_unlock(priv);
++	return 0;
++}
++
++struct airoha_npu_tr471_cfg {
++	u32 mode;
++	u32 frame_len;
++	u32 count;
++	u32 rate_pps;
++	u32 rate_bps;
++	u32 burst;
++	u32 test_id;
++	u32 channel;
++	u32 tmpl_addr;
++	u32 tmpl_len;
++	u32 seq_off;
++	u32 patch_cnt;
++	u32 patch_off0;
++	u32 patch_val0;
++	u32 patch_off1;
++	u32 patch_val1;
++	u32 timeout_ms;
++};
++
++static void airoha_npu_tr471_read_cfg(void __iomem *tr,
++				      struct airoha_npu_tr471_cfg *cfg)
++{
++	cfg->mode = readl(tr + NPU_TR471_MODE_OFF);
++	cfg->frame_len = readl(tr + NPU_TR471_FRAME_LEN_OFF);
++	cfg->count = readl(tr + NPU_TR471_COUNT_OFF);
++	cfg->rate_pps = readl(tr + NPU_TR471_RATE_PPS_OFF);
++	cfg->rate_bps = readl(tr + NPU_TR471_RATE_BPS_OFF);
++	cfg->burst = readl(tr + NPU_TR471_BURST_OFF);
++	cfg->test_id = readl(tr + NPU_TR471_TEST_ID_OFF);
++	cfg->channel = readl(tr + NPU_TR471_CHANNEL_OFF);
++	cfg->tmpl_addr = readl(tr + NPU_TR471_TMPL_ADDR_OFF);
++	cfg->tmpl_len = readl(tr + NPU_TR471_TMPL_LEN_OFF);
++	cfg->seq_off = readl(tr + NPU_TR471_SEQ_OFF_OFF);
++	cfg->patch_cnt = readl(tr + NPU_TR471_PATCH_CNT_OFF);
++	cfg->patch_off0 = readl(tr + NPU_TR471_PATCH_OFF0_OFF);
++	cfg->patch_val0 = readl(tr + NPU_TR471_PATCH_VAL0_OFF);
++	cfg->patch_off1 = readl(tr + NPU_TR471_PATCH_OFF1_OFF);
++	cfg->patch_val1 = readl(tr + NPU_TR471_PATCH_VAL1_OFF);
++	cfg->timeout_ms = readl(tr + NPU_TR471_TIMEOUT_MS_OFF);
++}
++
++static void airoha_npu_tr471_write_cfg(void __iomem *tr,
++				       const struct airoha_npu_tr471_cfg *cfg)
++{
++	writel(cfg->mode, tr + NPU_TR471_MODE_OFF);
++	writel(cfg->frame_len, tr + NPU_TR471_FRAME_LEN_OFF);
++	writel(cfg->count, tr + NPU_TR471_COUNT_OFF);
++	writel(cfg->rate_pps, tr + NPU_TR471_RATE_PPS_OFF);
++	writel(cfg->rate_bps, tr + NPU_TR471_RATE_BPS_OFF);
++	writel(cfg->burst, tr + NPU_TR471_BURST_OFF);
++	writel(cfg->test_id, tr + NPU_TR471_TEST_ID_OFF);
++	writel(cfg->channel, tr + NPU_TR471_CHANNEL_OFF);
++	writel(cfg->tmpl_addr, tr + NPU_TR471_TMPL_ADDR_OFF);
++	writel(cfg->tmpl_len, tr + NPU_TR471_TMPL_LEN_OFF);
++	writel(cfg->seq_off, tr + NPU_TR471_SEQ_OFF_OFF);
++	writel(cfg->patch_cnt, tr + NPU_TR471_PATCH_CNT_OFF);
++	writel(cfg->patch_off0, tr + NPU_TR471_PATCH_OFF0_OFF);
++	writel(cfg->patch_val0, tr + NPU_TR471_PATCH_VAL0_OFF);
++	writel(cfg->patch_off1, tr + NPU_TR471_PATCH_OFF1_OFF);
++	writel(cfg->patch_val1, tr + NPU_TR471_PATCH_VAL1_OFF);
++	writel(cfg->timeout_ms, tr + NPU_TR471_TIMEOUT_MS_OFF);
++	/* Publish config before cmd_gen is bumped. */
++	wmb();
++}
++
++static bool airoha_npu_tr471_overlap(u32 a, u32 alen, u32 b, u32 blen)
++{
++	return a < b + blen && b < a + alen;
++}
++
++static int airoha_npu_tr471_validate_cfg(const struct airoha_npu_tr471_cfg *c)
++{
++	u32 off;
++
++	if (c->mode != 1 && c->mode != 2)
++		return -EINVAL;
++	if (c->frame_len < NPU_TR471_FRAME_MIN ||
++	    c->frame_len > NPU_TR471_FRAME_MAX)
++		return -EINVAL;
++	if (!c->count || c->count > NPU_TR471_MAX_COUNT)
++		return -EINVAL;
++	if (!c->burst || c->burst > NPU_TR471_MAX_BURST)
++		return -EINVAL;
++	if (c->channel >= NPU_TR471_MAX_CHANNEL || !c->test_id)
++		return -EINVAL;
++	if (!c->tmpl_addr || (c->tmpl_addr & 3))
++		return -EINVAL;
++	if (c->tmpl_len < c->frame_len ||
++	    c->tmpl_len > NPU_TR471_MAX_TMPL_LEN)
++		return -EINVAL;
++	off = c->tmpl_addr & 0x1fffffff;
++	if (off > 0x20000000 - c->tmpl_len)
++		return -EINVAL;
++	if (c->seq_off < 14 || c->seq_off > c->frame_len - 4)
++		return -EINVAL;
++	if (c->patch_cnt > NPU_TR471_MAX_PATCH)
++		return -EINVAL;
++	if (c->patch_cnt >= 1) {
++		if (c->patch_off0 > c->frame_len - 2)
++			return -EINVAL;
++		if (airoha_npu_tr471_overlap(c->patch_off0, 2, c->seq_off, 4))
++			return -EINVAL;
++	}
++	if (c->patch_cnt >= 2) {
++		if (c->patch_off1 > c->frame_len - 2)
++			return -EINVAL;
++		if (airoha_npu_tr471_overlap(c->patch_off1, 2, c->seq_off, 4) ||
++		    airoha_npu_tr471_overlap(c->patch_off1, 2, c->patch_off0, 2))
++			return -EINVAL;
++	}
++	if (c->timeout_ms > NPU_TR471_MAX_TIMEOUT_MS)
++		return -EINVAL;
++	if (c->mode == 1 && !c->rate_pps && !c->rate_bps)
++		return -EINVAL;
++
++	return 0;
++}
++
++static int airoha_npu_tr471_apply_token(struct airoha_npu_tr471_cfg *cfg,
++					const char *key, u32 val)
++{
++	if (!strcmp(key, "mode"))
++		cfg->mode = val;
++	else if (!strcmp(key, "frame_len") || !strcmp(key, "len"))
++		cfg->frame_len = val;
++	else if (!strcmp(key, "count"))
++		cfg->count = val;
++	else if (!strcmp(key, "rate_pps"))
++		cfg->rate_pps = val;
++	else if (!strcmp(key, "rate_bps"))
++		cfg->rate_bps = val;
++	else if (!strcmp(key, "burst"))
++		cfg->burst = val;
++	else if (!strcmp(key, "test_id") || !strcmp(key, "id"))
++		cfg->test_id = val;
++	else if (!strcmp(key, "channel"))
++		cfg->channel = val;
++	else if (!strcmp(key, "tmpl_addr"))
++		cfg->tmpl_addr = val;
++	else if (!strcmp(key, "tmpl_len"))
++		cfg->tmpl_len = val;
++	else if (!strcmp(key, "seq_off"))
++		cfg->seq_off = val;
++	else if (!strcmp(key, "patch_cnt"))
++		cfg->patch_cnt = val;
++	else if (!strcmp(key, "patch_off0"))
++		cfg->patch_off0 = val;
++	else if (!strcmp(key, "patch_val0"))
++		cfg->patch_val0 = val;
++	else if (!strcmp(key, "patch_off1"))
++		cfg->patch_off1 = val;
++	else if (!strcmp(key, "patch_val1"))
++		cfg->patch_val1 = val;
++	else if (!strcmp(key, "timeout_ms"))
++		cfg->timeout_ms = val;
++	else
++		return -EINVAL;
++
++	return 0;
++}
++
++static int airoha_npu_tr471_issue(void __iomem *tr, u32 cmd)
++{
++	u32 gen = readl(tr + NPU_TR471_CMD_GEN_OFF);
++
++	/* Wait for the previous command to be acknowledged before reusing
++	 * the page command slot.
++	 */
++	if (readl(tr + NPU_TR471_ACK_GEN_OFF) != gen)
++		return -EBUSY;
++	writel(cmd, tr + NPU_TR471_CMD_OFF);
++	/* cmd must be visible before cmd_gen is bumped. */
++	wmb();
++	writel(gen + 1, tr + NPU_TR471_CMD_GEN_OFF);
++	wmb();
++	(void)readl(tr + NPU_TR471_CMD_GEN_OFF);
++
++	return 0;
++}
++
++static ssize_t airoha_npu_tr471_write(struct file *file,
++				      const char __user *user_buf,
++				      size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_npu_priv *priv = m->private;
++	struct airoha_npu_tr471_cfg cfg;
++	char buf[256], *rest, *tok, *val;
++	void __iomem *tr = NULL;
++	u32 cmd;
++	int err = 0;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	strim(buf);
++
++	rest = buf;
++	tok = strsep(&rest, " \t");
++	if (!tok)
++		return -EINVAL;
++	if (!strcmp(tok, "start"))
++		cmd = NPU_TR471_CMD_START;
++	else if (!strcmp(tok, "stop"))
++		cmd = NPU_TR471_CMD_STOP;
++	else if (!strcmp(tok, "clear"))
++		cmd = NPU_TR471_CMD_CLEAR;
++	else
++		return -EINVAL;
++
++	mutex_lock(&priv->recovery_mutex);
++	if (!priv->base || atomic_read(&priv->recovering) ||
++	    atomic_read(&priv->npu.resetting)) {
++		err = -EBUSY;
++		goto out;
++	}
++
++	tr = airoha_npu_dram_ptr(priv, NPU_TR471_PHYS, NPU_TR471_SIZE);
++	if (!tr) {
++		err = -ENODEV;
++		goto out;
++	}
++	if (readl(tr + NPU_TR471_MAGIC_OFF) != NPU_TR471_MAGIC ||
++	    readl(tr + NPU_TR471_LAYOUT_OFF) != NPU_TR471_LAYOUT ||
++	    readl(tr + NPU_TR471_SIZE_OFF) != NPU_TR471_SIZE) {
++		err = -ENODEV;
++		goto out;
++	}
++
++	if (cmd == NPU_TR471_CMD_START) {
++		airoha_npu_tr471_read_cfg(tr, &cfg);
++		while ((tok = strsep(&rest, " \t")) != NULL) {
++			u32 num;
++
++			if (!*tok)
++				continue;
++			val = strchr(tok, '=');
++			if (!val)
++				goto invalid;
++			*val++ = '\0';
++			if (kstrtou32(val, 0, &num))
++				goto invalid;
++			err = airoha_npu_tr471_apply_token(&cfg, tok, num);
++			if (err)
++				goto out;
++		}
++		err = airoha_npu_tr471_validate_cfg(&cfg);
++		if (err)
++			goto out;
++		airoha_npu_tr471_write_cfg(tr, &cfg);
++	} else if (rest) {
++		while ((tok = strsep(&rest, " \t")) != NULL) {
++			if (*tok)
++				goto invalid;
++		}
++	}
++
++	err = airoha_npu_tr471_issue(tr, cmd);
++	goto out;
++
++invalid:
++	err = -EINVAL;
++out:
++	mutex_unlock(&priv->recovery_mutex);
++	return err ? err : count;
++}
++
++static int airoha_npu_tr471_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, airoha_npu_tr471_show, inode->i_private);
++}
++
++static const struct file_operations airoha_npu_tr471_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_npu_tr471_open,
++	.read = seq_read,
++	.write = airoha_npu_tr471_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++
+ static ssize_t airoha_npu_reload_write(struct file *file,
+ 				       const char __user *user_buf,
+ 				       size_t count, loff_t *ppos)
+@@ -2464,6 +3348,17 @@
+ 	}
+ #endif
+ 
++#ifdef CONFIG_DEBUG_FS
++	if (priv->debugfs_dir) {
++		debugfs_create_file("telemetry", 0400, priv->debugfs_dir, priv,
++				    &airoha_npu_telemetry_fops);
++		debugfs_create_file("hist", 0400, priv->debugfs_dir, priv,
++				    &airoha_npu_hist_fops);
++		debugfs_create_file("tr471", 0600, priv->debugfs_dir, priv,
++				    &airoha_npu_tr471_fops);
++	}
++#endif
++
+ 	platform_set_drvdata(pdev, npu);
+ 
+ 	return 0;
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -12,6 +12,12 @@
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+ 
++/*
++ * W3/Q8 eMLSR event notifier and W3 table update ABI are present.
++ * Lets out-of-tree drivers (mt7996) guard optional callers at compile time.
++ */
++#define AIROHA_NPU_W3_EVENT_NOTIFIER	1
++
+ enum {
+ 	PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED = 0x0f,
+ };

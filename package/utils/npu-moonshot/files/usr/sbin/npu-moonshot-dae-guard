@@ -1,0 +1,668 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Path A guard: verify that dae DIRECT traffic can reach the fw4 flowtable /
+# PPE fast path, and keep the PPPoE flowtable guard healthy after hotplug.
+
+set -eu
+
+NPU_MOONSHOT_LIB="${NPU_MOONSHOT_LIB:-/usr/share/npu-moonshot/common.sh}"
+if [ ! -r "$NPU_MOONSHOT_LIB" ]; then
+	if ! npu_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd); then
+		npu_script_dir=""
+	fi
+	if [ -n "$npu_script_dir" ] && [ -r "$npu_script_dir/../share/npu-moonshot/common.sh" ]; then
+		NPU_MOONSHOT_LIB="$npu_script_dir/../share/npu-moonshot/common.sh"
+	fi
+fi
+if [ ! -r "$NPU_MOONSHOT_LIB" ]; then
+	printf '%s: error: cannot read common library: %s\n' "${0##*/}" "$NPU_MOONSHOT_LIB" >&2
+	exit 1
+fi
+# shellcheck source=../share/npu-moonshot/common.sh
+. "$NPU_MOONSHOT_LIB"
+
+PPPOE_FW_HOTPLUG="/etc/hotplug.d/firewall/54-pppoe-flowtable"
+PPPOE_IFACE_HOTPLUG="/etc/hotplug.d/iface/54-pppoe-flowtable"
+DAE_CONFIG="/etc/dae/config.dae"
+
+LAN_IFACE=""
+WAN_IFACE=""
+STRICT=0
+NO_RELOAD=0
+CHECK_PASS=0
+CHECK_FAIL=0
+CHECK_WARN=0
+BOARD=""
+FT_OUT=""
+
+usage() {
+	cat <<'EOF'
+Usage: npu-moonshot-dae-guard COMMAND [OPTIONS]
+
+Path A verification and guard for dae DIRECT + fw4 flowtable + PPE offload.
+Runtime changes stage UCI in RAM only by default; --persist explicitly commits
+firewall UCI. No mtd/flash partition access is performed.
+
+Commands:
+  check [--lan IFACE] [--wan IFACE] [--strict]
+      Verify board, dae process, tc clsact ingress, UCI fw4 offload settings,
+      PPPoE hotplug include, fw4 flowtable membership/flags, PPE debugfs and
+      shaper/qdisc conflicts. --strict makes warnings fail the check.
+
+  hotplug [--lan IFACE] [--wan IFACE]
+      Hotplug-safe guard. On relevant fw4/PPPoE events it verifies that the
+      active WAN L3 device is in inet fw4 ft. If missing, it delegates once to
+      the existing /etc/hotplug.d/firewall/54-pppoe-flowtable helper and logs.
+      It never installs a second copy of that helper.
+
+  enable [--no-reload] [--persist]
+      Idempotently enable firewall flow_offloading + flow_offloading_hw and
+      the fw4 PPPoE flowtable include, stage firewall UCI in RAM, reload fw4.
+      --persist commits firewall UCI to /etc/config/firewall (Flash-backed);
+      without it the staged changes are runtime-only and vanish on reboot.
+
+  disable [--no-reload] [--persist]
+      Roll back hardware offload only (flow_offloading_hw=0), reload fw4.
+      Software flow offloading and the PPPoE include stay in place. Uses
+      the same runtime-only default; --persist commits the change.
+
+  flush-conntrack [--source CIDR]
+      Flush all conntrack entries, or only entries sourced from an IPv4 CIDR.
+      This is the documented way to drop sticky DIRECT flowtable entries.
+
+  status
+      Print a concise key=value summary.
+
+Options:
+  -h, --help    Show this help.
+
+Environment (testing/integration):
+  NPU_SYSROOT          Prefix for sysfs/procfs/etc paths (offline fixtures).
+  NPU_MOONSHOT_LIB     Path to common.sh (default /usr/share/npu-moonshot/common.sh).
+  NPU_DAE_GUARD_IFACE  Logical netifd WAN interface for iface hotplug (default wan).
+EOF
+}
+
+uci_get() {
+	uci -q get "$1" 2>/dev/null || true
+}
+
+detect_board() {
+	BOARD=""
+	if [ -r "$(npu_path /tmp/sysinfo/board_name)" ]; then
+		BOARD=$(tr -d '\n' <"$(npu_path /tmp/sysinfo/board_name)" 2>/dev/null || true)
+	fi
+	if [ -z "$BOARD" ] && npu_have ubus && npu_have jsonfilter; then
+		BOARD=$(ubus call system board 2>/dev/null |
+			jsonfilter -e '@.board_name' 2>/dev/null || true)
+	fi
+}
+
+detect_lan() {
+	if [ -n "$LAN_IFACE" ]; then
+		return 0
+	fi
+	if [ -r "$(npu_path "$DAE_CONFIG")" ]; then
+		LAN_IFACE=$(awk -F: '
+			/^[[:space:]]*lan_interface[[:space:]]*:/ {
+				sub(/^[^:]*:/, "")
+				sub(/[[:space:]]*#.*/, "")
+				gsub(/[[:space:]"]/, "")
+				sub(/,.*/, "")
+				print
+				exit
+			}' "$(npu_path "$DAE_CONFIG")" 2>/dev/null || true)
+		LAN_IFACE=$(printf '%s' "$LAN_IFACE" | tr -d "'")
+	fi
+	if [ -z "$LAN_IFACE" ]; then
+		LAN_IFACE="br-lan"
+	fi
+}
+
+detect_wan() {
+	if [ -n "$WAN_IFACE" ]; then
+		return 0
+	fi
+	WAN_IFACE=""
+	if npu_have ubus && npu_have jsonfilter; then
+		WAN_IFACE=$(ubus -t 5 call network.interface.wan status 2>/dev/null |
+			jsonfilter -e '@.l3_device' 2>/dev/null || true)
+	fi
+	if [ -z "$WAN_IFACE" ] && [ -d "$(npu_path /sys/class/net/pppoe-wan)" ]; then
+		WAN_IFACE="pppoe-wan"
+	fi
+	if [ -z "$WAN_IFACE" ] && [ -d "$(npu_path /sys/class/net/wan)" ]; then
+		WAN_IFACE="wan"
+	fi
+}
+
+log_info() {
+	if npu_have logger; then
+		logger -t npu-dae-guard -- "$*" 2>/dev/null || true
+	fi
+}
+
+log_error() {
+	if npu_have logger; then
+		logger -t npu-dae-guard -p daemon.err -- "$*" 2>/dev/null || true
+	fi
+	printf 'npu-moonshot-dae-guard: %s\n' "$*" >&2
+}
+
+pass() {
+	CHECK_PASS=$((CHECK_PASS + 1))
+	printf 'PASS: %s\n' "$*"
+}
+
+fail() {
+	CHECK_FAIL=$((CHECK_FAIL + 1))
+	printf 'FAIL: %s\n' "$*"
+}
+
+warn() {
+	CHECK_WARN=$((CHECK_WARN + 1))
+	printf 'WARN: %s\n' "$*"
+}
+
+check_board() {
+	detect_board
+	case "$BOARD" in
+	gemtek,xr1710g* | "")
+		if [ -n "$BOARD" ]; then
+			pass "board is $BOARD"
+		else
+			warn "board name unavailable; cannot confirm XR1710G/AN7581"
+		fi
+		;;
+	*)
+		warn "board '$BOARD' is not a listed XR1710G variant; continue with care"
+		;;
+	esac
+}
+
+check_netdev() {
+	if [ -d "$(npu_path "/sys/class/net/$1")" ]; then
+		pass "netdev $1 exists"
+	else
+		fail "netdev $1 does not exist"
+	fi
+}
+
+check_uci() {
+	if ! npu_have uci; then
+		fail "uci command is not available"
+		return 0
+	fi
+	npu_flow=$(uci_get 'firewall.@defaults[0].flow_offloading')
+	npu_hw=$(uci_get 'firewall.@defaults[0].flow_offloading_hw')
+	if [ "$npu_flow" = "1" ]; then
+		pass "firewall.@defaults[0].flow_offloading=1"
+	else
+		fail "firewall.@defaults[0].flow_offloading is '${npu_flow:-unset}', expected 1"
+	fi
+	if [ "$npu_hw" = "1" ]; then
+		pass "firewall.@defaults[0].flow_offloading_hw=1"
+	else
+		fail "firewall.@defaults[0].flow_offloading_hw is '${npu_hw:-unset}', expected 1"
+	fi
+	case "$BOARD" in
+	gemtek,xr1710g*)
+		npu_bridge=$(uci_get 'firewall.@defaults[0].bridge_flow_offloading')
+		if [ "$npu_bridge" = "1" ]; then
+			pass "firewall.@defaults[0].bridge_flow_offloading=1"
+		else
+			warn "bridge_flow_offloading is '${npu_bridge:-unset}', expected 1 on XR1710G"
+		fi
+		;;
+	esac
+
+	npu_is_pppoe=0
+	case "$WAN_IFACE" in
+	ppp*) npu_is_pppoe=1 ;;
+	esac
+	npu_fw_path=$(uci_get firewall.pppoe_flowtable.path)
+	npu_fw_enabled=$(uci_get firewall.pppoe_flowtable.enabled)
+	if [ "$npu_fw_path" = "$PPPOE_FW_HOTPLUG" ]; then
+		if [ "$npu_fw_enabled" = "1" ]; then
+			pass "fw4 PPPoE flowtable include is enabled"
+		elif [ "$npu_is_pppoe" = "1" ]; then
+			fail "PPPoE WAN active but firewall.pppoe_flowtable.enabled is '${npu_fw_enabled:-unset}'"
+		else
+			warn "firewall.pppoe_flowtable.enabled is '${npu_fw_enabled:-unset}'"
+		fi
+	elif [ "$npu_is_pppoe" = "1" ]; then
+		fail "PPPoE WAN active but firewall.pppoe_flowtable.path is '${npu_fw_path:-unset}'"
+	else
+		warn "fw4 PPPoE flowtable include is not configured in UCI"
+	fi
+
+	if [ -r "$(npu_path "$PPPOE_FW_HOTPLUG")" ]; then
+		pass "$PPPOE_FW_HOTPLUG is present"
+	else
+		if [ "$npu_is_pppoe" = "1" ]; then
+			fail "$PPPOE_FW_HOTPLUG is missing"
+		else
+			warn "$PPPOE_FW_HOTPLUG is missing (IPoE WAN does not need it)"
+		fi
+	fi
+	if [ -r "$(npu_path "$PPPOE_IFACE_HOTPLUG")" ]; then
+		pass "$PPPOE_IFACE_HOTPLUG is present"
+	else
+		warn "$PPPOE_IFACE_HOTPLUG is missing (ifup re-trigger unavailable)"
+	fi
+}
+
+check_flowtable() {
+	if ! npu_have nft; then
+		fail "nft command is not available"
+		return 0
+	fi
+	if [ -z "$WAN_IFACE" ]; then
+		fail "no WAN netdev detected; pass --wan IFACE"
+		return 0
+	fi
+	if ! FT_OUT=$(nft list flowtable inet fw4 ft 2>/dev/null); then
+		fail "nft flowtable inet fw4 ft is not available"
+		return 0
+	fi
+	case "$FT_OUT" in
+	*"flowtable ft"*) pass "fw4 flowtable inet fw4 ft is present" ;;
+	*)
+		fail "nft output does not contain flowtable ft"
+		return 0
+		;;
+	esac
+	case "$FT_OUT" in
+	*"flags offload"*) pass "flowtable ft has hardware offload flag" ;;
+	*)
+		fail "flowtable ft does not have the offload flag"
+		;;
+	esac
+	if printf '%s\n' "$FT_OUT" | grep -Eq 'devices[[:space:]]*=[[:space:]]*\{[[:space:]]*\}'; then
+		fail "flowtable ft has no devices"
+	fi
+	if npu_flowtable_devices "$FT_OUT" | grep -Fxq -- "$WAN_IFACE"; then
+		pass "flowtable ft includes WAN device $WAN_IFACE"
+	else
+		fail "flowtable ft does not include WAN device $WAN_IFACE"
+	fi
+}
+
+check_dae() {
+	npu_dae_pid=""
+	if npu_have pidof; then
+		npu_dae_pid=$(pidof dae 2>/dev/null || true)
+	elif npu_have pgrep; then
+		npu_dae_pid=$(pgrep -x dae 2>/dev/null || true)
+	fi
+	if [ -n "$npu_dae_pid" ]; then
+		pass "dae process is running (pid $npu_dae_pid)"
+	else
+		fail "dae process is not running"
+	fi
+}
+
+check_tc_shaper() {
+	if ! npu_have tc; then
+		warn "tc is not installed; shaper/clsact inspection skipped"
+		return 0
+	fi
+	npu_seen=" "
+	for npu_dev in "$LAN_IFACE" "$WAN_IFACE"; do
+		[ -n "$npu_dev" ] || continue
+		case "$npu_seen" in
+		*" $npu_dev "*) continue ;;
+		esac
+		npu_seen="$npu_seen$npu_dev "
+		npu_qdisc=$(tc qdisc show dev "$npu_dev" 2>/dev/null || true)
+		if printf '%s\n' "$npu_qdisc" | grep -Eq '(^|[[:space:]])(tbf|htb|hfsc|cake|cake_mq|netem|mqprio|cbs|etf|taprio)([[:space:]]|$)'; then
+			fail "software shaper on $npu_dev forces PPE fallback: $(printf '%s' "$npu_qdisc" | tr '\n' ' ')"
+		else
+			pass "no blocking shaper qdisc observed on $npu_dev"
+		fi
+		npu_filters=$(tc filter show dev "$npu_dev" ingress 2>/dev/null || true)
+		if printf '%s\n' "$npu_filters" | grep -Eq '(^|[[:space:]])police([[:space:]]|$)'; then
+			fail "ingress police action on $npu_dev forces PPE fallback"
+		else
+			pass "no ingress police action on $npu_dev"
+		fi
+		if printf '%s\n' "$npu_filters" | grep -Eq '(^|[[:space:]])mirred([[:space:]]|$)'; then
+			warn "ingress mirred action on $npu_dev; confirm it does not target a shaped ifb"
+		fi
+	done
+
+	npu_filters=$(tc filter show dev "$LAN_IFACE" ingress 2>/dev/null || true)
+	if printf '%s\n' "$npu_filters" | grep -Eq '(^|[[:space:]])(clsact|bpf)([[:space:]]|$)'; then
+		pass "dae/clsact eBPF ingress filter observed on $LAN_IFACE"
+	else
+		warn "no clsact/bpf ingress filter observed on $LAN_IFACE"
+	fi
+}
+
+check_ppe() {
+	npu_ppe_path="$(npu_path /sys/kernel/debug/ppe/summary)"
+	if [ -r "$npu_ppe_path" ]; then
+		pass "PPE debugfs summary is readable"
+	else
+		warn "PPE debugfs summary is not readable; mount debugfs or check PPE driver"
+	fi
+}
+
+run_check() {
+	CHECK_PASS=0
+	CHECK_FAIL=0
+	CHECK_WARN=0
+	detect_lan
+	detect_wan
+	if ! npu_valid_ifname "$LAN_IFACE"; then
+		npu_usage_error "invalid LAN interface name: $LAN_IFACE"
+	fi
+	if [ -n "$WAN_IFACE" ] && ! npu_valid_ifname "$WAN_IFACE"; then
+		npu_usage_error "invalid WAN interface name: $WAN_IFACE"
+	fi
+	printf 'Path A check: lan=%s wan=%s\n' "$LAN_IFACE" "${WAN_IFACE:-unset}"
+	check_board
+	check_netdev "$LAN_IFACE"
+	if [ -n "$WAN_IFACE" ]; then
+		check_netdev "$WAN_IFACE"
+	else
+		fail "no WAN netdev detected; pass --wan IFACE"
+	fi
+	check_uci
+	check_dae
+	check_flowtable
+	check_tc_shaper
+	check_ppe
+	printf 'Summary: pass=%s warn=%s fail=%s strict=%s\n' \
+		"$CHECK_PASS" "$CHECK_WARN" "$CHECK_FAIL" "$STRICT"
+	if [ "$CHECK_FAIL" -gt 0 ]; then
+		return 1
+	fi
+	if [ "$STRICT" = "1" ] && [ "$CHECK_WARN" -gt 0 ]; then
+		return 1
+	fi
+	return 0
+}
+
+lock_runtime() {
+	NPU_RUNTIME_DIR="$(npu_path /var/run/npu-moonshot)"
+	mkdir -p -m 0700 "$NPU_RUNTIME_DIR"
+	NPU_LOCK_FILE="$NPU_RUNTIME_DIR/dae-guard.lock"
+	npu_require_cmd flock
+	exec 9>"$NPU_LOCK_FILE"
+	if ! flock -n 9; then
+		npu_die "another npu-moonshot-dae-guard operation is in progress"
+	fi
+}
+
+reload_firewall() {
+	if [ -n "$NPU_SYSROOT" ]; then
+		npu_info "NPU_SYSROOT is set; skipping firewall reload"
+		return 0
+	fi
+	if [ -x /etc/init.d/firewall ]; then
+		/etc/init.d/firewall reload
+	elif npu_have fw4; then
+		fw4 reload
+	else
+		npu_warn "no firewall reload helper found; reload fw4 manually"
+	fi
+}
+
+cmd_enable() {
+	NO_RELOAD=0
+	PERSIST=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--no-reload) NO_RELOAD=1; shift ;;
+		--persist) PERSIST=1; shift ;;
+		-h | --help) usage; exit 0 ;;
+		*) npu_usage_error "unknown option for enable: $1" ;;
+		esac
+	done
+	npu_require_root
+	npu_require_cmd uci
+	lock_runtime
+	detect_board
+	npu_existing_path=$(uci_get firewall.pppoe_flowtable.path)
+	if [ -n "$npu_existing_path" ] && \
+		[ "$npu_existing_path" != "$PPPOE_FW_HOTPLUG" ]; then
+		npu_die "firewall.pppoe_flowtable.path is operator-managed as '$npu_existing_path'; expected '$PPPOE_FW_HOTPLUG'"
+	fi
+	uci set 'firewall.@defaults[0].flow_offloading=1'
+	uci set 'firewall.@defaults[0].flow_offloading_hw=1'
+	case "$BOARD" in
+	gemtek,xr1710g*) uci set 'firewall.@defaults[0].bridge_flow_offloading=1' ;;
+	esac
+	if [ -z "$npu_existing_path" ]; then
+		uci set 'firewall.pppoe_flowtable=include'
+		uci set 'firewall.pppoe_flowtable.type=script'
+		uci set "firewall.pppoe_flowtable.path=$PPPOE_FW_HOTPLUG"
+		uci set 'firewall.pppoe_flowtable.fw4_compatible=1'
+		uci set 'firewall.pppoe_flowtable.enabled=1'
+	else
+		uci set 'firewall.pppoe_flowtable.fw4_compatible=1'
+		uci set 'firewall.pppoe_flowtable.enabled=1'
+	fi
+	if [ "$PERSIST" = "1" ]; then
+		uci commit firewall
+	else
+		npu_info "firewall UCI changes staged in RAM only; pass --persist to write them to Flash"
+	fi
+	if [ "$NO_RELOAD" = "0" ]; then
+		reload_firewall
+	fi
+	npu_info "Path A fw4 hardware offload configuration enabled"
+}
+
+cmd_disable() {
+	NO_RELOAD=0
+	PERSIST=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--no-reload) NO_RELOAD=1; shift ;;
+		--persist) PERSIST=1; shift ;;
+		-h | --help) usage; exit 0 ;;
+		*) npu_usage_error "unknown option for disable: $1" ;;
+		esac
+	done
+	npu_require_root
+	npu_require_cmd uci
+	lock_runtime
+	uci set 'firewall.@defaults[0].flow_offloading_hw=0'
+	if [ "$PERSIST" = "1" ]; then
+		uci commit firewall
+	else
+		npu_info "firewall UCI changes staged in RAM only; pass --persist to write them to Flash"
+	fi
+	if [ "$NO_RELOAD" = "0" ]; then
+		reload_firewall
+	fi
+	npu_info "Path A hardware offload disabled; software flow offloading remains configured"
+}
+
+cmd_flush_conntrack() {
+	npu_source=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--source)
+			[ $# -ge 2 ] || npu_usage_error "--source requires an IPv4 CIDR"
+			npu_source="$2"
+			shift 2
+			;;
+		--source=*)
+			npu_source="${1#*=}"
+			shift
+			;;
+		-h | --help) usage; exit 0 ;;
+		*) npu_usage_error "unknown option for flush-conntrack: $1" ;;
+		esac
+	done
+	npu_require_root
+	npu_require_cmd conntrack
+	if [ -n "$npu_source" ]; then
+		npu_cidr=$(npu_normalize_cidr "$npu_source") ||
+			npu_usage_error "invalid IPv4 CIDR: $npu_source"
+		conntrack -D -s "$npu_cidr"
+		npu_info "flushed conntrack entries sourced from $npu_cidr"
+	else
+		conntrack -F
+		npu_info "flushed all conntrack entries"
+	fi
+}
+
+flowtable_has_wan() {
+	if ! npu_have nft; then
+		return 1
+	fi
+	FT_OUT=$(nft list flowtable inet fw4 ft 2>/dev/null) || return 1
+	[ -n "$WAN_IFACE" ] || return 1
+	npu_flowtable_devices "$FT_OUT" | grep -Fxq -- "$WAN_IFACE"
+}
+
+cmd_hotplug() {
+	npu_want_iface="${NPU_DAE_GUARD_IFACE:-wan}"
+	case "${ACTION:-}" in
+	"" | includes | reload | start | restart) ;;
+	ifup | ifupdate)
+		if [ -n "${INTERFACE:-}" ] && [ "$INTERFACE" != "$npu_want_iface" ]; then
+			exit 0
+		fi
+		;;
+	*) exit 0 ;;
+	esac
+	detect_wan
+	if [ -z "$WAN_IFACE" ] || ! npu_valid_ifname "$WAN_IFACE"; then
+		log_info "no active WAN netdev yet; leaving flowtable unchanged"
+		exit 0
+	fi
+	if flowtable_has_wan; then
+		log_info "$WAN_IFACE is present in fw4 flowtable ft"
+		exit 0
+	fi
+	if [ -z "$NPU_SYSROOT" ] && [ -r "$PPPOE_FW_HOTPLUG" ]; then
+		PF_IFACE="$npu_want_iface" sh "$PPPOE_FW_HOTPLUG" || true
+		if flowtable_has_wan; then
+			log_info "delegated guard restored $WAN_IFACE in fw4 flowtable ft"
+			exit 0
+		fi
+	fi
+	log_error "WAN device $WAN_IFACE is missing from fw4 flowtable ft"
+	exit 1
+}
+
+cmd_status() {
+	detect_board
+	detect_lan
+	detect_wan
+	npu_dae_running=0
+	if npu_have pidof && [ -n "$(pidof dae 2>/dev/null || true)" ]; then
+		npu_dae_running=1
+	elif npu_have pgrep && [ -n "$(pgrep -x dae 2>/dev/null || true)" ]; then
+		npu_dae_running=1
+	fi
+	printf 'board=%s\n' "${BOARD:-unknown}"
+	printf 'lan=%s\n' "$LAN_IFACE"
+	printf 'wan=%s\n' "${WAN_IFACE:-unavailable}"
+	printf 'dae_running=%s\n' "$npu_dae_running"
+	if npu_have uci; then
+		printf 'flow_offloading=%s\n' "$(uci_get 'firewall.@defaults[0].flow_offloading')"
+		printf 'flow_offloading_hw=%s\n' "$(uci_get 'firewall.@defaults[0].flow_offloading_hw')"
+		printf 'bridge_flow_offloading=%s\n' "$(uci_get 'firewall.@defaults[0].bridge_flow_offloading')"
+		printf 'pppoe_flowtable_path=%s\n' "$(uci_get firewall.pppoe_flowtable.path)"
+	else
+		printf 'uci=unavailable\n'
+	fi
+	if npu_have nft && FT_OUT=$(nft list flowtable inet fw4 ft 2>/dev/null); then
+		printf 'flowtable_devices=%s\n' "$(npu_flowtable_devices "$FT_OUT" | tr '\n' ',' | sed 's/,$//')"
+		case "$FT_OUT" in
+		*"flags offload"*) printf 'flowtable_offload=1\n' ;;
+		*) printf 'flowtable_offload=0\n' ;;
+		esac
+	else
+		printf 'flowtable=unavailable\n'
+	fi
+}
+
+parse_iface_options() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--lan)
+			[ $# -ge 2 ] || npu_usage_error "--lan requires an interface name"
+			LAN_IFACE="$2"
+			shift 2
+			;;
+		--lan=*)
+			LAN_IFACE="${1#*=}"
+			shift
+			;;
+		--wan)
+			[ $# -ge 2 ] || npu_usage_error "--wan requires an interface name"
+			WAN_IFACE="$2"
+			shift 2
+			;;
+		--wan=*)
+			WAN_IFACE="${1#*=}"
+			shift
+			;;
+		--strict)
+			STRICT=1
+			shift
+			;;
+		-h | --help)
+			usage
+			exit 0
+			;;
+		*)
+			npu_usage_error "unknown option: $1"
+			;;
+		esac
+	done
+	if [ -n "$LAN_IFACE" ] && ! npu_valid_ifname "$LAN_IFACE"; then
+		npu_usage_error "invalid LAN interface name: $LAN_IFACE"
+	fi
+	if [ -n "$WAN_IFACE" ] && ! npu_valid_ifname "$WAN_IFACE"; then
+		npu_usage_error "invalid WAN interface name: $WAN_IFACE"
+	fi
+}
+
+main() {
+	[ $# -gt 0 ] || {
+		usage >&2
+		exit 2
+	}
+	npu_cmd="$1"
+	shift
+	case "$npu_cmd" in
+	-h | --help | help)
+		usage
+		;;
+	check)
+		parse_iface_options "$@"
+		run_check
+		;;
+	hotplug)
+		parse_iface_options "$@"
+		cmd_hotplug
+		;;
+	enable)
+		cmd_enable "$@"
+		;;
+	disable)
+		cmd_disable "$@"
+		;;
+	flush-conntrack)
+		cmd_flush_conntrack "$@"
+		;;
+	status)
+		[ $# -eq 0 ] || npu_usage_error "status takes no arguments"
+		cmd_status
+		;;
+	*)
+		npu_usage_error "unknown command: $npu_cmd"
+		;;
+	esac
+}
+
+main "$@"

@@ -676,11 +676,12 @@ class TestPhase2EagleGates(unittest.TestCase):
             f"aligned Buffer SRAM usage {used:#x} B ({used}) exceeds "
             f"{BUFFER_SRAM_LIMIT:#x} B (headroom {headroom})",
         )
+        # Phase 2-3 Master Spec compressed Eagle Buffer SRAM budget
         for tid, expected in (
-            (1, 0x220C0),
+            (1, 0x1D040),
             (31, 0x601),
-            (132, 0x11000),
-            (133, 0x11000),
+            (132, 0x10000),
+            (133, 0x10000),
             (138, 0x6000),
         ):
             self.assertEqual(
@@ -688,17 +689,15 @@ class TestPhase2EagleGates(unittest.TestCase):
                 expected,
                 f"AN7581 Eagle SRAM block type {tid} must stay {expected:#x}",
             )
-        # Type 41 belongs to AN7583+ station limits and type 12/13 are not
-        # allocated on the Eagle baseline; they must not leak into ext.
         ext_m = re.search(
             r"\bsram_size_ext\s*\[\s*\]\s*=\s*\{(.*?)\}\s*;", pre, re.S
         )
         self.assertIsNotNone(ext_m, "sram_size_ext not found after preprocessing")
         ext = parse_sram_entries(pre, "sram_size_ext")
-        self.assertNotIn(
+        self.assertIn(
             41,
             {tid for tid, _ in ext},
-            "AN7581 Eagle must not silently allocate ext type 41",
+            "AN7581 Eagle Phase 2-3 Master Spec allocates ext type 41 (STA-QLimit)",
         )
         self.assertGreater(headroom, 0)
 
@@ -706,12 +705,11 @@ class TestPhase2EagleGates(unittest.TestCase):
         body = _strip_comments(extract_function_body(_read(SRAM_C), "sram_buf_alloc_impl"))
         norm = re.sub(r"\s+", " ", body)
         patterns = [
-            r"\bsize_class\s*>\s*SRAM_SIZE\s*-",
-            r"\bSRAM_SIZE\s*-[^;<>]*<\s*size_class\b",
-            r"\bsize_class\s*>\s*SRAM_SIZE\b",
-            r"\baligned\s*>\s*SRAM_SIZE\s*-",
-            r"\b(?:sram_alloc_offset|offset|aligned|base)\s*\+\s*size_class\s*>\s*SRAM_SIZE\b",
-            r"\b(?:sram_alloc_offset|offset|aligned|base)\s*\+\s*size_class\s*>\s*\(?\s*SRAM_SIZE\s*\)?",
+            r"\bsize_class\s*>\s*(?:SRAM_SIZE|sram_alloc_ceiling|ceiling|limit)\s*-",
+            r"\b(?:SRAM_SIZE|sram_alloc_ceiling|ceiling|limit)\s*-[^;<>]*<\s*size_class\b",
+            r"\bsize_class\s*>\s*(?:SRAM_SIZE|sram_alloc_ceiling|ceiling|limit)\b",
+            r"\baligned\s*>\s*(?:SRAM_SIZE|sram_alloc_ceiling|ceiling|limit)\s*-",
+            r"\b(?:sram_alloc_offset|offset|aligned|base)\s*\+\s*size_class\s*>\s*\(?\s*(?:SRAM_SIZE|sram_alloc_ceiling|ceiling|limit)\s*\)?",
         ]
         self.assertTrue(
             any(re.search(p, norm) for p in patterns),

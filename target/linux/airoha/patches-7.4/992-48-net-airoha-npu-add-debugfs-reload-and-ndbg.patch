@@ -12,7 +12,8 @@ reflashing or rebooting:
   priv->base + 0x6800 after rejecting busy/reset states and validating the
   0x4E444247 'NDBG' magic plus layout/size bounds, then dumps the sanitized
   version, SRAM allocation counters, TDMA TX full counter, and per-hart
-  loop/beat/mail/trap status.
+  loop/beat/mail/trap status including mtval/ra/sp. The read takes
+  recovery_mutex with mutex_trylock() and double-reads the trap snapshot.
 
 Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 ---
@@ -198,7 +199,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  }
  
  static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
-@@ -1202,6 +1230,129 @@
+@@ -1202,6 +1230,162 @@
  }
  DEFINE_SHOW_ATTRIBUTE(airoha_npu_stats);
  
@@ -244,17 +245,24 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	u32 sram_allocs, sram_used, tdma_tx_full;
 +	u32 i, n, len = 0;
 +	bool done = false;
++	int ret = 0;
 +
-+	if (!priv->base || atomic_read(&priv->recovering) ||
-+	    atomic_read(&priv->npu.resetting))
++	if (!priv->base)
++		return -ENODEV;
++	if (!mutex_trylock(&priv->recovery_mutex))
 +		return -EBUSY;
++	if (atomic_read(&priv->recovering) ||
++	    atomic_read(&priv->npu.resetting)) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
 +
 +	ndbg = priv->base + NPU_NDBG_OFFSET;
 +
 +	magic = readl(ndbg + 0x00);
 +	if (magic != NPU_NDBG_MAGIC) {
 +		seq_printf(m, "ndbg: not present (magic=0x%08x)\n", magic);
-+		return 0;
++		goto out_unlock;
 +	}
 +
 +	layout = readl(ndbg + 0x04);
@@ -262,7 +270,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	if (layout != 1 || size < 0x308 || size > 0x1000) {
 +		seq_printf(m, "ndbg: invalid layout/size (layout=%u size=0x%x)\n",
 +			   layout, size);
-+		return 0;
++		goto out_unlock;
 +	}
 +	harts = readl(ndbg + 0x0c);
 +
@@ -306,29 +314,55 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +		u32 in_isr = readl(h + 0x08);
 +		u32 mails = readl(h + 0x10);
 +		u32 last_mail = readl(h + 0x14);
-+		u32 trap_cnt = readl(h + 0x18);
-+		u32 mcause = readl(h + 0x1c);
-+		u32 mepc = readl(h + 0x20);
++		u32 trap_cnt = 0, mcause = 0, mepc = 0;
++		u32 mtval = 0, ra = 0, sp = 0;
++		bool stable = false;
++		int tries;
++
++		/* Bounded double-read of the trap snapshot, as firmware
++		 * w3_read_trap() does, so the fields belong to one trap.
++		 */
++		for (tries = 0; tries < 4; tries++) {
++			u32 t1, t2;
++
++			t1 = readl(h + 0x18);
++			mcause = readl(h + 0x1c);
++			mepc = readl(h + 0x20);
++			mtval = readl(h + 0x24);
++			ra = readl(h + 0x28);
++			sp = readl(h + 0x2c);
++			rmb();
++			t2 = readl(h + 0x18);
++			trap_cnt = t2;
++			if (t1 == t2) {
++				stable = true;
++				break;
++			}
++		}
 +
 +		seq_printf(m,
-+			   "hart%u: loop=%c%c%c%c beat=%u isr=%u mails=%u last=0x%08x traps=%u mcause=0x%08x mepc=0x%08x\n",
++			   "hart%u: loop=%c%c%c%c beat=%u isr=%u mails=%u last=0x%08x traps=%u mcause=0x%08x mepc=0x%08x mtval=0x%08x ra=0x%08x sp=0x%08x\n",
 +			   i,
 +			   airoha_npu_ndbg_char((loop >> 24) & 0xff),
 +			   airoha_npu_ndbg_char((loop >> 16) & 0xff),
 +			   airoha_npu_ndbg_char((loop >> 8) & 0xff),
 +			   airoha_npu_ndbg_char(loop & 0xff),
 +			   beat, in_isr, mails, last_mail, trap_cnt,
-+			   mcause, mepc);
++			   mcause, mepc, mtval, ra, sp);
++		if (!stable)
++			seq_printf(m, "hart%u: trap snapshot unstable\n", i);
 +	}
 +
-+	return 0;
++out_unlock:
++	mutex_unlock(&priv->recovery_mutex);
++	return ret;
 +}
 +DEFINE_SHOW_ATTRIBUTE(airoha_npu_ndbg);
 +
  static void airoha_npu_remove_debugfs(void *data)
  {
  	debugfs_remove_recursive(data);
-@@ -1344,6 +1495,10 @@
+@@ -1344,6 +1528,10 @@
  	if (priv->debugfs_dir) {
  		debugfs_create_file("stats", 0444, priv->debugfs_dir, priv,
  				    &airoha_npu_stats_fops);
