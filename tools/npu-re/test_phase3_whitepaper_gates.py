@@ -163,21 +163,24 @@ class TestSramAndLinker(unittest.TestCase):
     def test_linker_data_sram_windows_and_assertions(self):
         ld = self.ld
         for needle in (
-            "ORIGIN = 0x3E900000, LENGTH = 64K",
+            "ORIGIN = 0x3E900000, LENGTH = 32K",
             "__globals_limit = 0x3E907800 - __npu_phase3_target * 0x3800",
             "ASSERT(__bss_end < __globals_limit",
             "ASSERT(__bss_end + 0x1000 <= 0x3E907800",
             ".op_scratch", "0x3E904000",
             "__op_scratch_end == 0x3E906000",
             "ASSERT(__op_scratch_end <= 0x3E906800",
-            ".sram_priv 0x3E907800", ". += 0x8800;",
+            ".sram_priv 0x3E907800", ". += 0x800;",
             "__sram_priv_start == 0x3E907800",
-            "__sram_priv_end == 0x3E910000",
+            "__sram_priv_end == 0x3E908000",
         ):
             self.assertIn(needle, ld)
         self.assertRegex(ld, r"\.\s*\+=\s*(?:__npu_phase3_target\s*\?\s*)?0x2000")
         self.assertIn("0x3E907800", ld)
-        self.assertLessEqual(0x3E907800, 0x3E910000)
+        self.assertLessEqual(0x3E907800 + 0x800, 0x3E908000)
+        for stale in ("LENGTH = 64K", "0x8800", "0x3E910000",
+                      "0x3E90A", "0x3E90E"):
+            self.assertNotIn(stale, ld, stale)
 
     def test_linker_dram_aot_tlm_tr471_windows(self):
         ld = self.ld
@@ -193,26 +196,53 @@ class TestSramAndLinker(unittest.TestCase):
         self.assertIn("__op_slot_end == 0x841A0000", ld)
         self.assertIn("__tlm_ring_end == __tr471_base", ld)
         self.assertIn("__tr471_end <= 0x84200000", ld)
+        self.assertRegex(ld, r"__shared_base\s*=\s*0x841A5000")
+        self.assertRegex(ld, r"__shared_end\s*=\s*__shared_base\s*\+\s*0x7A00")
+        self.assertIn("__tr471_end == __shared_base", ld)
+        self.assertIn("__shared_end <= 0x84200000", ld)
 
     def test_fixed_data_sram_constants_and_static_asserts(self):
         consts = {
             "OP_SCRATCH_BASE": "0x3E904000u", "OP_SCRATCH_END": "0x3E906000u",
             "NDBG_BASE_FIXED": "0x3E906800u", "W3_BASE": "0x3E907800u",
-            "EMLSR_TABLE_BASE": "0x3E908000u", "WCID_SLOT_BASE": "0x3E90A000u",
-            "FASTTAB_BASE": "0x3E90A400u", "TLM_CTL_BASE": "0x3E90E400u",
-            "TLM_LANE_BASE": "0x3E90E800u", "L4S_STATE_BASE": "0x3E90F800u",
-            "SRAM_PRIV_END": "0x3E910000u",
+            "DATA_SRAM_SIZE": "0x8000u",
+            "DATA_SRAM_ALIAS_BASE": "0x3E908000u",
+            "EMLSR_TABLE_BASE": "0x441A5000u", "WCID_SLOT_BASE": "0x441A7000u",
+            "FASTTAB_BASE": "0x441A7400u", "TLM_CTL_BASE": "0x441AB400u",
+            "TLM_LANE_BASE": "0x441AB800u", "L4S_STATE_BASE": "0x441AC800u",
+            "EMLSR_TABLE_PHYS": "0x841A5000u",
+            "WCID_SLOT_PHYS": "0x841A7000u",
+            "FASTTAB_PHYS": "0x841A7400u",
+            "TLM_CTL_PHYS": "0x841AB400u",
+            "TLM_LANE_PHYS": "0x841AB800u",
+            "L4S_STATE_PHYS": "0x841AC800u",
+            "SHARED_PHYS_BASE": "0x841A5000u",
+            "SHARED_PHYS_END": "0x841ACA00u",
+            "SHARED_DRAM_BASE": "0x441A5000u",
+            "SHARED_DRAM_END": "0x441ACA00u",
         }
         for name, value in consts.items():
             self.assertRegex(self.regs, r"#define\s+" + name + r"\s+" + value)
+        for stale in ("SRAM_PRIV_END", "SRAM_GUARD2"):
+            self.assertNotIn(stale, self.regs)
+        for name, value in re.findall(
+                r"#define\s+(W3_BASE|OP_SCRATCH_BASE|OP_SCRATCH_END|"
+                r"NDBG_BASE_FIXED|NDBG_END_FIXED|SRAM_GUARD1_BASE)\s+"
+                r"(0x3E9[0-9A-Fa-f]+)u", self.regs):
+            self.assertLess(int(value, 16), 0x3E908000, name)
         for needle in (
             "W3_BASE == NDBG_END_FIXED",
+            "W3_BASE + W3_SIZE == DATA_SRAM_ALIAS_BASE",
+            "DATA_SRAM_BASE + DATA_SRAM_SIZE == DATA_SRAM_ALIAS_BASE",
+            "SHARED_PHYS_BASE == TR471_BASE + TR471_SIZE",
+            "SHARED_PHYS_END <= DRAM_WINDOW_END",
+            "EMLSR_TABLE_PHYS - 0x40000000u == EMLSR_TABLE_BASE",
             "EMLSR_TABLE_BASE + EMLSR_TABLE_SIZE == WCID_SLOT_BASE",
             "WCID_SLOT_BASE + WCID_SLOT_COUNT == FASTTAB_BASE",
             "FASTTAB_BASE + FASTTAB_SIZE == TLM_CTL_BASE",
             "TLM_CTL_BASE + TLM_CTL_SIZE == TLM_LANE_BASE",
             "TLM_LANE_BASE + TLM_LANE_SPAN == L4S_STATE_BASE",
-            "L4S_STATE_BASE + L4S_STATE_SIZE <= SRAM_PRIV_END",
+            "L4S_STATE_BASE + L4S_STATE_SIZE == SHARED_DRAM_END",
         ):
             self.assertIn(needle, self.internal)
         self.assertEqual(256 * 32, 0x2000)
@@ -798,7 +828,7 @@ int main(void)
         self.assertIn("tunnel_mail_rewrite4", self.tun)
 
     def test_fasttable_16k_layout_and_mib_protocol(self):
-        for needle in ("FT_SLAB_BASE\t\t0x3E90A400u", "FT_SLAB_SIZE\t\t0x4000u",
+        for needle in ("FT_SLAB_BASE\t\t0x441A7400u", "FT_SLAB_SIZE\t\t0x4000u",
                        "FT_HDR_SIZE\t\t256u", "FT_CAP_KB\t\t16u",
                        "FT_CMD_SIZE\t\t64u", "FT_V4_SLOT_SIZE\t\t8u",
                        "FT_V6_SLOT_SIZE\t\t20u"):
@@ -995,8 +1025,9 @@ class TestKernelPatchesAndPackage(unittest.TestCase):
     def test_992_49_w3_selfheal_and_emlsr_patch(self):
         p = read("target/linux/airoha/patches-7.4/992-49-net-airoha-npu-add-w3-selfheal-and-emlsr.patch")
         for needle in ("NPU_W3_MAGIC", "0x57334831", "NPU_W3_OFFSET",
-                       "0x7800", "NPU_EMLSR_OFFSET", "0x8000",
-                       "NPU_WCID_SLOT_OFFSET", "0xa000",
+                       "0x7800", "NPU_EMLSR_PHYS", "0x841a5000",
+                       "NPU_WCID_SLOT_PHYS", "0x841a7000",
+                       "airoha_npu_emlsr_dram_ptr", "priv->fw_res.end",
                        "NPU_W3_MIB_MAGIC", "0x5733",
                        "w3_fault_inject", "fault_inject",
                        "selfheal", "emlsr", "NPU_WCID_SLOT_NONE", "0xff",
@@ -1017,10 +1048,12 @@ class TestKernelPatchesAndPackage(unittest.TestCase):
         self.assertIn("NPU_W3_STATUS_BYPASS_MASK", p)
         self.assertIn("REG_CR_NPU_MIB(14)", p)
         self.assertIn("MIB14", p)
+        self.assertNotIn("NPU_EMLSR_OFFSET", p)
+        self.assertNotIn("NPU_WCID_SLOT_OFFSET", p)
 
     def test_992_50_telemetry_hist_tr471_patch(self):
         p = read("target/linux/airoha/patches-7.4/992-50-net-airoha-npu-add-telemetry-tr471-debugfs.patch")
-        for needle in ("NPU_TLM_CTL_OFFSET", "0xe400", "NPU_TLM_CTL_MAGIC",
+        for needle in ("NPU_TLM_CTL_PHYS", "0x841ab400", "NPU_TLM_CTL_MAGIC",
                        "0x4e54454c", "NPU_TLM_CTL_LAYOUT", "NPU_TLM_CTL_SIZE",
                        "0x400", "NPU_TLM_REGION_SIZE", "0x6400",
                        "NPU_TLM_HARTS", "8", "NPU_TLM_LANES", "16",
@@ -1035,8 +1068,10 @@ class TestKernelPatchesAndPackage(unittest.TestCase):
                        "telemetry", "hist", "tr471", "0400",
                        "AIROHA_NPU_W3_EVENT_NOTIFIER",
                        "airoha_npu_tr471_write", "NPU_TR471_CMD_START",
-                       "strsep"):
+                       "strsep", "tries < 64", "cond_resched()",
+                       "usleep_range(50, 100)"):
             self.assertIn(needle, p, needle)
+        self.assertNotIn("NPU_TLM_CTL_OFFSET", p)
         self.assertIn("debugfs_create_file(\"telemetry\", 0400", p)
         self.assertIn("debugfs_create_file(\"hist\", 0400", p)
         self.assertIn("debugfs_create_file(\"tr471\", 0600", p)
@@ -1073,7 +1108,7 @@ class TestKernelPatchesAndPackage(unittest.TestCase):
                        "npu-moonshot-ctl", "npu-moonshot-dae-guard",
                        "npu-moonshot-soe-ipsec", "common.sh", "README.md",
                        "firewall4", "nftables", "ip-full", "ethtool",
-                       "tc-tiny", "kmod-nft-offload", "kmod-nf-flow"):
+                       "+tc", "kmod-nft-offload", "kmod-nf-flow"):
             self.assertIn(needle, pkg)
         files = [
             "package/utils/npu-moonshot/files/usr/sbin/npu-moonshot-ctl",

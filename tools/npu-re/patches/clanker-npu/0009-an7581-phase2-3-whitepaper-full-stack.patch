@@ -23,10 +23,21 @@ index 7f4a867..2702662 100644
             $(patsubst %.c,$(BUILD)/%.o,$(SRCS_C))
  FLAGS   := $(BUILD)/.flags
 diff --git a/link.ld b/link.ld
-index ca81213..b03d146 100644
+index ca81213..fa9d067 100644
 --- a/link.ld
 +++ b/link.ld
-@@ -52,6 +52,37 @@ SECTIONS
+@@ -14,7 +14,9 @@ ENTRY(_start)
+ MEMORY
+ {
+     DRAM (rwx)  : ORIGIN = 0x84000000, LENGTH = 2M
+-    SRAM (rw)   : ORIGIN = 0x3E900000, LENGTH = 64K
++    /* AN7581 Data SRAM: 0x3E908000..0x3E90FFFF aliases the low 32 KiB,
++     * so only 0x3E900000..0x3E907FFF may be linked into. */
++    SRAM (rw)   : ORIGIN = 0x3E900000, LENGTH = 32K
+ }
+ 
+ SECTIONS
+@@ -52,6 +54,37 @@ SECTIONS
  
      /* the debug block sits at a fixed address above the globals */
      ASSERT(__bss_end < __ndbg_base, "globals overlap the debug block")
@@ -54,17 +65,17 @@ index ca81213..b03d146 100644
 +
 +    .sram_priv 0x3E907800 (NOLOAD) : {
 +        __sram_priv_start = .;
-+        . += 0x8800;
++        . += 0x800;
 +        __sram_priv_end = .;
 +    } > SRAM
 +    ASSERT(__sram_priv_start == 0x3E907800,
-+           "private SRAM must follow NDBG")
-+    ASSERT(__sram_priv_end == 0x3E910000,
-+           "private SRAM must end at 64K SRAM end")
++           "W3 window must follow NDBG")
++    ASSERT(__sram_priv_end == 0x3E908000,
++           "W3 window must end at the 32K usable SRAM end")
  
      .stack (NOLOAD) : ALIGN(16) {
          __stack_base = .;
-@@ -73,3 +104,20 @@ __stack4 = __stack_base + 5 * __STACK_SIZE;
+@@ -73,3 +106,24 @@ __stack4 = __stack_base + 5 * __STACK_SIZE;
  __stack5 = __stack_base + 6 * __STACK_SIZE;
  __stack6 = __stack_base + 7 * __STACK_SIZE;
  __stack7 = __stack_base + 8 * __STACK_SIZE;
@@ -78,6 +89,8 @@ index ca81213..b03d146 100644
 +__tlm_ring_end = __tlm_ring_base + 0x4000;
 +__tr471_base = 0x841A4000;
 +__tr471_end = __tr471_base + 0x1000;
++__shared_base = 0x841A5000;
++__shared_end = __shared_base + 0x7A00;
 +
 +ASSERT(__stack7 <= 0x84180000, "stacks overlap AOT operator slots")
 +ASSERT(__image_end <= 0x84180000, "image overlaps AOT operator slots")
@@ -85,6 +98,8 @@ index ca81213..b03d146 100644
 +ASSERT(__op_slot_end == __tlm_ring_base, "TLM ring must follow AOT slots")
 +ASSERT(__tlm_ring_end == __tr471_base, "TR-471 must follow TLM ring")
 +ASSERT(__tr471_end <= 0x84200000, "TR-471 page exceeds DRAM window")
++ASSERT(__tr471_end == __shared_base, "shared window must follow TR-471")
++ASSERT(__shared_end <= 0x84200000, "shared window exceeds DRAM window")
 diff --git a/npu_aqm.c b/npu_aqm.c
 new file mode 100644
 index 0000000..7e8d2d5
@@ -345,7 +360,7 @@ index 0000000..7e8d2d5
 +}
 diff --git a/npu_aqm.h b/npu_aqm.h
 new file mode 100644
-index 0000000..a98e64e
+index 0000000..aa93378
 --- /dev/null
 +++ b/npu_aqm.h
 @@ -0,0 +1,178 @@
@@ -412,7 +427,7 @@ index 0000000..a98e64e
 +u32 aqm_pi2_step(u32 prob, s32 err, s32 *last_err);
 +u32 aqm_rand16(volatile u32 *state);
 +
-+/* ---- L4S fixed Data SRAM state at L4S_STATE_BASE ---- */
++/* ---- L4S fixed shared DRAM state at L4S_STATE_BASE ---- */
 +
 +#define L4S_PORT_COUNT		2u
 +#define L4S_PORT_STATE_SIZE	0x00E0u
@@ -971,7 +986,7 @@ index f93d521..b9d5efd 100644
  }
  
 diff --git a/npu_dbg.c b/npu_dbg.c
-index a882023..8afdbd5 100644
+index a882023..d707b5a 100644
 --- a/npu_dbg.c
 +++ b/npu_dbg.c
 @@ -83,6 +83,18 @@ void npu_dbg_init(void)
@@ -982,7 +997,7 @@ index a882023..8afdbd5 100644
 +	ndbg_sym(i++, NDBG_TAG('W', '3', 'S', 'H'), (u32)W3_BASE);
 +#endif
 +#ifdef HAS_TELEMETRY
-+	ndbg_sym(i++, NDBG_TAG('T', 'L', 'M', 'C'), (u32)TLM_CTL_BASE);
++	ndbg_sym(i++, NDBG_TAG('T', 'L', 'M', 'C'), (u32)TLM_CTL_PHYS);
 +#endif
 +#ifdef HAS_TR471_TEST
 +	ndbg_sym(i++, NDBG_TAG('T', 'R', '4', '7'), (u32)TR471_BASE);
@@ -995,15 +1010,16 @@ index a882023..8afdbd5 100644
  	ndbg->magic = NDBG_MAGIC;
 diff --git a/npu_fasttab.c b/npu_fasttab.c
 new file mode 100644
-index 0000000..1687b51
+index 0000000..5301289
 --- /dev/null
 +++ b/npu_fasttab.c
-@@ -0,0 +1,1342 @@
+@@ -0,0 +1,1343 @@
 +/*
 + * AN75XX NPU firmware - FastTable (Data SRAM CIDR/ACL table) and
 + * stateless SipHash-2-4 SYN-cookie gate.
 + *
-+ * Whitepaper §1.3: fixed 16 KiB slab at FASTTAB_BASE (0x3E90A400).
++ * Whitepaper §1.3: fixed 16 KiB slab at FASTTAB_BASE (DRAM 0x841A7400,
++ * NPU uncached alias 0x441A7400).
 + * All table accesses come from Hart 5; mailbox queue 5 / function 6
 + * runs in the Hart 5 interrupt and is kept out by ft_busy.
 + */
@@ -1031,7 +1047,7 @@ index 0000000..1687b51
 +_Static_assert(sizeof(struct ft_cmd) == FT_CMD_SIZE, "ft_cmd must be 64 B");
 +_Static_assert(FT_HDR_SIZE == 0x100u, "header size");
 +_Static_assert(FT_SLAB_SIZE == 0x4000u, "fasttable slab is 16 KiB");
-+_Static_assert(FT_SLAB_BASE == 0x3E90A400u, "fasttable slab base");
++_Static_assert(FT_SLAB_BASE == 0x441A7400u, "fasttable slab base");
 +_Static_assert(FT_V4_BUCKET_SIZE == 32u, "v4 bucket 4 x 8 B");
 +_Static_assert(FT_V6_BUCKET_SIZE == 80u, "v6 bucket 4 x 20 B");
 +_Static_assert(__builtin_offsetof(struct ft_hdr, flags) == 0x06, "flags");
@@ -2343,10 +2359,10 @@ index 0000000..1687b51
 +#endif /* FT_BUILD */
 diff --git a/npu_fasttab.h b/npu_fasttab.h
 new file mode 100644
-index 0000000..22dd233
+index 0000000..a492182
 --- /dev/null
 +++ b/npu_fasttab.h
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,250 @@
 +#ifndef NPU_FASTTAB_H
 +#define NPU_FASTTAB_H
 +
@@ -2364,8 +2380,9 @@ index 0000000..22dd233
 +
 +#define FT_ALIAS __attribute__((may_alias))
 +
-+/* Fixed 16 KiB Data SRAM slab, whitepaper §1.3. */
-+#define FT_SLAB_BASE		0x3E90A400u
++/* Fixed 16 KiB shared DRAM slab (physical 0x841A7400, NPU uncached
++ * alias 0x441A7400); relocated out of the aliased Data SRAM. */
++#define FT_SLAB_BASE		0x441A7400u
 +#define FT_SLAB_SIZE		0x4000u
 +#define FT_SLAB_MAX		FT_SLAB_SIZE
 +#define FT_HDR_SIZE		256u
@@ -2700,7 +2717,7 @@ index 32824a1..b34b14e 100644
  	return 0;
  }
 diff --git a/npu_internal.h b/npu_internal.h
-index 1f217d1..7d1e1a9 100644
+index 1f217d1..fcc69f4 100644
 --- a/npu_internal.h
 +++ b/npu_internal.h
 @@ -189,6 +189,11 @@ int hw_mutex_unlock_pri(u32 *desc);
@@ -2749,7 +2766,7 @@ index 1f217d1..7d1e1a9 100644
  #ifdef HAS_TUNNEL
  extern u8 tunnel_srv6_hdr_len[8];
  extern volatile u32 tunnel_ecn_enabled;
-@@ -781,6 +795,254 @@ extern volatile u32 kite_wifi_cfg[26];
+@@ -781,6 +795,282 @@ extern volatile u32 kite_wifi_cfg[26];
  extern volatile u32 kite_test_active;
  #endif
  
@@ -2761,26 +2778,16 @@ index 1f217d1..7d1e1a9 100644
 +_Static_assert(W3_BASE == NDBG_END_FIXED, "W3 must follow NDBG");
 +_Static_assert(NDBG_BASE_FIXED + NDBG_FIXED_SIZE == NDBG_END_FIXED,
 +	       "NDBG window size");
-+_Static_assert(EMLSR_TABLE_BASE + EMLSR_TABLE_SIZE == WCID_SLOT_BASE,
-+	       "eMLSR table size");
-+_Static_assert(WCID_SLOT_BASE + WCID_SLOT_COUNT == FASTTAB_BASE,
-+	       "wcid map size");
-+_Static_assert(FASTTAB_BASE + FASTTAB_SIZE == TLM_CTL_BASE,
-+	       "fasttable size");
-+_Static_assert(TLM_CTL_BASE + TLM_CTL_SIZE == TLM_LANE_BASE,
-+	       "TLM_CTL size");
-+_Static_assert(TLM_LANE_BASE + TLM_LANE_SPAN == L4S_STATE_BASE,
-+	       "TLM_LANE size");
-+_Static_assert(L4S_STATE_BASE + L4S_STATE_SIZE <= SRAM_PRIV_END,
-+	       "L4S state overflow");
 +_Static_assert(OP_SCRATCH_BASE + OP_SCRATCH_SIZE == OP_SCRATCH_END,
 +	       "OP_SCRATCH size");
 +_Static_assert(OP_SCRATCH_END <= NDBG_BASE_FIXED,
 +	       "OP_SCRATCH overlaps NDBG");
 +_Static_assert(W3_BASE - DATA_SRAM_BASE == 0x7800u,
 +	       "W3 host offset");
-+_Static_assert(W3_BASE + W3_SIZE == EMLSR_TABLE_BASE,
-+	       "W3 must end before eMLSR table");
++_Static_assert(W3_BASE + W3_SIZE == DATA_SRAM_ALIAS_BASE,
++	       "W3 must end at the 32 KiB Data SRAM boundary");
++_Static_assert(DATA_SRAM_BASE + DATA_SRAM_SIZE == DATA_SRAM_ALIAS_BASE,
++	       "Data SRAM usable window is the low 32 KiB");
 +
 +/* DRAM fixed windows (whitepaper §1.4). */
 +_Static_assert(OP_SLOT_BASE + OP_SLOT_COUNT * OP_SLOT_SIZE == 0x841A0000u,
@@ -2796,6 +2803,44 @@ index 1f217d1..7d1e1a9 100644
 +	       "TLM ring uncached alias");
 +_Static_assert(TR471_UNCACHED_BASE == TR471_BASE - 0x40000000u,
 +	       "TR-471 uncached alias");
++
++/* Relocated shared windows (DRAM after TR-471; no Data SRAM aliasing). */
++_Static_assert(SHARED_PHYS_BASE == TR471_BASE + TR471_SIZE,
++	       "shared window must follow TR-471");
++_Static_assert(SHARED_DRAM_BASE == TR471_UNCACHED_BASE + TR471_SIZE,
++	       "shared uncached window must follow TR-471 alias");
++_Static_assert(SHARED_PHYS_END == SHARED_PHYS_BASE + 0x7A00u,
++	       "shared window size");
++_Static_assert(SHARED_PHYS_END <= DRAM_WINDOW_END,
++	       "shared window outside DRAM");
++_Static_assert(SHARED_DRAM_END == SHARED_PHYS_END - 0x40000000u,
++	       "shared uncached alias");
++_Static_assert(SHARED_DRAM_END <= DRAM_WINDOW_END - 0x40000000u,
++	       "shared uncached window outside DRAM alias");
++_Static_assert(EMLSR_TABLE_PHYS - 0x40000000u == EMLSR_TABLE_BASE,
++	       "eMLSR uncached alias");
++_Static_assert(WCID_SLOT_PHYS - 0x40000000u == WCID_SLOT_BASE,
++	       "wcid map uncached alias");
++_Static_assert(FASTTAB_PHYS - 0x40000000u == FASTTAB_BASE,
++	       "fasttable uncached alias");
++_Static_assert(TLM_CTL_PHYS - 0x40000000u == TLM_CTL_BASE,
++	       "TLM_CTL uncached alias");
++_Static_assert(TLM_LANE_PHYS - 0x40000000u == TLM_LANE_BASE,
++	       "TLM_LANE uncached alias");
++_Static_assert(L4S_STATE_PHYS - 0x40000000u == L4S_STATE_BASE,
++	       "L4S state uncached alias");
++_Static_assert(EMLSR_TABLE_BASE + EMLSR_TABLE_SIZE == WCID_SLOT_BASE,
++	       "eMLSR table size");
++_Static_assert(WCID_SLOT_BASE + WCID_SLOT_COUNT == FASTTAB_BASE,
++	       "wcid map size");
++_Static_assert(FASTTAB_BASE + FASTTAB_SIZE == TLM_CTL_BASE,
++	       "fasttable size");
++_Static_assert(TLM_CTL_BASE + TLM_CTL_SIZE == TLM_LANE_BASE,
++	       "TLM_CTL size");
++_Static_assert(TLM_LANE_BASE + TLM_LANE_SPAN == L4S_STATE_BASE,
++	       "TLM_LANE size");
++_Static_assert(L4S_STATE_BASE + L4S_STATE_SIZE == SHARED_DRAM_END,
++	       "L4S state overflow");
 +
 +/* AOT operator slot layout: 128 B hdr, 128 B cert, 0x6F00 code,
 + * 0x1000 rodata. */
@@ -3005,7 +3050,7 @@ index 1f217d1..7d1e1a9 100644
   * Field debug block: fixed SRAM window the host reads and writes
   * with sys memrl / memwl at NDBG_BASE & 0x1FFFFFFF. See docs/debug.md.
 diff --git a/npu_l4s.c b/npu_l4s.c
-index 89186c9..1225a29 100644
+index 89186c9..1528057 100644
 --- a/npu_l4s.c
 +++ b/npu_l4s.c
 @@ -1,12 +1,16 @@
@@ -3017,7 +3062,7 @@ index 89186c9..1225a29 100644
 - * congestion experienced bit when the queue is over its threshold.
 + * Bridge channels 1 and 2 carry the HWNAT egress flow. On AN7581 the
 + * Hart 5 worker owns both channels, keeps per-port state in the fixed
-+ * Data SRAM window at L4S_STATE_BASE, classifies ECN and applies a
++ * shared DRAM window at L4S_STATE_BASE, classifies ECN and applies a
 + * DualPI2-style PI2 probability before committing egress.
 + *
 + * Non-AN7581 builds keep the legacy tunnel-hart implementation.
@@ -5754,7 +5799,7 @@ index 0000000..6a1335f
 +
 +    .option pop
 diff --git a/npu_regs.h b/npu_regs.h
-index 8070863..5345cb1 100644
+index 8070863..6dca9d0 100644
 --- a/npu_regs.h
 +++ b/npu_regs.h
 @@ -26,9 +26,41 @@
@@ -5799,16 +5844,19 @@ index 8070863..5345cb1 100644
  /* NPU debug CSR, live PC/SP/RA per core slot; 0 while it never fetched */
  #define NPU_DEBUG_BASE          0x1EC05000
  #define NPU_CSR_PC(core)        (NPU_DEBUG_BASE + ((core) * 0x100) + 0x00)
-@@ -240,12 +272,69 @@
+@@ -240,12 +272,85 @@
  /* NPU bridge debug */
  #define NPU_BRIDGE_DBG_BASE     0x1EC12290
  
 -/* NPU SRAM (seen from NPU side) */
-+/* Buffer SRAM (480 KiB on AN7581) and Data SRAM (64 KiB) */
++/* Buffer SRAM (480 KiB on AN7581) and Data SRAM.  The AN7581 Data
++ * SRAM is 64 KiB physically, but 0x3E908000..0x3E90FFFF aliases
++ * 0x3E900000..0x3E907FFF, so only the low 32 KiB is usable. */
 +#define NPU_BUFFER_SRAM_BASE    0x3E800000u
 +#define NPU_BUFFER_SRAM_SIZE    0x78000u
 +#define DATA_SRAM_BASE          0x3E900000u
-+#define DATA_SRAM_SIZE          0x10000u
++#define DATA_SRAM_SIZE          0x8000u
++#define DATA_SRAM_ALIAS_BASE    0x3E908000u
 +
 +/* NPU Data SRAM (seen from NPU side, existing name kept) */
  #define NPU_SRAM_BASE           0x3E900000
@@ -5820,19 +5868,10 @@ index 8070863..5345cb1 100644
 +#define NDBG_BASE_FIXED         0x3E906800u
 +#define NDBG_END_FIXED          0x3E907800u
 +#define W3_BASE                 0x3E907800u
-+#define EMLSR_TABLE_BASE        0x3E908000u
-+#define WCID_SLOT_BASE          0x3E90A000u
-+#define FASTTAB_BASE            0x3E90A400u
-+#define TLM_CTL_BASE            0x3E90E400u
-+#define TLM_LANE_BASE           0x3E90E800u
-+#define L4S_STATE_BASE          0x3E90F800u
-+#define SRAM_PRIV_END           0x3E910000u
 +
 +/* Data SRAM guard windows (whitepaper §1.3): canary words, never data. */
 +#define SRAM_GUARD1_BASE        0x3E906000u
 +#define SRAM_GUARD1_SIZE        0x0800u
-+#define SRAM_GUARD2_BASE        0x3E90FA00u
-+#define SRAM_GUARD2_SIZE        0x0600u
 +#define SRAM_GUARD_CANARY       0xA5A5A5A5u
 +
 +#define OP_SCRATCH_SIZE         0x2000u
@@ -5867,10 +5906,32 @@ index 8070863..5345cb1 100644
 +#define TR471_BASE              0x841A4000u
 +#define TR471_SIZE              0x1000u
 +#define TR471_UNCACHED_BASE     0x441A4000u
++
++/* Relocated shared windows, DRAM 0x841A5000..0x841AC9FF.  The NPU
++ * accesses them through the uncached alias (physical - 0x40000000);
++ * Linux maps the physical addresses through the npu_binary fw_res
++ * window.  Nothing here overlaps firmware text/data, OP_SLOTs, the TLM
++ * ring, TR-471 or the 32 KiB Data SRAM. */
++#define SHARED_PHYS_BASE        0x841A5000u
++#define SHARED_PHYS_END         0x841ACA00u
++#define SHARED_DRAM_BASE        0x441A5000u
++#define SHARED_DRAM_END         0x441ACA00u
++#define EMLSR_TABLE_PHYS        0x841A5000u
++#define WCID_SLOT_PHYS          0x841A7000u
++#define FASTTAB_PHYS            0x841A7400u
++#define TLM_CTL_PHYS            0x841AB400u
++#define TLM_LANE_PHYS           0x841AB800u
++#define L4S_STATE_PHYS          0x841AC800u
++#define EMLSR_TABLE_BASE        0x441A5000u
++#define WCID_SLOT_BASE          0x441A7000u
++#define FASTTAB_BASE            0x441A7400u
++#define TLM_CTL_BASE            0x441AB400u
++#define TLM_LANE_BASE           0x441AB800u
++#define L4S_STATE_BASE          0x441AC800u
  
  /* SRAM alias: host physical + 0x20000000 */
  #define HOST_TO_NPU_SRAM(x)    ((x) + 0x20000000)
-@@ -273,8 +362,21 @@
+@@ -273,8 +378,21 @@
  #define MFUNC_DBA               3
  #define MFUNC_TR471             4
  #define MFUNC_HWNAT             5
@@ -6782,10 +6843,10 @@ index 99307fe..2182642 100644
  
 diff --git a/npu_tlm.c b/npu_tlm.c
 new file mode 100644
-index 0000000..5c8c9e4
+index 0000000..49e1b49
 --- /dev/null
 +++ b/npu_tlm.c
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,247 @@
 +/*
 + * AN75XX NPU firmware - telemetry lanes, SPSC ring and Hart 6 aggregator
 + *
@@ -6897,6 +6958,7 @@ index 0000000..5c8c9e4
 +	struct tlm_u64 sum_hist[TLM_CTL_BUCKETS];
 +	struct tlm_u64 rx_pkts, rx_bytes, tx_pkts, tx_bytes, ring_lost;
 +	u32 wm[8];
++	u32 new_tail[TLM_CTL_LANES];
 +	u32 lane, i, recs, hz, shift;
 +
 +	if (c->magic != TLM_CTL_MAGIC || c->layout != TLM_CTL_LAYOUT)
@@ -6908,13 +6970,6 @@ index 0000000..5c8c9e4
 +	shift = 0;
 +	while ((hz >> shift) > 0x80000000u && shift < 20u)
 +		shift++;
-+
-+	c->agg_epoch++;
-+	npu_fence();
-+
-+	c->clock_hz = hz;
-+	c->hist_shift = shift;
-+	c->flags |= TLM_F_ENABLED | TLM_F_HIST_ENABLED;
 +
 +	npu_memset(sum_drop, 0, sizeof(sum_drop));
 +	npu_memset(sum_hist, 0, sizeof(sum_hist));
@@ -6949,10 +7004,20 @@ index 0000000..5c8c9e4
 +		if (recs > budget)
 +			recs = budget;
 +		tail += recs;
-+		rd->tail = tail;
-+		npu_fence();
++		new_tail[lane] = tail;
 +	}
 +
++	/* Everything above runs with agg_epoch even.  Only the short publish
++	 * copy below advances the seqlock to odd, then back to even.
++	 */
++	c->agg_epoch++;
++	npu_fence();
++
++	c->clock_hz = hz;
++	c->hist_shift = shift;
++	c->flags |= TLM_F_ENABLED | TLM_F_HIST_ENABLED;
++	for (lane = 0; lane < TLM_CTL_LANES; lane++)
++		c->ring[lane].tail = new_tail[lane];
 +	for (i = 0; i < TLM_CTL_DROP_SLOTS; i++) {
 +		c->drop[i].hi += (sum_drop[i].lo < c->drop[i].lo) ? 1u : 0u;
 +		c->drop[i].lo = sum_drop[i].lo;
@@ -6978,6 +7043,11 @@ index 0000000..5c8c9e4
 +	npu_fence();
 +	c->agg_epoch++;
 +	npu_fence();
++
++	/* Dwell in the even epoch so host readers can catch a stable
++	 * snapshot and Hart 6 does not spin inside the odd publish window.
++	 */
++	delay_us(50);
 +}
 +
 +void __attribute__((noreturn)) tlm_aggregator_loop_forever(void)
@@ -6985,7 +7055,6 @@ index 0000000..5c8c9e4
 +	for (;;) {
 +		npu_dbg_poll();
 +		tlm_aggregator_loop();
-+		delay_us(50);
 +	}
 +}
 +
@@ -7027,19 +7096,18 @@ index 0000000..5c8c9e4
 +#endif /* HAS_TELEMETRY */
 diff --git a/npu_tlm.h b/npu_tlm.h
 new file mode 100644
-index 0000000..84cd7a2
+index 0000000..1fe7396
 --- /dev/null
 +++ b/npu_tlm.h
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,118 @@
 +/*
 + * AN75XX NPU firmware - telemetry page ABI (AN7581 whitepaper §1.3/§3)
 + *
-+ * Fixed Data SRAM windows:
-+ *   0x3E90E400  TLM_CTL   (0x400)
-+ *   0x3E90E800  TLM_LANE  (16 x 256 B)
-+ *   0x3E90F800  L4S state (0x200, owned by npu_l4s.c)
-+ * Fixed DRAM window:
-+ *   0x841A0000  TLM_RING  (16 lanes x 64 records x 16 B)
++ * Shared DRAM windows (NPU uncached alias / Linux physical):
++ *   0x441AB400 / 0x841AB400  TLM_CTL   (0x400)
++ *   0x441AB800 / 0x841AB800  TLM_LANE  (16 x 256 B)
++ *   0x441AC800 / 0x841AC800  L4S state (0x200, owned by npu_l4s.c)
++ *   0x441A0000 / 0x841A0000  TLM_RING  (16 lanes x 64 records x 16 B)
 + */
 +
 +#ifndef NPU_TLM_H
@@ -11681,10 +11749,10 @@ index 0000000..ac4d841
 +#endif /* NPU_TUNNEL_EXT_H */
 diff --git a/npu_w3.c b/npu_w3.c
 new file mode 100644
-index 0000000..096811a
+index 0000000..d0fd56d
 --- /dev/null
 +++ b/npu_w3.c
-@@ -0,0 +1,1210 @@
+@@ -0,0 +1,1204 @@
 +/*
 + * AN75XX NPU firmware - W3 single-hart selfheal, B6 fault injection and
 + * eMLSR compact stall monitor.
@@ -11713,7 +11781,8 @@ index 0000000..096811a
 +/* ring.rsv[] layout (private producer bookkeeping, host does not read). */
 +#define W3_RING_POST_IDX	0u
 +#define W3_RING_PENDING		1u
-+#define W3_RING_UNSENT		2u
++/* Unsent count lives in header.rsv[2]: ring.rsv[] has only two entries,
++ * so index 2 would alias rec[0].type at offset 0x260. */
 +
 +/* stats[] slots (debug/selfheal summary, host ignores). */
 +#define W3_STAT_TICKS		0u
@@ -11734,9 +11803,6 @@ index 0000000..096811a
 +	p = (volatile u32 *)SRAM_GUARD1_BASE;
 +	for (i = 0; i < SRAM_GUARD1_SIZE / 4u; i++)
 +		p[i] = SRAM_GUARD_CANARY;
-+	p = (volatile u32 *)SRAM_GUARD2_BASE;
-+	for (i = 0; i < SRAM_GUARD2_SIZE / 4u; i++)
-+		p[i] = SRAM_GUARD_CANARY;
 +	npu_fence();
 +}
 +
@@ -11747,10 +11813,6 @@ index 0000000..096811a
 +
 +	p = (const volatile u32 *)SRAM_GUARD1_BASE;
 +	for (i = 0; i < SRAM_GUARD1_SIZE / 4u; i++)
-+		if (p[i] != SRAM_GUARD_CANARY)
-+			return 0;
-+	p = (const volatile u32 *)SRAM_GUARD2_BASE;
-+	for (i = 0; i < SRAM_GUARD2_SIZE / 4u; i++)
 +		if (p[i] != SRAM_GUARD_CANARY)
 +			return 0;
 +	return 1;
@@ -11803,7 +11865,7 @@ index 0000000..096811a
 +	w->ring.q8_timeout = 0;
 +	w->ring.rsv[W3_RING_POST_IDX] = 0;
 +	w->ring.rsv[W3_RING_PENDING] = 0;
-+	w->ring.rsv[W3_RING_UNSENT] = 0;
++	w->header.rsv[2] = 0;
 +	npu_fence();
 +}
 +
@@ -11865,7 +11927,7 @@ index 0000000..096811a
 +	w->header.prod_seq = seq;
 +	w->ring.head = (head + 1u) % W3_NOTIFY_SLOTS;
 +	w->ring.rsv[W3_RING_PENDING]++;
-+	w->ring.rsv[W3_RING_UNSENT]++;
++	w->header.rsv[2]++;
 +	npu_fence();
 +	NDBG_CNT(NC_W3_NOTIFY);
 +	return 0;
@@ -11917,7 +11979,7 @@ index 0000000..096811a
 +
 +static void w3_ring_pump(volatile struct w3_sh *w)
 +{
-+	while (w->ring.rsv[W3_RING_UNSENT] > 0) {
++	while (w->header.rsv[2] > 0) {
 +		u32 slot = w->ring.rsv[W3_RING_POST_IDX];
 +
 +		if (w3_q8_post(slot, W3_NOTIFY_REC_LEN) != 0) {
@@ -11926,7 +11988,7 @@ index 0000000..096811a
 +		}
 +		w->ring.rsv[W3_RING_POST_IDX] =
 +			(slot + 1u) % W3_NOTIFY_SLOTS;
-+		w->ring.rsv[W3_RING_UNSENT]--;
++		w->header.rsv[2]--;
 +		w->ring.posted++;
 +		npu_fence();
 +	}
@@ -12870,7 +12932,7 @@ index 0000000..096811a
 +	w->header.rsv[1] = 0;
 +	w->ring.rsv[W3_RING_POST_IDX] = 0;
 +	w->ring.rsv[W3_RING_PENDING] = 0;
-+	w->ring.rsv[W3_RING_UNSENT] = 0;
++	w->header.rsv[2] = 0;
 +	for (i = 0; i < W3_HARTS_MAX; i++)
 +		w->hs[i].state = (i == 0) ? W3_ST_ALIVE : W3_ST_ABSENT;
 +
@@ -12897,20 +12959,21 @@ index 0000000..096811a
 +#endif /* HAS_W3_SELFHEAL */
 diff --git a/npu_w3.h b/npu_w3.h
 new file mode 100644
-index 0000000..0002cd3
+index 0000000..689e003
 --- /dev/null
 +++ b/npu_w3.h
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,294 @@
 +/*
 + * AN75XX NPU firmware - W3 single-hart selfheal and eMLSR shared ABI
 + *
-+ * Fixed Data SRAM layout (whitepaper §1.3):
++ * Fixed layout (whitepaper §1.3, Data SRAM strictly below 0x3E908000):
 + *   0x3E907800  struct w3_sh          (0x800)
-+ *   0x3E908000  eMLSR 256 x 32 B      (0x2000)
-+ *   0x3E90A000  wcid_to_slot[1024]    (0x400)
++ *   0x441A5000  eMLSR 256 x 32 B      (0x2000, DRAM 0x841A5000)
++ *   0x441A7000  wcid_to_slot[1024]    (0x400,  DRAM 0x841A7000)
 + *
-+ * The host driver (airoha_npu.c) maps the same structures at its
-+ * NPU_W3_OFFSET / NPU_EMLSR_OFFSET; layouts are asserted below.
++ * The host driver (airoha_npu.c) maps W3 at NPU_W3_OFFSET in the Data
++ * SRAM window and eMLSR/WCID at NPU_EMLSR_PHYS / NPU_WCID_SLOT_PHYS in
++ * the DRAM fw_res window; layouts are asserted below.
 + */
 +
 +#ifndef NPU_W3_H
@@ -13382,7 +13445,7 @@ index 79ee5c9..2d3f6f0 100644
  	hw_mutex_unlock(tx_token_alloc_mutex);
  }
 diff --git a/npu_wifi_eagle.c b/npu_wifi_eagle.c
-index faf770a..02e7e28 100644
+index faf770a..4724dc2 100644
 --- a/npu_wifi_eagle.c
 +++ b/npu_wifi_eagle.c
 @@ -9,6 +9,7 @@
@@ -13393,7 +13456,25 @@ index faf770a..02e7e28 100644
  
  
  #ifdef WIFI_EAGLE
-@@ -700,8 +701,8 @@ void eagle_msdu_pg_pool_init(void)
+@@ -320,8 +321,16 @@ static void eagle_inode_txrx_reg(u32 id, u32 arg, u32 addr)
+ 	case 0:				/* rro address element table */
+ 		base = (addr & 0x3FFFFFFF) | NPU_ADDR_MASK;
+ 		if (arg < 128) {
++			volatile u32 *w = (volatile u32 *)base;
++
+ 			eagle_rro_addr_elem[arg] = base;
+-			npu_memset((void *)base, 0, 0x10000);
++			/* 64 KiB clear runs in the mailbox ISR; use 32-bit
++			 * stores (16K words) so it stays well under the
++			 * 20 ms atomic mailbox timeout.
++			 */
++			for (i = 0; i < 0x10000u / 4u; i++)
++				w[i] = 0;
++			npu_fence();
+ 			eagle_rro_elem_reset(base, 0x2000);
+ 		}
+ 		break;
+@@ -700,8 +709,8 @@ void eagle_msdu_pg_pool_init(void)
  #ifdef MT7996_EAGLE
  /* Hart 4 (refill) and hart 0 (init) allocate while hart 1 (RRO_IND)
   * frees; serialize bitmap updates with dedicated HW mutex 19. */
@@ -13404,7 +13485,7 @@ index faf770a..02e7e28 100644
  
  s32 eagle_msdu_pg_page_alloc(void)
  {
-@@ -888,7 +889,7 @@ static int npu_mbox_init_rxd_wrapper(u32 ring_size, u32 ring)
+@@ -888,7 +897,7 @@ static int npu_mbox_init_rxd_wrapper(u32 ring_size, u32 ring)
  #ifdef HAS_NPU_WIFI_TX
  		eagle_txdone_ring_fill(ring_size);
  		np_skb_tx_force_reset();
@@ -13413,7 +13494,7 @@ index faf770a..02e7e28 100644
  		sta_q_init();
  #endif
  		eagle_txdone_ridx = 0;
-@@ -988,6 +989,12 @@ int eagle_mail_set_pkt_buf(u32 *msg)
+@@ -988,6 +997,12 @@ int eagle_mail_set_pkt_buf(u32 *msg)
  	if (!eagle_addr_in_range(msg[2],
  				 "npu_mbox_set_wait_pkt_buf_addr_wrapper"))
  		return 0;

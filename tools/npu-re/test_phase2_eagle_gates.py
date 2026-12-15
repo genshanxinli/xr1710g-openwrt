@@ -48,7 +48,7 @@ GATE_H = os.path.join(CLANKER, "npu_eagle_gate.h")
 
 REQUIRED_RINGS = {0, 1, 2, 5, 6, 7, 8, 9, 10, 15}
 BUFFER_SRAM_LIMIT = 0x78000          # 480 KiB
-DATA_SRAM_LIMIT = 0x10000            # 64 KiB
+DATA_SRAM_LIMIT = 0x8000             # 32 KiB usable (upper 32 KiB aliases)
 HOT_TEXT_LIMIT = 8 * 1024            # 8 KiB
 NDBG_BASE = 0x3E906800
 HIF1_OFS = 0x4000
@@ -718,7 +718,7 @@ class TestPhase2EagleGates(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------
-    # G3: Data SRAM <= 64 KiB, __bss_end below NDBG page
+    # G3: Data SRAM <= 32 KiB usable, __bss_end below NDBG page
     # ------------------------------------------------------------------
     def test_05_g3_data_sram_budget_and_bss_end(self):
         self.assertTrue(

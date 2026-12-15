@@ -45,7 +45,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  #include <linux/wait.h>
  
  #include "airoha_eth.h"
-@@ -52,6 +56,40 @@
+@@ -52,6 +56,43 @@
  #define NPU_NDBG_CNT_SRAM_ALLOCS	32
  #define NPU_NDBG_CNT_SRAM_USED		33
  
@@ -69,12 +69,15 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +#define NPU_W3_FAULT_MODE_STALL_SAFE	1
 +#define NPU_W3_FAULT_MODE_TRAP_ILLEGAL	2
 +#define NPU_W3_FAULT_MODE_TRAP_STALL	3
-+#define NPU_EMLSR_OFFSET		0x8000
++#define NPU_EMLSR_PHYS			0x841a5000ULL
 +#define NPU_EMLSR_SLOTS			256
 +/* Slot 255 collides with the 0xff "untracked wcid" map sentinel. */
 +#define NPU_EMLSR_USABLE_SLOTS		(NPU_EMLSR_SLOTS - 1)
 +#define NPU_EMLSR_ENTRY_SIZE		32
-+#define NPU_WCID_SLOT_OFFSET		0xa000
++/* eMLSR table/wcid map live in the verified DRAM fw_res window, after
++ * TR-471, so they never touch the aliased 32 KiB Data SRAM tail.
++ */
++#define NPU_WCID_SLOT_PHYS		0x841a7000ULL
 +#define NPU_WCID_SLOT_COUNT		1024
 +#define NPU_WCID_SLOT_NONE		0xff
 +#define NPU_EMLSR_CTL_ARMED		BIT(0)
@@ -86,18 +89,18 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  #define NPU_PC_BASE_ADDR		0x305000
  #define REG_PC_DBG(_n)			(0x305000 + ((_n) * 0x100))
  
-@@ -61,6 +99,10 @@
+@@ -60,6 +101,10 @@
+ #define REG_CR_BOOT_TRIGGER		(NPU_CLUSTER_BASE_ADDR + 0x000)
  #define REG_CR_BOOT_CONFIG		(NPU_CLUSTER_BASE_ADDR + 0x004)
  #define REG_CR_BOOT_BASE(_n)		(NPU_CLUSTER_BASE_ADDR + 0x020 + ((_n) << 2))
- 
++
 +static bool w3_fault_inject;
 +module_param(w3_fault_inject, bool, 0644);
 +MODULE_PARM_DESC(w3_fault_inject, "Enable NPU W3 B6 fault injection debugfs");
-+
+ 
  #define NPU_MBOX_BASE_ADDR		0x30c000
  
- #define REG_CR_MBOX_INT_STATUS		(NPU_MBOX_BASE_ADDR + 0x000)
-@@ -192,6 +234,118 @@
+@@ -192,6 +237,118 @@
  	bool busy;
  };
  
@@ -216,7 +219,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  struct airoha_npu_priv {
  	struct airoha_npu npu;
  	struct airoha_npu_mbox mbox[NPU_NUM_CORES];
-@@ -200,12 +354,22 @@
+@@ -200,12 +357,22 @@
  	struct resource fw_res;
  	struct reset_control *rst;
  	struct blocking_notifier_head wdt_notifier;
@@ -239,10 +242,11 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  	u64 recovery_ok;
  	u64 recovery_fail;
  	int last_wdt_core;
-@@ -216,6 +380,49 @@
+@@ -215,6 +382,49 @@
+ 	u64 last_recovery_ms;
  	struct dentry *debugfs_dir;
  };
- 
++
 +static u32 airoha_npu_w3_readl(struct airoha_npu_priv *priv, u32 offset)
 +{
 +	return readl(priv->base + NPU_W3_OFFSET + offset);
@@ -285,24 +289,21 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +		val &= ~BIT(wcid % 32);
 +	airoha_npu_w3_writel(priv, offset, val);
 +}
-+
+ 
  /* Use 20 ms timeout for atomic/BH callers and 500 ms for blocking init calls.
   * Blocking callers serialize on mbox->mutex and poll sleepably without holding
-  * core->lock or disabling BH; atomic callers contend on mbox->busy under a
-@@ -580,17 +787,179 @@
+@@ -580,17 +790,179 @@
  	return 0;
  }
  
--static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
 +static void airoha_npu_event_work(struct work_struct *work)
- {
--	struct airoha_npu *npu = npu_instance;
++{
 +	struct airoha_npu_priv *priv = container_of(work,
 +						    struct airoha_npu_priv,
 +						    event_work);
 +	struct airoha_npu_event ev;
 +	unsigned long flags;
- 
++
 +	for (;;) {
 +		spin_lock_irqsave(&priv->event_lock, flags);
 +		if (priv->event_tail == priv->event_head) {
@@ -385,18 +386,14 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +
 +static void airoha_npu_mbox_q8_ack(struct airoha_npu_priv *priv)
 +{
- 	/* clear mbox interrupt status */
--	regmap_write(npu->regmap, REG_CR_MBOX_INT_STATUS,
++	/* clear mbox interrupt status */
 +	regmap_write(priv->npu.regmap, REG_CR_MBOX_INT_STATUS,
- 		     MBOX_INT_STATUS_MASK);
--
--	/* acknowledge npu */
--	regmap_update_bits(npu->regmap, REG_CR_MBQ8_CTRL(3),
++		     MBOX_INT_STATUS_MASK);
 +	/* Release the Q8 mailbox: firmware mbox_notify_try() checks DONE
 +	 * before posting the next notification.
 +	 */
 +	regmap_update_bits(priv->npu.regmap, REG_CR_MBQ8_CTRL(3),
- 			   MBOX_MSG_STATUS | MBOX_MSG_DONE, MBOX_MSG_DONE);
++			   MBOX_MSG_STATUS | MBOX_MSG_DONE, MBOX_MSG_DONE);
 +}
 +
 +static bool airoha_npu_handle_q8_event(struct airoha_npu_priv *priv)
@@ -463,9 +460,17 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	return true;
 +}
 +
-+static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
-+{
-+	struct airoha_npu *npu = npu_instance;
+ static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
+ {
+ 	struct airoha_npu *npu = npu_instance;
+-
+-	/* clear mbox interrupt status */
+-	regmap_write(npu->regmap, REG_CR_MBOX_INT_STATUS,
+-		     MBOX_INT_STATUS_MASK);
+-
+-	/* acknowledge npu */
+-	regmap_update_bits(npu->regmap, REG_CR_MBQ8_CTRL(3),
+-			   MBOX_MSG_STATUS | MBOX_MSG_DONE, MBOX_MSG_DONE);
 +	struct airoha_npu_priv *priv = container_of(npu,
 +						    struct airoha_npu_priv,
 +						    npu);
@@ -475,7 +480,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  
  	return IRQ_HANDLED;
  }
-@@ -602,12 +971,30 @@
+@@ -602,12 +974,30 @@
  	struct airoha_npu *npu = &priv->npu;
  	ktime_t t0;
  	bool notifier_err = false;
@@ -506,7 +511,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  	t0 = ktime_get();
  	if (from_wdt && wdt_val) {
  		priv->last_wdt_core = wdt_core;
-@@ -626,8 +1013,11 @@
+@@ -626,8 +1016,11 @@
  			 from_wdt ? "WDT" : "reload", err);
  	}
  
@@ -518,7 +523,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  
  	for (i = 0; i < NPU_NUM_CORES; i++) {
  		bool busy;
-@@ -690,9 +1080,11 @@
+@@ -690,9 +1083,11 @@
  		goto out_unlock;
  	}
  
@@ -530,10 +535,11 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  
  	err = blocking_notifier_call_chain(&priv->wdt_notifier,
  					   AIROHA_NPU_WDT_RECOVER, npu);
-@@ -1164,6 +1556,151 @@
+@@ -1163,6 +1558,173 @@
+ 	blocking_notifier_chain_unregister(&priv->wdt_notifier, nb);
  }
  EXPORT_SYMBOL_GPL(airoha_npu_unregister_wdt_notifier);
- 
++
 +int airoha_npu_register_event_notifier(struct airoha_npu *npu,
 +				       struct notifier_block *nb)
 +{
@@ -559,6 +565,21 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	blocking_notifier_chain_unregister(&priv->event_notifier, nb);
 +}
 +EXPORT_SYMBOL_GPL(airoha_npu_unregister_event_notifier);
++
++static void __iomem *airoha_npu_emlsr_dram_ptr(
++	struct airoha_npu_priv *priv, phys_addr_t phys, size_t size)
++{
++	resource_size_t off;
++
++	if (!priv->fw_addr || !size || phys < priv->fw_res.start ||
++	    phys > priv->fw_res.end)
++		return NULL;
++	if (size - 1 > priv->fw_res.end - phys)
++		return NULL;
++	off = phys - priv->fw_res.start;
++
++	return priv->fw_addr + off;
++}
 +
 +int airoha_npu_emlsr_update(struct airoha_npu *npu, u16 wcid, u32 meta,
 +			    u32 ctl, u32 ba_epoch, u32 ba_state)
@@ -593,8 +614,15 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +		goto out;
 +	}
 +
-+	table = priv->base + NPU_EMLSR_OFFSET;
-+	map = priv->base + NPU_WCID_SLOT_OFFSET;
++	table = airoha_npu_emlsr_dram_ptr(priv, NPU_EMLSR_PHYS,
++					  NPU_EMLSR_SLOTS *
++					  NPU_EMLSR_ENTRY_SIZE);
++	map = airoha_npu_emlsr_dram_ptr(priv, NPU_WCID_SLOT_PHYS,
++					NPU_WCID_SLOT_COUNT);
++	if (!table || !map) {
++		ret = -ENODEV;
++		goto out;
++	}
 +	slot = readb(map + wcid);
 +	/* Slot 255 is reserved for the 0xff untracked sentinel. */
 +	if (slot >= NPU_EMLSR_USABLE_SLOTS)
@@ -678,11 +706,10 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(airoha_npu_emlsr_update);
-+
+ 
  static const struct airoha_npu_soc_data en7581_npu_soc_data = {
  	.fw_rv32 = {
- 		.name = NPU_EN7581_FIRMWARE_RV32,
-@@ -1386,6 +1923,378 @@
+@@ -1386,6 +1948,385 @@
  }
  DEFINE_SHOW_ATTRIBUTE(airoha_npu_ndbg);
  
@@ -939,7 +966,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +
 +	if (sysfs_streq(buf, "0") || sysfs_streq(buf, "clear")) {
 +		word = 0;
-+	} else if (sscanf(buf, "%u %15s %u %c", &hart, cmd, &dur_ms) == 3) {
++	} else if (sscanf(buf, "%u %15s %u", &hart, cmd, &dur_ms) == 3) {
 +		if ((hart != 5 && hart != 6) || dur_ms > 25500)
 +			return -EINVAL;
 +		if (!strcmp(cmd, "stall"))
@@ -996,8 +1023,15 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +		goto out;
 +	}
 +
-+	table = priv->base + NPU_EMLSR_OFFSET;
-+	map = priv->base + NPU_WCID_SLOT_OFFSET;
++	table = airoha_npu_emlsr_dram_ptr(priv, NPU_EMLSR_PHYS,
++					  NPU_EMLSR_SLOTS *
++					  NPU_EMLSR_ENTRY_SIZE);
++	map = airoha_npu_emlsr_dram_ptr(priv, NPU_WCID_SLOT_PHYS,
++					NPU_WCID_SLOT_COUNT);
++	if (!table || !map) {
++		err = -ENODEV;
++		goto out;
++	}
 +	if (!airoha_npu_w3_valid(priv)) {
 +		seq_puts(m, "emlsr: W3 header unavailable\n");
 +		goto out;
@@ -1061,7 +1095,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  static void airoha_npu_remove_debugfs(void *data)
  {
  	debugfs_remove_recursive(data);
-@@ -1412,11 +2321,19 @@
+@@ -1412,10 +2353,18 @@
  	npu = &priv->npu;
  	priv->base = base;
  	BLOCKING_INIT_NOTIFIER_HEAD(&priv->wdt_notifier);
@@ -1072,16 +1106,15 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  	atomic_set(&priv->recovering, 0);
  	atomic_set(&npu->resetting, 0);
  	priv->last_wdt_core = -1;
- 
++
 +	err = devm_work_autocancel(dev, &priv->event_work,
 +				   airoha_npu_event_work);
 +	if (err)
 +		return err;
-+
+ 
  	priv->rst = devm_reset_control_get_optional_exclusive(dev, "npu");
  	if (IS_ERR(priv->rst))
- 		return dev_err_probe(dev, PTR_ERR(priv->rst),
-@@ -1532,6 +2449,14 @@
+@@ -1532,6 +2481,14 @@
  				    &airoha_npu_reload_fops);
  		debugfs_create_file("ndbg", 0400, priv->debugfs_dir, priv,
  				    &airoha_npu_ndbg_fops);

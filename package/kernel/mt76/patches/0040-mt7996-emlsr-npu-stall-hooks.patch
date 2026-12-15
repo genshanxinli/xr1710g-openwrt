@@ -699,7 +699,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	}
 +
 +	if (READ_ONCE(dev->npu_emlsr_registered))
-+		queue_delayed_work(system_wq, &dev->npu_emlsr_ba_work,
++		queue_delayed_work(system_percpu_wq, &dev->npu_emlsr_ba_work,
 +				   msecs_to_jiffies(MT7996_NPU_EMLSR_POLL_MS));
 +}
 +#endif /* MT7996_NPU_EMLSR_HOOKS */
@@ -733,7 +733,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +		return err;
 +
 +	WRITE_ONCE(dev->npu_emlsr_registered, true);
-+	queue_delayed_work(system_wq, &dev->npu_emlsr_ba_work,
++	queue_delayed_work(system_percpu_wq, &dev->npu_emlsr_ba_work,
 +			   msecs_to_jiffies(MT7996_NPU_EMLSR_POLL_MS));
 +#endif
 +	return 0;

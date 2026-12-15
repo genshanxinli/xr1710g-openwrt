@@ -17,7 +17,7 @@ define Package/npu-moonshot
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=AN7581 NPU moonshot paths A/B and runtime control helpers
-  DEPENDS:=+firewall4 +nftables +ip-full +ethtool +tc-tiny \
+  DEPENDS:=+firewall4 +nftables +ip-full +ethtool +tc \
 	+kmod-nft-offload +kmod-nf-flow
   PKGARCH:=all
 endef

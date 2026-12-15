@@ -3,7 +3,7 @@ Subject: [PATCH] net: airoha: npu: add telemetry, hist and tr471 debugfs
 
 Add three root-only debugfs snapshots under /sys/kernel/debug/airoha_npu/:
 
-- telemetry: reads TLM_CTL at local SRAM offset 0xE400, verifies the
+- telemetry: reads TLM_CTL in the shared DRAM window 0x841AB400, verifies the
   NTEL magic plus layout 1, fixed 0x400 size, 0x6400 region size, hart
   count <= 8, 16 lanes, 16 buckets and 24 drop slots, snapshots the
   Hart 6 aggregates through the agg_epoch seqlock and samples the last
@@ -33,11 +33,12 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_npu.c
 +++ b/drivers/net/ethernet/airoha/airoha_npu.c
-@@ -46,6 +46,106 @@
+@@ -45,6 +45,106 @@
+ #define AIROHA_NPU_MBOX_SIZE			256
  
  #define REG_NPU_LOCAL_SRAM		0x0
- 
-+#define NPU_TLM_CTL_OFFSET		0xe400
++
++#define NPU_TLM_CTL_PHYS		0x841ab400ULL
 +#define NPU_TLM_CTL_MAGIC		0x4e54454c /* "NTEL" */
 +#define NPU_TLM_CTL_LAYOUT		1
 +#define NPU_TLM_CTL_SIZE		0x400
@@ -55,7 +56,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +#define NPU_TR471_MAGIC			0x54523731 /* "TR71" */
 +#define NPU_TR471_LAYOUT		1
 +
-+/* TLM_CTL fixed layout 1 (Data SRAM 0x3E90E400..0x3E90E7FF). */
++/* TLM_CTL fixed layout 1 (DRAM 0x841AB400..0x841AB7FF). */
 +#define NPU_TLM_CTL_MAGIC_OFF		0x000
 +#define NPU_TLM_CTL_LAYOUT_OFF		0x004
 +#define NPU_TLM_CTL_SIZE_OFF		0x008
@@ -136,14 +137,14 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +#define NPU_TR471_CAP_HW_TS_OFF		0x11c
 +#define NPU_TR471_HIST_RTT_OFF		0x1c0
 +#define NPU_TR471_HIST_STRIDE		0x008
-+
+ 
  #define NPU_NDBG_OFFSET			0x6800
  #define NPU_NDBG_MAGIC			0x4e444247 /* "NDBG" */
- #define NPU_NDBG_VERSION_WORDS		12
-@@ -1767,6 +1867,790 @@
+@@ -1791,6 +1891,816 @@
+ 	return 0;
  }
  DEFINE_SHOW_ATTRIBUTE(airoha_npu_stats);
- 
++
 +struct airoha_npu_tlm_ring {
 +	u32 head;
 +	u32 tail;
@@ -266,6 +267,11 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +{
 +	u32 magic, layout, size, region, harts, lanes, buckets, drops;
 +
++	if (!ctl) {
++		seq_printf(m, "%s: DRAM TLM_CTL window unavailable\n", tag);
++		return 1;
++	}
++
 +	magic = readl(ctl + NPU_TLM_CTL_MAGIC_OFF);
 +	if (magic != NPU_TLM_CTL_MAGIC) {
 +		seq_printf(m, "%s: not present (magic=0x%08x)\n", tag, magic);
@@ -298,12 +304,12 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	u32 i;
 +	int tries;
 +
-+	for (tries = 0; tries < 3; tries++) {
++	for (tries = 0; tries < 64; tries++) {
 +		u32 e1, e2;
 +
 +		e1 = readl(ctl + NPU_TLM_CTL_AGG_EPOCH_OFF);
 +		if (e1 & 1)
-+			continue;
++			goto retry;
 +
 +		agg->clock_hz = readl(ctl + NPU_TLM_CTL_CLOCK_HZ_OFF);
 +		agg->hist_shift = readl(ctl + NPU_TLM_CTL_HIST_SHIFT_OFF);
@@ -342,6 +348,9 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +			agg->gen = e1;
 +			return 0;
 +		}
++retry:
++		cond_resched();
++		usleep_range(50, 100);
 +	}
 +
 +	return -EAGAIN;
@@ -430,7 +439,13 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	if (err)
 +		return err;
 +
-+	ctl = priv->base + NPU_TLM_CTL_OFFSET;
++	ctl = airoha_npu_dram_ptr(priv, NPU_TLM_CTL_PHYS,
++				  NPU_TLM_CTL_SIZE);
++	if (!ctl) {
++		seq_puts(m, "telemetry: DRAM TLM_CTL window unavailable\n");
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
 +	err = airoha_npu_tlm_validate(m, "telemetry", ctl);
 +	if (err) {
 +		airoha_npu_tlm_dbg_unlock(priv);
@@ -524,7 +539,13 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	if (err)
 +		return err;
 +
-+	ctl = priv->base + NPU_TLM_CTL_OFFSET;
++	ctl = airoha_npu_dram_ptr(priv, NPU_TLM_CTL_PHYS,
++				  NPU_TLM_CTL_SIZE);
++	if (!ctl) {
++		seq_puts(m, "hist: DRAM TLM_CTL window unavailable\n");
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
 +	err = airoha_npu_tlm_validate(m, "hist", ctl);
 +	if (err) {
 +		airoha_npu_tlm_dbg_unlock(priv);
@@ -564,7 +585,13 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	if (err)
 +		return err;
 +
-+	ctl = priv->base + NPU_TLM_CTL_OFFSET;
++	ctl = airoha_npu_dram_ptr(priv, NPU_TLM_CTL_PHYS,
++				  NPU_TLM_CTL_SIZE);
++	if (!ctl) {
++		seq_puts(m, "tr471: DRAM TLM_CTL window unavailable\n");
++		airoha_npu_tlm_dbg_unlock(priv);
++		return 0;
++	}
 +	err = airoha_npu_tlm_validate(m, "tr471", ctl);
 +	if (err) {
 +		airoha_npu_tlm_dbg_unlock(priv);
@@ -927,11 +954,10 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	.release = single_release,
 +};
 +
-+
+ 
  static ssize_t airoha_npu_reload_write(struct file *file,
  				       const char __user *user_buf,
- 				       size_t count, loff_t *ppos)
-@@ -2464,6 +3348,17 @@
+@@ -2496,6 +3406,17 @@
  	}
  #endif
  
