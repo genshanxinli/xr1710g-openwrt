@@ -1,0 +1,145 @@
+diff --git a/npu_globals.c b/npu_globals.c
+index 5a0cd54..a14ea2e 100644
+--- a/npu_globals.c
++++ b/npu_globals.c
+@@ -78,7 +78,7 @@ u32 timer_pair_bit[4] = { 0x19, 0x1a, 0x1b, 0x1c };
+ #ifdef HAS_WIFI
+ typedef int (*wifi_mail_fn_t)(u32 *msg);
+ #ifdef WIFI_KITE
+-wifi_mail_fn_t get_wait_func_table[10] __attribute__((section(".data"))) = {
++wifi_mail_fn_t get_wait_func_table[11] __attribute__((section(".data"))) = {
+ 	wifi_mail_get_npu_info,
+ 	wifi_mail_get_last_rate,
+ 	wifi_mail_get_counter,
+@@ -87,10 +87,11 @@ wifi_mail_fn_t get_wait_func_table[10] __attribute__((section(".data"))) = {
+ 	wifi_mail_get_wcid_dbg_counter,
+ 	wifi_mail_get_dma_addr,
+ 	wifi_mail_get_ring_size,
+-	wifi_mail_get_mdc_lock,
+ 	wifi_mail_get_dump_mapping,
++	wifi_mail_get_mdc_lock,
++	wifi_mail_get_npu_version,
+ };
+-wifi_mail_fn_t set_wait_func_table[31] __attribute__((section(".data"))) = {
++wifi_mail_fn_t set_wait_func_table[34] __attribute__((section(".data"))) = {
+ 	wifi_mail_set_pcie_addr,
+ 	wifi_mail_set_desc,
+ 	wifi_mail_set_init_done,
+@@ -121,7 +122,10 @@ wifi_mail_fn_t set_wait_func_table[31] __attribute__((section(".data"))) = {
+ 	wifi_mail_set_wait_inode_stop,
+ 	wifi_mail_set_pcie_swap,
+ 	wifi_mail_set_ratelimit,
++	wifi_mail_set_hwnat_init,
+ 	wifi_mail_set_arht_chip_info,
++	wifi_mail_set_tx_buf_check_addr,
++	wifi_mail_set_token_id_size,
+ };
+ #else
+ wifi_mail_fn_t get_wait_func_table[10] __attribute__((section(".data"))) = {
+diff --git a/npu_internal.h b/npu_internal.h
+index bf38d5e..2157f80 100644
+--- a/npu_internal.h
++++ b/npu_internal.h
+@@ -302,6 +302,7 @@ int wifi_mail_get_dma_addr(u32 *msg);
+ int wifi_mail_get_ring_size(u32 *msg);
+ int wifi_mail_get_mdc_lock(u32 *msg);
+ int wifi_mail_get_dump_mapping(u32 *msg);
++int wifi_mail_get_npu_version(u32 *msg);
+ int wifi_mail_set_pcie_addr(u32 *msg);
+ int wifi_mail_set_desc(u32 *msg);
+ int wifi_mail_set_init_done(u32 *msg);
+@@ -333,6 +334,9 @@ int wifi_mail_set_wait_inode_stop(u32 *msg);
+ int wifi_mail_set_pcie_swap(u32 *msg);
+ int wifi_mail_set_ratelimit(u32 *msg);
+ int wifi_mail_set_arht_chip_info(u32 *msg);
++int wifi_mail_set_hwnat_init(u32 *msg);
++int wifi_mail_set_tx_buf_check_addr(u32 *msg);
++int wifi_mail_set_token_id_size(u32 *msg);
+ #endif
+ #ifdef WIFI_KITE
+ int kite_wifi_config(u32 base, u32 cnt);
+diff --git a/npu_wifi.c b/npu_wifi.c
+index 96047d9..6dc48b2 100644
+--- a/npu_wifi.c
++++ b/npu_wifi.c
+@@ -70,7 +70,11 @@ int wifi_mail_dispatch(u32 base, u32 cnt)
+ 	NDBG_TRACE(NDBG_WIFI, func_type << 8 | (msg[1] & 0xFF), msg[2], msg[3]);
+ 	switch (func_type) {
+ 	case 1:
++#ifdef WIFI_KITE
++		if (msg[1] > 33)
++#else
+ 		if (msg[1] > 30)
++#endif
+ 			return wifi_mail_exceed(msg, 1);
+ 		return wifi_mail_call(set_wait_func_table[msg[1]], msg, "set_wait");
+ 	case 2:
+@@ -79,7 +83,11 @@ int wifi_mail_dispatch(u32 base, u32 cnt)
+ 			return wifi_mail_exceed(msg, 2);
+ 		return wifi_mail_call(NULL, msg, "set_nowait");
+ 	case 3:
++#ifdef WIFI_KITE
++		if (msg[1] > 10)
++#else
+ 		if (msg[1] > 9)
++#endif
+ 			return wifi_mail_exceed(msg, 3);
+ 		return wifi_mail_call(get_wait_func_table[msg[1]], msg, "get_wait");
+ 	case 4:
+diff --git a/npu_wifi_init.c b/npu_wifi_init.c
+index f8abece..5571e17 100644
+--- a/npu_wifi_init.c
++++ b/npu_wifi_init.c
+@@ -20,12 +20,14 @@ void __attribute__((noinline)) npu_set_pcie_base(u32 addr, u32 band)
+ 
+ 	if (band != 0) {
+ 		pcie_base_5g = addr;
+-		*(u32 *)(addr + 8) = 1535;
++		if (addr)
++			*(u32 *)(addr + 8) = 1535;
+ 		npu_printf("[%s] 5G pcieBase %lx mem_base %lx\n",
+ 			   "npu_set_pcie_base", addr, pcie_base_5g);
+ 	} else {
+ 		pcie_base_2g = addr;
+-		*(u32 *)(addr + 8) = 1535;
++		if (addr)
++			*(u32 *)(addr + 8) = 1535;
+ 		npu_printf("[%s] 2.4G pcieBase %lx mem_base %lx\n",
+ 			   "npu_set_pcie_base", addr, pcie_base_2g);
+ 	}
+diff --git a/npu_wifi_kite.c b/npu_wifi_kite.c
+index 8c4acc8..d0fdeff 100644
+--- a/npu_wifi_kite.c
++++ b/npu_wifi_kite.c
+@@ -533,6 +533,31 @@ int wifi_mail_get_dump_mapping(u32 *msg)
+ 	return 1;
+ }
+ 
++int wifi_mail_get_npu_version(u32 *msg)
++{
++	/* Report 7.8 (TLB7.8 ClankerNPU) to Linux 7.4 airoha_npu & mt7996e */
++	msg[2] = (7u << 16) | 8u;
++	return 1;
++}
++
++int wifi_mail_set_hwnat_init(u32 *msg)
++{
++	(void)msg;
++	return 1;
++}
++
++int wifi_mail_set_tx_buf_check_addr(u32 *msg)
++{
++	(void)msg;
++	return 1;
++}
++
++int wifi_mail_set_token_id_size(u32 *msg)
++{
++	(void)msg;
++	return 1;
++}
++
+ 
+ #if defined(HAS_TR471) && defined(WIFI_KITE)
+ int kite_wifi_config(u32 base, u32 cnt)

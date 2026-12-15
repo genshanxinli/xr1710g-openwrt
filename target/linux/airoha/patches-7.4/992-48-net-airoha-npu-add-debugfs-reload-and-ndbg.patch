@@ -1,0 +1,319 @@
+From: XR1710G NPU Moonshot <npu-moonshot@local>
+Subject: [PATCH] net: airoha: npu: add debugfs firmware reload and ndbg telemetry
+
+Expose two debugfs files under /sys/kernel/debug/airoha_npu/ to support
+runtime NPU firmware iteration and ClankerNPU live telemetry without
+reflashing or rebooting:
+
+- reload (0200): reuses the WDT recovery chain (PREPARE -> mailbox drain ->
+  cluster reset -> firmware reload -> RECOVER) to hot-reload
+  /lib/firmware/airoha/*.bin at runtime.
+- ndbg (0444): reads the ClankerNPU NDBG block at priv->base + 0x6800
+  (verifying 0x4E444247 'NDBG' magic) and dumps version, SRAM allocation
+  counters, TDMA TX full counter, and per-hart loop/beat/mail/trap status.
+
+Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -9,6 +9,7 @@
+ #include <linux/devcoredump.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/firmware.h>
++#include <linux/io.h>
+ #include <linux/ktime.h>
+ #include <linux/mutex.h>
+ #include <linux/notifier.h>
+@@ -41,6 +42,16 @@
+ 
+ #define REG_NPU_LOCAL_SRAM		0x0
+ 
++#define NPU_NDBG_OFFSET			0x6800
++#define NPU_NDBG_MAGIC			0x4e444247 /* "NDBG" */
++#define NPU_NDBG_VERSION_WORDS		12
++#define NPU_NDBG_HART_OFFSET		0x080
++#define NPU_NDBG_HART_STRIDE		0x030
++#define NPU_NDBG_CNT_OFFSET		0x280
++#define NPU_NDBG_CNT_TDMA_TX_FULL	24
++#define NPU_NDBG_CNT_SRAM_ALLOCS	32
++#define NPU_NDBG_CNT_SRAM_USED		33
++
+ #define NPU_PC_BASE_ADDR		0x305000
+ #define REG_PC_DBG(_n)			(0x305000 + ((_n) * 0x100))
+ 
+@@ -584,46 +595,26 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void airoha_npu_wdt_work(struct work_struct *work)
++static int airoha_npu_reload_cluster(struct airoha_npu_priv *priv,
++				     bool from_wdt, int wdt_core,
++				     const u32 wdt_val[3])
+ {
+-	struct airoha_npu_core *core;
+-	struct airoha_npu_priv *priv;
+-	struct airoha_npu *npu;
++	struct airoha_npu *npu = &priv->npu;
+ 	ktime_t t0;
+-	void *dump;
+-	u32 val[3];
+ 	bool notifier_err = false;
+-	int c, i, err;
+-
+-	core = container_of(work, struct airoha_npu_core, wdt_work);
+-	npu = core->npu;
+-	priv = container_of(npu, struct airoha_npu_priv, npu);
+-
+-	c = core - &npu->cores[0];
+-	regmap_bulk_read(npu->regmap, REG_PC_DBG(c), val, ARRAY_SIZE(val));
+-	atomic64_inc(&priv->core_wdt[c]);
+-	atomic64_inc(&priv->wdt_events);
+-
+-	dev_err(npu->dev,
+-		"NPU core %d WDT triggered (PC=%08x SP=%08x LR=%08x)\n",
+-		c, val[0], val[1], val[2]);
+-
+-	dump = vzalloc(NPU_DUMP_SIZE);
+-	if (dump) {
+-		snprintf(dump, NPU_DUMP_SIZE, "PC: %08x SP: %08x LR: %08x\n",
+-			 val[0], val[1], val[2]);
+-		dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
+-	}
++	int i, err, ret = 0;
+ 
+ 	if (atomic_cmpxchg(&priv->recovering, 0, 1) != 0)
+-		return;
++		return -EBUSY;
+ 
+ 	mutex_lock(&priv->recovery_mutex);
+ 	t0 = ktime_get();
+-	priv->last_wdt_core = c;
+-	priv->last_pc = val[0];
+-	priv->last_sp = val[1];
+-	priv->last_lr = val[2];
++	if (from_wdt && wdt_val) {
++		priv->last_wdt_core = wdt_core;
++		priv->last_pc = wdt_val[0];
++		priv->last_sp = wdt_val[1];
++		priv->last_lr = wdt_val[2];
++	}
+ 
+ 	err = blocking_notifier_call_chain(&priv->wdt_notifier,
+ 					   AIROHA_NPU_WDT_PREPARE, npu);
+@@ -631,7 +622,8 @@
+ 		notifier_err = true;
+ 		priv->recovery_fail++;
+ 		dev_warn(npu->dev,
+-			 "NPU WDT prepare notifier returned stop: 0x%x\n", err);
++			 "NPU %s prepare notifier returned stop: 0x%x\n",
++			 from_wdt ? "WDT" : "reload", err);
+ 	}
+ 
+ 	atomic_set(&npu->resetting, 1);
+@@ -682,17 +674,18 @@
+ 		mutex_unlock(&priv->mbox[i].mutex);
+ 	}
+ 
+-	err = airoha_npu_boot_cluster(priv, true);
+-	if (err) {
++	ret = airoha_npu_boot_cluster(priv, true);
++	if (ret) {
+ 		priv->recovery_fail++;
+-		dev_err(npu->dev, "NPU WDT firmware reload failed: %d\n", err);
++		dev_err(npu->dev, "NPU %s firmware reload failed: %d\n",
++			from_wdt ? "WDT" : "manual", ret);
+ 		err = blocking_notifier_call_chain(&priv->wdt_notifier,
+ 						   AIROHA_NPU_WDT_FAILED, npu);
+ 		if (err & NOTIFY_STOP_MASK) {
+ 			priv->recovery_fail++;
+ 			dev_warn(npu->dev,
+-				 "NPU WDT failed notifier returned stop: 0x%x\n",
+-				 err);
++				 "NPU %s failed notifier returned stop: 0x%x\n",
++				 from_wdt ? "WDT" : "reload", err);
+ 		}
+ 		goto out_unlock;
+ 	}
+@@ -705,9 +698,10 @@
+ 					   AIROHA_NPU_WDT_RECOVER, npu);
+ 	if (err & NOTIFY_STOP_MASK) {
+ 		priv->recovery_fail++;
++		ret = -EIO;
+ 		dev_warn(npu->dev,
+-			 "NPU WDT recovery notifier returned stop: 0x%x\n",
+-			 err);
++			 "NPU %s recovery notifier returned stop: 0x%x\n",
++			 from_wdt ? "WDT" : "reload", err);
+ 		goto out_unlock;
+ 	}
+ 
+@@ -715,13 +709,47 @@
+ 		priv->recovery_ok++;
+ 	priv->last_recovery_ms = ktime_ms_delta(ktime_get(), t0);
+ 	dev_info(npu->dev,
+-		 "NPU WDT recovery completed in %llu ms (ok=%llu fail=%llu)\n",
++		 "NPU %s completed in %llu ms (ok=%llu fail=%llu)\n",
++		 from_wdt ? "WDT recovery" : "firmware reload",
+ 		 priv->last_recovery_ms, priv->recovery_ok,
+ 		 priv->recovery_fail);
+ 
+ out_unlock:
+ 	atomic_set(&priv->recovering, 0);
+ 	mutex_unlock(&priv->recovery_mutex);
++	return ret;
++}
++
++static void airoha_npu_wdt_work(struct work_struct *work)
++{
++	struct airoha_npu_core *core;
++	struct airoha_npu_priv *priv;
++	struct airoha_npu *npu;
++	void *dump;
++	u32 val[3];
++	int c;
++
++	core = container_of(work, struct airoha_npu_core, wdt_work);
++	npu = core->npu;
++	priv = container_of(npu, struct airoha_npu_priv, npu);
++
++	c = core - &npu->cores[0];
++	regmap_bulk_read(npu->regmap, REG_PC_DBG(c), val, ARRAY_SIZE(val));
++	atomic64_inc(&priv->core_wdt[c]);
++	atomic64_inc(&priv->wdt_events);
++
++	dev_err(npu->dev,
++		"NPU core %d WDT triggered (PC=%08x SP=%08x LR=%08x)\n",
++		c, val[0], val[1], val[2]);
++
++	dump = vzalloc(NPU_DUMP_SIZE);
++	if (dump) {
++		snprintf(dump, NPU_DUMP_SIZE, "PC: %08x SP: %08x LR: %08x\n",
++			 val[0], val[1], val[2]);
++		dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
++	}
++
++	airoha_npu_reload_cluster(priv, true, c, val);
+ }
+ 
+ static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
+@@ -1202,6 +1230,109 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_npu_stats);
+ 
++static ssize_t airoha_npu_reload_write(struct file *file,
++				       const char __user *user_buf,
++				       size_t count, loff_t *ppos)
++{
++	struct airoha_npu_priv *priv = file->private_data;
++	bool trigger;
++	int err;
++
++	err = kstrtobool_from_user(user_buf, count, &trigger);
++	if (err)
++		return err;
++	if (!trigger)
++		return count;
++
++	err = airoha_npu_reload_cluster(priv, false, -1, NULL);
++	if (err)
++		return err;
++
++	return count;
++}
++
++static const struct file_operations airoha_npu_reload_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = airoha_npu_reload_write,
++	.llseek = noop_llseek,
++};
++
++static char airoha_npu_ndbg_char(u8 c)
++{
++	return (c >= 0x20 && c < 0x7f) ? (char)c : '.';
++}
++
++static int airoha_npu_ndbg_show(struct seq_file *m, void *private)
++{
++	struct airoha_npu_priv *priv = m->private;
++	void __iomem *ndbg = priv->base + NPU_NDBG_OFFSET;
++	char version[NPU_NDBG_VERSION_WORDS * 4 + 1];
++	u32 magic, layout, size, harts;
++	u32 sram_allocs, sram_used, tdma_tx_full;
++	u32 i, n;
++
++	magic = readl(ndbg + 0x00);
++	if (magic != NPU_NDBG_MAGIC) {
++		seq_printf(m, "ndbg: not present (magic=0x%08x)\n", magic);
++		return 0;
++	}
++
++	layout = readl(ndbg + 0x04);
++	size = readl(ndbg + 0x08);
++	harts = readl(ndbg + 0x0c);
++
++	for (i = 0; i < NPU_NDBG_VERSION_WORDS; i++) {
++		u32 w = readl(ndbg + 0x10 + i * 4);
++
++		version[i * 4 + 0] = (char)((w >> 24) & 0xff);
++		version[i * 4 + 1] = (char)((w >> 16) & 0xff);
++		version[i * 4 + 2] = (char)((w >> 8) & 0xff);
++		version[i * 4 + 3] = (char)(w & 0xff);
++	}
++	version[sizeof(version) - 1] = '\0';
++
++	sram_allocs = readl(ndbg + NPU_NDBG_CNT_OFFSET +
++			    NPU_NDBG_CNT_SRAM_ALLOCS * 4);
++	sram_used = readl(ndbg + NPU_NDBG_CNT_OFFSET +
++			  NPU_NDBG_CNT_SRAM_USED * 4);
++	tdma_tx_full = readl(ndbg + NPU_NDBG_CNT_OFFSET +
++			     NPU_NDBG_CNT_TDMA_TX_FULL * 4);
++
++	seq_printf(m, "magic: NDBG (0x%08x) layout: %u size: 0x%x harts: %u\n",
++		   magic, layout, size, harts);
++	seq_printf(m, "version: %s\n", version);
++	seq_printf(m, "sram_allocs: %u sram_used: %u tdma_tx_full: %u\n",
++		   sram_allocs, sram_used, tdma_tx_full);
++
++	n = min_t(u32, harts, NPU_NUM_CORES);
++	for (i = 0; i < n; i++) {
++		void __iomem *h = ndbg + NPU_NDBG_HART_OFFSET +
++				  i * NPU_NDBG_HART_STRIDE;
++		u32 loop = readl(h + 0x00);
++		u32 beat = readl(h + 0x04);
++		u32 in_isr = readl(h + 0x08);
++		u32 mails = readl(h + 0x10);
++		u32 last_mail = readl(h + 0x14);
++		u32 trap_cnt = readl(h + 0x18);
++		u32 mcause = readl(h + 0x1c);
++		u32 mepc = readl(h + 0x20);
++
++		seq_printf(m,
++			   "hart%u: loop=%c%c%c%c beat=%u isr=%u mails=%u last=0x%08x traps=%u mcause=0x%08x mepc=0x%08x\n",
++			   i,
++			   airoha_npu_ndbg_char((loop >> 24) & 0xff),
++			   airoha_npu_ndbg_char((loop >> 16) & 0xff),
++			   airoha_npu_ndbg_char((loop >> 8) & 0xff),
++			   airoha_npu_ndbg_char(loop & 0xff),
++			   beat, in_isr, mails, last_mail, trap_cnt,
++			   mcause, mepc);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_npu_ndbg);
++
+ static void airoha_npu_remove_debugfs(void *data)
+ {
+ 	debugfs_remove_recursive(data);
+@@ -1344,6 +1475,10 @@
+ 	if (priv->debugfs_dir) {
+ 		debugfs_create_file("stats", 0444, priv->debugfs_dir, priv,
+ 				    &airoha_npu_stats_fops);
++		debugfs_create_file("reload", 0200, priv->debugfs_dir, priv,
++				    &airoha_npu_reload_fops);
++		debugfs_create_file("ndbg", 0444, priv->debugfs_dir, priv,
++				    &airoha_npu_ndbg_fops);
+ 		err = devm_add_action_or_reset(dev, airoha_npu_remove_debugfs,
+ 					       priv->debugfs_dir);
+ 		if (err)
