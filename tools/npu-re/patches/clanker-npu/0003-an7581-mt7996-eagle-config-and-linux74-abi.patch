@@ -1,0 +1,186 @@
+diff --git a/Makefile b/Makefile
+index ebc7cf2..7f4a867 100644
+--- a/Makefile
++++ b/Makefile
+@@ -13,6 +13,8 @@ WIFI    ?= MT7996
+ MAILTRACE ?= 0
+ # 0 stages host tx frames but never writes the WiFi tx ring
+ NPUTX ?= 1
++# 1 builds AN7581 + MT7996 with the native Eagle RRO datapath (default kite)
++EAGLE ?= 0
+ # 1 starts with the stats and WiFi print bits of the debug block set
+ NPUDBG ?= 0
+ # 1 builds the profiler: section timers and PC sampling (docs/debug.md)
+@@ -22,6 +24,9 @@ CLANKER ?= 0
+ # git short hash in the boot version line; pin it to compare images
+ GITREV ?= $(shell git describe --always --dirty --abbrev=7 2>/dev/null || echo nogit)
+ 
++# Native Eagle RRO is opt-in only for AN7581 + MT7996; default stays kite
++AN7581_MT7996_EAGLE := $(and $(filter AN7581,$(SOC)),$(filter MT7996,$(WIFI)),$(filter 1,$(EAGLE)))
++
+ ARCH    := -march=rv32imc_zicsr_zifencei -mabi=ilp32
+ CFLAGS  := $(ARCH) -Os -ffunction-sections -fdata-sections \
+            -fno-builtin -ffreestanding -nostdlib \
+@@ -29,6 +34,8 @@ CFLAGS  := $(ARCH) -Os -ffunction-sections -fdata-sections \
+            -D$(SOC) -D$(WIFI) -DNPU_WIFI_NAME='"$(WIFI)"' \
+            -DNPU_GIT_REV='"$(GITREV)"' $(if $(filter 1,$(MAILTRACE)),-DNPU_MAIL_TRACE) \
+            $(if $(filter 0,$(NPUTX)),-DEAGLE_NO_TX_PUSH) \
++           $(if $(AN7581_MT7996_EAGLE),-DMT7996_EAGLE) \
++           $(if $(and $(AN7581_MT7996_EAGLE),$(filter 0,$(NPUTX))),-DNPU_DISABLE_WIFI_TX) \
+            $(if $(filter 1,$(NPUDBG)),-DNPU_DATAPATH_DBG) \
+            $(if $(filter 1,$(PROF)),-DNPU_PROFILE) \
+            $(if $(filter 1,$(CLANKER)),-DUSE_CLANKER_DRIVER)
+@@ -37,7 +44,7 @@ LIBGCC  := $(shell $(CC) $(ARCH) -print-libgcc-file-name)
+ LDFLAGS := -m elf32lriscv -T link.ld -nostdlib --gc-sections --relax \
+            --print-memory-usage
+ 
+-BUILD   := build/$(SOC)_$(WIFI)
++BUILD   := build/$(SOC)_$(WIFI)$(if $(AN7581_MT7996_EAGLE),$(if $(filter 0,$(NPUTX)),_eagle_notx,_eagle))
+ ELF     := $(BUILD)/firmware.elf
+ BIN     := $(BUILD)/npu_rv32.bin
+ DATA    := $(BUILD)/npu_data.bin
+diff --git a/npu_config.h b/npu_config.h
+index a0a28b5..6f21277 100644
+--- a/npu_config.h
++++ b/npu_config.h
+@@ -17,6 +17,7 @@
+  *
+  * WiFi chip → driver path:
+  *   MT7916, MT7996              → kite (TDMA RX path, WiFi chip name table)
++ *   MT7996 + MT7996_EAGLE       → eagle (native RRO datapath)
+  *   MT7991, MT7992, MT7993      → eagle (RRO, MSDU page ring, ind cmd ring)
+  *   NOWIFI                      → no WiFi offload
+  */
+@@ -39,7 +40,10 @@
+ #error "Define one SoC: AN7552, AN7581, or AN7583"
+ #endif
+ 
+-#if defined(MT7916) || defined(MT7996)
++#if defined(MT7996) && defined(MT7996_EAGLE)
++#define WIFI_EAGLE
++#define HAS_WIFI
++#elif defined(MT7916) || defined(MT7996)
+ #define WIFI_KITE
+ #define HAS_WIFI
+ #elif defined(MT7991) || defined(MT7992) || defined(MT7993)
+@@ -70,8 +74,9 @@
+ /* The host pushes WiFi tx frames through the host adaptor ring instead of
+  * the WiFi PCIe ring. Not built for AN7552 or for MT7916; on AN7583 only
+  * the eagle chips carry it. */
+-#if defined(HAS_WIFI) && ((defined(AN7581) && !defined(MT7916)) || \
+-			  (defined(AN7583) && defined(WIFI_EAGLE)))
++#if defined(HAS_WIFI) && !defined(NPU_DISABLE_WIFI_TX) && \
++    ((defined(AN7581) && !defined(MT7916)) || \
++     (defined(AN7583) && defined(WIFI_EAGLE)))
+ #define HAS_NPU_WIFI_TX
+ #endif
+ 
+diff --git a/npu_globals.c b/npu_globals.c
+index a14ea2e..3e7f854 100644
+--- a/npu_globals.c
++++ b/npu_globals.c
+@@ -128,7 +128,7 @@ wifi_mail_fn_t set_wait_func_table[34] __attribute__((section(".data"))) = {
+ 	wifi_mail_set_token_id_size,
+ };
+ #else
+-wifi_mail_fn_t get_wait_func_table[10] __attribute__((section(".data"))) = {
++wifi_mail_fn_t get_wait_func_table[11] __attribute__((section(".data"))) = {
+ 	eagle_mail_get_npu_info,
+ 	eagle_mail_get_last_rate,
+ 	eagle_mail_get_counter,
+@@ -137,10 +137,11 @@ wifi_mail_fn_t get_wait_func_table[10] __attribute__((section(".data"))) = {
+ 	eagle_mail_get_wcid_dbg_counter,
+ 	eagle_mail_get_dma_addr,
+ 	eagle_mail_get_ring_size,
+-	eagle_mail_get_mdc_lock,
+ 	eagle_mail_get_dump_mapping,
++	eagle_mail_get_mdc_lock,
++	eagle_mail_get_npu_version,
+ };
+-wifi_mail_fn_t set_wait_func_table[31] __attribute__((section(".data"))) = {
++wifi_mail_fn_t set_wait_func_table[34] __attribute__((section(".data"))) = {
+ 	eagle_mail_set_pcie_addr,
+ 	eagle_mail_set_desc,
+ 	eagle_mail_set_init_done,
+@@ -171,7 +172,10 @@ wifi_mail_fn_t set_wait_func_table[31] __attribute__((section(".data"))) = {
+ 	eagle_mail_set_inode_stop,
+ 	eagle_mail_set_pcie_swap,
+ 	eagle_mail_set_ratelimit,
++	eagle_mail_set_hwnat_init,
+ 	eagle_mail_set_arht_chip_info,
++	eagle_mail_set_tx_buf_check_addr,
++	eagle_mail_set_token_id_size,
+ };
+ #endif
+ #endif
+@@ -604,6 +608,16 @@ void *sta_q_aqm_host;
+ volatile u16 *sta_q_done;
+ struct sta_q_probe *sta_q_probe;
+ #endif
++
++/* MT7996 native Eagle: three MSDU page rings (5/6/7) and ABI state */
++u32 eagle_msdu_pg_pcie_base_arr[3];
++u32 eagle_msdu_pg_desc_base_arr[3];
++u32 eagle_msdu_pg_ring_size_arr[3];
++u32 eagle_tx_desc_hw_base[2];
++u32 eagle_tx_buf_check_addr;
++u32 eagle_token_id_size;
++u32 eagle_bad_mmio_count;
++u32 eagle_arht_valid;
+ #endif
+ 
+ #if defined(WIFI_KITE) && defined(HAS_TR471)
+diff --git a/npu_wifi.c b/npu_wifi.c
+index 6dc48b2..d658830 100644
+--- a/npu_wifi.c
++++ b/npu_wifi.c
+@@ -48,7 +48,7 @@ static int wifi_mail_call(wifi_mail_fn_t fn, u32 *msg, const char *op)
+ 	int ret;
+ 
+ 	if (!fn)
+-		return 1;
++		return 0;
+ 	ret = fn(msg);
+ 	if (!(u16)ret)
+ 		npu_printf("wifi_mail_%s_operation fail !\n", op);
+@@ -58,10 +58,14 @@ static int wifi_mail_call(wifi_mail_fn_t fn, u32 *msg, const char *op)
+ /* MFUNC_WIFI: msg[0] bits 7:4 funcType, bits 3:0 interface; msg[1] funcId */
+ int wifi_mail_dispatch(u32 base, u32 cnt)
+ {
+-	u32 *msg = (u32 *)((base & 0x3FFFFFFF) | NPU_ADDR_MASK);
+-	u32 func_type = (msg[0] >> 4) & 0xF;
++	u32 *msg;
++	u32 func_type;
+ 
+ 	(void)cnt;
++	if (base == 0 || cnt == 0)
++		return 0;
++	msg = (u32 *)((base & 0x3FFFFFFF) | NPU_ADDR_MASK);
++	func_type = (msg[0] >> 4) & 0xF;
+ #ifdef NPU_MAIL_TRACE
+ 	if (func_type != 3 || msg[1] != 0)
+ 		npu_printf("[MAIL]t%d f%d i%d %x %x %x\n", func_type, msg[1],
+@@ -70,11 +74,7 @@ int wifi_mail_dispatch(u32 base, u32 cnt)
+ 	NDBG_TRACE(NDBG_WIFI, func_type << 8 | (msg[1] & 0xFF), msg[2], msg[3]);
+ 	switch (func_type) {
+ 	case 1:
+-#ifdef WIFI_KITE
+ 		if (msg[1] > 33)
+-#else
+-		if (msg[1] > 30)
+-#endif
+ 			return wifi_mail_exceed(msg, 1);
+ 		return wifi_mail_call(set_wait_func_table[msg[1]], msg, "set_wait");
+ 	case 2:
+@@ -83,11 +83,7 @@ int wifi_mail_dispatch(u32 base, u32 cnt)
+ 			return wifi_mail_exceed(msg, 2);
+ 		return wifi_mail_call(NULL, msg, "set_nowait");
+ 	case 3:
+-#ifdef WIFI_KITE
+ 		if (msg[1] > 10)
+-#else
+-		if (msg[1] > 9)
+-#endif
+ 			return wifi_mail_exceed(msg, 3);
+ 		return wifi_mail_call(get_wait_func_table[msg[1]], msg, "get_wait");
+ 	case 4:

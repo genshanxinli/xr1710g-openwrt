@@ -1,0 +1,1346 @@
+diff --git a/npu_eagle_gate.h b/npu_eagle_gate.h
+new file mode 100644
+index 0000000..9dc37a1
+--- /dev/null
++++ b/npu_eagle_gate.h
+@@ -0,0 +1,93 @@
++#ifndef NPU_EAGLE_GATE_H
++#define NPU_EAGLE_GATE_H
++
++/*
++ * Pure-logic safety gates for the Eagle mailbox handlers.
++ * Host-buildable: no RV32 CSR/MMIO or firmware type dependencies.
++ */
++
++enum eagle_gate_op {
++	EAGLE_GATE_OP_SET_PCIE_ADDR = 0,
++	EAGLE_GATE_OP_SET_DESC = 1,
++	EAGLE_GATE_OP_GET_RXDESC = 2,
++	EAGLE_GATE_OP_TX_RING_PCIE = 3,
++	EAGLE_GATE_OP_TX_BUF_HW = 4,
++	EAGLE_GATE_OP_RX_TXDONE_HW = 5,
++};
++
++#define EAGLE_HIF0_LO		0x20000000u
++#define EAGLE_HIF0_HI		0x24000000u
++#define EAGLE_HIF1_LO		0x28000000u
++#define EAGLE_HIF1_HI		0x2C000000u
++#define EAGLE_NPU_ADDR_LIMIT	0xC0000000u
++
++#define EAGLE_MSG_GUARD(msg) do { if (!(msg)) return 0; } while (0)
++
++static inline int eagle_gate_ring_ok(unsigned op, unsigned ring)
++{
++	unsigned mask;
++
++	switch (op) {
++	case EAGLE_GATE_OP_SET_PCIE_ADDR:
++		mask = 0x87e7u;	/* 0,1,2,5,6,7,8,9,10,15 */
++		break;
++	case EAGLE_GATE_OP_SET_DESC:
++		mask = 0x07e7u;	/* 0,1,2,5,6,7,8,9,10 */
++		break;
++	case EAGLE_GATE_OP_GET_RXDESC:
++		mask = 0x1fe7u;	/* 0,1,2,5,6,7,8,9,10,11,12 */
++		break;
++	case EAGLE_GATE_OP_TX_RING_PCIE:
++		mask = 0x000fu;	/* 0,1,2,3 */
++		break;
++	case EAGLE_GATE_OP_TX_BUF_HW:
++		mask = 0x1ce7u;	/* 0,1,2,5,6,7,10,11,12 */
++		break;
++	case EAGLE_GATE_OP_RX_TXDONE_HW:
++		mask = 0x00e1u;	/* 0,5,6,7 */
++		break;
++	default:
++		return 0;
++	}
++	if (ring >= 32)
++		return 0;
++	return (int)((mask >> ring) & 1u);
++}
++
++static inline int eagle_gate_addr_ok(unsigned hif, unsigned addr)
++{
++	unsigned lo, hi;
++
++	if (hif == 0) {
++		lo = EAGLE_HIF0_LO;
++		hi = EAGLE_HIF0_HI;
++	} else if (hif == 1) {
++		lo = EAGLE_HIF1_LO;
++		hi = EAGLE_HIF1_HI;
++	} else {
++		return 0;
++	}
++	if (addr == 0 || (addr & 3u) != 0)
++		return 0;
++	if (addr > 0xFFFFFFF7u)
++		return 0;
++	if (addr < lo || addr + 8u >= hi)
++		return 0;
++	return 1;
++}
++
++static inline int eagle_gate_publish_ok(unsigned rx0, unsigned rx1,
++					unsigned ind, unsigned txdone)
++{
++	unsigned bases[4] = { rx0, rx1, ind, txdone };
++	unsigned i;
++
++	for (i = 0; i < 4; i++) {
++		if (!eagle_gate_addr_ok(0, bases[i]) &&
++		    !eagle_gate_addr_ok(1, bases[i]))
++			return 0;
++	}
++	return 1;
++}
++
++#endif /* NPU_EAGLE_GATE_H */
+diff --git a/npu_regs.h b/npu_regs.h
+index f27b4b2..8070863 100644
+--- a/npu_regs.h
++++ b/npu_regs.h
+@@ -67,15 +67,25 @@
+ /* Host adaptor */
+ /* PCIe inbound windows: base and end of the slice of NPU SRAM the WiFi
+  * chip behind each port may reach */
++#if defined(AN7552)
+ #define PCIE0_WIN_BASE          0x1FA90038
+ #define PCIE0_WIN_END           0x1FA9003C
+-#if defined(AN7552)
+ /* AN7552: second window sits beside the first */
+ #define PCIE1_WIN_BASE          0x1FA90030
+ #define PCIE1_WIN_END           0x1FA90034
+ /* WiFi link state; 6 disables the tunnel offload */
+ #define WIFI_LINK_STAT          0x1FA90050
+-#else
++#elif defined(AN7581)
++/* AN7581: three inbound window pairs, one per PCIe controller */
++#define PCIE0_WIN_BASE          0x1FC08030
++#define PCIE0_WIN_END           0x1FC08034
++#define PCIE1_WIN_BASE          0x1FC28030
++#define PCIE1_WIN_END           0x1FC28034
++#define PCIE2_WIN_BASE          0x1FC48030
++#define PCIE2_WIN_END           0x1FC48034
++#else /* AN7583 */
++#define PCIE0_WIN_BASE          0x1FA90038
++#define PCIE0_WIN_END           0x1FA9003C
+ #define PCIE1_WIN_BASE          0x1FC28030
+ #define PCIE1_WIN_END           0x1FC28034
+ #endif
+diff --git a/npu_wifi.h b/npu_wifi.h
+index 26e3354..e73d0e3 100644
+--- a/npu_wifi.h
++++ b/npu_wifi.h
+@@ -279,8 +279,10 @@ void __attribute__((noinline)) npu_set_rxd_init(u32 ring_size, u32 band);
+ /* ring index, carried in interfaceID */
+ #define EAGLE_RING_RX0          0
+ #define EAGLE_RING_RX1          1
++#define EAGLE_RING_RX2          2
+ #define EAGLE_RING_MSDU_PG0     5
+ #define EAGLE_RING_MSDU_PG1     6
++#define EAGLE_RING_MSDU_PG2     7
+ #define EAGLE_RING_IND_CMD0     8
+ #define EAGLE_RING_IND_CMD1     9
+ #define EAGLE_RING_TXDONE0      10
+@@ -304,10 +306,16 @@ void __attribute__((noinline)) npu_set_rxd_init(u32 ring_size, u32 band);
+ #define EAGLE_TXD_SLOT		256
+ #define EAGLE_TXD_BYTES		76
+ #define EAGLE_TX_BUF_BYTES	2048
++#ifdef MT7996_EAGLE
++#define EAGLE_TX_RING_MASK	0x1FF
++#define EAGLE_TX_RING_ENTRIES	512
++#else
+ #define EAGLE_TX_RING_MASK	0x7FF
++#define EAGLE_TX_RING_ENTRIES	2048
++#endif
++#define EAGLE_TX_RING_BYTE_MASK	(EAGLE_TX_RING_MASK << 4)
+ #define EAGLE_TX_RING_ROOM	5	/* keep this many slots free */
+ #define EAGLE_TX_HOST_BUDGET	32	/* host frames per band per core 2 pass */
+-#define EAGLE_TX_RING_ENTRIES	2048
+ #define EAGLE_REFILL_BUDGET	1536
+ #define EAGLE_HOSTADPT_BUDGET	256
+ #define EAGLE_TX_DESC_CTRL	0x4C4048
+@@ -339,6 +347,21 @@ struct eagle_dbg {
+ };
+ extern struct eagle_dbg dbg;
+ 
++/* MT7996 native Eagle: three MSDU page rings and ABI state */
++extern u32 eagle_msdu_pg_pcie_base_arr[3];
++extern u32 eagle_msdu_pg_desc_base_arr[3];
++extern u32 eagle_msdu_pg_ring_size_arr[3];
++extern u32 eagle_tx_desc_hw_base[2];
++extern u32 eagle_tx_buf_check_addr;
++extern u32 eagle_token_id_size;
++extern u32 eagle_bad_mmio_count;
++extern u32 eagle_arht_valid;
++
++int eagle_mail_get_npu_version(u32 *msg);
++int eagle_mail_set_hwnat_init(u32 *msg);
++int eagle_mail_set_tx_buf_check_addr(u32 *msg);
++int eagle_mail_set_token_id_size(u32 *msg);
++
+ u32 eagle_ring_desc_base(u32 ring_id);
+ void eagle_dbg_print(void);
+ void eagle_queue_init(u32 band);
+diff --git a/npu_wifi_eagle.c b/npu_wifi_eagle.c
+index cf3717e..4c83eaa 100644
+--- a/npu_wifi_eagle.c
++++ b/npu_wifi_eagle.c
+@@ -8,6 +8,7 @@
+ 
+ #include "npu_internal.h"
+ #include "npu_wifi.h"
++#include "npu_eagle_gate.h"
+ 
+ 
+ #ifdef WIFI_EAGLE
+@@ -21,105 +22,210 @@
+  * MSDU page and indirect-command rings.
+  * ================================================================ */
+ 
+-/* host addresses below 0xC0000000 are outside the window the NPU can reach */
++/* host addresses below 0xC0000000 are the ones the NPU can reach */
+ static int eagle_addr_in_range(u32 addr, const char *who)
+ {
+-	if (addr < 0xC0000000u)
++	if (addr != 0 && addr < 0xC0000000u && addr <= 0xFFFFFFF7u)
+ 		return 1;
++	eagle_bad_mmio_count++;
+ 	npu_printf("********** ERROR ***************\n");
+ 	npu_printf("%s() ERROR !!! out of available range:%x \n", who, addr);
+ 	return 0;
+ }
+ 
+-static void npu_set_pcie_base_eagle(u32 addr, u32 ring)
++/* PCIe window bases are written back through +8, so they must sit in
++ * one of the two HIF windows, never at 0 or at the window end. */
++static int eagle_mmio_base_ok(u32 addr)
+ {
+-	eagle_addr_in_range(addr, "npu_set_pcie_base_eagle");
++	return eagle_gate_addr_ok(0, addr) || eagle_gate_addr_ok(1, addr);
++}
++
++static void eagle_pcie_window_publish(u32 band);
++
++static int npu_set_pcie_base_eagle(u32 addr, u32 ring)
++{
++	if (!eagle_gate_ring_ok(EAGLE_GATE_OP_SET_PCIE_ADDR, ring)) {
++		npu_printf("%s() wrong input value !!!!!\n",
++			   "npu_set_pcie_base_eagle");
++		return 0;
++	}
++
++	if (ring == EAGLE_RING_ALL) {
++		u32 rx0 = eagle_rx_ring_pcie_base[0];
++		u32 rx1 = eagle_rx_ring_pcie_base[1];
++		u32 ind = eagle_ind_cmd_pcie_base;
++		u32 txdone = eagle_txdone_pcie_base;
++
++		if (!eagle_gate_publish_ok(rx0, rx1, ind, txdone)) {
++			npu_printf("%s() ring base not ready\n",
++				   "npu_set_pcie_base_eagle");
++			return 0;
++		}
++#ifdef MT7996_EAGLE
++		if (!eagle_mmio_base_ok(eagle_msdu_pg_pcie_base_arr[0]) ||
++		    !eagle_mmio_base_ok(eagle_msdu_pg_pcie_base_arr[1]) ||
++		    !eagle_mmio_base_ok(eagle_msdu_pg_pcie_base_arr[2])) {
++			npu_printf("%s() msdu pg base not ready\n",
++				   "npu_set_pcie_base_eagle");
++			return 0;
++		}
++		REG32(rx0 + 8) = EAGLE_RX_RING_MAX_IDX;
++		REG32(rx1 + 8) = 0x3ff;
++		REG32(eagle_msdu_pg_pcie_base_arr[0] + 8) = 0xff;
++		REG32(eagle_msdu_pg_pcie_base_arr[1] + 8) = 0x1ff;
++		REG32(eagle_msdu_pg_pcie_base_arr[2] + 8) = 0x3ff;
++		REG32(ind + 8) = 0x5ff;
++#else
++		REG32(rx0 + 8) = EAGLE_RX_RING_MAX_IDX;
++		REG32(rx1 + 8) = EAGLE_RX_RING_MAX_IDX;
++		REG32(ind + 8) = EAGLE_RX_RING_MAX_IDX;
++#endif
++#ifdef HAS_NPU_WIFI_TX
++		if (eagle_txdone_ring_cnt > 0)
++			REG32(txdone + 8) = eagle_txdone_ring_cnt - 1;
++#endif
++		npu_printf("[NPU] set RRO ring cpu idx \n");
++		return 1;
++	}
++
++	if (!eagle_addr_in_range(addr, "npu_set_pcie_base_eagle"))
++		return 0;
++	if (!eagle_mmio_base_ok(addr)) {
++		eagle_bad_mmio_count++;
++		npu_printf("%s() ERROR !!! base outside HIF window:%x \n",
++			   "npu_set_pcie_base_eagle", addr);
++		return 0;
++	}
+ 
+ 	switch (ring) {
+ 	case EAGLE_RING_RX0:
+ 		eagle_rx_ring_pcie_base[0] = addr;
++#ifdef MT7996_EAGLE
++		REG32(addr + 8) = EAGLE_RX_RING_MAX_IDX;
++#endif
+ 		break;
+ 	case EAGLE_RING_RX1:
+ 		eagle_rx_ring_pcie_base[1] = addr;
+ 		break;
++#ifdef MT7996_EAGLE
++	case EAGLE_RING_RX2:
++		eagle_rx_ring_pcie_base[1] = addr;
++		REG32(addr + 8) = 0x3ff;
++		break;
++#endif
+ 	case EAGLE_RING_MSDU_PG0:
+-		eagle_msdu_pg_pcie_base = addr;
++	case EAGLE_RING_MSDU_PG1:
++	case EAGLE_RING_MSDU_PG2:
++		eagle_msdu_pg_pcie_base_arr[ring - EAGLE_RING_MSDU_PG0] = addr;
++		if (ring == EAGLE_RING_MSDU_PG0)
++			eagle_msdu_pg_pcie_base = addr;
+ 		break;
+ 	case EAGLE_RING_IND_CMD0:
+ 	case EAGLE_RING_IND_CMD1:
+ 		eagle_ind_cmd_pcie_base = addr;
+ 		break;
+ 	case EAGLE_RING_TXDONE0:
+-#ifdef HAS_NPU_WIFI_TX
+ 		eagle_txdone_pcie_base = addr;
+-#endif
+-		break;
+-	case EAGLE_RING_ALL:
+-		/* every base is in, publish the cpu index of each ring */
+-		REG32(eagle_rx_ring_pcie_base[0] + 8) = EAGLE_RX_RING_MAX_IDX;
+-		REG32(eagle_rx_ring_pcie_base[1] + 8) = EAGLE_RX_RING_MAX_IDX;
+-		REG32(eagle_ind_cmd_pcie_base + 8) = EAGLE_RX_RING_MAX_IDX;
+-#ifdef HAS_NPU_WIFI_TX
+-		REG32(eagle_txdone_pcie_base + 8) = eagle_txdone_ring_cnt - 1;
+-#endif
+-		npu_printf("[NPU] set RRO ring cpu idx \n");
+ 		break;
+ 	default:
+ 		npu_printf("%s() wrong input value !!!!!\n",
+ 			   "npu_set_pcie_base_eagle");
+-		break;
++		return 0;
+ 	}
++	return 1;
+ }
+ 
+-static void npu_set_pcie_base_for_tx_ring_eagle(u32 addr, u32 ring)
++static int npu_set_pcie_base_for_tx_ring_eagle(u32 addr, u32 ring)
+ {
+-	eagle_addr_in_range(addr, "npu_set_pcie_base_for_tx_ring_eagle");
++	if (!eagle_gate_ring_ok(EAGLE_GATE_OP_TX_RING_PCIE, ring)) {
++		npu_printf("%s() wrong input value!!!\n",
++			   "npu_set_pcie_base_for_tx_ring_eagle");
++		return 0;
++	}
++	if (!eagle_addr_in_range(addr, "npu_set_pcie_base_for_tx_ring_eagle"))
++		return 0;
++	if (!eagle_mmio_base_ok(addr)) {
++		eagle_bad_mmio_count++;
++		npu_printf("%s() ERROR !!! base outside HIF window:%x \n",
++			   "npu_set_pcie_base_for_tx_ring_eagle", addr);
++		return 0;
++	}
+ 
+ 	switch (ring) {
+ 	case 0:
+ 		eagle_tx_ring_pcie_base[0] = addr;
+ 		eagle_tx_ring_cpu_idx[0] = 0;
+ 		eagle_tx_ring_cpu_idx[1] = 0;
++		eagle_pcie_window_publish(0);
+ 		break;
+ 	case 1:
++	case 2:
+ 		eagle_tx_ring_pcie_base[1] = addr;
+ 		eagle_tx_ring_cpu_idx[0] = 0;
+ 		eagle_tx_ring_cpu_idx[1] = 0;
++		eagle_pcie_window_publish(1);
+ 		break;
+ 	case 3:
+ 		eagle_tx_ring_pcie_base_r3 = addr;
+ 		break;
+ 	default:
+-		npu_printf("%s() wrong input value!!!\n",
+-			   "npu_set_pcie_base_for_tx_ring_eagle");
+-		break;
++		return 0;
+ 	}
++	return 1;
+ }
+ 
+-static void npu_set_rx_ring_for_tx_done_phy_base_eagle(u32 addr, u32 ring)
++static int npu_set_rx_ring_for_tx_done_phy_base_eagle(u32 addr, u32 ring)
+ {
+-	eagle_addr_in_range(addr, "npu_set_rx_ring_for_tx_done_phy_base_eagle");
++	u32 masked;
+ 
+-	if (ring == 0) {
+-		eagle_rx_txdone_desc_base = (addr & 0x3FFFFFFF) | NPU_ADDR_MASK;
+-		return;
+-	}
+-	if (ring != EAGLE_RING_MSDU_PG0) {
++	if (!eagle_gate_ring_ok(EAGLE_GATE_OP_RX_TXDONE_HW, ring)) {
+ 		npu_printf("%s() wrong input value!!!\n",
+ 			   "npu_set_rx_ring_for_tx_done_phy_base_eagle");
+-		return;
++		return 0;
++	}
++	if (!eagle_addr_in_range(addr,
++				 "npu_set_rx_ring_for_tx_done_phy_base_eagle"))
++		return 0;
++
++	masked = (addr & 0x3FFFFFFF) | NPU_ADDR_MASK;
++	switch (ring) {
++	case EAGLE_RING_RX0:
++		eagle_rx_txdone_desc_base = masked;
++		break;
++	case EAGLE_RING_MSDU_PG0:
++		npu_printf("%s()[NPU] set 2G msdu desc addr, MSDU_PG_RING_DESC_BASE:%x\n",
++			   "npu_set_rx_ring_for_tx_done_phy_base_eagle",
++			   eagle_msdu_pg_desc_base);
++		eagle_msdu_pg_desc_base = masked;
++		eagle_msdu_pg_desc_base_arr[0] = masked;
++		break;
++	case EAGLE_RING_MSDU_PG1:
++		eagle_msdu_pg_desc_base_arr[1] = masked;
++		break;
++	case EAGLE_RING_MSDU_PG2:
++		eagle_msdu_pg_desc_base_arr[2] = masked;
++		break;
++	default:
++		return 0;
+ 	}
+-	npu_printf("%s()[NPU] set 2G msdu desc addr, MSDU_PG_RING_DESC_BASE:%x\n",
+-		   "npu_set_rx_ring_for_tx_done_phy_base_eagle",
+-		   eagle_msdu_pg_desc_base);
+-	eagle_msdu_pg_desc_base = (addr & 0x3FFFFFFF) | NPU_ADDR_MASK;
++	return 1;
+ }
+ 
+ /* descriptor base of one eagle ring inside the shared PCIe descriptor
+  * block, by the ring's own id. */
+ u32 eagle_ring_desc_base(u32 ring_id)
+ {
+-#if defined(AN7552)
++#if defined(MT7996_EAGLE)
++	/* compact tri-band layout inside the 0x220C0 descriptor block:
++	 * rx0, rx1, tx0, tx1, pg0 alias, ind, pg0, pg1, pg2 */
++	static const u32 off[9] = {
++		0x00000, 0x15020, 0x06020, 0x19040, 0x08020,
++		0x0F020, 0x08020, 0x09020, 0x0B020
++	};
++
++	if (ring_id - 1 > 8)
++		return 0;
++#elif defined(AN7552)
+ 	/* rx0, rx1, pg, ind; no tx rings 3/4 */
+ 	static const u32 off[6] = {
+ 		0x00000, 0x0C080, 0, 0, 0x06000, 0x06080
+@@ -253,8 +359,12 @@ static void eagle_inode_txrx_reg(u32 id, u32 arg, u32 addr)
+ 		eagle_fastpath_en = 0;
+ 		break;
+ 	case 5:				/* emi cpu index address */
++#ifdef MT7996_EAGLE
++		npu_printf("[NPU] ERROR: Eagle doesn't need rro 3.1 CPU index\n");
++#else
+ 		eagle_emi_cidx = (addr & 0x3FFFFFFF) | NPU_ADDR_MASK;
+ 		eagle_emi_cidx_valid = 1;
++#endif
+ 		break;
+ 	case 6:				/* restart after a stop */
+ #ifdef HAS_BME
+@@ -315,6 +425,11 @@ static void eagle_tx_stage_init(u32 band)
+ 		eagle_stage_base[0] = sram_buf_alloc(16);
+ 		desc = eagle_stage_base[0];
+ 	}
++	if (desc == 0) {
++		npu_printf("[ERROR]%s() stage desc alloc fail\n",
++			   "eagle_tx_stage_init");
++		return;
++	}
+ 
+ 	for (i = 0; i < EAGLE_TXDONE_RING_BYTES; i += 16) {
+ 		REG32(desc + i) = (buf & 0x3FFFFFFF) | 0x80000000;
+@@ -325,17 +440,26 @@ static void eagle_tx_stage_init(u32 band)
+ 	}
+ }
+ 
+-static void npu_set_tx_ring_buf_space_phy_base_eagle(u32 addr, u32 ring)
++static int npu_set_tx_ring_buf_space_phy_base_eagle(u32 addr, u32 ring)
+ {
+-	u32 base = (addr & 0x3FFFFFFF) | NPU_ADDR_MASK;
++	u32 base;
+ 
+-	eagle_addr_in_range(addr, "npu_set_tx_ring_buf_space_phy_base_eagle");
++	if (!eagle_gate_ring_ok(EAGLE_GATE_OP_TX_BUF_HW, ring)) {
++		npu_printf("[error]%s wrong band index:%d !!!!!\n",
++			   "npu_set_tx_ring_buf_space_phy_base_eagle", ring);
++		return 0;
++	}
++	if (!eagle_addr_in_range(addr,
++				 "npu_set_tx_ring_buf_space_phy_base_eagle"))
++		return 0;
+ 
++	base = (addr & 0x3FFFFFFF) | NPU_ADDR_MASK;
+ 	switch (ring) {
+ 	case 0:
+ 		eagle_txd_space[0] = base;
+ 		break;
+ 	case 1:
++	case 2:
+ 		eagle_txd_space[1] = base;
+ 		break;
+ 	case EAGLE_RING_MSDU_PG0:
+@@ -343,22 +467,27 @@ static void npu_set_tx_ring_buf_space_phy_base_eagle(u32 addr, u32 ring)
+ 		eagle_tx_buf_space_clear(base);
+ 		break;
+ 	case EAGLE_RING_MSDU_PG1:
++	case EAGLE_RING_MSDU_PG2:
+ 		eagle_tx_buf_space_pg[1] = base;
+ 		eagle_tx_buf_space_clear(base);
+ 		break;
+ 	case EAGLE_RING_TXDONE0:
+ 		eagle_stage_buf0 = base;
++#ifdef HAS_NPU_WIFI_TX
+ 		eagle_tx_stage_init(0);
++#endif
+ 		break;
+ 	case EAGLE_RING_TXDONE1:
++	case 12:
+ 		eagle_stage_buf1 = base;
++#ifdef HAS_NPU_WIFI_TX
+ 		eagle_tx_stage_init(1);
++#endif
+ 		break;
+ 	default:
+-		npu_printf("[error]%s wrong band index:%d !!!!!\n",
+-			   "npu_set_tx_ring_buf_space_phy_base_eagle", ring);
+-		break;
++		return 0;
+ 	}
++	return 1;
+ }
+ 
+ /* del_sta: the host packs wcid in bits[10:0] and tid in bits[14:11] */
+@@ -402,14 +531,24 @@ static void eagle_icv_err_mbox_handle(u32 action, u32 arg)
+ static int eagle_rx_ring_init(u32 ring_size, u32 band)
+ {
+ 	u32 desc_base, buf_id, desc, i;
++#ifdef MT7996_EAGLE
++	u32 max_ring = band == 0 ? EAGLE_RX_RING_MAX_IDX + 1 : 1024;
++#else
++	u32 max_ring = EAGLE_RX_RING_MAX_IDX + 1;
++#endif
+ 
+-	if (ring_size - 1 > EAGLE_RX_RING_MAX_IDX) {
++	if (ring_size > max_ring) {
+ 		npu_printf("ERROR! rx_ring_size = %d\n", ring_size);
+-		ring_size = EAGLE_RX_RING_MAX_IDX + 1;
++		ring_size = max_ring;
+ 	}
+ 
+ 	eagle_rx_ring_size[band] = (u16)ring_size;
+ 	desc_base = eagle_rx_ring_desc_base[band];
++	if (desc_base == 0) {
++		npu_printf("[ERROR]%s() rx desc base is null\n",
++			   "eagle_rx_ring_init");
++		return 1;
++	}
+ 
+ 	for (i = 0; i < ring_size; i++) {
+ 		buf_id = (u32)buf_id_alloc_ring();
+@@ -446,7 +585,12 @@ static void eagle_ind_cmd_ring_init(u32 ring_size, u32 wide)
+ {
+ 	u32 i;
+ 
+-	if (ring_size - 1 > EAGLE_RX_RING_MAX_IDX) {
++	if (eagle_ind_cmd_desc_base == 0) {
++		npu_printf("[ERROR]%s() ind cmd desc base is null\n",
++			   "eagle_ind_cmd_ring_init");
++		return;
++	}
++	if (ring_size > EAGLE_RX_RING_MAX_IDX + 1) {
+ 		npu_printf("ERROR! rx_ring_size = %d\n", ring_size);
+ 		ring_size = EAGLE_RX_RING_MAX_IDX + 1;
+ 	}
+@@ -468,12 +612,24 @@ static void eagle_txdone_ring_fill(u32 ring_size)
+ 	u32 i, desc;
+ 	s32 buf_id;
+ 
+-	if (ring_size - 1 > 511)
++	if (ring_size > 512) {
+ 		npu_printf("ERROR! %s() rx_ring_size = %d\n",
+ 			   "npu_init_txdone_ring0_eagle", ring_size);
++		ring_size = 512;
++	}
+ 
+ 	eagle_txdone_ring_cnt = (u16)ring_size;
++	if (eagle_rx_txdone_desc_base == 0) {
++		npu_printf("[ERROR]%s() txdone desc base is null\n",
++			   "npu_init_txdone_ring0_eagle");
++		return;
++	}
+ 	eagle_txdone_id_base = sram_buf_alloc(23);
++	if (eagle_txdone_id_base == 0) {
++		npu_printf("[ERROR]%s() txdone id alloc fail\n",
++			   "npu_init_txdone_ring0_eagle");
++		return;
++	}
+ 	ids = (u16 *)eagle_txdone_id_base;
+ 
+ 	for (i = 0; i < ring_size; i++) {
+@@ -497,18 +653,27 @@ static void eagle_txdone_ring_fill(u32 ring_size)
+ static u16 *msdu_pg_pool;
+ static u16 msdu_pg_ridx, msdu_pg_widx;
+ static u16 msdu_pg_ids[8];
+-static u32 msdu_pg_ring_ridx;
+-static u32 msdu_pg_ring_ready;
++#ifdef MT7996_EAGLE
++static u16 msdu_pg_next_id;
++#endif
+ 
+ void eagle_msdu_pg_pool_init(void)
+ {
+ 	u32 i;
+ 
+ 	msdu_pg_pool = (u16 *)sram_buf_alloc(26);
++	if (msdu_pg_pool == 0) {
++		npu_printf("[ERROR]%s() msdu pg pool alloc fail\n",
++			   "eagle_msdu_pg_pool_init");
++		return;
++	}
+ 	for (i = 0; i < 8; i++)
+ 		msdu_pg_pool[i] = (u16)i;
+ 	msdu_pg_ridx = 0;
+ 	msdu_pg_widx = 0;
++#ifdef MT7996_EAGLE
++	msdu_pg_next_id = 0;
++#endif
+ }
+ 
+ static s32 msdu_pg_id_alloc(void)
+@@ -524,13 +689,59 @@ static s32 msdu_pg_id_alloc(void)
+ }
+ 
+ /* npu_rro_msdu_pg_ring_init_eagle */
+-static int eagle_msdu_pg_ring_init(u32 ring_size, u32 again)
++static int eagle_msdu_pg_ring_init(u32 ring_size, u32 idx, u32 again)
+ {
+-	u32 i, desc;
++	u32 i, desc, desc_base;
+ 	s32 id;
+ 
+-	if (ring_size - 1 > 7)
++	if (idx > 2)
++		return 1;
++#ifdef MT7996_EAGLE
++	{
++		static const u16 pg_max_size[3] = { 256, 512, 1024 };
++		u32 max_sz = pg_max_size[idx];
++
++		if (ring_size > max_sz) {
++			npu_printf("ERROR! msdu_pg[%d] ring_size = %d\n",
++				   idx, ring_size);
++			ring_size = max_sz;
++		}
++	}
++	desc_base = eagle_msdu_pg_desc_base_arr[idx];
++	if (desc_base == 0) {
++		npu_printf("[ERROR]%s() msdu pg desc base is null\n",
++			   "npu_rro_msdu_pg_ring_init_eagle");
++		return 1;
++	}
++	eagle_msdu_pg_ring_size_arr[idx] = ring_size;
++
++	for (i = 0; i < ring_size; i++) {
++		id = (s32)(msdu_pg_next_id & 0x1FFFu);
++		msdu_pg_next_id = (u16)((msdu_pg_next_id + 1) & 0x1FFFu);
++		if (i < 8)
++			msdu_pg_ids[i] = (u16)id;
++		desc = desc_base + 16 * i;
++		REG32(desc + 4) = 0;
++		REG32(desc) = ((((u32)id << 7) + eagle_dram_ba_node_addr) &
++			       0x3FFFFFFF) | 0x80000000;
++		REG32(desc + 8) = (u32)id << 16;
++		REG32(desc + 12) = 0;
++		REG32(desc + 4) = 0x00800100;
++	}
++
++	npu_printf("reset msdu pg ring\n");
++	return 0;
++#else
++	if (ring_size > 8) {
+ 		npu_printf("ERROR! rx_ring_size = %d\n", ring_size);
++		ring_size = 8;
++	}
++	desc_base = eagle_msdu_pg_desc_base;
++	if (desc_base == 0) {
++		npu_printf("[ERROR]%s() msdu pg desc base is null\n",
++			   "npu_rro_msdu_pg_ring_init_eagle");
++		return 1;
++	}
+ 
+ 	for (i = 0; i < ring_size; i++) {
+ 		id = msdu_pg_id_alloc();
+@@ -540,7 +751,7 @@ static int eagle_msdu_pg_ring_init(u32 ring_size, u32 again)
+ 			return 1;
+ 		}
+ 		msdu_pg_ids[i] = (u16)id;
+-		desc = eagle_msdu_pg_desc_base + 16 * i;
++		desc = desc_base + 16 * i;
+ 		REG32(desc + 4) = 0;
+ 		REG32(desc) = ((((u32)id << 7) + eagle_dram_ba_node_addr) &
+ 			       0x3FFFFFFF) | 0x80000000;
+@@ -549,45 +760,62 @@ static int eagle_msdu_pg_ring_init(u32 ring_size, u32 again)
+ 		REG32(desc + 4) = 0x00800100;
+ 	}
+ 
+-	if (!again) {
+-		msdu_pg_ring_ridx = 0;
+-		msdu_pg_ring_ready = 1;
++	eagle_msdu_pg_ring_size_arr[0] = ring_size;
++	if (!again)
+ 		npu_printf("reset msdu pg ring\n");
+-	}
+ 	return 0;
++#endif
+ }
+ 
+-static void npu_mbox_init_rxd_wrapper(u32 ring_size, u32 ring)
++static int npu_mbox_init_rxd_wrapper(u32 ring_size, u32 ring)
+ {
+ #ifdef NPU_MAIL_TRACE
+ 	npu_printf("[NPU]rxd init ring=%d size=%d\n", ring, ring_size);
+ #endif
++	if (!eagle_gate_ring_ok(EAGLE_GATE_OP_SET_DESC, ring)) {
++		npu_printf("%s() wrong input val:%d \n",
++			   "npu_mbox_init_rxd_wrapper", ring);
++		return 0;
++	}
+ 	switch (ring) {
+ 	case EAGLE_RING_RX0:
+ 		eagle_queue_init(0);
+-		eagle_rx_ring_init(ring_size, 0);
+-		break;
++		return eagle_rx_ring_init(ring_size, 0) == 0;
+ 	case EAGLE_RING_RX1:
+-		eagle_queue_init(1);
+-		eagle_rx_ring_init(ring_size, 1);
+-		break;
++	case EAGLE_RING_RX2:
++		eagle_queue_init(ring == EAGLE_RING_RX2 ? 2 : 1);
++		return eagle_rx_ring_init(ring_size, 1) == 0;
+ 	case EAGLE_RING_MSDU_PG0:
+ 	case EAGLE_RING_MSDU_PG1:
++#ifdef MT7996_EAGLE
++	case EAGLE_RING_MSDU_PG2:
++		{
++			u32 idx = ring - EAGLE_RING_MSDU_PG0;
++
++			eagle_msdu_pg_desc_base_arr[idx] =
++				eagle_ring_desc_base(7 + idx);
++			if (idx == 0)
++				eagle_msdu_pg_desc_base =
++					eagle_msdu_pg_desc_base_arr[0];
++			return eagle_msdu_pg_ring_init(ring_size, idx, 0) == 0;
++		}
++#else
+ 		if (ring == EAGLE_RING_MSDU_PG1)
+ 			npu_printf("%s() wrong input val:%d\n",
+ 				   "npu_rro_msdu_pg_ring_desc_addr", 1);
+ 		else
+ 			eagle_msdu_pg_desc_base = eagle_ring_desc_base(5);
+-		eagle_msdu_pg_ring_init(ring_size, ring == EAGLE_RING_MSDU_PG1);
+-		break;
++		return eagle_msdu_pg_ring_init(ring_size, 0,
++					       ring == EAGLE_RING_MSDU_PG1) == 0;
++#endif
+ 	case EAGLE_RING_IND_CMD0:
+ 		eagle_ind_cmd_desc_base = eagle_ring_desc_base(6);
+ 		eagle_ind_cmd_ring_init(ring_size, 0);
+-		break;
++		return 1;
+ 	case EAGLE_RING_IND_CMD1:
+ 		eagle_ind_cmd_desc_base = eagle_ring_desc_base(6);
+ 		eagle_ind_cmd_ring_init(ring_size, 1);
+-		break;
++		return 1;
+ 	case EAGLE_RING_TXDONE0:
+ #ifdef HAS_NPU_WIFI_TX
+ 		eagle_txdone_ring_fill(ring_size);
+@@ -598,14 +826,14 @@ static void npu_mbox_init_rxd_wrapper(u32 ring_size, u32 ring)
+ 		eagle_txdone_ridx = 0;
+ 		eagle_fastpath_en = 1;
+ #endif
+-		break;
++		return 1;
+ 	case EAGLE_RING_TXDONE1:
+ 		npu_printf("[NPU] ignore tx done ring1 currently because of no use\n");
+-		break;
++		return 1;
+ 	default:
+ 		npu_printf("%s() wrong input val:%d \n",
+ 			   "npu_mbox_init_rxd_wrapper", ring);
+-		break;
++		return 0;
+ 	}
+ }
+ 
+@@ -613,24 +841,26 @@ static void npu_mbox_init_rxd_wrapper(u32 ring_size, u32 ring)
+ 
+ int eagle_mail_set_pcie_addr(u32 *msg)
+ {
+-	npu_set_pcie_base_eagle(msg[2], msg[0] & 0xF);
+-	return 1;
++	EAGLE_MSG_GUARD(msg);
++	return npu_set_pcie_base_eagle(msg[2], msg[0] & 0xF);
+ }
+ 
+ int eagle_mail_set_desc(u32 *msg)
+ {
+-	npu_mbox_init_rxd_wrapper(msg[2], msg[0] & 0xF);
+-	return 1;
++	EAGLE_MSG_GUARD(msg);
++	return npu_mbox_init_rxd_wrapper(msg[2], msg[0] & 0xF);
+ }
+ 
+ int eagle_mail_set_init_done(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	return 1;
+ }
+ 
+ int eagle_mail_set_tran_to_cpu(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	npu_printf("%s() interfaceID = %u \n", "wifi_mail_set_wait_tran2cpu",
+ 		   msg[0] & 0xF);
+ 	return 1;
+@@ -638,6 +868,7 @@ int eagle_mail_set_tran_to_cpu(u32 *msg)
+ 
+ int eagle_mail_set_ba_win_size(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	npu_printf("%s() return due to no BA \n",
+ 		   "npu_mbox_set_wait_ba_win_size_wrapper");
+@@ -646,6 +877,7 @@ int eagle_mail_set_ba_win_size(u32 *msg)
+ 
+ int eagle_mail_set_driver_model(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	eagle_rro_mode = (u8)msg[2];
+ 	npu_printf("glb_rro_mode=%d\n", eagle_rro_mode);
+ 	return 1;
+@@ -653,6 +885,7 @@ int eagle_mail_set_driver_model(u32 *msg)
+ 
+ int eagle_mail_set_del_sta(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	eagle_icv_err_mbox_handle(msg[0] & 0xF, msg[2]);
+ 	return 1;
+ }
+@@ -660,8 +893,10 @@ int eagle_mail_set_del_sta(u32 *msg)
+ /* on eagle this is the MSDU page pool, 128 bytes per page */
+ int eagle_mail_set_dram_ba_node(u32 *msg)
+ {
+-	eagle_addr_in_range(msg[2],
+-			    "npu_mbox_set_wait_dram_ba_reordering_node_addr_wrapper");
++	EAGLE_MSG_GUARD(msg);
++	if (!eagle_addr_in_range(msg[2],
++				 "npu_mbox_set_wait_dram_ba_reordering_node_addr_wrapper"))
++		return 0;
+ 	eagle_dram_ba_node_addr = msg[2];
+ 	npu_printf("got MSDU PG packet pool address:%x\n", msg[2]);
+ 	return 1;
+@@ -669,7 +904,10 @@ int eagle_mail_set_dram_ba_node(u32 *msg)
+ 
+ int eagle_mail_set_pkt_buf(u32 *msg)
+ {
+-	eagle_addr_in_range(msg[2], "npu_mbox_set_wait_pkt_buf_addr_wrapper");
++	EAGLE_MSG_GUARD(msg);
++	if (!eagle_addr_in_range(msg[2],
++				 "npu_mbox_set_wait_pkt_buf_addr_wrapper"))
++		return 0;
+ 	eagle_pkt_buf_addr = msg[2];
+ 	npu_printf("pkt_buf_addr=%x\n", eagle_pkt_buf_addr);
+ 	return 1;
+@@ -677,6 +915,7 @@ int eagle_mail_set_pkt_buf(u32 *msg)
+ 
+ int eagle_mail_set_test_noba(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	eagle_test_noba = (u8)msg[2];
+ 	npu_printf("isforTestNoBA=%s\n", eagle_test_noba ? "true" : "false");
+ 	if (eagle_test_noba > 1)
+@@ -686,6 +925,7 @@ int eagle_mail_set_test_noba(u32 *msg)
+ 
+ int eagle_mail_set_flushone(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	npu_printf("%s() not support\n",
+ 		   "npu_mbox_set_wait_flushone_timeout_wrapper");
+@@ -694,6 +934,7 @@ int eagle_mail_set_flushone(u32 *msg)
+ 
+ int eagle_mail_set_flushall(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	npu_printf("%s() not support\n",
+ 		   "npu_mbox_set_wait_flushall_timeout_wrapper");
+@@ -702,6 +943,7 @@ int eagle_mail_set_flushall(u32 *msg)
+ 
+ int eagle_mail_set_force_cpu(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	wifi_force_to_cpu = (u8)msg[2];
+ 	npu_printf("isForceToCpu=%s\n", wifi_force_to_cpu ? "true" : "false");
+ 	if (wifi_force_to_cpu > 1)
+@@ -715,8 +957,9 @@ int eagle_mail_set_force_cpu(u32 *msg)
+ 
+ int eagle_mail_set_pcie_state(u32 *msg)
+ {
+-	u32 band = msg[0] & 0xF;
+-
++	u32 band;
++	EAGLE_MSG_GUARD(msg);
++	band = msg[0] & 0xF;
+ 	if (band > 1) {
+ 		npu_printf("[ERROR] band_idx is wrong value %d !!!\n", band);
+ 		return 1;
+@@ -732,7 +975,10 @@ int eagle_mail_set_pcie_state(u32 *msg)
+  * The window is a base and an end. Port type 0 and 1 give one port the
+  * whole block; 2 and 3 split it, band 0 taking everything up to rx ring
+  * 1 and band 1 the rest. */
+-#if defined(AN7552)
++#if defined(MT7996_EAGLE)
++#define EAGLE_RX0_WIN	0x15020
++#define EAGLE_RX1_WIN	0x0C020
++#elif defined(AN7552)
+ #define EAGLE_RX0_WIN	0xC080
+ #define EAGLE_RX1_WIN	0x6000
+ #else
+@@ -745,8 +991,42 @@ static void eagle_pcie_window_publish(u32 band)
+ 	u32 rx1 = eagle_ring_desc_base(2);
+ 	u32 rx1_end = rx1 + EAGLE_RX1_WIN;
+ 	u32 rx0 = eagle_ring_desc_base(1);
++#if !defined(AN7581)
+ 	u32 rx0_end = rx0 + EAGLE_RX0_WIN;
++#endif
+ 
++#if defined(AN7581)
++	switch (eagle_pcie_port_type) {
++	case 0:
++		REG32(PCIE0_WIN_BASE) = rx0 & 0x1FFFFFFF;
++		REG32(PCIE0_WIN_END) = rx1_end & 0x1FFFFFFF;
++		break;
++	case 1:
++		REG32(PCIE1_WIN_BASE) = rx0 & 0x1FFFFFFF;
++		REG32(PCIE1_WIN_END) = rx1_end & 0x1FFFFFFF;
++		break;
++	case 2:
++		if (band != 0) {
++			REG32(PCIE2_WIN_BASE) = rx1 & 0x1FFFFFFF;
++			REG32(PCIE2_WIN_END) = rx1_end & 0x1FFFFFFF;
++		} else {
++			REG32(PCIE0_WIN_BASE) = rx0 & 0x1FFFFFFF;
++			REG32(PCIE0_WIN_END) = rx1 & 0x1FFFFFFF;
++		}
++		break;
++	case 3:
++		if (band != 0) {
++			REG32(PCIE0_WIN_BASE) = rx1 & 0x1FFFFFFF;
++			REG32(PCIE0_WIN_END) = rx1_end & 0x1FFFFFFF;
++		} else {
++			REG32(PCIE1_WIN_BASE) = rx0 & 0x1FFFFFFF;
++			REG32(PCIE1_WIN_END) = rx1 & 0x1FFFFFFF;
++		}
++		break;
++	default:
++		break;
++	}
++#else
+ 	switch (eagle_pcie_port_type) {
+ 	case 0:
+ 		REG32(PCIE1_WIN_BASE) = rx0 & 0x1FFFFFFF;
+@@ -777,18 +1057,20 @@ static void eagle_pcie_window_publish(u32 band)
+ 	default:
+ 		break;
+ 	}
++#endif
+ }
+ 
+ int eagle_mail_set_port_type(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	eagle_pcie_port_type = (u8)msg[2];
+-	eagle_pcie_window_publish(0);
+-	eagle_pcie_window_publish(1);
++	npu_printf("PCIe_Port_Type = %d !!!\n", eagle_pcie_port_type);
+ 	return 1;
+ }
+ 
+ int eagle_mail_set_retry(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	eagle_retry_times = (u16)msg[2];
+ 	npu_printf("enq_error_retry_times = %d !!!\n", eagle_retry_times);
+ 	return 1;
+@@ -796,6 +1078,7 @@ int eagle_mail_set_retry(u32 *msg)
+ 
+ int eagle_mail_set_bar_info(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	npu_printf("%s() return due to no BA \n",
+ 		   "npu_mbox_set_wait_bar_info_wrapper");
+@@ -804,6 +1087,7 @@ int eagle_mail_set_bar_info(u32 *msg)
+ 
+ int eagle_mail_set_fast_flag(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	npu_printf("%s() not support\n", "npu_mbox_set_wait_fast_flag_wrapper");
+ 	return 1;
+@@ -811,6 +1095,7 @@ int eagle_mail_set_fast_flag(u32 *msg)
+ 
+ int eagle_mail_set_band0_cpu(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	npu_printf("%s L%d not support on kite\n",
+ 		   "wifi_mail_set_wait_npu_band0_on_cpu_wrapper", 10342);
+@@ -829,70 +1114,80 @@ static int eagle_no_tx(const char *fn)
+ 
+ int eagle_mail_set_tx_ring_pcie(u32 *msg)
+ {
+-#ifndef HAS_NPU_WIFI_TX
+-	return eagle_no_tx("npu_mbox_set_pcie_base_for_tx_ring_wrapper");
+-#endif
+-	npu_set_pcie_base_for_tx_ring_eagle(msg[2], msg[0] & 0xF);
+-	return 1;
++	EAGLE_MSG_GUARD(msg);
++	return npu_set_pcie_base_for_tx_ring_eagle(msg[2], msg[0] & 0xF);
+ }
+ 
+ int eagle_mail_set_tx_desc_hw(u32 *msg)
+ {
++	u32 band;
++	EAGLE_MSG_GUARD(msg);
++	band = msg[0] & 0xF;
+ 	npu_printf("%s: [band_idx=%d] desc phy addr=%lx \n",
+ 		   "wifi_mail_set_wait_tx_ring_desc_phy_addr",
+-		   msg[0] & 0xF, msg[2]);
++		   band, msg[2]);
++	if (!eagle_addr_in_range(msg[2],
++				 "wifi_mail_set_wait_tx_ring_desc_phy_addr"))
++		return 0;
++	eagle_tx_desc_hw_base[band ? 1 : 0] =
++		(msg[2] & 0x3FFFFFFFu) | NPU_ADDR_MASK;
+ 	return 1;
+ }
+ 
+ int eagle_mail_set_tx_buf_hw(u32 *msg)
+ {
+-#ifndef HAS_NPU_WIFI_TX
+-	return eagle_no_tx("npu_mbox_set_tx_ring_buf_space_phy_base_wrapper");
+-#endif
+-	npu_set_tx_ring_buf_space_phy_base_eagle(msg[2], msg[0] & 0xF);
+-	return 1;
++	EAGLE_MSG_GUARD(msg);
++	return npu_set_tx_ring_buf_space_phy_base_eagle(msg[2],
++						       msg[0] & 0xF);
+ }
+ 
+ int eagle_mail_set_rx_txdone_hw(u32 *msg)
+ {
+-#ifndef HAS_NPU_WIFI_TX
+-	return eagle_no_tx("npu_mbox_set_rx_ring_for_tx_done_phy_base_wrapper");
+-#endif
+-	npu_set_rx_ring_for_tx_done_phy_base_eagle(msg[2], msg[0] & 0xF);
+-	return 1;
++	EAGLE_MSG_GUARD(msg);
++	return npu_set_rx_ring_for_tx_done_phy_base_eagle(msg[2],
++							 msg[0] & 0xF);
+ }
+ 
+ int eagle_mail_set_tx_pkt_buf(u32 *msg)
+ {
+-#ifndef HAS_NPU_WIFI_TX
+-	return eagle_no_tx("npu_mbox_set_wait_tx_pkt_buf_addr_wrapper");
+-#endif
+-	eagle_addr_in_range(msg[2],
+-			    "npu_mbox_set_wait_tx_pkt_buf_addr_wrapper");
++	EAGLE_MSG_GUARD(msg);
++	if (!eagle_addr_in_range(msg[2],
++				 "npu_mbox_set_wait_tx_pkt_buf_addr_wrapper"))
++		return 0;
+ 	npu_tx_pkt_buf_addr = msg[2];
+ 	return 1;
+ }
+ 
+ int eagle_mail_set_txrx_reg(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
++#ifdef MT7996_EAGLE
++	if ((msg[0] & 0xF) == 5) {
++		npu_printf("[NPU] ERROR: Eagle doesn't need rro 3.1 CPU index\n");
++		return 0;
++	}
++#endif
+ 	eagle_inode_txrx_reg(msg[0] & 0xF, msg[2], msg[3]);
+ 	return 1;
+ }
+ 
+ int eagle_mail_set_debug_flag(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	npu_printf("set band:%d debugflag=%d\n", msg[0] & 0xF, msg[2]);
+ 	return 1;
+ }
+ 
+ int eagle_mail_set_inode_cfg(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	return 1;
+ }
+ 
+ int eagle_mail_set_inode_stop(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	npu_printf("%s L%d set. band:%d\n",
+ 		   "wifi_mail_set_wait_inode_stop_action", 306, msg[0] & 0xF);
+ 	return 1;
+@@ -900,6 +1195,7 @@ int eagle_mail_set_inode_stop(u32 *msg)
+ 
+ int eagle_mail_set_pcie_swap(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	npu_printf("%s L%d set %d\n", "wifi_mail_set_wait_inode_pcie_swap",
+ 		   322, msg[2]);
+ 	return 1;
+@@ -907,6 +1203,7 @@ int eagle_mail_set_pcie_swap(u32 *msg)
+ 
+ int eagle_mail_set_ratelimit(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	npu_printf("%s:%d band_idx=%d bssid_idx=%d ctrl=%d !!!\n",
+ 		   "wifi_mail_set_wait_ratelimit_ctrl", 460,
+ 		   msg[2], msg[3], msg[4]);
+@@ -916,10 +1213,47 @@ int eagle_mail_set_ratelimit(u32 *msg)
+ int eagle_mail_set_arht_chip_info(u32 *msg)
+ {
+ 	u32 i;
+-
++	EAGLE_MSG_GUARD(msg);
+ 	eagle_phy_tx_gpio = msg[9];
++	if (msg[9] == 0xFFFFFFFFu) {
++		npu_printf("get phy tx gpio error\n");
++		return 0;
++	}
+ 	for (i = 0; i < 6; i++)
+ 		eagle_chip_info[i] = msg[2 + i];
++	eagle_arht_valid = 1;
++	return 1;
++}
++
++int eagle_mail_set_hwnat_init(u32 *msg)
++{
++	EAGLE_MSG_GUARD(msg);
++	(void)msg;
++	return 1;
++}
++
++int eagle_mail_set_tx_buf_check_addr(u32 *msg)
++{
++	EAGLE_MSG_GUARD(msg);
++	if (msg[2] == 0 ||
++	    !eagle_addr_in_range(msg[2],
++				 "wifi_mail_set_wait_tx_buf_check_addr"))
++		return 0;
++	eagle_tx_buf_check_addr = (msg[2] & 0x3FFFFFFFu) | NPU_ADDR_MASK;
++	return 1;
++}
++
++int eagle_mail_set_token_id_size(u32 *msg)
++{
++	EAGLE_MSG_GUARD(msg);
++	if (msg[2] < 0x7ffu || msg[2] > 0x7000u) {
++		npu_printf("can not set size = %u , please set size > %u && <= %u !!!!\n",
++			   msg[2], 0x7feu, 0x7000u);
++		return 0;
++	}
++	eagle_token_id_size = msg[2];
++	npu_printf("[NPU] %s, token_size=%x\n", "npu_set_token_size",
++		   msg[2]);
+ 	return 1;
+ }
+ 
+@@ -929,8 +1263,9 @@ int eagle_mail_set_arht_chip_info(u32 *msg)
+  * to see whether the rx path has come to rest. */
+ int eagle_mail_get_npu_info(u32 *msg)
+ {
+-	u32 id = msg[0] & 0xF;
+-
++	u32 id;
++	EAGLE_MSG_GUARD(msg);
++	id = msg[0] & 0xF;
+ 	switch (id) {
+ #ifdef HAS_NPU_WIFI_TX
+ 	case 0:
+@@ -955,6 +1290,7 @@ int eagle_mail_get_npu_info(u32 *msg)
+ 
+ int eagle_mail_get_last_rate(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	msg[2] = 222;
+ 	msg[3] = 3333;
+ 	return 1;
+@@ -965,7 +1301,7 @@ int eagle_mail_get_last_rate(u32 *msg)
+ int eagle_mail_get_counter(u32 *msg)
+ {
+ 	u32 i;
+-
++	EAGLE_MSG_GUARD(msg);
+ 	for (i = 0; i < 16; i++)
+ 		npu_printf("[ERROR]%s() not support in NPU \n",
+ 			   "npu_mbox_get_wait_counter_wrapper");
+@@ -976,8 +1312,9 @@ int eagle_mail_get_counter(u32 *msg)
+ /* where the band's counter block sits in SRAM */
+ int eagle_mail_get_dbg_counter(u32 *msg)
+ {
+-	u32 band = msg[0] & 0xF;
+-
++	u32 band;
++	EAGLE_MSG_GUARD(msg);
++	band = msg[0] & 0xF;
+ 	msg[2] = sram_buf_alloc(band == 0 ? 10 : band == 1 ? 9 : 11) &
+ 		 0x1FFFFFFF;
+ 	return 1;
+@@ -988,31 +1325,30 @@ int eagle_mail_get_dbg_counter(u32 *msg)
+  * starts owned by the NPU. */
+ int eagle_mail_get_rxdesc_base(u32 *msg)
+ {
+-	u32 ring = msg[0] & 0xF;
+-	u32 base, i;
+-
++	u32 ring, base, i, n;
++	EAGLE_MSG_GUARD(msg);
++	ring = msg[0] & 0xF;
+ 	switch (ring) {
+ 	case EAGLE_RING_RX0:
++		msg[2] = eagle_rx_ring_desc_base[0] & 0x1FFFFFFF;
++		break;
+ 	case EAGLE_RING_RX1:
+-		msg[2] = eagle_rx_ring_desc_base[ring] & 0x1FFFFFFF;
++	case EAGLE_RING_RX2:
++		msg[2] = eagle_rx_ring_desc_base[1] & 0x1FFFFFFF;
+ 		break;
++	/* TX0 / TX1: MT7992 uses 6, tri-band uses 7 */
+ 	case 5:
+ 	case 6:
+-#ifndef HAS_NPU_WIFI_TX
+-		/* no WiFi tx rings without NPU tx */
+-		npu_printf("[WARN]%s() TCSUPPORT_NPU_WIFI_TX is not set for %d\n",
+-			   "npu_mbox_get_wait_rxdesc_base_wrapper", ring);
+-		msg[2] = 0;
+-		break;
+-#endif
+-		base = eagle_tx_ring_desc[ring - 5];
++	case 7:
++		base = eagle_tx_ring_desc[ring == 5 ? 0 : 1];
+ 		if (base == 0) {
+-			npu_printf("[NPU][ERROR] wrong tx ring desc pase !!  band_idx=%d \n",
+-				   ring - 5);
++			npu_printf("[NPU][ERROR] wrong tx ring desc base !!  band_idx=%d \n",
++				   ring == 5 ? 0 : 1);
+ 			msg[2] = 0;
+ 			break;
+ 		}
+-		for (i = 0; i < EAGLE_TX_RING_ENTRIES; i++)
++		n = EAGLE_TX_RING_ENTRIES;
++		for (i = 0; i < n; i++)
+ 			REG32(base + 16 * i + 4) = 0x80000000;
+ 		msg[2] = base & 0x1FFFFFFF;
+ 		break;
+@@ -1021,8 +1357,13 @@ int eagle_mail_get_rxdesc_base(u32 *msg)
+ 		msg[2] = eagle_ind_cmd_desc_base & 0x1FFFFFFF;
+ 		break;
+ 
+-	case EAGLE_RING_TXDONE0:
+-		msg[2] = eagle_msdu_pg_desc_base & 0x1FFFFFFF;
++	case 10:
++	case 11:
++	case 12:
++		base = eagle_msdu_pg_desc_base_arr[ring - 10];
++		if (ring == 10 && base == 0)
++			base = eagle_msdu_pg_desc_base;
++		msg[2] = base & 0x1FFFFFFF;
+ 		break;
+ 	default:
+ 		npu_printf("[ERROR]%s() wrong input value %d\n",
+@@ -1038,6 +1379,7 @@ int eagle_mail_get_rxdesc_base(u32 *msg)
+ 
+ int eagle_mail_get_wcid_dbg_counter(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	npu_printf("%s() This is not support !!!\n",
+ 		   "npu_mbox_get_wait_wcid_dbg_counter_wrapper");
+ 	msg[2] = 0;
+@@ -1046,8 +1388,9 @@ int eagle_mail_get_wcid_dbg_counter(u32 *msg)
+ 
+ int eagle_mail_get_dma_addr(u32 *msg)
+ {
+-	u32 dir = msg[2];
+-
++	u32 dir;
++	EAGLE_MSG_GUARD(msg);
++	dir = msg[2];
+ 	npu_printf("%s L%d not support on bellwether\n",
+ 		   "npu_mbox_txrx_ring_dma_addr_get_wrapper", 10561);
+ 	msg[2] = 0;
+@@ -1058,6 +1401,7 @@ int eagle_mail_get_dma_addr(u32 *msg)
+ 
+ int eagle_mail_get_ring_size(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	npu_printf("%s L%d not support on bellwether\n",
+ 		   "npu_mbox_txrx_ring_ring_size_get_wrapper", 10555);
+ 	msg[2] = 0;
+@@ -1067,17 +1411,26 @@ int eagle_mail_get_ring_size(u32 *msg)
+ 
+ int eagle_mail_get_mdc_lock(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	(void)msg;
+ 	return 1;
+ }
+ 
+ int eagle_mail_get_dump_mapping(u32 *msg)
+ {
++	EAGLE_MSG_GUARD(msg);
+ 	sram_buf_dump();
+ 	msg[2] = 0;
+ 	return 1;
+ }
+ 
++int eagle_mail_get_npu_version(u32 *msg)
++{
++	EAGLE_MSG_GUARD(msg);
++	msg[2] = (7u << 16) | 8;
++	return 1;
++}
++
+ int eagle_wifi_config(u32 base, u32 cnt)
+ {
+ 	u32 *msg = (u32 *)((base & 0x3FFFFFFF) | NPU_ADDR_MASK);

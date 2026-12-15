@@ -1,0 +1,384 @@
+diff --git a/npu_internal.h b/npu_internal.h
+index 2157f80..dd7dc08 100644
+--- a/npu_internal.h
++++ b/npu_internal.h
+@@ -373,6 +373,9 @@ int eagle_mail_set_inode_stop(u32 *msg);
+ int eagle_mail_set_pcie_swap(u32 *msg);
+ int eagle_mail_set_ratelimit(u32 *msg);
+ int eagle_mail_set_arht_chip_info(u32 *msg);
++int eagle_mail_set_hwnat_init(u32 *msg);
++int eagle_mail_set_tx_buf_check_addr(u32 *msg);
++int eagle_mail_set_token_id_size(u32 *msg);
+ int eagle_mail_get_npu_info(u32 *msg);
+ int eagle_mail_get_last_rate(u32 *msg);
+ int eagle_mail_get_counter(u32 *msg);
+@@ -383,10 +386,13 @@ int eagle_mail_get_dma_addr(u32 *msg);
+ int eagle_mail_get_ring_size(u32 *msg);
+ int eagle_mail_get_mdc_lock(u32 *msg);
+ int eagle_mail_get_dump_mapping(u32 *msg);
++int eagle_mail_get_npu_version(u32 *msg);
+ int eagle_wifi_config(u32 base, u32 cnt);
+ void eagle_rx_init(void);
+ void eagle_rxdmad_loop(void);
++#ifdef HAS_NPU_WIFI_TX
+ void eagle_tx_fast_path(void) __attribute__((noreturn));
++#endif
+ void eagle_core3_loop(void) __attribute__((noreturn));
+ void eagle_rx_refill_loop(void) __attribute__((noreturn));
+ void eagle_core0_loop(void) __attribute__((noreturn));
+@@ -669,6 +675,14 @@ extern u32 eagle_pkt_buf_addr;
+ 
+ extern u32 eagle_dram_ba_node_addr;
+ extern u32 eagle_icv_err_table;
++extern u32 eagle_msdu_pg_pcie_base_arr[3];
++extern u32 eagle_msdu_pg_desc_base_arr[3];
++extern u32 eagle_msdu_pg_ring_size_arr[3];
++extern u32 eagle_tx_desc_hw_base[2];
++extern u32 eagle_tx_buf_check_addr;
++extern u32 eagle_token_id_size;
++extern u32 eagle_bad_mmio_count;
++extern u32 eagle_arht_valid;
+ extern u16 eagle_retry_times;
+ extern u8 eagle_pcie_port_type;
+ extern u8 eagle_pcie_state[2];
+@@ -880,12 +894,18 @@ void npu_dbg_service(u32 hart);
+ void npu_dbg_trace(u32 sub, u32 ev, u32 a, u32 b);
+ void __attribute__((noreturn)) npu_dbg_idle(void);
+ 
++/* bump this hart's loop heartbeat */
++static NPU_INLINE void npu_dbg_beat(void)
++{
++	ndbg->hart[get_hartid()].beat++;
++}
++
+ /* once per pass of a hart's main loop */
+ static NPU_INLINE void npu_dbg_poll(void)
+ {
+ 	u32 h = get_hartid();
+ 
+-	ndbg->hart[h].beat++;
++	npu_dbg_beat();
+ #ifdef NPU_PROFILE
+ 	if (npu_prof.sampler == h + 1)
+ 		npu_prof_sample();
+diff --git a/npu_main.c b/npu_main.c
+index e5d1f1e..32867f7 100644
+--- a/npu_main.c
++++ b/npu_main.c
+@@ -266,11 +266,27 @@ static void __attribute__((noinline)) core1_main(void)
+ static s32 chip_idx = -1;
+ static void (*port_off_hooks[6])(void);
+ 
++#if defined(AN7581) && defined(WIFI_EAGLE) && !defined(HAS_NPU_WIFI_TX)
++/* NPUTX=0: core 2 has no WiFi tx ring to serve, keep its NDBG beat alive */
++static void __attribute__((noinline, noreturn)) eagle_tx_idle_loop(void)
++{
++	npu_dbg_loop(NDBG_TAG('E', 'T', 'X', '0'));
++	while (1) {
++		npu_dbg_beat();
++		delay_ms(1);
++	}
++}
++#endif
++
+ static void __attribute__((noinline)) core2_main(void)
+ {
+ 	plic_register_isr(18, timer_isr);
+ #ifdef WIFI_EAGLE
++#if defined(AN7581) && !defined(HAS_NPU_WIFI_TX)
++	eagle_tx_idle_loop();
++#else
+ 	eagle_tx_fast_path();
++#endif
+ #elif defined(HAS_WIFI)
+ 	kite_core2_loop();
+ #endif
+diff --git a/npu_sram.c b/npu_sram.c
+index ef1fb05..f191bcc 100644
+--- a/npu_sram.c
++++ b/npu_sram.c
+@@ -49,11 +49,11 @@ static u32 sram_buf_alloc_impl(u16 addr_type, u32 size_class)
+ 	u32 i;
+ 	u16 *entry;
+ 	u8 *base;
+-	u32 offset;
++	u32 offset, aligned;
+ 
+ 	hw_mutex_lock(sram_buf_mutex);
+ 
+-	if (sram_alloc_offset >= SRAM_SIZE && sram_alloc_count >= SRAM_MAX_ENTRIES) {
++	if (sram_alloc_offset >= SRAM_SIZE || sram_alloc_count >= SRAM_MAX_ENTRIES) {
+ 		hw_mutex_unlock(sram_buf_mutex);
+ 		npu_printf("sram is over the max!!current para:AddrType=%d,idx=%d,tmp_restore_index=%d\n",
+ 			   addr_type, sram_alloc_offset, sram_alloc_count);
+@@ -74,23 +74,17 @@ static u32 sram_buf_alloc_impl(u16 addr_type, u32 size_class)
+ 		}
+ 	}
+ 
+-	/* bump-allocate with alignment */
++	/* bump-allocate with alignment; reject a block that does not fit */
+ 	offset = sram_alloc_offset;
+-	base = (u8 *)SRAM_BASE;
+-	if (offset != 0) {
+-		base += offset;
+-		/* align to 16 or 32 bytes depending on type */
+-		if ((u32)base & 0x1F)
+-			base = (u8 *)(((u32)base + 0x1F) & ~0x1F);
+-		if ((u32)base > SRAM_END) {
+-			npu_printf("alloc fail!!current para:AddrType=%d,idx=%x,tmp_restore_index=%d,npu_init_sram_addr=%x\n",
+-				   addr_type, sram_alloc_offset, sram_alloc_count, (u32)base);
+-			hw_mutex_unlock(sram_buf_mutex);
+-			return SRAM_ERROR_ADDR;
+-		}
+-	} else {
+-		base = (u8 *)SRAM_BASE;
++	aligned = (offset != 0) ? ((offset + 31u) & ~31u) : 0u;
++	if (aligned > SRAM_SIZE || size_class > SRAM_SIZE - aligned) {
++		npu_printf("alloc fail!!current para:AddrType=%d,idx=%x,tmp_restore_index=%d,npu_init_sram_addr=%x\n",
++			   addr_type, sram_alloc_offset, sram_alloc_count,
++			   SRAM_BASE + aligned);
++		hw_mutex_unlock(sram_buf_mutex);
++		return SRAM_ERROR_ADDR;
+ 	}
++	base = (u8 *)SRAM_BASE + aligned;
+ 
+ 	/* record entry */
+ 	entry = &sram_alloc_table[sram_alloc_count * 4];
+diff --git a/npu_wifi_eagle_dp.c b/npu_wifi_eagle_dp.c
+index d5995e3..e993885 100644
+--- a/npu_wifi_eagle_dp.c
++++ b/npu_wifi_eagle_dp.c
+@@ -58,6 +58,8 @@ static void eagle_delay(u32 loops)
+ /* publish a band's tx ring cpu index */
+ static void eagle_tx_ring_publish(u32 band)
+ {
++	if (band >= 2 || eagle_tx_ring_pcie_base[band] == 0)
++		return;
+ 	REG32(eagle_tx_ring_pcie_base[band] + 8) = eagle_tx_ring_cpu_idx[band];
+ }
+ 
+@@ -101,7 +103,7 @@ eagle_tx_ring_fill(u32 buf, u16 len, u16 token, u32 info, u8 *band_out)
+ 
+ 	/* keep five slots between us and the chip */
+ 	while ((s32)REG32(eagle_tx_ring_desc[band] +
+-			  (((cpu + 5) << 4) & 0x7FF0) + 4) >= 0 &&
++			  (((cpu + 5) << 4) & EAGLE_TX_RING_BYTE_MASK) + 4) >= 0 &&
+ 	       eagle_stopping == 0)
+ 		eagle_delay(100000);
+ 
+@@ -175,7 +177,7 @@ static NPU_INLINE int eagle_tx_ring_fill_fast(u32 buf, u32 len, u32 token,
+ 	u32 txd, phys;
+ 
+ 	if ((s32)REG32(desc + 4) >= 0 ||
+-	    (s32)REG32(ring + (((cpu + 5) << 4) & 0x7FF0) + 4) >= 0 ||
++	    (s32)REG32(ring + (((cpu + 5) << 4) & EAGLE_TX_RING_BYTE_MASK) + 4) >= 0 ||
+ 	    eagle_rxdmad_on_core2)
+ 		return -2;
+ 
+@@ -581,6 +583,8 @@ void eagle_queue_init(u32 band)
+ 			   "npu_eagle_rx_init");
+ 		band = 1;
+ 	}
++	if (band >= 2)
++		return;
+ 
+ 	eagle_txq_widx[band] = 0;
+ 	eagle_txq_ridx[band] = 0;
+@@ -596,6 +600,8 @@ void eagle_queue_init(u32 band)
+ 		eagle_mseg_base[1] = sram_buf_alloc(15);
+ 		eagle_rx_ring_desc_base[1] = eagle_ring_desc_base(2);
+ 	}
++	if (!eagle_txq_base[band] || !eagle_mseg_base[band])
++		return;
+ 
+ 	for (i = 0; i < EAGLE_TXQ_ENTRIES; i++) {
+ 		e = eagle_txq_base[band] + EAGLE_Q_ENTRY * i;
+@@ -956,11 +962,14 @@ static void eagle_mseg_drain(u32 band)
+ /* One rxdmad descriptor. Returns 1 while the ring is empty. */
+ static int eagle_rxdmad_handle(u8 *chaining)
+ {
+-	u32 d = eagle_ind_cmd_desc_base + 16 * eagle_rxdmad_ridx;
++	u32 d;
+ 	u32 dw1, dw2, info, buf, next, err = 0;
+ 	u32 head, seg_len, i, count;
+ 	s16 buf_id;
+ 
++	if (eagle_ind_cmd_desc_base == 0)
++		return 1;
++	d = eagle_ind_cmd_desc_base + 16 * eagle_rxdmad_ridx;
+ 	if (REG32(d + 12) >> 28 != eagle_rxdmad_gen)
+ 		return 1;
+ 	dbg.rxd++;
+@@ -1125,9 +1134,9 @@ done:
+ 	if (++eagle_rxdmad_kick < 0) {
+ 		u32 cidx = next ? next - 1 : EAGLE_RX_RING_MAX_IDX;
+ 
+-		if (eagle_emi_cidx_valid == 1)
++		if (eagle_emi_cidx_valid == 1 && eagle_emi_cidx != 0)
+ 			REG32(eagle_emi_cidx) = cidx;
+-		else
++		else if (eagle_ind_cmd_pcie_base != 0)
+ 			REG32(eagle_ind_cmd_pcie_base + 8) = cidx;
+ 		eagle_rxdmad_kick = 0;
+ 	}
+@@ -1510,8 +1519,12 @@ static int eagle_txdone_poll(void)
+ 		idx = (idx + 1 < eagle_txdone_ring_cnt) ? idx + 1 : 0;
+ 		eagle_txdone_ridx = idx;
+ 		if (++eagle_txdone_kick > 15) {
+-			REG32(eagle_txdone_pcie_base + 8) =
+-				(idx == 0) ? eagle_txdone_ring_cnt - 1 : idx - 1;
++			if (eagle_txdone_pcie_base != 0 &&
++			    eagle_txdone_ring_cnt > 0)
++				REG32(eagle_txdone_pcie_base + 8) =
++					(idx == 0) ?
++						eagle_txdone_ring_cnt - 1 :
++						idx - 1;
+ 			eagle_txdone_kick = 0;
+ 		}
+ 		any = 1;
+@@ -1531,6 +1544,9 @@ static int eagle_rx_ring_refill(u32 band, u32 desc, u32 *idx)
+ 	s32 buf_id;
+ 	u32 i = *idx;
+ 
++	if (band >= 2 || eagle_rx_ring_desc_base[band] == 0 ||
++	    eagle_rx_ring_size[band] == 0 || desc == 0)
++		return 1;
+ #ifdef HAS_EAGLE_SYNC
+ 	/* the id leaving the descriptor is now safe */
+ 	eagle_sync_set((s16)(REG32(desc + 8) >> 16));
+@@ -1551,7 +1567,8 @@ static int eagle_rx_ring_refill(u32 band, u32 desc, u32 *idx)
+ 	*idx = (i + 1 < eagle_rx_ring_size[band]) ? i + 1 : 0;
+ 	/* publish the refilled slots every 128 buffers */
+ 	if (++eagle_rx_ring_kick[band] < 0) {
+-		REG32(eagle_rx_ring_pcie_base[band] + 8) = i;
++		if (eagle_rx_ring_pcie_base[band] != 0)
++			REG32(eagle_rx_ring_pcie_base[band] + 8) = i;
+ 		eagle_rx_ring_kick[band] = 0;
+ 	}
+ 	return 0;
+@@ -1562,13 +1579,17 @@ static int eagle_rx_ring_refill(u32 band, u32 desc, u32 *idx)
+  * back, which nothing else writes before the refill. */
+ static void eagle_rx_ring_sweep(u32 band)
+ {
+-	u32 idx = eagle_rx_ring_ridx[band];
+-	u32 base = eagle_rx_ring_desc_base[band];
+-	u32 size = eagle_rx_ring_size[band];
++	u32 idx, base, size;
+ 	u32 budget = EAGLE_REFILL_BUDGET;
+ 	u32 want, got, i, j, desc;
+ 	u16 ids[32];
+ 
++	if (band >= 2 || eagle_rx_ring_desc_base[band] == 0 ||
++	    eagle_rx_ring_size[band] == 0)
++		return;
++	idx = eagle_rx_ring_ridx[band];
++	base = eagle_rx_ring_desc_base[band];
++	size = eagle_rx_ring_size[band];
+ 	while (budget != 0) {
+ 		for (want = 0, j = idx; want < 32 && want < budget; want++) {
+ 			if ((s32)REG32(base + 16 * j + 4) >= 0)
+@@ -1586,7 +1607,9 @@ static void eagle_rx_ring_sweep(u32 band)
+ 			REG32(desc + 4) = EAGLE_RX_DESC_CTRL;
+ 			/* publish the refilled slots every 128 buffers */
+ 			if (++eagle_rx_ring_kick[band] < 0) {
+-				REG32(eagle_rx_ring_pcie_base[band] + 8) = idx;
++				if (eagle_rx_ring_pcie_base[band] != 0)
++					REG32(eagle_rx_ring_pcie_base[band] +
++					      8) = idx;
+ 				eagle_rx_ring_kick[band] = 0;
+ 			}
+ 			idx = (idx + 1 < size) ? idx + 1 : 0;
+@@ -1601,10 +1624,14 @@ static void eagle_rx_ring_sweep(u32 band)
+ #else
+ static void eagle_rx_ring_sweep(u32 band)
+ {
+-	u32 idx = eagle_rx_ring_ridx[band];
+-	u32 base = eagle_rx_ring_desc_base[band];
++	u32 idx, base;
+ 	u32 budget = EAGLE_REFILL_BUDGET;
+ 
++	if (band >= 2 || eagle_rx_ring_desc_base[band] == 0 ||
++	    eagle_rx_ring_size[band] == 0)
++		return;
++	idx = eagle_rx_ring_ridx[band];
++	base = eagle_rx_ring_desc_base[band];
+ 	while (budget--) {
+ 		u32 desc = base + 16 * idx;
+ 
+@@ -1624,10 +1651,13 @@ static void eagle_rx_ring_sweep(u32 band)
+ static NPU_INLINE int eagle_rxdmad_fast(void)
+ {
+ 	u32 ridx = eagle_rxdmad_ridx;
+-	u32 d = eagle_ind_cmd_desc_base + 16 * ridx;
++	u32 d;
+ 	u32 dw1, dw2, info, buf, off, next, len, host;
+ 	u16 buf_id;
+ 
++	if (eagle_ind_cmd_desc_base == 0)
++		return 1;
++	d = eagle_ind_cmd_desc_base + 16 * ridx;
+ 	if (REG32(d + 12) >> 28 != eagle_rxdmad_gen)
+ 		return 1;
+ 	dw1 = REG32(d + 4);
+@@ -1674,9 +1704,9 @@ done:
+ 	if (++eagle_rxdmad_kick < 0) {
+ 		u32 cidx = next ? next - 1 : EAGLE_RX_RING_MAX_IDX;
+ 
+-		if (eagle_emi_cidx_valid == 1)
++		if (eagle_emi_cidx_valid == 1 && eagle_emi_cidx != 0)
+ 			REG32(eagle_emi_cidx) = cidx;
+-		else
++		else if (eagle_ind_cmd_pcie_base != 0)
+ 			REG32(eagle_ind_cmd_pcie_base + 8) = cidx;
+ 		eagle_rxdmad_kick = 0;
+ 	}
+@@ -1709,15 +1739,17 @@ NPU_HOT void eagle_rxdmad_loop(void)
+ 	u8 chaining = 0;
+ 	int empty;
+ 
+-	while (eagle_tx_en == 0 || eagle_rx_en == 0)
+-		;
++	npu_dbg_loop(NDBG_TAG('E', 'R', 'X', 'D'));
++	while (eagle_tx_en == 0 || eagle_rx_en == 0) {
++		npu_dbg_poll();
++		delay_us(10);
++	}
+ 	npu_printf("start %s\n", "kite_handle_rxdmad_c_ring");
+ 
+ 	if (eagle_rxdmad_on_core2)
+ 		return;
+ 
+ 	eagle_rx_busy = 1;
+-	npu_dbg_loop(NDBG_TAG('E', 'R', 'X', 'D'));
+ 	while (1) {
+ 		npu_dbg_poll();
+ 		while (eagle_tx_en == 0) {
+@@ -1784,19 +1816,23 @@ void __attribute__((noreturn)) eagle_tx_fast_path(void)
+ 	u32 band, free;
+ 	int empty;
+ 
++	npu_dbg_loop(NDBG_TAG('E', 'T', 'X', 'F'));
+ 	while (eagle_init_done == 0 || eagle_fastpath_en == 0 ||
+-	       eagle_txq_state != 3)
+-		;
++	       eagle_txq_state != 3) {
++		npu_dbg_poll();
++		delay_us(10);
++	}
+ 	npu_printf("start %s\n", "eagle_band0_band1_tx_fast_path");
+ 
+ 	if (eagle_rxdmad_on_core2) {
+-		while (eagle_tx_en == 0 || eagle_rx_en == 0)
+-			;
++		while (eagle_tx_en == 0 || eagle_rx_en == 0) {
++			npu_dbg_poll();
++			delay_us(10);
++		}
+ 		npu_printf("start %s\n", "eagle_band0_band1_tx_fast_path");
+ 		eagle_rx_busy = 1;
+ 	}
+ 
+-	npu_dbg_loop(NDBG_TAG('E', 'T', 'X', 'F'));
+ 	while (1) {
+ 		npu_dbg_poll();
+ 		while (eagle_txq_state != 3) {

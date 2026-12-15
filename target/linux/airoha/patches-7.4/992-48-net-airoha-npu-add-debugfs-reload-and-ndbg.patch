@@ -8,9 +8,11 @@ reflashing or rebooting:
 - reload (0200): reuses the WDT recovery chain (PREPARE -> mailbox drain ->
   cluster reset -> firmware reload -> RECOVER) to hot-reload
   /lib/firmware/airoha/*.bin at runtime.
-- ndbg (0444): reads the ClankerNPU NDBG block at priv->base + 0x6800
-  (verifying 0x4E444247 'NDBG' magic) and dumps version, SRAM allocation
-  counters, TDMA TX full counter, and per-hart loop/beat/mail/trap status.
+- ndbg (0400, root-only): reads the ClankerNPU NDBG block at
+  priv->base + 0x6800 after rejecting busy/reset states and validating the
+  0x4E444247 'NDBG' magic plus layout/size bounds, then dumps the sanitized
+  version, SRAM allocation counters, TDMA TX full counter, and per-hart
+  loop/beat/mail/trap status.
 
 Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 ---
@@ -196,7 +198,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  }
  
  static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
-@@ -1202,6 +1230,109 @@
+@@ -1202,6 +1230,129 @@
  }
  DEFINE_SHOW_ATTRIBUTE(airoha_npu_stats);
  
@@ -236,11 +238,18 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +static int airoha_npu_ndbg_show(struct seq_file *m, void *private)
 +{
 +	struct airoha_npu_priv *priv = m->private;
-+	void __iomem *ndbg = priv->base + NPU_NDBG_OFFSET;
++	void __iomem *ndbg;
 +	char version[NPU_NDBG_VERSION_WORDS * 4 + 1];
 +	u32 magic, layout, size, harts;
 +	u32 sram_allocs, sram_used, tdma_tx_full;
-+	u32 i, n;
++	u32 i, n, len = 0;
++	bool done = false;
++
++	if (!priv->base || atomic_read(&priv->recovering) ||
++	    atomic_read(&priv->npu.resetting))
++		return -EBUSY;
++
++	ndbg = priv->base + NPU_NDBG_OFFSET;
 +
 +	magic = readl(ndbg + 0x00);
 +	if (magic != NPU_NDBG_MAGIC) {
@@ -250,17 +259,30 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +
 +	layout = readl(ndbg + 0x04);
 +	size = readl(ndbg + 0x08);
++	if (layout != 1 || size < 0x308 || size > 0x1000) {
++		seq_printf(m, "ndbg: invalid layout/size (layout=%u size=0x%x)\n",
++			   layout, size);
++		return 0;
++	}
 +	harts = readl(ndbg + 0x0c);
 +
-+	for (i = 0; i < NPU_NDBG_VERSION_WORDS; i++) {
++	for (i = 0; i < NPU_NDBG_VERSION_WORDS && !done; i++) {
 +		u32 w = readl(ndbg + 0x10 + i * 4);
++		u8 b[4] = {
++			(w >> 24) & 0xff, (w >> 16) & 0xff,
++			(w >> 8) & 0xff, w & 0xff,
++		};
++		int j;
 +
-+		version[i * 4 + 0] = (char)((w >> 24) & 0xff);
-+		version[i * 4 + 1] = (char)((w >> 16) & 0xff);
-+		version[i * 4 + 2] = (char)((w >> 8) & 0xff);
-+		version[i * 4 + 3] = (char)(w & 0xff);
++		for (j = 0; j < 4; j++) {
++			if (!b[j]) {
++				done = true;
++				break;
++			}
++			version[len++] = airoha_npu_ndbg_char(b[j]);
++		}
 +	}
-+	version[sizeof(version) - 1] = '\0';
++	version[len] = '\0';
 +
 +	sram_allocs = readl(ndbg + NPU_NDBG_CNT_OFFSET +
 +			    NPU_NDBG_CNT_SRAM_ALLOCS * 4);
@@ -306,13 +328,13 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  static void airoha_npu_remove_debugfs(void *data)
  {
  	debugfs_remove_recursive(data);
-@@ -1344,6 +1475,10 @@
+@@ -1344,6 +1495,10 @@
  	if (priv->debugfs_dir) {
  		debugfs_create_file("stats", 0444, priv->debugfs_dir, priv,
  				    &airoha_npu_stats_fops);
 +		debugfs_create_file("reload", 0200, priv->debugfs_dir, priv,
 +				    &airoha_npu_reload_fops);
-+		debugfs_create_file("ndbg", 0444, priv->debugfs_dir, priv,
++		debugfs_create_file("ndbg", 0400, priv->debugfs_dir, priv,
 +				    &airoha_npu_ndbg_fops);
  		err = devm_add_action_or_reset(dev, airoha_npu_remove_debugfs,
  					       priv->debugfs_dir);
