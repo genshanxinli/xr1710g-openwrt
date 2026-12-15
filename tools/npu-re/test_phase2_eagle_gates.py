@@ -1746,6 +1746,104 @@ class TestPhase2EagleGates(unittest.TestCase):
             "ind cmd ring re-init must reset eagle_rxdmad_kick",
         )
 
+    def test_24_gate5_msdu_pg_pool_mutex_and_ordering(self):
+        """eagle_msdu_pg_page_alloc (hart4/hart0) and eagle_msdu_pg_page_free
+        (hart1) must be serialized by a dedicated HW mutex on RV32IMC, and
+        eagle_msdu_pg_ring_fill_one must only increment gen after alloc
+        succeeds and write desc+8/+12 before handing ownership via desc+4."""
+        defs = _build_defines()
+        c_pre = _preprocess(EAGLE_C, defs)
+        dp_pre = _preprocess(EAGLE_DP_C, defs)
+
+        alloc = extract_function_body(c_pre, "eagle_msdu_pg_page_alloc")
+        free = extract_function_body(c_pre, "eagle_msdu_pg_page_free")
+        for name, body in (("alloc", alloc), ("free", free)):
+            self.assertRegex(
+                body,
+                r"hw_mutex_take\s*\(\s*19\s*\)|eagle_msdu_pg_lock\s*\(",
+                f"eagle_msdu_pg_page_{name} must acquire dedicated HW mutex 19",
+            )
+            self.assertRegex(
+                body,
+                r"hw_mutex_give\s*\(\s*19\s*\)|eagle_msdu_pg_unlock\s*\(",
+                f"eagle_msdu_pg_page_{name} must release dedicated HW mutex 19",
+            )
+
+        fill = extract_function_body(dp_pre, "eagle_msdu_pg_ring_fill_one")
+        alloc_pos = fill.find("eagle_msdu_pg_page_alloc")
+        gen_pos = fill.find("eagle_msdu_pg_ring_gen")
+        self.assertGreater(alloc_pos, 0, "fill_one must call page_alloc")
+        self.assertGreater(
+            gen_pos,
+            alloc_pos,
+            "fill_one must not increment ring generation before page_alloc succeeds",
+        )
+        w12_pos = fill.find("desc + 12")
+        w4_pos = fill.find("desc + 4")
+        self.assertGreater(w12_pos, 0, "fill_one must write desc + 12")
+        self.assertGreater(
+            w4_pos,
+            w12_pos,
+            "fill_one must write desc + 12 before handing ownership via desc + 4",
+        )
+
+    def test_25_gate5_ind_cmd_v3_guards_and_cadence(self):
+        """eagle_ind_cmd_v3_handle must guard page_addr == 0 and null
+        eagle_ind_cmd_pcie_base before kicking +8."""
+        defs = _build_defines()
+        dp_pre = _preprocess(EAGLE_DP_C, defs)
+        ind = extract_function_body(dp_pre, "eagle_ind_cmd_v3_handle")
+        self.assertRegex(
+            ind,
+            r"if\s*\(\s*page_addr\s*==\s*0\s*\)",
+            "ind_cmd_v3_handle must guard against null page_addr",
+        )
+        self.assertRegex(
+            ind,
+            r"eagle_ind_cmd_pcie_base\s*!=\s*0",
+            "ind_cmd_v3_handle must check eagle_ind_cmd_pcie_base != 0 before kick",
+        )
+
+    def test_26_gate5_ring15_stock08_parity_and_rro_state_guard(self):
+        """Stock 0.8 (0x8400c016) ring==15 only writes rings 5, 6, 7, 8, 10
+        (not rx0+8/rx1+8 which were already published on ring 0/2), and
+        hart4 must gate eagle_handle_rro_msdu_pg_ring() on eagle_rro_state == 3."""
+        defs = _build_defines()
+        c_pre = _preprocess(EAGLE_C, defs)
+        dp_pre = _preprocess(EAGLE_DP_C, defs)
+
+        set_pcie = extract_function_body(c_pre, "npu_set_pcie_base_eagle")
+        all_pos = set_pcie.find("ring == 15")
+        if all_pos < 0:
+            all_pos = set_pcie.find("EAGLE_RING_ALL")
+        self.assertGreater(all_pos, 0, "missing EAGLE_RING_ALL branch")
+        all_block = set_pcie[all_pos : set_pcie.find("return 1;", all_pos) + 9]
+        self.assertNotIn(
+            "rx0 + 8",
+            all_block,
+            "MT7996_EAGLE ring==15 must not re-write rx0+8 (matches stock 0.8 0x8400c016)",
+        )
+        self.assertNotIn(
+            "rx1 + 8",
+            all_block,
+            "MT7996_EAGLE ring==15 must not re-write rx1+8 (matches stock 0.8 0x8400c016)",
+        )
+        for expected in (
+            "eagle_msdu_pg_pcie_base_arr[0] + 8",
+            "eagle_msdu_pg_pcie_base_arr[1] + 8",
+            "eagle_msdu_pg_pcie_base_arr[2] + 8",
+            "ind + 8",
+            "txdone + 8",
+        ):
+            self.assertIn(expected, all_block, f"ring==15 missing {expected}")
+
+        refill = extract_function_body(dp_pre, "eagle_rx_refill_loop")
+        self.assertRegex(
+            refill,
+            r"eagle_rro_state\s*==\s*3[^;]*eagle_handle_rro_msdu_pg_ring",
+            "eagle_rx_refill_loop must gate eagle_handle_rro_msdu_pg_ring on eagle_rro_state == 3",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

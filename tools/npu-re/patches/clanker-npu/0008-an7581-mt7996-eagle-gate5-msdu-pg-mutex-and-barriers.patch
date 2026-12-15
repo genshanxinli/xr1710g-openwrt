@@ -1,0 +1,166 @@
+diff --git a/npu_wifi_eagle.c b/npu_wifi_eagle.c
+index d8380f7..faf770a 100644
+--- a/npu_wifi_eagle.c
++++ b/npu_wifi_eagle.c
+@@ -69,8 +69,9 @@ static int npu_set_pcie_base_eagle(u32 addr, u32 ring)
+ 				   "npu_set_pcie_base_eagle");
+ 			return 0;
+ 		}
+-		REG32(rx0 + 8) = EAGLE_RX_RING_MAX_IDX;
+-		REG32(rx1 + 8) = 0x3ff;
++		/* Match stock 0.8 (0x8400c016): ring 0/2 already published
++		 * rx0+8 and rx1+8 on arrival; ring 15 commits only rings
++		 * 5, 6, 7, 8 and 10. */
+ 		REG32(eagle_msdu_pg_pcie_base_arr[0] + 8) = 0xff;
+ 		REG32(eagle_msdu_pg_pcie_base_arr[1] + 8) = 0x1ff;
+ 		REG32(eagle_msdu_pg_pcie_base_arr[2] + 8) = 0x3ff;
+@@ -697,10 +698,17 @@ void eagle_msdu_pg_pool_init(void)
+ }
+ 
+ #ifdef MT7996_EAGLE
++/* Hart 4 (refill) and hart 0 (init) allocate while hart 1 (RRO_IND)
++ * frees; serialize bitmap updates with dedicated HW mutex 19. */
++#define eagle_msdu_pg_lock()	do { hw_mutex_take(19); npu_barrier(); } while (0)
++#define eagle_msdu_pg_unlock()	do { npu_barrier(); hw_mutex_give(19); } while (0)
++
+ s32 eagle_msdu_pg_page_alloc(void)
+ {
+ 	u32 i, w, bit;
++	s32 res = -1;
+ 
++	eagle_msdu_pg_lock();
+ 	for (i = 0; i < EAGLE_MSDU_PG_PAGE_MAP_WORDS; i++) {
+ 		w = (eagle_msdu_pg_page_hint + i) &
+ 		    (EAGLE_MSDU_PG_PAGE_MAP_WORDS - 1);
+@@ -709,9 +717,11 @@ s32 eagle_msdu_pg_page_alloc(void)
+ 		bit = __builtin_ctz(eagle_msdu_pg_page_map[w]);
+ 		eagle_msdu_pg_page_map[w] &= ~(1u << bit);
+ 		eagle_msdu_pg_page_hint = w;
+-		return (s32)((w << 5) | bit);
++		res = (s32)((w << 5) | bit);
++		break;
+ 	}
+-	return -1;
++	eagle_msdu_pg_unlock();
++	return res;
+ }
+ 
+ void eagle_msdu_pg_page_free(u32 page_addr)
+@@ -721,7 +731,9 @@ void eagle_msdu_pg_page_free(u32 page_addr)
+ 
+ 	if ((delta & 0x7F) != 0 || id >= EAGLE_MSDU_PG_PAGE_COUNT)
+ 		return;
++	eagle_msdu_pg_lock();
+ 	eagle_msdu_pg_page_map[id >> 5] |= 1u << (id & 31);
++	eagle_msdu_pg_unlock();
+ }
+ #endif
+ 
+diff --git a/npu_wifi_eagle_dp.c b/npu_wifi_eagle_dp.c
+index b236832..6d9ad7a 100644
+--- a/npu_wifi_eagle_dp.c
++++ b/npu_wifi_eagle_dp.c
+@@ -1126,17 +1126,21 @@ static int eagle_ind_cmd_v3_handle(u8 *chaining)
+ 			count = (edata >> 4) & 0x7FF;
+ 			page_addr = REG32(elem);
+ 			for (j = 0; j < count; j++) {
+-				u32 page = (page_addr & 0x3FFFFFFF) |
+-					   NPU_ADDR_MASK;
+-				u32 rxd = page + (j % 5) * 24;
+-				u32 rxd1 = REG32(rxd + 4);
+-				u32 rxd3 = REG32(rxd + 12);
+-				u32 rxd4 = REG32(rxd + 16);
+-				u32 buf_id = rxd4 & 0xFFFF;
+-				u32 len = (rxd1 >> 16) & 0x3FFF;
+-				u32 info = (((rxd1 >> 30) & 1) ^ 1) |
+-					   (len << 3);
+-				u32 next_page = 0;
++				u32 page, rxd, rxd1, rxd3, rxd4;
++				u32 buf_id, len, info, next_page = 0;
++
++				if (page_addr == 0)
++					break;
++				page = (page_addr & 0x3FFFFFFF) |
++				       NPU_ADDR_MASK;
++				rxd = page + (j % 5) * 24;
++				rxd1 = REG32(rxd + 4);
++				rxd3 = REG32(rxd + 12);
++				rxd4 = REG32(rxd + 16);
++				buf_id = rxd4 & 0xFFFF;
++				len = (rxd1 >> 16) & 0x3FFF;
++				info = (((rxd1 >> 30) & 1) ^ 1) |
++				       (len << 3);
+ 
+ 				if ((rxd3 >> 25) & 1)
+ 					info |= 4;
+@@ -1171,9 +1175,10 @@ ack:
+ 	}
+ 
+ 	eagle_rxdmad_ridx = next;
+-	if (++eagle_rxdmad_kick < 0) {
+-		REG32(eagle_ind_cmd_pcie_base + 8) =
+-			next ? next - 1 : EAGLE_RX_RING_MAX_IDX;
++	if (++eagle_rxdmad_kick >= 16) {
++		if (eagle_ind_cmd_pcie_base != 0)
++			REG32(eagle_ind_cmd_pcie_base + 8) =
++				next ? next - 1 : EAGLE_RX_RING_MAX_IDX;
+ 		eagle_rxdmad_kick = 0;
+ 	}
+ 	return 0;
+@@ -1792,25 +1797,27 @@ static int eagle_msdu_pg_ring_fill_one(u32 idx)
+ 	slot = eagle_msdu_pg_ring_next[idx];
+ 	if (slot >= size)
+ 		slot = 0;
++	page_id = eagle_msdu_pg_page_alloc();
++	if (page_id < 0)
++		return -1;
+ 	if (slot == 0) {
+ 		eagle_msdu_pg_ring_gen[idx] =
+ 			(eagle_msdu_pg_ring_gen[idx] + 1) & 0xF;
+ 	}
+-	page_id = eagle_msdu_pg_page_alloc();
+-	if (page_id < 0)
+-		return -1;
+ 	gen = eagle_msdu_pg_ring_gen[idx];
+ 	desc = desc_base + 16 * slot;
+ 	REG32(desc) = (((((u32)page_id << 7) +
+ 			 eagle_dram_ba_node_addr) & 0x3FFFFFFF) |
+ 		       0x80000000);
+-	REG32(desc + 4) = 0x00800100;
+ 	REG32(desc + 8) = (u32)page_id << 16;
+ 	REG32(desc + 12) = gen << 28;
++	npu_barrier();
++	REG32(desc + 4) = 0x00800100;
++	npu_barrier();
+ 
+ 	slot++;
+ 	eagle_msdu_pg_ring_next[idx] = (slot >= size) ? 0 : (u16)slot;
+-	if (++eagle_msdu_pg_ring_kick[idx] < 0) {
++	if (++eagle_msdu_pg_ring_kick[idx] >= 16) {
+ 		REG32(eagle_msdu_pg_pcie_base_arr[idx] + 8) =
+ 			(slot >= size) ? size - 1 : slot - 1;
+ 		eagle_msdu_pg_ring_kick[idx] = 0;
+@@ -1839,6 +1846,13 @@ static void eagle_handle_rro_msdu_pg_ring(void)
+ 			if (eagle_msdu_pg_ring_fill_one(idx) != 0)
+ 				break;
+ 		}
++		if (eagle_msdu_pg_ring_kick[idx] > 0) {
++			u32 next = eagle_msdu_pg_ring_next[idx];
++
++			REG32(eagle_msdu_pg_pcie_base_arr[idx] + 8) =
++				(next == 0) ? size - 1 : next - 1;
++			eagle_msdu_pg_ring_kick[idx] = 0;
++		}
+ 	}
+ }
+ #endif
+@@ -2319,7 +2333,8 @@ void __attribute__((noreturn)) eagle_rx_refill_loop(void)
+ 		NPU_PROF(NP_ERFL, dbg.refill[1], eagle_rx_ring_sweep(1));
+ 		eagle_delay(100);
+ #ifdef MT7996_EAGLE
+-		eagle_handle_rro_msdu_pg_ring();
++		if (eagle_rro_state == 3)
++			eagle_handle_rro_msdu_pg_ring();
+ #endif
+ 	}
+ }
