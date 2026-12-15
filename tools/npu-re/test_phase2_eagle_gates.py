@@ -1328,6 +1328,19 @@ class TestPhase2EagleGates(unittest.TestCase):
         self.assertEqual(get_entries[9], "eagle_mail_get_mdc_lock")
         self.assertEqual(get_entries[10], "eagle_mail_get_npu_version")
 
+        # 5. Gate 2C HIL fix: eagle_tx_ring_desc[0..1] must be populated even when NPUTX=0
+        wifi_pre = _preprocess(WIFI_C, defs)
+        self.assertRegex(
+            wifi_pre,
+            r"eagle_tx_ring_desc\s*\[\s*0\s*\]\s*=\s*eagle_ring_desc_base\s*\(\s*3\s*\)",
+            "eagle_tx_ring_desc[0] must be initialized even under NPUTX=0",
+        )
+        self.assertRegex(
+            wifi_pre,
+            r"eagle_tx_ring_desc\s*\[\s*1\s*\]\s*=\s*eagle_ring_desc_base\s*\(\s*4\s*\)",
+            "eagle_tx_ring_desc[1] must be initialized even under NPUTX=0",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

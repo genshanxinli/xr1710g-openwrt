@@ -131,7 +131,7 @@ index a14ea2e..3e7f854 100644
  
  #if defined(WIFI_KITE) && defined(HAS_TR471)
 diff --git a/npu_wifi.c b/npu_wifi.c
-index 6dc48b2..d658830 100644
+index 6dc48b2..32e18ed 100644
 --- a/npu_wifi.c
 +++ b/npu_wifi.c
 @@ -48,7 +48,7 @@ static int wifi_mail_call(wifi_mail_fn_t fn, u32 *msg, const char *op)
@@ -184,3 +184,24 @@ index 6dc48b2..d658830 100644
  			return wifi_mail_exceed(msg, 3);
  		return wifi_mail_call(get_wait_func_table[msg[1]], msg, "get_wait");
  	case 4:
+@@ -144,7 +140,11 @@ void core0_wifi_init_wrapper(void)
+ 
+ #ifdef WIFI_EAGLE
+ 	eagle_rx_init();
+-#ifdef HAS_NPU_WIFI_TX
++	/*
++	 * Always populate eagle_tx_ring_desc[0..1] even when NPUTX=0:
++	 * Linux 7.4 mt7996/npu.c queries WLAN_FUNC_GET_WAIT_RXDESC_BASE for
++	 * rings 5 and 7 during L1 SER and rejects a zero base with -EIO.
++	 */
+ 	eagle_tx_ring_desc[0] = eagle_ring_desc_base(3);
+ 	eagle_tx_ring_desc[1] = eagle_ring_desc_base(4);
+ 	if (eagle_tx_ring_desc[0] == 0)
+@@ -154,7 +154,6 @@ void core0_wifi_init_wrapper(void)
+ 		npu_printf("%s:[ERROR]!!!! can't get tx ring1 desc base:%x\n",
+ 			   "npu_offload_wifi_tx_ring_init", 0);
+ #endif
+-#endif
+ 
+ #ifdef WIFI_EAGLE
+ 	eagle_msdu_pg_pool_init();
