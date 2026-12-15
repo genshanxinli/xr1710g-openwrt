@@ -1,0 +1,183 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: avoid spurious dead-val bus_hung on AP bringup
+
+During AP bringup (wifi reload / hostapd starting phy0.1-ap0), mt7996_run()
+sets MT76_STATE_RUNNING and queues mac_work before the PHY channel is fully
+configured and WFSYS band clocks settle. When mac_work reaches
+mt7996_mac_update_stats() and reads MT_TX_AGG_CNT(1, 0) (0x820fda28), a
+transient WFSYS clock/power transition can momentarily return 0xdead2117 on
+both the band MIB register and MT_SWDEF_MODE even though the PCIe link and
+always-on BAR0 CSRs (MT_TOP_MISC) are completely alive.
+
+Fix this in two places:
+1. In mt7996_confirm_bus_hung(), check always-on MT_TOP_MISC /
+   MT_WFDMA0_GLO_CFG first (fail fast if PCIe BAR0 itself is dead). When
+   always-on CSRs are alive and val == MT_PCIE_DEAD_VAL, retry MT_SWDEF_MODE
+   up to 5 times with udelay(200) (1 ms total) before declaring bus_hung.
+2. In mt7996_mac_work(), skip mt7996_mac_update_stats(phy) while the PHY
+   has no active channel (!mphy->chandef.chan) or is in MT76_RESET.
+3. Include the ring id and err in mt7996_npu_set_pcie_addr / offload /
+   tx_done_init failure logs to disambiguate NPU mailbox timeouts.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/rtnetlink.h>
+@@ -499,28 +500,10 @@
+ 		return true;
+ 	}
+ 
+-	/* Confirm 0xdead2117 against fixed-mapped WF_MCU_SYSRAM
+-	 * (MT_SWDEF_MODE/MT_SWDEF_SER_STATS at BAR0 0x8143c/0x81440) and
+-	 * fall back to < 0x100000 BAR0 CSRs so hardirq callers never touch
+-	 * remap registers or acquire spin_lock_bh(&dev->reg_lock).
++	/* Always check < 0x100000 always-on BAR0 CSRs first so a genuinely
++	 * dead PCIe link fails fast without touching remap registers or
++	 * acquiring spin_lock_bh(&dev->reg_lock).
+ 	 */
+-	if (val == MT_PCIE_DEAD_VAL) {
+-		check_reg = (offset == MT_SWDEF_MODE) ?
+-			    MT_SWDEF_SER_STATS : MT_SWDEF_MODE;
+-		check_addr = __mt7996_reg_addr(dev, check_reg);
+-		if (check_addr != INVALID_REG_ADDR) {
+-			check_val = bus_ops->rr(mdev, check_addr);
+-			if (mt7996_is_dead_bus_val(check_val)) {
+-				if (!atomic_read(&mdev->bus_hung))
+-					dev_err(mdev->dev,
+-						"bus_hung confirm: offset=0x%08x val=0x%08x pci_channel_offline=0 check_reg=0x%08x check_addr=0x%08x check_val=0x%08x\n",
+-						offset, val, check_reg,
+-						check_addr, check_val);
+-				return true;
+-			}
+-		}
+-	}
+-
+ 	check_reg = (offset == MT_TOP_MISC) ? MT_WFDMA0_GLO_CFG : MT_TOP_MISC;
+ 	check_addr = __mt7996_reg_addr(dev, check_reg);
+ 	if (check_addr != INVALID_REG_ADDR) {
+@@ -529,6 +512,40 @@
+ 			if (!atomic_read(&mdev->bus_hung))
+ 				dev_err(mdev->dev,
+ 					"bus_hung confirm: offset=0x%08x val=0x%08x pci_channel_offline=0 check_reg=0x%08x check_addr=0x%08x check_val=0x%08x\n",
++					offset, val, check_reg, check_addr,
++					check_val);
++			return true;
++		}
++	}
++
++	/* Confirm 0xdead2117 against fixed-mapped WF_MCU_SYSRAM
++	 * (MT_SWDEF_MODE/MT_SWDEF_SER_STATS at BAR0 0x8143c/0x81440).
++	 * Retry briefly because WFSYS clock/power transitions during AP
++	 * bringup can transiently return 0xdead2117 while always-on BAR0
++	 * CSRs remain healthy.
++	 */
++	if (val == MT_PCIE_DEAD_VAL) {
++		check_reg = (offset == MT_SWDEF_MODE) ?
++			    MT_SWDEF_SER_STATS : MT_SWDEF_MODE;
++		check_addr = __mt7996_reg_addr(dev, check_reg);
++		if (check_addr != INVALID_REG_ADDR) {
++			int retry;
++
++			for (retry = 0; retry < 5; retry++) {
++				check_val = bus_ops->rr(mdev, check_addr);
++				if (!mt7996_is_dead_bus_val(check_val)) {
++					dev_warn_ratelimited(mdev->dev,
++							     "transient 0xdead2117 at offset=0x%08x recovered on retry %d (check_reg=0x%08x check_val=0x%08x)\n",
++							     offset, retry,
++							     check_reg,
++							     check_val);
++					return false;
++				}
++				udelay(200);
++			}
++			if (!atomic_read(&mdev->bus_hung))
++				dev_err(mdev->dev,
++					"bus_hung confirm: offset=0x%08x val=0x%08x pci_channel_offline=0 check_reg=0x%08x check_addr=0x%08x check_val=0x%08x (after 5 retries)\n",
+ 					offset, val, check_reg, check_addr,
+ 					check_val);
+ 			return true;
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3545,7 +3545,8 @@
+ 	if (++mphy->mac_work_count == 5) {
+ 		mphy->mac_work_count = 0;
+ 
+-		mt7996_mac_update_stats(phy);
++		if (mphy->chandef.chan && !test_bit(MT76_RESET, &mphy->state))
++			mt7996_mac_update_stats(phy);
+ 
+ 		if (mt7996_is_primary_running_phy(phy) &&
+ 		    mt7996_dev_has_sta(dev)) {
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -115,7 +115,7 @@
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+-			 "failed setting NPU wlan PCIe desc addr\n");
++			 "failed setting NPU wlan PCIe desc addr (ring 5, err %d)\n", err);
+ 		return err;
+ 	}
+ 
+@@ -133,7 +133,7 @@
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+-			 "failed setting NPU wlan PCIe desc addr\n");
++			 "failed setting NPU wlan PCIe desc addr (ring 6, err %d)\n", err);
+ 		return err;
+ 	}
+ 
+@@ -151,7 +151,7 @@
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+-			 "failed setting NPU wlan PCIe desc addr\n");
++			 "failed setting NPU wlan PCIe desc addr (ring 7, err %d)\n", err);
+ 		return err;
+ 	}
+ 
+@@ -169,7 +169,7 @@
+ 				GFP_KERNEL);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+-			 "failed setting NPU wlan PCIe desc addr\n");
++			 "failed setting NPU wlan PCIe desc addr (ring 8, err %d)\n", err);
+ 		return err;
+ 	}
+ 
+@@ -551,7 +551,7 @@
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+-			 "failed setting NPU wlan PCIe desc addr\n");
++			 "failed setting NPU wlan PCIe desc addr (ring 0, err %d)\n", err);
+ 		return err;
+ 	}
+ 
+@@ -568,7 +568,7 @@
+ 
+ 	if (err)
+ 		dev_warn(dev->mt76.dev,
+-			 "failed setting NPU wlan PCIe desc addr\n");
++			 "failed setting NPU wlan PCIe desc addr (ring 1/2, err %d)\n", err);
+ 
+ 	return err;
+ }
+@@ -583,7 +583,7 @@
+ 				0, GFP_KERNEL);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+-			 "failed setting NPU wlan PCIe desc addr\n");
++			 "failed setting NPU wlan PCIe desc addr (ring 15, err %d)\n", err);
+ 		return err;
+ 	}
+ 
