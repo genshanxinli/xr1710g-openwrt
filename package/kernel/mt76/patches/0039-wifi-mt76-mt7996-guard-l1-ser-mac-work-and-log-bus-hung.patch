@@ -1,0 +1,112 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: guard L1 SER mac_work and log bus-hung confirm
+
+During NPU reload / L1 SER recovery, the reset worker unconditionally
+queued phy->mt76->mac_work for every PHY. On PHYs that are not running
+(not powered up / clocks disabled), the delayed work reached
+mt7996_phy_get_nf() and read MT_WF_PHYRX_CSD_IRPI, which could return a
+dead-bus value and trip the PCIe bus-hung path.
+
+Only queue mac_work for PHYs with MT76_STATE_RUNNING set in both the L1
+SER completion path of mt7996_mac_reset_work() and
+mt7996_reconfig_complete().
+
+Also log the triggering offset/value, pci_channel_offline state, and the
+verification register (check_reg/check_addr and its read value) once in
+mt7996_confirm_bus_hung() before bus_hung is set, so any remaining
+false-positive dead-bus read can be identified from a single dmesg line.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3077,8 +3077,9 @@
+ 	}
+ 
+ 	mt7996_for_each_phy(dev, phy)
+-		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+-					     MT7996_WATCHDOG_TIME);
++		if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
++			ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
++						     MT7996_WATCHDOG_TIME);
+ 	dev_info(dev->mt76.dev,"\n%s L1 SER recovery completed.",
+ 		 wiphy_name(dev->mt76.hw->wiphy));
+ 	if (npu_wdt) {
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -3699,8 +3699,9 @@
+ 
+ 	ieee80211_wake_queues(hw);
+ 	mt7996_for_each_phy(dev, phy)
+-		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+-					     MT7996_WATCHDOG_TIME);
++		if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
++			ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
++						     MT7996_WATCHDOG_TIME);
+ }
+ 
+ static int
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -485,11 +485,19 @@
+ 				    u32 offset, u32 val)
+ {
+ 	struct mt76_dev *mdev = &dev->mt76;
+-	u32 check_reg, check_addr;
++	u32 check_reg, check_addr, check_val;
++	bool offline = false;
+ 
+-	if (dev_is_pci(mdev->dev) &&
+-	    pci_channel_offline(to_pci_dev(mdev->dev)))
++	if (dev_is_pci(mdev->dev))
++		offline = pci_channel_offline(to_pci_dev(mdev->dev));
++
++	if (offline) {
++		if (!atomic_read(&mdev->bus_hung))
++			dev_err(mdev->dev,
++				"bus_hung confirm: offset=0x%08x val=0x%08x pci_channel_offline=1 check_reg=n/a check_val=n/a\n",
++				offset, val);
+ 		return true;
++	}
+ 
+ 	/* Confirm 0xdead2117 against fixed-mapped WF_MCU_SYSRAM
+ 	 * (MT_SWDEF_MODE/MT_SWDEF_SER_STATS at BAR0 0x8143c/0x81440) and
+@@ -500,16 +508,32 @@
+ 		check_reg = (offset == MT_SWDEF_MODE) ?
+ 			    MT_SWDEF_SER_STATS : MT_SWDEF_MODE;
+ 		check_addr = __mt7996_reg_addr(dev, check_reg);
+-		if (check_addr != INVALID_REG_ADDR &&
+-		    mt7996_is_dead_bus_val(bus_ops->rr(mdev, check_addr)))
+-			return true;
++		if (check_addr != INVALID_REG_ADDR) {
++			check_val = bus_ops->rr(mdev, check_addr);
++			if (mt7996_is_dead_bus_val(check_val)) {
++				if (!atomic_read(&mdev->bus_hung))
++					dev_err(mdev->dev,
++						"bus_hung confirm: offset=0x%08x val=0x%08x pci_channel_offline=0 check_reg=0x%08x check_addr=0x%08x check_val=0x%08x\n",
++						offset, val, check_reg,
++						check_addr, check_val);
++				return true;
++			}
++		}
+ 	}
+ 
+ 	check_reg = (offset == MT_TOP_MISC) ? MT_WFDMA0_GLO_CFG : MT_TOP_MISC;
+ 	check_addr = __mt7996_reg_addr(dev, check_reg);
+-	if (check_addr != INVALID_REG_ADDR &&
+-	    mt7996_is_dead_bus_val(bus_ops->rr(mdev, check_addr)))
+-		return true;
++	if (check_addr != INVALID_REG_ADDR) {
++		check_val = bus_ops->rr(mdev, check_addr);
++		if (mt7996_is_dead_bus_val(check_val)) {
++			if (!atomic_read(&mdev->bus_hung))
++				dev_err(mdev->dev,
++					"bus_hung confirm: offset=0x%08x val=0x%08x pci_channel_offline=0 check_reg=0x%08x check_addr=0x%08x check_val=0x%08x\n",
++					offset, val, check_reg, check_addr,
++					check_val);
++			return true;
++		}
++	}
+ 
+ 	return false;
+ }

@@ -1297,7 +1297,7 @@ class TestPhase2EagleGates(unittest.TestCase):
         # 2. Ring 15 txdone index publish must guard eagle_txdone_ring_cnt > 0
         #    (and omit txdone write entirely under NPU_DISABLE_WIFI_TX).
         pcie_body = extract_function_body(eagle_pre, "npu_set_pcie_base_eagle")
-        if "NPU_DISABLE_WIFI_TX" in defs:
+        if any("NPU_DISABLE_WIFI_TX" in d for d in defs):
             self.assertNotRegex(
                 pcie_body,
                 r"eagle_txdone_ring_cnt\s*-\s*1",
@@ -1310,16 +1310,16 @@ class TestPhase2EagleGates(unittest.TestCase):
                 "ring 15 must guard eagle_txdone_ring_cnt > 0 before subtracting 1",
             )
 
-        # 3. MT7996 TX ring depth/mask = 512 / 0x1FF, no hardcoded 0x7FF0 in dp.c
+        # 3. MT7996 TX ring depth/mask is per-band (512/1024), no hardcoded 0x7FF0 in dp.c
         self.assertRegex(
             wifi_h,
-            r"#ifdef\s+MT7996_EAGLE\s+#define\s+EAGLE_TX_RING_MASK\s+0x1FF\s+#define\s+EAGLE_TX_RING_ENTRIES\s+512",
-            "MT7996_EAGLE must use 512-entry (0x1FF) TX ring depth/mask",
+            r"#ifdef\s+MT7996_EAGLE[\s\S]*?#define\s+EAGLE_TX_RING_MASK_BAND\s*\(\s*b\s*\)",
+            "MT7996_EAGLE must define per-band EAGLE_TX_RING_MASK_BAND(b)",
         )
         self.assertNotRegex(
             eagle_dp_src,
             r"&\s*0x7FF0\b",
-            "npu_wifi_eagle_dp.c must use EAGLE_TX_RING_BYTE_MASK, not hardcoded 0x7FF0",
+            "npu_wifi_eagle_dp.c must use EAGLE_TX_RING_BYTE_MASK_BAND(band), not hardcoded 0x7FF0",
         )
 
         # 4. Eagle get_wait_func_table[8..9] matches Linux 7.4 / KITE order
@@ -1340,6 +1340,103 @@ class TestPhase2EagleGates(unittest.TestCase):
             r"eagle_tx_ring_desc\s*\[\s*1\s*\]\s*=\s*eagle_ring_desc_base\s*\(\s*4\s*\)",
             "eagle_tx_ring_desc[1] must be initialized even under NPUTX=0",
         )
+
+    def test_20_gate3_tx_ring_depth_and_dma_bounds(self):
+        """Gate 3 (NPUTX=1) TDD lock: per-band TX ring depth (512/1024),
+        DMA-bounded eagle_tx_buf_space_clear (128K/256K), bounded
+        eagle_tx_stage_init, and null-base guards in TX datapath."""
+        defs = _build_defines()
+        wifi_h = _strip_comments(_read(WIFI_H))
+        eagle_c_src = _strip_comments(_read(EAGLE_C))
+        eagle_dp_src = _strip_comments(_read(EAGLE_DP_C))
+        eagle_pre = _preprocess(EAGLE_C, defs)
+        dp_pre = _preprocess(EAGLE_DP_C, defs)
+
+        # 1. Per-band TX ring macros for MT7996_EAGLE: Band 0 = 512 (0x1FF), Band 1 (MT_BAND2) = 1024 (0x3FF)
+        self.assertRegex(
+            wifi_h,
+            r"#define\s+EAGLE_TX_RING_ENTRIES_BAND\s*\(\s*b\s*\)\s*\(\s*\(b\)\s*\?\s*1024u?\s*:\s*512u?\s*\)",
+            "MT7996_EAGLE must define EAGLE_TX_RING_ENTRIES_BAND(b) as 512 (band0) / 1024 (band1)",
+        )
+        self.assertRegex(
+            wifi_h,
+            r"#define\s+EAGLE_TX_RING_MASK_BAND\s*\(\s*b\s*\)\s*\(\s*\(b\)\s*\?\s*0x3FFu?\s*:\s*0x1FFu?\s*\)",
+            "MT7996_EAGLE must define EAGLE_TX_RING_MASK_BAND(b) as 0x1FF (band0) / 0x3FF (band1)",
+        )
+        self.assertRegex(
+            wifi_h,
+            r"#define\s+EAGLE_TX_BUF_SPACE_SIZE_BAND\s*\(\s*b\s*\)",
+            "MT7996_EAGLE must define per-band EAGLE_TX_BUF_SPACE_SIZE_BAND(b)",
+        )
+
+        # 2. No leftover single-band EAGLE_TX_RING_MASK/ENTRIES in eagle.c or eagle_dp.c
+        self.assertNotRegex(
+            eagle_dp_src,
+            r"\bEAGLE_TX_RING_(?:BYTE_)?MASK\b(?!_BAND)",
+            "npu_wifi_eagle_dp.c must use EAGLE_TX_RING_MASK_BAND / EAGLE_TX_RING_BYTE_MASK_BAND",
+        )
+        self.assertNotRegex(
+            eagle_c_src,
+            r"\bEAGLE_TX_RING_ENTRIES\b(?!_BAND)",
+            "npu_wifi_eagle.c must use EAGLE_TX_RING_ENTRIES_BAND(band)",
+        )
+
+        # 3. eagle_tx_buf_space_clear takes explicit size (no fixed 0x80000 overflow)
+        clear_body = extract_function_body(eagle_pre, "eagle_tx_buf_space_clear")
+        self.assertNotRegex(
+            clear_body,
+            r"0x80000\b",
+            "eagle_tx_buf_space_clear must not hardcode 0x80000 (overflows MT7996 128K/256K DMA)",
+        )
+        set_txbuf_body = extract_function_body(
+            eagle_pre, "npu_set_tx_ring_buf_space_phy_base_eagle"
+        )
+        self.assertRegex(
+            set_txbuf_body,
+            r"eagle_tx_buf_space_clear\s*\(\s*base\s*,\s*(?:0x20000|\(+\s*0\s*\)\s*\?\s*1024u?\s*:\s*512u?\s*\)\s*\*\s*256)",
+            "PG0 (Band 0) must clear 512*256 (0x20000 B), not 512 KB",
+        )
+        self.assertRegex(
+            set_txbuf_body,
+            r"eagle_tx_buf_space_clear\s*\(\s*base\s*,\s*(?:0x40000|\(+\s*1\s*\)\s*\?\s*1024u?\s*:\s*512u?\s*\)\s*\*\s*256)",
+            "PG1/PG2 (Band 2) must clear 1024*256 (0x40000 B), not 512 KB",
+        )
+
+        # 4. eagle_tx_stage_init must not have an unbounded spin-wait on npu_tx_pkt_buf_addr
+        stage_init_body = extract_function_body(eagle_pre, "eagle_tx_stage_init")
+        self.assertNotRegex(
+            stage_init_body,
+            r"while\s*\(\s*npu_tx_pkt_buf_addr\s*==\s*0\s*\)",
+            "eagle_tx_stage_init must not spin forever inside hart 0 mailbox handler",
+        )
+
+        # 5. Null-base guards in TX datapath functions
+        for fn in (
+            "eagle_tx_ring_fill",
+            "eagle_tdma_to_wifi",
+            "eagle_tx_ring_room",
+        ):
+            body = extract_function_body(dp_pre, fn)
+            self.assertRegex(
+                body,
+                r"==\s*0",
+                f"{fn} must guard against uninitialized/zero ring or buffer base",
+            )
+        # eagle_tx_ring_fill_fast is guarded under #ifdef HAS_ID_BATCH; verify in source
+        fast_body = extract_function_body(eagle_dp_src, "eagle_tx_ring_fill_fast")
+        self.assertRegex(
+            fast_body,
+            r"==\s*0",
+            "eagle_tx_ring_fill_fast must guard against uninitialized/zero ring or buffer base",
+        )
+        if not any("NPU_DISABLE_WIFI_TX" in d for d in defs):
+            for fn in ("eagle_tx_stage", "eagle_tx_ring_push"):
+                body = extract_function_body(dp_pre, fn)
+                self.assertRegex(
+                    body,
+                    r"eagle_stage_base\s*\[\s*band\s*\]\s*==\s*0",
+                    f"{fn} must guard against eagle_stage_base[band] == 0",
+                )
 
 
 if __name__ == "__main__":
