@@ -1,0 +1,16 @@
+gate	status	detail
+PREFLIGHT	PASS	volatile_tmp=/tmp/xr1710g-hil-live
+K1-G2	PASS	baseline_captured
+K1-G3	PASS	module_loaded
+K1-G4	PASS	debugfs_readable
+K1-G6	PASS	reload_5x_clean
+K2-G3-DEV	PASS	char_dev_present
+K2-G3-XRBOX	PASS	xr_box_ctl_status_ok
+K2-G3-CGROUP2	PASS	selfcheck_ok
+N1-NPUTX0	PASS	switched_and_sampled_token_info
+N1-NPUTX1	PASS	switched_and_sampled_token_info
+N2-B0	SKIP	set_BENCH_B0_CMD_for_b0_baseline
+N2-B1-B7	SKIP	missing_/tmp/bench_b1_b7.py
+G9-DMA-POOL	PASS	nslabs=1024,hiwater=0,used_pct=0.0000,full_events=0
+G10-CGROUP2	PASS	cpu=0.000000,rss_mib=0.000
+XR-CERT-INPUT	PASS	fail_closed_metrics_log_and_json_emitted

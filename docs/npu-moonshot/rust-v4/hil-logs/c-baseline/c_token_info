@@ -1,0 +1,21 @@
+=== Token Pool ===
+  token_count:     0 / 16384 (SW in-flight / pool size)
+  token_start:     8192
+  wed_token_count: 0
+  rx_token_size:   32768
+
+=== NPU Offload ===
+  status:          active
+  hw_token_range:  0 - 8191 (NPU firmware)
+  sw_token_range:  8192 - 24575 (host driver)
+
+=== NPU Queues ===
+     queue |  ndesc | queued |   head |   tail |
+  npu_rx0  |    512 |    511 |     65 |     66 |
+  npu_rx1  |    512 |    511 |     60 |     61 |
+
+=== TX Queues (per-band) ===
+     band |   type |  ndesc | queued |   head |   tail |
+  band 0  |    npu |   1024 |      0 |    790 |    790 |
+  band 1  |    npu |    512 |      0 |     58 |     58 |
+  band 2  |    npu |    512 |      0 |     58 |     58 |

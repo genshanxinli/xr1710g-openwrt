@@ -1,0 +1,338 @@
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd034]
+[    0.000000] Linux version 7.4-rc4 (lishujun@LISHUJUN) (aarch64-openwrt-linux-musl-gcc (OpenWrt GCC 15.3.0 toolchain-34bb5df7f3) 15.3.0, GNU ld (GNU Binutils) 2.46.1) #0 SMP PREEMPT Tue Dec 15 14:56:38 2026
+[    0.000000] KASLR enabled
+[    0.000000] Machine model: Gemtek XR1710G (UBI)
+[    0.000000] earlycon: ns16550 MMIO32:0x000000001fbf0000 (options '115200n8')
+[    0.000000] printk: legacy bootconsole [ns16550] enabled
+[    0.000000] Reserved memory: created DMA memory pool at 0x00000000bf400000, size 12288 KiB
+[    0.000000] OF: reserved mem: initialized node npu-dma, compatible id shared-dma-pool
+[    0.000000] OF: reserved mem: 0x00000000bf400000..0x00000000bfffffff (12288 KiB) nomap non-reusable npu-dma
+[    0.000000] OF: reserved mem: 0x0000000080000000..0x00000000801fffff (2048 KiB) nomap non-reusable atf@80000000
+[    0.000000] OF: reserved mem: 0x0000000084000000..0x00000000849fffff (10240 KiB) nomap non-reusable npu-binary@84000000
+[    0.000000] OF: reserved mem: 0x0000000086ff0000..0x0000000086ffffff (64 KiB) nomap non-reusable ramoops@86ff0000
+[    0.000000] OF: reserved mem: 0x0000000087000000..0x0000000088ffffff (32768 KiB) nomap non-reusable qdma0-buf@87000000
+[    0.000000] OF: reserved mem: 0x0000000089000000..0x0000000089ffffff (16384 KiB) nomap non-reusable qdma1-buf@89000000
+[    0.000000] OF: reserved mem: 0x000000008a000000..0x000000008cbfffff (45056 KiB) nomap non-reusable npu-pkt@8a000000
+[    0.000000] OF: reserved mem: 0x000000008cc00000..0x0000000090bfffff (65536 KiB) nomap non-reusable npu-txpkt@8cc00000
+[    0.000000] OF: reserved mem: 0x0000000090c00000..0x0000000090c06fff (28 KiB) nomap non-reusable npu-txbufid@90c00000
+[    0.000000] OF: reserved mem: 0x0000000090c07000..0x0000000090e06fff (2048 KiB) nomap non-reusable npu-ba@90c07000
+[    0.000000] psci: probing for conduit method from DT.
+[    0.000000] psci: PSCIv1.1 detected in firmware.
+[    0.000000] psci: Using standard PSCI v0.2 function IDs
+[    0.000000] psci: MIGRATE_INFO_TYPE not supported.
+[    0.000000] psci: SMC Calling Convention v1.2
+[    0.000000] Zone ranges:
+[    0.000000]   DMA      [mem 0x0000000080000000-0x00000000ffffffff]
+[    0.000000]   DMA32    empty
+[    0.000000]   Normal   empty
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000080000000-0x00000000801fffff]
+[    0.000000]   node   0: [mem 0x0000000080200000-0x0000000083ffffff]
+[    0.000000]   node   0: [mem 0x0000000084000000-0x00000000849fffff]
+[    0.000000]   node   0: [mem 0x0000000084a00000-0x0000000086feffff]
+[    0.000000]   node   0: [mem 0x0000000086ff0000-0x0000000090e06fff]
+[    0.000000]   node   0: [mem 0x0000000090e07000-0x00000000bf3fffff]
+[    0.000000]   node   0: [mem 0x00000000bf400000-0x00000000bfffffff]
+[    0.000000]   node   0: [mem 0x00000000c0000000-0x00000000ffffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000080000000-0x00000000ffffffff]
+[    0.000000] percpu: Embedded 22 pages/cpu s49752 r8192 d32168 u90112
+[    0.000000] pcpu-alloc: s49752 r8192 d32168 u90112 alloc=22*4096
+[    0.000000] pcpu-alloc: [0] 0 [0] 1 [0] 2 [0] 3 
+[    0.000000] CPU features: detected: GICv3 CPU interface
+[    0.000000] CPU features: kernel page table isolation disabled by kernel configuration
+[    0.000000] alternatives: applying boot alternatives
+[    0.000000] Kernel command line: console=ttyS0,115200 earlycon loglevel=4 ubi.block=0,fit root=/dev/fit0 rootwait
+[    0.000000] printk: log buffer data + meta data: 131072 + 458752 = 589824 bytes
+[    0.000000] Dentry cache hash table entries: 262144 (order: 9, 2097152 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size adjusted to 2MB
+[    0.000000] software IO TLB: area num 4.
+[    0.000000] software IO TLB: mapped [mem 0x00000000fd600000-0x00000000fd800000] (2MB)
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 524288
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=4, Nodes=1
+[    0.000000] rcu: Hierarchical RCU implementation.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+[    0.000000] RCU Tasks: Setting shift to 2 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=4.
+[    0.000000] NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+[    0.000000] GICv3: GIC: Using split EOI/Deactivate mode
+[    0.000000] GICv3: 256 SPIs implemented
+[    0.000000] GICv3: 0 Extended SPIs implemented
+[    0.000000] Root IRQ handler: gic_handle_irq
+[    0.000000] GICv3: GICv3 features: 16 PPIs
+[    0.000000] GICv3: GICD_CTLR.DS=0, SCR_EL3.FIQ=0
+[    0.000000] GICv3: CPU0: found redistributor 0 region 0:0x0000000009080000
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
+[    0.000000] arch_timer: cp15 timer running at 25.00MHz (phys).
+[    0.000000] clocksource: arch_sys_counter: mask: 0xffffffffffffff max_cycles: 0x5c40939b5, max_idle_ns: 440795202646 ns
+[    0.000000] sched_clock: 56 bits at 25MHz, resolution 40ns, wraps every 4398046511100ns
+[    0.000502] Calibrating delay loop (skipped), value calculated using timer frequency.. 50.00 BogoMIPS (lpj=100000)
+[    0.000516] pid_max: default: 32768 minimum: 301
+[    0.004874] Mount-cache hash table entries: 4096 (order: 3, 32768 bytes, linear)
+[    0.004891] Mountpoint-cache hash table entries: 4096 (order: 3, 32768 bytes, linear)
+[    0.005958] VFS: Finished mounting rootfs on nullfs
+[    0.010724] rcu: Hierarchical SRCU implementation.
+[    0.010740] rcu: 	Max phase no-delay instances is 1000.
+[    0.010940] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
+[    0.011366] smp: Bringing up secondary CPUs ...
+[    0.012016] GICv3: CPU1: found redistributor 1 region 0:0x00000000090a0000
+[    0.012069] CPU1: Booted secondary processor 0x0000000001 [0x410fd034]
+[    0.012822] GICv3: CPU2: found redistributor 2 region 0:0x00000000090c0000
+[    0.012863] CPU2: Booted secondary processor 0x0000000002 [0x410fd034]
+[    0.013618] GICv3: CPU3: found redistributor 3 region 0:0x00000000090e0000
+[    0.013660] CPU3: Booted secondary processor 0x0000000003 [0x410fd034]
+[    0.013772] smp: Brought up 1 node, 4 CPUs
+[    0.013789] SMP: Total of 4 processors activated.
+[    0.013793] CPU: All CPU(s) started at EL2
+[    0.013798] CPU features: detected: 32-bit EL0 Support
+[    0.013804] CPU features: detected: CRC32 instructions
+[    0.013814] CPU features: detected: PMUv3
+[    0.013850] alternatives: applying system-wide alternatives
+[    0.014171] CPU features: emulated: Privileged Access Never (PAN) using TTBR0_EL1 switching
+[    0.014923] Memory: 1824628K/2097152K available (9984K kernel code, 814K rwdata, 3028K rodata, 25856K init, 281K bss, 268892K reserved, 0K cma-reserved)
+[    0.020882] posixtimers hash table entries: 2048 (order: 3, 32768 bytes, linear)
+[    0.020974] futex hash table entries: 1024 (65536 bytes on 1 NUMA nodes, total 64 KiB, linear).
+[    0.021085] 2G module region forced by RANDOMIZE_MODULE_REGION_FULL
+[    0.021098] 0 pages in range for non-PLT usage
+[    0.021102] 514256 pages in range for PLT usage
+[    0.025068] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.025587] DMA: preallocated 256 KiB GFP_KERNEL|GFP_DMA pool for atomic allocations
+[    0.026508] thermal_sys: Registered thermal governor 'step_wise'
+[    0.026625] hw-breakpoint: found 6 breakpoint and 4 watchpoint registers.
+[    0.026745] ASID allocator initialised with 65536 entries
+[    0.027244] pstore: Using crash dump compression: deflate
+[    0.027256] printk: legacy console [ramoops-1] enabled
+[    0.027368] pstore: Registered ramoops as persistent store backend
+[    0.027373] ramoops: using 0x10000@0x86ff0000, ecc: 0
+[    0.030032] /soc/interrupt-controller@9000000: Fixed dependency cycle(s) with /soc/interrupt-controller@9000000
+[    0.033002] /soc/pcie@1fc00000: Fixed dependency cycle(s) with /soc/pcie@1fc00000/interrupt-controller
+[    0.033233] /soc/pcie@1fc40000: Fixed dependency cycle(s) with /soc/pcie@1fc40000/interrupt-controller
+[    0.052300] clocksource: Switched to clocksource arch_sys_counter
+[    0.055654] NET: Registered PF_INET protocol family
+[    0.055811] IP idents hash table entries: 32768 (order: 6, 262144 bytes, linear)
+[    0.058614] tcp_listen_portaddr_hash hash table entries: 1024 (order: 2, 16384 bytes, linear)
+[    0.058654] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.058674] TCP established hash table entries: 16384 (order: 5, 131072 bytes, linear)
+[    0.058791] TCP bind hash table entries: 16384 (order: 7, 524288 bytes, linear)
+[    0.059294] TCP: Hash tables configured (established 16384 bind 16384)
+[    0.059662] MPTCP token hash table entries: 2048 (order: 4, 49152 bytes, linear)
+[    0.059861] UDP hash table entries: 1024 (order: 4, 65536 bytes, linear)
+[    0.060228] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.060266] PCI: CLS 0 bytes, default 64
+[    0.060900] NET: Registered PF_INET6 protocol family
+[    0.062287] Segment Routing with IPv6
+[    0.062343] In-situ OAM (IOAM) with IPv6
+[    0.066067] workingset: timestamp_bits=46 (anon: 41) max_order=19 bucket_order=0 (anon: 0)
+[    0.073895] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[    0.073947] jffs2: version 2.2 (NAND) (SUMMARY) (LZMA) (RTIME) (CMODE_PRIORITY) (c) 2001-2006 Red Hat, Inc.
+[    0.081260] mtk-pcie-gen3 1fc40000.pcie: host bridge /soc/pcie@1fc40000 ranges:
+[    0.081265] mtk-pcie-gen3 1fc00000.pcie: host bridge /soc/pcie@1fc00000 ranges:
+[    0.081310] mtk-pcie-gen3 1fc40000.pcie:      MEM 0x0028000000..0x002bffffff -> 0x0028000000
+[    0.081310] mtk-pcie-gen3 1fc00000.pcie:      MEM 0x0020000000..0x0023ffffff -> 0x0020000000
+[    0.081366] airoha-cpu-pmdomain 1efbe000.cpufreq: ATF SMC not available, using direct PLL programming
+[    0.081379] airoha-cpu-pmdomain 1efbe000.cpufreq: CPU frequency: 1200 MHz
+[    0.082899] Serial: 8250/16550 driver, 5 ports, IRQ sharing enabled
+[    0.085343] printk: console [ttyS0] disabled
+[    0.085859] 1fbf0000.serial: ttyS0 MMIO32:0x000000001fbf0000 (irq = 17, base_baud = 115200) is a 16550
+[    0.085942] printk: console [ttyS0] enabled
+[    0.085961] printk: legacy bootconsole [ns16550] disabled
+[    0.090677] random: crng init done
+[    0.095269] spi-nand spi0.0: Winbond SPI NAND was found.
+[    0.095291] spi-nand spi0.0: 512 MiB, block size: 128 KiB, page size: 2048, OOB size: 128
+[    0.157858] 4 fixed-partitions partitions found on MTD device spi0.0
+[    0.158141] Creating 4 MTD partitions on "spi0.0":
+[    0.158153] 0x000000000000-0x000000600000 : "vendor"
+[    0.170984] 0x000000600000-0x000000700000 : "chainloader"
+[    0.173756] 0x000000700000-0x00001be00000 : "ubi"
+[    0.512615] mtk-pcie-gen3 1fc40000.pcie: PCI host bridge to bus 0002:00
+[    0.512641] pci_bus 0002:00: root bus resource [bus 00-ff]
+[    0.512653] pci_bus 0002:00: root bus resource [mem 0x28000000-0x2bffffff]
+[    0.512692] pci 0002:00:00.0: [14c3:6899] type 01 class 0x060400 PCIe Root Port
+[    0.512713] pci 0002:00:00.0: BAR 0 [mem 0x00000000-0x00007fff 64bit]
+[    0.512724] pci 0002:00:00.0: PCI bridge to [bus 00]
+[    0.512735] pci 0002:00:00.0:   bridge window [io  0x0000-0x0fff]
+[    0.512744] pci 0002:00:00.0:   bridge window [mem 0x00000000-0x000fffff]
+[    0.512756] pci 0002:00:00.0:   bridge window [mem 0x00000000-0x000fffff 64bit pref]
+[    0.512804] pci 0002:00:00.0: PME# supported from D0 D3hot D3cold
+[    0.514624] pci 0002:00:00.0: bridge configuration invalid ([bus 00-00]), reconfiguring
+[    0.514775] pci 0002:01:00.0: [14c3:7991] type 00 class 0x028000 PCIe Endpoint
+[    0.514835] pci 0002:01:00.0: BAR 0 [mem 0x00000000-0x001fffff 64bit pref]
+[    0.514849] pci 0002:01:00.0: BAR 2 [mem 0x00000000-0x00007fff 64bit]
+[    0.514957] pci 0002:01:00.0: PME# supported from D0 D3hot D3cold
+[    0.515025] pci 0002:01:00.0: 4.000 Gb/s available PCIe bandwidth, limited by 5.0 GT/s PCIe x1 link at 0002:00:00.0 (capable of 15.752 Gb/s with 8.0 GT/s PCIe x2 link)
+[    0.520337] pci 0002:01:00.0: ASPM: default states L0s L1
+[    0.520392] pci_bus 0002:01: busn_res: [bus 01-ff] end is updated to 01
+[    0.520431] pci 0002:00:00.0: bridge window [mem 0x28000000-0x281fffff 64bit pref]: assigned
+[    0.520443] pci 0002:00:00.0: bridge window [mem 0x28200000-0x282fffff]: assigned
+[    0.520454] pci 0002:00:00.0: BAR 0 [mem 0x28300000-0x28307fff 64bit]: assigned
+[    0.520470] pci 0002:01:00.0: BAR 0 [mem 0x28000000-0x281fffff 64bit pref]: assigned
+[    0.520488] pci 0002:01:00.0: BAR 2 [mem 0x28200000-0x28207fff 64bit]: assigned
+[    0.520505] pci 0002:00:00.0: PCI bridge to [bus 01]
+[    0.520514] pci 0002:00:00.0:   bridge window [mem 0x28200000-0x282fffff]
+[    0.520524] pci 0002:00:00.0:   bridge window [mem 0x28000000-0x281fffff 64bit pref]
+[    0.520535] pci_bus 0002:00: resource 4 [mem 0x28000000-0x2bffffff]
+[    0.520544] pci_bus 0002:01: resource 1 [mem 0x28200000-0x282fffff]
+[    0.520552] pci_bus 0002:01: resource 2 [mem 0x28000000-0x281fffff 64bit pref]
+[    0.520737] pcieport 0002:00:00.0: enabling device (0000 -> 0002)
+[    0.522612] pcieport 0002:00:00.0: PME: Signaling with IRQ 20
+[    0.523105] pcieport 0002:00:00.0: AER: enabled with IRQ 20
+[    1.066250] ubi0: default fastmap pool size: 175
+[    1.066271] ubi0: default fastmap WL pool size: 87
+[    1.066277] ubi0: attaching mtd2
+[    1.252436] ubi0: attached by fastmap
+[    1.252461] ubi0: fastmap pool size: 175
+[    1.252468] ubi0: fastmap WL pool size: 87
+[    1.262368] ubi0: attached mtd2 (name "ubi", size 439 MiB)
+[    1.262404] ubi0: PEB size: 131072 bytes (128 KiB), LEB size: 126976 bytes
+[    1.262413] ubi0: min./max. I/O unit sizes: 2048/2048, sub-page size 2048
+[    1.262420] ubi0: VID header offset: 2048 (aligned 2048), data offset: 4096
+[    1.262427] ubi0: good PEBs: 3512, bad PEBs: 0, corrupted PEBs: 0
+[    1.262434] ubi0: user volume: 6, internal volumes: 1, max. volumes count: 128
+[    1.262441] ubi0: max/mean erase counter: 4/2, WL threshold: 4096, image sequence number: 0
+[    1.262448] ubi0: available PEBs: 0, total reserved PEBs: 3512, PEBs reserved for bad PEB handling: 80
+[    1.262479] ubi0: background thread "ubi_bgt0d" started, PID 193
+[    1.263013] block ubiblock0_0: created from ubi0:0(fit)
+[    1.263976] 0x00001be00000-0x000020000000 : "reserved_bmt"
+[    1.459215] qdma_eth0 (dummy): netif_napi_add_weight_locked() called with weight 128
+[    1.472519] mtk-pcie-gen3 1fc00000.pcie: PCI host bridge to bus 0000:00
+[    1.472547] pci_bus 0000:00: root bus resource [bus 00-ff]
+[    1.472559] pci_bus 0000:00: root bus resource [mem 0x20000000-0x23ffffff]
+[    1.472637] pci 0000:00:00.0: [14c3:6899] type 01 class 0x060400 PCIe Root Port
+[    1.472661] pci 0000:00:00.0: BAR 0 [mem 0x00000000-0x00007fff 64bit]
+[    1.472672] pci 0000:00:00.0: PCI bridge to [bus 00]
+[    1.472683] pci 0000:00:00.0:   bridge window [io  0x0000-0x0fff]
+[    1.472692] pci 0000:00:00.0:   bridge window [mem 0x00000000-0x000fffff]
+[    1.472704] pci 0000:00:00.0:   bridge window [mem 0x00000000-0x000fffff 64bit pref]
+[    1.472761] pci 0000:00:00.0: PME# supported from D0 D3hot D3cold
+[    1.474841] pci 0000:00:00.0: bridge configuration invalid ([bus 00-00]), reconfiguring
+[    1.475095] pci 0000:01:00.0: [14c3:7990] type 00 class 0x028000 PCIe Endpoint
+[    1.475152] pci 0000:01:00.0: BAR 0 [mem 0x00000000-0x001fffff 64bit pref]
+[    1.475167] pci 0000:01:00.0: BAR 2 [mem 0x00000000-0x00007fff 64bit]
+[    1.475267] pci 0000:01:00.0: PME# supported from D0 D3hot D3cold
+[    1.480568] pci 0000:01:00.0: ASPM: default states L0s L1
+[    1.480727] pci_bus 0000:01: busn_res: [bus 01-ff] end is updated to 01
+[    1.480836] pci 0000:00:00.0: bridge window [mem 0x20000000-0x201fffff 64bit pref]: assigned
+[    1.480852] pci 0000:00:00.0: bridge window [mem 0x20200000-0x202fffff]: assigned
+[    1.480863] pci 0000:00:00.0: BAR 0 [mem 0x20300000-0x20307fff 64bit]: assigned
+[    1.480883] pci 0000:01:00.0: BAR 0 [mem 0x20000000-0x201fffff 64bit pref]: assigned
+[    1.480902] pci 0000:01:00.0: BAR 2 [mem 0x20200000-0x20207fff 64bit]: assigned
+[    1.480920] pci 0000:00:00.0: PCI bridge to [bus 01]
+[    1.480933] pci 0000:00:00.0:   bridge window [mem 0x20200000-0x202fffff]
+[    1.480946] pci 0000:00:00.0:   bridge window [mem 0x20000000-0x201fffff 64bit pref]
+[    1.480959] pci_bus 0000:00: resource 4 [mem 0x20000000-0x23ffffff]
+[    1.480968] pci_bus 0000:01: resource 1 [mem 0x20200000-0x202fffff]
+[    1.480977] pci_bus 0000:01: resource 2 [mem 0x20000000-0x201fffff 64bit pref]
+[    1.481529] pcieport 0000:00:00.0: enabling device (0000 -> 0002)
+[    1.483955] pcieport 0000:00:00.0: PME: Signaling with IRQ 30
+[    1.484729] pcieport 0000:00:00.0: AER: enabled with IRQ 30
+[    1.559742] airoha-npu 1e900000.npu: assigned reserved memory node npu-dma
+[    1.768430] airoha-npu 1e900000.npu: NPU fw version: 0.8
+[    1.768730] i2c_dev: i2c /dev entries driver
+[    1.769133] i2c-mt7621 1fbf8000.i2c0: clock 100 kHz
+[    1.792271] airoha-wdt 1fbf0100.watchdog: SCU PMC=0xc0010000 WF0=0x57445450 WDG_RST_R=1 SYS_RST_R=1 bootstatus=0x0
+[    1.794658] SMCCC: SOC_ID: ARCH_SOC_ID not implemented, skipping ....
+[    1.795966] hw perfevents: enabled with armv8_cortex_a53 PMU driver, 7 (0,8000003f) counters available
+[    1.797216] NET: Registered PF_PACKET protocol family
+[    1.797331] watchdog: NMI not fully supported
+[    1.797338] watchdog: Hard watchdog permanently disabled
+[    1.797701] 8021q: 802.1Q VLAN Support v1.8
+[    1.812840] FIT: Detected U-Boot 2026.07-OpenWrt-r38736+2-a3fda24cc5
+[    1.812865] FIT: Selected configuration: "config-1" (OpenWrt gemtek_xr1710g-ubi)
+[    1.812887] FIT:           kernel sub-image 0x00001000..0x00702547 "kernel-1" (ARM64 OpenWrt Linux-7.4-rc4) 
+[    1.812911] FIT:          flat_dt sub-image 0x00703000..0x0070b0d4 "fdt-1" (ARM64 OpenWrt gemtek_xr1710g-ubi device tree blob) 
+[    1.812932] FIT:       filesystem sub-image 0x0070c000..0x0115efff "rootfs-1" (ARM64 OpenWrt gemtek_xr1710g-ubi rootfs) 
+[    1.813427] block ubiblock0_0: mapped 1 uImage.FIT filesystem sub-image as /dev/fit0
+[    1.952562] clk: Disabling unused clocks
+[    1.952607] PM: genpd: Disabling unused power domains
+[    1.972794] Freeing unused kernel memory: 25856K
+[    2.003018] Checked W+X mappings: passed, no W+X pages found
+[    2.003046] Run /init as init process
+[    2.003052]   with arguments:
+[    2.003056]     /init
+[    2.003060]   with environment:
+[    2.003064]     HOME=/
+[    2.003068]     TERM=linux
+[    2.238574] init: Console is alive
+[    2.238739] init: - watchdog -
+[    2.247424] kmodloader: loading kernel modules from /etc/modules-boot.d/*
+[    2.254475] gpio_button_hotplug: loading out-of-tree module taints kernel.
+[    3.265147] RTL8261BE 10Gbps PHY mt7530-0:05: PMA low-power suspend disabled
+[    3.781139] RTL8261BE 10Gbps PHY mt7530-0:08: PMA low-power suspend disabled
+[    3.784653] mt7530-mmio 1fb58000.switch: configuring for fixed/internal link mode
+[    3.784838] mt7530-mmio 1fb58000.switch lan3 (uninitialized): PHY [mt7530-0:09] driver [Airoha AN7581 PHY] (irq=50)
+[    3.785157] mt7530-mmio 1fb58000.switch: Link is Up - 10Gbps/Full - flow control rx/tx
+[    3.786655] mt7530-mmio 1fb58000.switch lan4 (uninitialized): PHY [mt7530-0:0a] driver [Airoha AN7581 PHY] (irq=51)
+[    3.788384] airoha_eth 1fb50000.ethernet eth0: entered promiscuous mode
+[    3.788506] DSA: tree 0 setup
+[    3.791679] kmodloader: done loading kernel modules from /etc/modules-boot.d/*
+[    3.792517] init: - preinit -
+[    3.891215] airoha_eth 1fb50000.ethernet tmp0: renamed from eth0
+[    3.895715] airoha_eth 1fb50000.ethernet tmp1: renamed from eth1
+[    3.900091] airoha_eth 1fb50000.ethernet tmp2: renamed from eth2
+[    3.905065] airoha_eth 1fb50000.ethernet cpu: renamed from tmp0
+[    3.909507] airoha_eth 1fb50000.ethernet wan: renamed from tmp1
+[    3.913962] airoha_eth 1fb50000.ethernet lan2: renamed from tmp2
+[    4.629964] RTL8261BE 10Gbps PHY mt7530-0:05: configured SDS mode 0x88c6
+[    4.652332] airoha_eth 1fb50000.ethernet lan2: PHY [mt7530-0:05] driver [RTL8261BE 10Gbps PHY] (irq=52)
+[    4.653554] airoha_eth 1fb50000.ethernet lan2: configuring for inband/usxgmii link mode
+[    9.577063] procd: - early -
+[    9.577146] procd: - watchdog -
+[   10.102849] procd: - watchdog -
+[   10.103262] procd: - ubus -
+[   10.155344] procd: - init -
+[   10.328252] kmodloader: loading kernel modules from /etc/modules.d/*
+[   10.346201] inside-secure-eip93 1fb70000.crypto: EIP93:3:0:1,PE(0xfe007:0x41710041)
+[   10.409580] GACT probability on
+[   10.410674] Mirror/redirect action on
+[   10.418360] u32 classifier
+[   10.418379]     input device check on
+[   10.418383]     Actions configured
+[   10.439077] Loading modules backported from Linux version v7.2-0-g8d3ae59288f1
+[   10.439096] Backport generated by backports.git v5.15.58-1-198-g2580fa90cb79
+[   10.528347] PPP generic driver version 2.4.2
+[   10.529685] NET: Registered PF_PPPOX protocol family
+[   10.534906] mt7996e_hif 0002:01:00.0: enabling device (0000 -> 0002)
+[   10.535254] mt7996e 0000:01:00.0: enabling device (0000 -> 0002)
+[   10.659220] mt7996e 0000:01:00.0: HW/SW Version: 0x8a108a10, Build Time: 20260721003041a
+[   10.659220] 
+[   10.673789] mt7996e 0000:01:00.0: WM Firmware Version: ____000000, Build Time: 20260721003035
+[   10.704632] mt7996e 0000:01:00.0: DSP Firmware Version: ____000000, Build Time: 20260721002848
+[   10.714492] mt7996e 0000:01:00.0: WA Firmware Version: ____000000, Build Time: 20260721002917
+[   11.147416] mt7996e 0000:01:00.0: NPU version: 0.8
+[   11.164710] mt7996e 0000:01:00.0: registering led 'mt76-phy0'
+[   11.177023] thermal thermal_zone4: Temperature check failed (-40)
+[   11.178926] thermal thermal_zone5: Temperature check failed (-40)
+[   11.180716] thermal thermal_zone6: Temperature check failed (-40)
+[   11.185897] kmodloader: done loading kernel modules from /etc/modules.d/*
+[   15.086089] RTL8261BE 10Gbps PHY mt7530-0:05: configured SDS mode 0x88c6
+[   15.108330] airoha_eth 1fb50000.ethernet lan2: PHY [mt7530-0:05] driver [RTL8261BE 10Gbps PHY] (irq=52)
+[   15.109561] airoha_eth 1fb50000.ethernet lan2: configuring for inband/usxgmii link mode
+[   15.386207] br-lan: port 1(lan2) entered blocking state
+[   15.386233] br-lan: port 1(lan2) entered disabled state
+[   15.386275] airoha_eth 1fb50000.ethernet lan2: entered allmulticast mode
+[   15.386463] airoha_eth 1fb50000.ethernet lan2: entered promiscuous mode
+[   15.394993] airoha_eth 1fb50000.ethernet cpu: configuring for fixed/internal link mode
+[   15.395454] airoha_eth 1fb50000.ethernet cpu: Link is Up - 10Gbps/Full - flow control rx/tx
+[   15.397437] mt7530-mmio 1fb58000.switch lan3: configuring for phy/internal link mode
+[   15.398547] mt7530-mmio 1fb58000.switch lan3: Link is Up - 1Gbps/Full - flow control rx/tx
+[   15.398609] br-lan: port 2(lan3) entered blocking state
+[   15.398621] br-lan: port 2(lan3) entered disabled state
+[   15.398668] mt7530-mmio 1fb58000.switch lan3: entered allmulticast mode
+[   15.398681] airoha_eth 1fb50000.ethernet cpu: entered allmulticast mode
+[   15.399027] mt7530-mmio 1fb58000.switch lan3: entered promiscuous mode
+[   15.399350] br-lan: port 2(lan3) entered blocking state
+[   15.399378] br-lan: port 2(lan3) entered forwarding state
+[   15.402852] mt7530-mmio 1fb58000.switch lan4: configuring for phy/internal link mode
+[   15.404051] br-lan: port 3(lan4) entered blocking state
+[   15.404077] br-lan: port 3(lan4) entered disabled state
+[   15.404127] mt7530-mmio 1fb58000.switch lan4: entered allmulticast mode
+[   15.404586] mt7530-mmio 1fb58000.switch lan4: entered promiscuous mode
+[   15.860350] airoha_eth 1fb50000.ethernet wan: PHY [mt7530-0:08] driver [RTL8261BE 10Gbps PHY] (irq=53)
+[   15.861593] airoha_eth 1fb50000.ethernet wan: configuring for inband/usxgmii link mode
+[   18.055101] RTL8261BE 10Gbps PHY mt7530-0:08: pulsed RTK SerDes flow_s 0x8003->0x80aa/0x5078 after copper AN
+[   18.398563] airoha_eth 1fb50000.ethernet wan: Link is Up - 100Mbps/Full - flow control rx/tx
+[   18.556316] RTL8261BE 10Gbps PHY mt7530-0:08: RTK SerDes carrier recovered after 1 flow_s pulse(s)

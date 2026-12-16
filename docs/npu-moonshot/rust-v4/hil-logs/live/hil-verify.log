@@ -1,0 +1,24 @@
+[00:00:40] === Stage 1: RAM-Only TFTP HIL Pre-Flight (mode=run, out=/tmp/xr1710g-hil-live) ===
+[00:00:40] GATE PREFLIGHT: PASS (volatile_tmp=/tmp/xr1710g-hil-live)
+[00:00:40] === Stage 2: K1-G2/G3/G4/G6 (xr1710g_silicon_probe_rust.ko) ===
+[00:00:41] GATE K1-G2: PASS (baseline_captured)
+[00:00:41] GATE K1-G3: PASS (module_loaded)
+[00:00:41] GATE K1-G4: PASS (debugfs_readable)
+[00:00:41] GATE K1-G6: PASS (reload_5x_clean)
+[00:00:41] === Stage 3: K2-G3 (/dev/airoha-npu-ctl + xr-box + xr-cgroup2 selfcheck) ===
+[00:00:41] GATE K2-G3-DEV: PASS (char_dev_present)
+[00:00:41] GATE K2-G3-XRBOX: PASS (xr_box_ctl_status_ok)
+[00:00:41] GATE K2-G3-CGROUP2: PASS (selfcheck_ok)
+[00:00:41] === Stage 4: N1 (NPUTX=0 vs NPUTX=1 Firmware Arm Verification + mt76 Counters) ===
+[00:00:45] GATE N1-NPUTX0: PASS (switched_and_sampled_token_info)
+[00:00:50] GATE N1-NPUTX1: PASS (switched_and_sampled_token_info)
+[00:00:50] === Stage 5: N2 (B0 Baseline + B1-B7 Benchmarks) ===
+[00:00:50] GATE N2-B0: SKIP (set_BENCH_B0_CMD_for_b0_baseline)
+[00:00:50] GATE N2-B1-B7: SKIP (missing_/tmp/bench_b1_b7.py)
+[00:00:50] === Stage 6: G9 (xr1710g-dma-pool-probe.sh, window=10s) ===
+[00:01:00] GATE G9-DMA-POOL: PASS (nslabs=1024,hiwater=0,used_pct=0.0000,full_events=0)
+[00:01:00] === Stage 7: G10 (xr-cgroup2 metrics, window=10s) ===
+[00:01:10] GATE G10-CGROUP2: PASS (cpu=0.000000,rss_mib=0.000)
+[00:01:10] === Stage 8: Generate Fail-Closed xr-cert Signing Inputs ===
+[00:01:10] GATE XR-CERT-INPUT: PASS (fail_closed_metrics_log_and_json_emitted)
+[00:01:10] === HIL Verification Complete (run) -> /tmp/xr1710g-hil-live ===

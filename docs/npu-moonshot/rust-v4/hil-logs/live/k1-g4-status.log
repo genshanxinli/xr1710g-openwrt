@@ -1,0 +1,20 @@
+XR-38 read-only AN7581 silicon probe (Rust)
+no MMIO writes, no reset assertions, no GPIO/PCIe access
+
+SOE base 0x1fbfa000 window 0x200
+  evidence: candidate: base from the XR-38 bench note, no datasheet confirmation
+  +0x000 soe_ctrl           read 0x00000000
+  +0x004 soe_status         read 0x000003e8
+  +0x008 soe_debug0         read 0xdeadbeef
+  +0x010 soe_debug1         read 0xdeadbeef
+  +0x100 soe_window1        read 0x00000000
+
+HSDMA base 0x1fbfb000 window 0x200
+  evidence: candidate: unverified window in the 0x1fbf_xxxx peripheral block
+  skipped: unconfirmed candidate window (insmod with allow_raw=1 to probe)
+
+GDMA base 0x1fbfc000 window 0x200
+  evidence: candidate: unverified window in the 0x1fbf_xxxx peripheral block
+  skipped: unconfirmed candidate window (insmod with allow_raw=1 to probe)
+
+summary: 5 reads completed, 0 faulted

@@ -1,0 +1,118 @@
+<INTERRUPT>
+U-Boot> 
+U-Boot> 
+U-Boot> <INTERRUPT>
+U-Boot> run boot_tftp
+Using airoha-gdm1 device
+TFTP from server 192.168.1.254; our IP address is 192.168.1.1
+Filename 'openwrt-airoha-an7581-gemtek_xr1710g-ubi-initramfs-recovery.itb'.
+Load address: 0x89000000
+Loading: ##################################################  13.6 MiB
+	 588.9 KiB/s
+done
+Bytes transferred = 14288220 (da055c hex)
+## Loading kernel (any) from FIT Image at 89000000 ...
+   Using 'config-1' configuration
+   Trying 'kernel-1' kernel subimage
+     Description:  ARM64 OpenWrt Linux-7.4-rc4
+     Type:         Kernel Image
+     Compression:  lzma compressed
+     Data Start:   0x890000e8
+     Data Size:    14179358 Bytes = 13.5 MiB
+     Architecture: AArch64
+     OS:           Linux
+     Load Address: 0x80200000
+     Entry Point:  0x80200000
+     Hash algo:    crc32
+     Hash value:   fc78dff1
+     Hash algo:    sha1
+     Hash value:   b705f71dc5fa80b4f05b74c3b6c891ad0bdcab08
+   Verifying Hash Integrity ... crc32+ sha1+ OK
+## Loading fdt (any) from FIT Image at 89000000 ...
+   Using 'config-1' configuration
+   Trying 'fdt-1' fdt subimage
+     Description:  ARM64 OpenWrt gemtek_xr1710g-ubi device tree blob
+     Type:         Flat Device Tree
+     Compression:  uncompressed
+     Data Start:   0x89d85e4c
+     Data Size:    33664 Bytes = 32.9 KiB
+     Architecture: AArch64
+     Hash algo:    crc32
+     Hash value:   94fe1324
+     Hash algo:    sha1
+     Hash value:   bee789d3644bd381c8880c3e3eaf7c6f39b2519f
+   Verifying Hash Integrity ... crc32+ sha1+ OK
+   Booting using the fdt blob at 0xffbaf140
+Working FDT set to ffbaf140
+   Uncompressing Kernel Image to 80200000
+   Loading Device Tree to 00000000feb1e000, end 00000000feb2937f ... OK
+Working FDT set to feb1e000
+
+Starting kernel ...
+
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd034]
+[    0.000000] Linux version 7.4-rc4 (lishujun@LISHUJUN) (aarch64-openwrt-linux-musl-gcc (OpenWrt GCC 15.3.0 toolchain-34bb5df7f3) 15.3.0, GNU ld (GNU Binutils) 2.46.1) #0 SMP PREEMPT Tue Dec 15 14:56:38 2026
+[    0.000000] KASLR enabled
+[    0.000000] Machine model: Gemtek XR1710G (UBI)
+[    0.000000] earlycon: ns16550 MMIO32:0x000000001fbf0000 (options '115200n8')
+[    0.000000] printk: legacy bootconsole [ns16550] enabled
+[    1.459215] qdma_eth0 (dummy): netif_napi_add_weight_locked() called with weight 128
+Cannot parse config file '/etc/fw_env.config': No such file or directory
+Failed to find NVMEM device
+Press the [f] key and hit [enter] to enter failsafe mode
+Press the [1], [2], [3] or [4] key and hit [enter] to select the debug level
+- generating board file -
+Please press Enter to activate this console.
+
+login[1142]: root login on 'ttyS0'
+
+
+BusyBox v1.38.0 (2026-05-13 02:19:59 UTC) built-in shell (ash)
+
+[38;5;39m  _______                     ________        __
+ |       |.-----.-----.-----.|  |  |  |.----.|  |_
+ |   -   ||  _  |  -__|     ||  |  |  ||   _||   _|
+ |_______||   __|_____|__|__||________||__|  |____|
+          |__| [0mW I R E L E S S   F R E E D O M
+ -----------------------------------------------------
+ OpenWrt SNAPSHOT, r38766+6-bb58ae7296
+ -----------------------------------------------------
+
+ === WARNING! =====================================
+ There is no root password defined on this device!
+ Use the "passwd" command to set up a new password
+ in order to prevent unauthorized SSH logins.
+ --------------------------------------------------
+
+root@(none):~# uname -a
+Linux (none) 7.4-rc4 #0 SMP PREEMPT Tue Dec 15 14:56:38 2026 aarch64 GNU/Linux
+root@(none):~# mount | head -n 10
+tmpfs on / type tmpfs (rw,relatime)
+proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)
+sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)
+cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate)
+tmpfs on /tmp type tmpfs (rw,nosuid,nodev,noatime)
+tmpfs on /tmp/.ujail type tmpfs (ro,nosuid,nodev,noexec,relatime,size=4k,mode=000)
+tmpfs on /dev type tmpfs (rw,nosuid,noexec,noatime,size=512k,mode=755)
+devpts on /dev/pts type devpts (rw,nosuid,noexec,noatime,mode=600,ptmxmode=000)
+debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,noatime)
+bpffs on /sys/fs/bpf type bpf (rw,nosuid,nodev,noexec,noatime,mode=700)
+root@(none):~# ip addr show dev br-lan || ip addr show
+Device "br-lan" does not exist.
+1: [1;36mlo: [0m<LOOPBACK> mtu 65536 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/loopback [1;33m00:00:00:00:00:00[0m brd [1;33m00:00:00:00:00:00[0m
+2: [1;36mcpu: [0m<BROADCAST,MULTICAST> mtu 1504 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+3: [1;36mwan: [0m<BROADCAST,MULTICAST> mtu 1500 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5d[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+4: [1;36mlan2: [0m<BROADCAST,MULTICAST> mtu 1500 qdisc mq state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+5: [1;36mlan3@cpu: [0m<BROADCAST,MULTICAST,M-DOWN> mtu 1500 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+6: [1;36mlan4@cpu: [0m<BROADCAST,MULTICAST,M-DOWN> mtu 1500 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+root@(none):~# mkdir -p /etc/dropbear && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5A
+AAAIEldN1e1rLVCPt80WCiM+b7yKDcwmOckSkT+JgTxnPwg lishujun@LISHUJUN' >> /etc/dropb
+ear/authorized_keys && chmod 600 /etc/dropbear/authorized_keys
+root@(none):~# pgrep dropbear || /etc/init.d/dropbear start
+echo SERIAL_SETUP_DONE

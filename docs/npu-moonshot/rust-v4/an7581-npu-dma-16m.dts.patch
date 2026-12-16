@@ -1,0 +1,17 @@
+--- a/target/linux/airoha/dts/an7581.dtsi
++++ b/target/linux/airoha/dts/an7581.dtsi
+@@ -63,8 +63,13 @@
+ 		/* AN7581 NPU V2 aliases DRAM >= 0xc0000000 into 0x80000000..0xbfffffff */
+ 		npu_dma: npu-dma {
+ 			compatible = "shared-dma-pool";
+ 			no-map;
+-			size = <0x0 0xc00000>;
++			/*
++			 * In-place 12 MiB -> 16 MiB expansion (net MemTotal delta = -4 MiB).
++			 * External W1700K RFC [B] reports ~10.7 MiB mt76 usage & ~22% SWIOTLB
++			 * host-TX recovery with 16 MiB at 0xbf000000..0xbfffffff; HIL-gated on XR1710G.
++			 */
++			size = <0x0 0x1000000>;
+ 			alignment = <0x0 0x100000>;
+ 			alloc-ranges = <0x0 0x91000000 0x0 0x2f000000>;
+ 		};

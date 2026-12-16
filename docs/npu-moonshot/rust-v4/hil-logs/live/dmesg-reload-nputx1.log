@@ -1,0 +1,8 @@
+[   97.024345] airoha-npu 1e900000.npu: NPU fw version: 7.8
+[   97.025805] mt7996e 0000:01:00.0: 
+[   97.025805] phy0 L1 SER recovery start.
+[   97.150002] mt7996e 0000:01:00.0: NPU version: 7.8
+[   97.158185] mt7996e 0000:01:00.0: 
+[   97.158185] phy0 L1 SER recovery completed.
+[   97.158230] mt7996e 0000:01:00.0: NPU WDT L1 SER recovery completed
+[   97.158262] airoha-npu 1e900000.npu: NPU firmware reload completed in 344 ms (ok=4 fail=0)

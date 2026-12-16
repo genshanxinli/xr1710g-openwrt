@@ -1,0 +1,17 @@
+wdt_events: 0
+recovery_ok: 4
+recovery_fail: 0
+recovering: 0
+last_wdt_core: -1
+last_pc: 0x00000000
+last_sp: 0x00000000
+last_lr: 0x00000000
+last_recovery_ms: 344
+core0_wdt: 0
+core1_wdt: 0
+core2_wdt: 0
+core3_wdt: 0
+core4_wdt: 0
+core5_wdt: 0
+core6_wdt: 0
+core7_wdt: 0

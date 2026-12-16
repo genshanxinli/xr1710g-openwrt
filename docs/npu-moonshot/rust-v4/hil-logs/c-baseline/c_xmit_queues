@@ -1,0 +1,7 @@
+     queue | hw-queued |      head |      tail |
+     MAIN0 |         0 |       790 |       790 |
+     MAIN1 |         0 |        58 |        58 |
+     MAIN2 |         0 |        58 |        58 |
+     MCUWM |         0 |        25 |        25 |
+     MCUWA |         0 |        72 |        72 |
+   MCUFWDL |         0 |        74 |        74 |

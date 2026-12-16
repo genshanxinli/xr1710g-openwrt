@@ -1,0 +1,36 @@
+boot_httpd=httpd $initaddr && bootm $initaddr
+boot_production=led $bootled_pwr on ; run ubi_read_production && bootm $loadaddr#$bootconf ; led $bootled_pwr off
+boot_tftp=tftpboot $initaddr $bootfile && bootm $initaddr#$bootconf
+boot_tftp_forever=led $bootled_rec on ; while true ; do run boot_tftp ; sleep 1 ; done
+boot_ubi=run ubi_prepare && run boot_production ; run boot_tftp_forever
+bootcmd=run boot_ubi
+bootconf=config-1
+bootdelay=1
+bootfile=openwrt-airoha-an7581-gemtek_xr1710g-ubi-initramfs-recovery.itb
+bootled_pwr=status:red
+bootled_rec=status:blue
+bootmenu_0=Run default boot command.=run bootcmd
+bootmenu_1=Boot system via TFTP.=run boot_tftp ; run bootmenu_confirm_return
+bootmenu_2=Boot recovery via HTTP (RAM-only).=run boot_httpd ; run bootmenu_confirm_return
+bootmenu_3=Reboot.=reset
+bootmenu_confirm_return=askenv - Press ENTER to return to menu ; bootmenu 60
+bootmenu_default=0
+bootmenu_delay=1
+bootmenu_title=      [0;34m( ( ( [1;39mOpenWrt[0;34m ) ) )
+check_reset_btn=if button reset; then echo Reset button held - entering RAM-only HTTP recovery; run boot_httpd; fi
+ethact=airoha-gdm1
+ethaddr=1e:9c:91:ac:8b:d9
+fdtcontroladdr=ffb2d6f0
+fileaddr=89000000
+filesize=4b130
+initaddr=0x89000000
+ipaddr=192.168.1.1
+loadaddr=0x85000000
+netmask=255.255.255.0
+preboot=run check_reset_btn
+serverip=192.168.1.254
+ubi_create_vols=ubi check ubootenv || ubi create ubootenv 0x1f000 dynamic ; ubi check ubootenv2 || ubi create ubootenv2 0x1f000 dynamic ; ubi check factory || ubi create factory 0x10000 static ; ubi check ubootenv && ubi check ubootenv2 && ubi check factory
+ubi_format=ubi detach ; mtd erase ubi && ubi part ubi && reset
+ubi_init_env=if env exists _init_env ; then run _init_env ; else true ; fi
+ubi_prepare=ubi part ubi && run ubi_create_vols && run ubi_init_env
+ubi_read_production=ubi read $loadaddr fit && iminfo $loadaddr

@@ -1,0 +1,1 @@
+Linux OpenWrt 7.4-rc4 #0 SMP PREEMPT Tue Dec 15 14:56:38 2026 aarch64 GNU/Linux

@@ -1,0 +1,8 @@
+PASS: cgroup2 unified mounted at /sys/fs/cgroup
+PASS: subtree_control includes cpu
+PASS: subtree_control includes memory
+PASS: subtree_control includes pids
+PASS: ctl.slice cpu.weight=300
+PASS: ctl.slice cpu.max=150000 100000
+PASS: obs.slice cpu.max=25000 100000
+INFO: xr-npud not running (skipped PID membership check)

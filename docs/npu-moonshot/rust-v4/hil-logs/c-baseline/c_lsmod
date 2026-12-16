@@ -1,0 +1,99 @@
+act_bpf                16384  0 
+act_ctinfo             16384  0 
+act_gact               12288  0 
+act_mirred             16384  0 
+act_police             16384  0 
+act_skbedit            16384  0 
+authenc                12288  2 crypto_hw_eip93,authencesn
+authencesn             12288  0 
+cfg80211              393216  4 mt7996e,mt76_connac_lib,mt76,mac80211
+chacha                 12288  0 
+chacha20poly1305       12288  0 
+cls_basic              12288  0 
+cls_bpf                20480  0 
+cls_flow               20480  0 
+cls_flower             53248  0 
+cls_fw                 16384  0 
+cls_matchall           16384  0 
+cls_route              16384  0 
+cls_u32                20480  0 
+cmac                   12288  0 
+compat                 12288  2 mac80211,cfg80211
+crypto_hw_eip93        49152  0 
+des_generic            12288  0 
+drbg                   12288  0 
+em_u32                 12288  0 
+geniv                  12288  1 seqiv
+gpio_button_hotplug    16384  0 
+hmac                   16384  0 
+hwmon                  20480  3 nct7802,mt7996e,realtek
+ifb                    12288  0 
+jitterentropy_rng      16384  0 
+leds_gpio              12288  0 
+libchacha              16384  1 chacha
+libdes                 20480  2 crypto_hw_eip93,des_generic
+libmd5                 16384  1 md5
+libpoly1305            16384  1 chacha20poly1305
+libsha3                16384  2 sha3,jitterentropy_rng
+libsha512              24576  2 sha512,drbg
+mac80211              749568  3 mt7996e,mt76_connac_lib,mt76
+md5                    12288  1 crypto_hw_eip93
+mt7530                 45056  5 mt7530_mmio
+mt7530_mmio            12288  0 
+mt76                   98304  2 mt7996e,mt76_connac_lib
+mt76_connac_lib        57344  1 mt7996e
+mt7996e               204800  0 
+nct7802                24576  0 
+nf_conntrack           98304 10 nft_flow_offload,nf_flow_table,nft_redir,nft_nat,nft_masq,nft_fullcone,nft_ct,nf_nat,nf_conntrack_bridge,act_ctinfo
+nf_conntrack_bridge    16384  1 
+nf_defrag_ipv4         12288  1 nf_conntrack
+nf_defrag_ipv6         16384  2 nf_conntrack_bridge,nf_conntrack
+nf_flow_table          45056  2 nft_flow_offload,nf_flow_table_inet
+nf_flow_table_inet     12288  2 
+nf_log_syslog          20480  0 
+nf_nat                 36864  5 nft_redir,nft_nat,nft_masq,nft_fullcone,nft_chain_nat
+nf_reject_ipv4         12288  3 nft_reject_ipv4,nft_reject_inet,nft_reject_bridge
+nf_reject_ipv6         16384  3 nft_reject_ipv6,nft_reject_inet,nft_reject_bridge
+nf_tables             233472220 nft_flow_offload,nft_fib_inet,nf_flow_table_inet,nf_flow_table,nft_reject_ipv6,nft_reject_ipv4,nft_reject_inet,nft_reject_bridge,nft_reject,nft_redir,nft_quota,nft_numgen,nft_nat,nft_meta_bridge,nft_masq,nft_log,nft_limit,nft_hash,nft_fullcone,nft_fib_ipv6,nft_fib_ipv4,nft_fib,nft_ct,nft_chain_nat
+nft_chain_nat          12288  2 
+nft_ct                 20480  5 
+nft_fib                12288  3 nft_fib_inet,nft_fib_ipv6,nft_fib_ipv4
+nft_fib_inet           12288  0 
+nft_fib_ipv4           12288  1 nft_fib_inet
+nft_fib_ipv6           12288  1 nft_fib_inet
+nft_flow_offload       12288  2 
+nft_fullcone           53248  2 
+nft_hash               12288  0 
+nft_limit              12288  5 
+nft_log                12288  0 
+nft_masq               12288  0 
+nft_meta_bridge        12288  1 
+nft_nat                12288  0 
+nft_numgen             12288  0 
+nft_quota              12288  0 
+nft_redir              12288  0 
+nft_reject             12288  4 nft_reject_ipv6,nft_reject_ipv4,nft_reject_inet,nft_reject_bridge
+nft_reject_bridge      12288  0 
+nft_reject_inet        12288  2 
+nft_reject_ipv4        12288  0 
+nft_reject_ipv6        12288  0 
+ppp_async              16384  0 
+ppp_generic            40960  3 pppoe,ppp_async,pppox
+pppoe                  24576  0 
+pppox                  12288  1 pppoe
+realtek                73728  2 
+regmap_i2c             12288  1 nct7802
+rng                    12288  2 jitterentropy_rng,drbg
+sch_cake               36864  0 
+sch_ets                20480  0 
+sch_hfsc               20480  0 
+sch_htb                28672  0 
+sch_ingress            12288  0 
+sch_tbf                16384  0 
+seqiv                  12288  0 
+sha1                   12288  1 crypto_hw_eip93
+sha256                 16384  1 crypto_hw_eip93
+sha3                   12288  0 
+sha512                 16384  0 
+slhc                   12288  1 ppp_generic
+tls                    86016  0 

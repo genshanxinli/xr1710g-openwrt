@@ -1,0 +1,28 @@
+{
+  "schema": "xr1710g.zero-cpu-cert.v1",
+  "mode": "run",
+  "timestamp_utc": "19700101T000040Z",
+  "ram_only": true,
+  "flash_writes": 0,
+  "metrics_log": "/tmp/xr1710g-hil-live/xr-cert-metrics.log",
+  "gates_tsv": "/tmp/xr1710g-hil-live/gates.tsv",
+  "metrics": {
+    "h2_cycles_per_frame": null,
+    "s0_util_pct": null,
+    "b0_gbps": null,
+    "b1_gbps": null,
+    "swiotlb_drop_pct": 0.0,
+    "swiotlb_used_pct": 0.0000,
+    "runtime_ai_count": null,
+    "cgroup2_slices_ok": true,
+    "npud_cpu_s_per_s": 0.000000,
+    "npud_rss_mib": 0.000,
+    "u_cp": null,
+    "i_task_pct": null,
+    "soak_hours": null,
+    "wdt_count": null,
+    "pcie_aer_count": null,
+    "sram_leak_bytes": null,
+    "phase3_gates_pass": null
+  }
+}

@@ -1,0 +1,46 @@
+=== XR1710G DMA Coherent Pool & SWIOTLB Probe ===
+timestamp=1970-01-01T00:00:50Z
+board=gemtek,xr1710g-ubi
+--- 1. /proc/meminfo MemTotal / MemAvailable ---
+MemTotal:        1854116 kB
+MemFree:         1668108 kB
+MemAvailable:    1572404 kB
+--- 2. Reserved Memory (npu-dma coherent bitmap pool) ---
+atf@80000000
+npu-ba@90c07000
+npu-binary@84000000
+npu-dma
+npu-pkt@8a000000
+npu-txbufid@90c00000
+npu-txpkt@8cc00000
+qdma0-buf@87000000
+qdma1-buf@89000000
+ramoops@86ff0000
+[    0.000000] OF: reserved mem: initialized node npu-dma, compatible id shared-dma-pool
+[    0.000000] OF: reserved mem: 0x00000000bf400000..0x00000000bfffffff (12288 KiB) nomap non-reusable npu-dma
+[    0.000000] OF: reserved mem: 0x0000000080000000..0x00000000801fffff (2048 KiB) nomap non-reusable atf@80000000
+[    0.000000] OF: reserved mem: 0x0000000084000000..0x00000000849fffff (10240 KiB) nomap non-reusable npu-binary@84000000
+[    0.000000] OF: reserved mem: 0x0000000086ff0000..0x0000000086ffffff (64 KiB) nomap non-reusable ramoops@86ff0000
+[    0.000000] OF: reserved mem: 0x0000000087000000..0x0000000088ffffff (32768 KiB) nomap non-reusable qdma0-buf@87000000
+[    0.000000] OF: reserved mem: 0x0000000089000000..0x0000000089ffffff (16384 KiB) nomap non-reusable qdma1-buf@89000000
+[    0.000000] OF: reserved mem: 0x000000008a000000..0x000000008cbfffff (45056 KiB) nomap non-reusable npu-pkt@8a000000
+[    0.000000] OF: reserved mem: 0x000000008cc00000..0x0000000090bfffff (65536 KiB) nomap non-reusable npu-txpkt@8cc00000
+[    0.000000] OF: reserved mem: 0x0000000090c00000..0x0000000090c06fff (28 KiB) nomap non-reusable npu-txbufid@90c00000
+[    0.000000] OF: reserved mem: 0x0000000090c07000..0x0000000090e06fff (2048 KiB) nomap non-reusable npu-ba@90c07000
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size adjusted to 2MB
+[    1.568404] airoha-npu 1e900000.npu: assigned reserved memory node npu-dma
+--- 3. SWIOTLB Snapshot (t=0) ---
+t0: io_tlb_nslabs=1024 io_tlb_used=0 io_tlb_used_hiwater=0
+t1(+10s): io_tlb_used=0 io_tlb_used_hiwater=0 delta=0
+--- 4. DMA-API Debugfs (if enabled) ---
+INFO: /sys/kernel/debug/dma-api absent (normal for production kernel)
+--- 5. mt7996 NPU/Token Debugfs Counters ---
+phy=phy0
+  [xmit-queues]
+     queue | hw-queued |      head |      tail |
+     MAIN0 |         0 |         0 |         0 |
+     MAIN1 |         0 |         0 |         0 |
+     MAIN2 |         0 |         0 |         0 |
+     MCUWM |         0 |         0 |         0 |
+     MCUWA |         0 |        12 |        12 |
+   MCUFWDL |         0 |         0 |         0 |

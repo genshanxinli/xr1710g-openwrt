@@ -1,0 +1,18 @@
+# XR1710G HIL Verification Metrics for xr-cert (schema: xr1710g.zero-cpu-cert.v1)
+# mode=run timestamp=19700101T000040Z
+# UNMEASURED: h2_cycles_per_frame=
+# UNMEASURED: s0_util_pct=
+# UNMEASURED: b0_gbps=
+# UNMEASURED: b1_gbps=
+swiotlb_drop_pct=0.0
+# UNMEASURED: runtime_ai_count=
+cgroup2_slices_ok=true
+npud_cpu_s_per_s=0.000000
+npud_rss_mib=0.000
+# UNMEASURED: u_cp=
+# UNMEASURED: i_task_pct=
+# UNMEASURED: soak_hours=
+# UNMEASURED: wdt_count=
+# UNMEASURED: pcie_aer_count=
+# UNMEASURED: sram_leak_bytes=
+# UNMEASURED: phase3_gates_pass=
