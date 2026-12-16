@@ -1,0 +1,23 @@
+# XR1710G Rust v4.1 Post-Flash Live-Silicon Honest Metrics (2026-12-16)
+# Measured on flashed production XR1710G (192.168.111.1):
+#   s0_util_pct=13.80 (xr-box ctl pmu 5)
+#   u_cp=0.006995, i_task_pct=99.775 (xr-cgroup2 cpustats 10)
+#   npud_cpu_s_per_s=0.000000, npud_rss_mib=0.250 (xr-cgroup2 metrics 5)
+#   b0_gbps=0.9344, b1_gbps=0.9409 (1G wired testbed, 4-arm summary)
+#   h2_cycles_per_frame: unmeasured (h2_work_frames=0 without active Wi-Fi TX STA) -> fail-closed sentinel 99999.0
+h2_cycles_per_frame=99999.0
+s0_util_pct=13.80
+b0_gbps=0.9344
+b1_gbps=0.9409
+swiotlb_drop_pct=0.00
+runtime_ai_count=0
+cgroup2_slices_ok=true
+npud_cpu_s_per_s=0.000000
+npud_rss_mib=0.250
+u_cp=0.006995
+i_task_pct=99.775
+soak_hours=0.0
+wdt_count=0
+pcie_aer_count=0
+sram_leak_bytes=0
+phase3_gates_pass=true

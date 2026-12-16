@@ -1,0 +1,173 @@
+=== 1. SYSTEM & UBI ===
+Linux OpenWrt 7.4-rc4 #0 SMP PREEMPT Wed Dec 16 15:16:21 2026 aarch64 GNU/Linux
+/dev/ubi0_4 on /overlay type ubifs (rw,noatime,assert=read-only,ubi=0,vol=4)
+overlayfs:/overlay on / type overlay (rw,noatime,lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work,uuid=on,xino=off)
+Count of bad physical eraseblocks:       0
+Volume ID:   0 (on ubi0)
+State:       OK
+Name:        fit
+Volume ID:   1 (on ubi0)
+State:       OK
+Name:        ubootenv
+Volume ID:   2 (on ubi0)
+State:       OK
+Name:        ubootenv2
+Volume ID:   3 (on ubi0)
+Data bytes:  24582 bytes (24.0 KiB)
+State:       OK
+Name:        factory
+Volume ID:   4 (on ubi0)
+State:       OK
+Name:        rootfs_data
+Volume ID:   127 (on ubi0)
+State:       OK
+Name:        provisioning
+=== 2. MEMINFO & DMESG ===
+MemTotal:        1854180 kB
+MemFree:         1651632 kB
+MemAvailable:    1571496 kB
+[    0.000000] OF: reserved mem: initialized node npu-dma, compatible id shared-dma-pool
+[    0.000000] OF: reserved mem: 0x00000000bf400000..0x00000000bfffffff (12288 KiB) nomap non-reusable npu-dma
+[    0.000000] OF: reserved mem: 0x0000000084000000..0x00000000849fffff (10240 KiB) nomap non-reusable npu-binary@84000000
+[    0.000000] OF: reserved mem: 0x0000000086ff0000..0x0000000086ffffff (64 KiB) nomap non-reusable ramoops@86ff0000
+[    0.000000] OF: reserved mem: 0x000000008a000000..0x000000008cbfffff (45056 KiB) nomap non-reusable npu-pkt@8a000000
+[    0.000000] OF: reserved mem: 0x000000008cc00000..0x0000000090bfffff (65536 KiB) nomap non-reusable npu-txpkt@8cc00000
+[    0.000000] OF: reserved mem: 0x0000000090c00000..0x0000000090c06fff (28 KiB) nomap non-reusable npu-txbufid@90c00000
+[    0.000000] OF: reserved mem: 0x0000000090c07000..0x0000000090e06fff (2048 KiB) nomap non-reusable npu-ba@90c07000
+[    0.027269] printk: legacy console [ramoops-1] enabled
+[    0.027355] pstore: Registered ramoops as persistent store backend
+[    0.027360] ramoops: using 0x10000@0x86ff0000, ecc: 0
+[    1.487231] airoha-npu 1e900000.npu: assigned reserved memory node npu-dma
+[    1.512512] airoha-wdt 1fbf0100.watchdog: SCU PMC=0xc0010000 WF0=0x57445450 WDG_RST_R=1 SYS_RST_R=1 bootstatus=0x0
+[    1.675817] airoha-npu 1e900000.npu: assigned reserved memory node npu-dma
+[    1.678927] airoha-npu 1e900000.npu: assigned reserved memory node npu-dma
+[    2.171602] airoha-npu 1e900000.npu: assigned reserved memory node npu-dma
+[    2.408360] airoha-npu 1e900000.npu: NPU fw version: 7.8
+[   11.254639]     input device check on
+[   11.428503] mt7996e_hif 0002:01:00.0: enabling device (0000 -> 0002)
+[   11.428860] mt7996e 0000:01:00.0: enabling device (0000 -> 0002)
+[   11.544432] mt7996e 0000:01:00.0: HW/SW Version: 0x8a108a10, Build Time: 20260721003041a
+[   11.898583] mt7996e 0000:01:00.0: WM Firmware Version: ____000000, Build Time: 20260721003035
+[   11.942257] mt7996e 0000:01:00.0: DSP Firmware Version: ____000000, Build Time: 20260721002848
+[   12.017102] mt7996e 0000:01:00.0: WA Firmware Version: ____000000, Build Time: 20260721002917
+[   12.425755] mt7996e 0000:01:00.0: NPU version: 7.8
+[   12.442300] mt7996e 0000:01:00.0: registering led 'mt76-phy0'
+[   30.327389] mt7996e 0000:01:00.0 phy0.0-ap0: entered allmulticast mode
+[   30.327846] mt7996e 0000:01:00.0 phy0.0-ap0: entered promiscuous mode
+[   31.230323] mt7996e 0000:01:00.0 phy0.1-ap0: entered allmulticast mode
+[   31.230646] mt7996e 0000:01:00.0 phy0.1-ap0: entered promiscuous mode
+=== 3. NDBG / SELFHEAL / STATS ===
+wdt_events: 0
+recovery_ok: 0
+recovery_fail: 0
+recovering: 0
+last_wdt_core: -1
+last_pc: 0x00000000
+last_sp: 0x00000000
+last_lr: 0x00000000
+last_recovery_ms: 0
+reload_cooldown_ms: 2500
+core0_wdt: 0
+core1_wdt: 0
+core2_wdt: 0
+core3_wdt: 0
+core4_wdt: 0
+core5_wdt: 0
+core6_wdt: 0
+core7_wdt: 0
+mib15: 0x00000000 mib16: 0x00014300 bypass_mask=0x00 w3_flags=0x43 fw_version=1
+w3: magic=0x57334831 version=1 size=0x800 flags=0x00000043 tick_ms=50 next_tick=0 bypass_mask=0x00000000 stall_mask=0x00000000
+w3: wd_beat=877 overrun=0 host_ack_seq=0 prod_seq=0 host_seen=0 host_dropped=0
+ring: head=0 tail=0 posted=0 drop=0 coalesce=0 q8_timeout=0
+hart0: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart1: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+magic: NDBG (0x4e444247) layout: 1 size: 0x1000 harts: 8
+version: ZeroOS-NPU-rs 0.1.0 nputx1
+sram_allocs: 0 sram_used: 0 tdma_tx_full: 0
+hart0: loop=W3H0 beat=6278528 isr=0 mails=174 last=0x00000001 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart1: loop=ERXD beat=3290211 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart2: loop=ETXF beat=2236963 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart3: loop=EC3L beat=1738384 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart4: loop=ERFL beat=1324172 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart5: loop=HAR5 beat=1926048 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart6: loop=OPR6 beat=2069673 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart7: loop=TUNL beat=1926502 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+=== 4. WIFI 7 & TOKEN_INFO ===
+phy#0
+	Interface phy0.1-ap0
+		ifindex 9
+		wdev 0x2
+		addr 00:58:28:d7:44:60
+		ssid OpenWrt
+		type AP
+		channel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz
+		txpower 28.00 dBm
+		multicast TXQ:
+			qsz-byt	qsz-pkt	flows	drops	marks	overlmt	hashcol	tx-bytes	tx-packets
+			0	0	0	0	0	0	0	0		0
+		Radios: 1
+	Interface phy0.0-ap0
+		ifindex 8
+		wdev 0x1
+		addr 00:58:28:d7:44:5f
+		ssid OpenWrt
+		type AP
+		channel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+		txpower 28.00 dBm
+		multicast TXQ:
+			qsz-byt	qsz-pkt	flows	drops	marks	overlmt	hashcol	tx-bytes	tx-packets
+			0	0	0	0	0	0	0	0		0
+		Radios: 0
+=== Token Pool ===
+  token_count:     2 / 16384 (SW in-flight / pool size)
+  token_start:     8192
+  wed_token_count: 0
+  rx_token_size:   32768
+
+=== NPU Offload ===
+  status:          active
+  hw_token_range:  0 - 8191 (NPU firmware)
+  sw_token_range:  8192 - 24575 (host driver)
+
+=== NPU Queues ===
+     queue |  ndesc | queued |   head |   tail |
+  npu_rx0  |    512 |    511 |    511 |      0 |
+  npu_rx1  |    512 |    511 |    511 |      0 |
+
+=== TX Queues (per-band) ===
+     band |   type |  ndesc | queued |   head |   tail |
+  band 0  |    npu |   1024 |      1 |      1 |      0 |
+  band 1  |    npu |    512 |      1 |      1 |      0 |
+  band 2  |    npu |    512 |      1 |      1 |      0 |
+DEV=phy0.1-ap0
+DEV=phy0.0-ap0
+=== 5. RUST TOOLS & CGROUP2 ===
+xr-box ctl status: abi=v1 caps=0x0000001f healthy=true mib13=0xa501000b mib15=0x00000000
+PASS: cgroup2 unified mounted at /sys/fs/cgroup
+PASS: subtree_control includes cpu
+PASS: subtree_control includes memory
+PASS: subtree_control includes pids
+PASS: ctl.slice cpu.weight=300
+PASS: ctl.slice cpu.max=150000 100000
+PASS: obs.slice cpu.max=25000 100000
+PASS: xr-npud pid=1941 attached to ctl.slice
+window_s=5 wifi_rx_pkts=52 wifi_tx_pkts=0 h1_util_pct=6.65 h2_util_pct=8.19 h3_util_pct=7.98 h4_util_pct=32.37 s0_util_pct=13.80 h2_work_cycles=0 h2_work_frames=0 h2_cycles_per_frame=unmeasured
+window_s=10 ncpu=4 u_cp=0.006995 i_task_pct=99.775
+slice=ctl.slice window_s=5 rss_bytes=262144 rss_kib=256 npud_rss_mib=0.250 cpu_s_per_s=0.000000 npud_cpu_s_per_s=0.000000
+=== 6. SWIOTLB ===
+1024
+0
+=== 7. HART 6 AOT QUICK SMOKE ===
+aot loaded: slot=0 prog_id=1 gen=1 crc32=0x86645617
+aot_status: loaded_mask=0x1 exec_count=33488 last_cycles=481 last_ret=0x30001710 fault_count=0 last_slot=0 last_gen=1 last_fault=0x00000000 bypass_state=0
+aot unloaded: slot=0
+aot_status: loaded_mask=0x0 exec_count=33600 last_cycles=985 last_ret=0x30001710 fault_count=0 last_slot=0 last_gen=1 last_fault=0x00000000 bypass_state=0
+=== 8. LUCI HTTPS CHECK ===
+HTTP/1.1 200 OK
+Connection: Keep-Alive
+Keep-Alive: timeout=20
+ETag: "510-298-6b22ab45"
+Last-Modified: Wed, 16 Dec 2026 15:16:21 GMT
+Date: Wed, 16 Dec 2026 15:17:18 GMT
+Content-Type: text/html
+Content-Length: 664
