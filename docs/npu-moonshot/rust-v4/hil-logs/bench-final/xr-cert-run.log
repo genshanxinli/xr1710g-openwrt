@@ -1,0 +1,6 @@
+wrote Zero-CPU Certificate to docs/npu-moonshot/rust-v4/hil-logs/bench-final/xr-cert-signed.json (all_pass=false)
+xr-cert error: gate check failed: G9: h2_cycles_per_frame 99999.0 > 1194; G9: s0_util_pct 100.00% > 90%; G9: 10G line rate below threshold (b0=0.93 b1=0.94 Gbps); G10: u_cp 1.000000 > 0.008; G10: i_task_pct 0.000% < 99.8%; G12: soak_hours 0.0 < 72
+issue_exit_code=1
+Zero-CPU Certificate VERIFIED
+xr-cert error: certificate SHA-256 mismatch: f283eee2d8095d8b23710aa0093e673565e0e8b014265e2fd7f214b32b2c26f5 != 2516d2502bd1f59ab1be72691fef335c0e8c3a26a8d20bb110df50081c50a871
+tamper_verify_exit_code=1

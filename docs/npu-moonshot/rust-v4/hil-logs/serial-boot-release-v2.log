@@ -1,0 +1,335 @@
+P_DONE
+SERIAL_SETUP_DONE
+root@^C
+
+
+root@OpenWrt:~# 
+root@OpenWrt:~# 
+root@OpenWrt:~# [ 1075.528537] reboot: Restarting system
+Secure key exist
+
+AN7581DRAMC V0.7
+pkg_type is BGA1
+MPLL setting done !!!
+dram_type = PCDDR4, data_rate = 2666
+DIV mode = 1
+APHY RG Setting
+MRW RK0 MR#2 = 0x30
+MRW RK0 MR#3 = 0x200
+MRW RK0 MR#1 = 0x101
+MRW RK0 MR#4 = 0x800
+MRW RK0 MR#5 = 0x400
+MRW RK0 MR#6 = 0xce0
+MRW RK0 MR#6 = 0xce0
+MRW RK0 MR#6 = 0xc60
+MRW RK0 MR#0 = 0xf44
+[Dramc] PCDDR AC Timing update 
+DelayCellTimex100 (cell=1041)
+DRVP driving setting info: 41
+ODTP driving setting info: 41
+DRVN driving setting info: 40
+ODTN driving setting info: 40
+MRW RK0 MR#2 = 0x30
+MRW RK0 MR#1 = 0x181
+MRW RK0 MR#1 = 0x101
+MRW RK0 MR#2 = 0x30
+MRW RK0 MR#3 = 0x204
+MRW RK0 MR#3 = 0x200
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xc40
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcc2
+MRW RK0 MR#6 = 0xc42
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcc4
+MRW RK0 MR#6 = 0xc44
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcc6
+MRW RK0 MR#6 = 0xc46
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcc8
+MRW RK0 MR#6 = 0xc48
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcca
+MRW RK0 MR#6 = 0xc4a
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xccc
+MRW RK0 MR#6 = 0xc4c
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcce
+MRW RK0 MR#6 = 0xc4e
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcd0
+MRW RK0 MR#6 = 0xc50
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcd2
+MRW RK0 MR#6 = 0xc52
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcd4
+MRW RK0 MR#6 = 0xc54
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcd6
+MRW RK0 MR#6 = 0xc56
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcd8
+MRW RK0 MR#6 = 0xc58
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcda
+MRW RK0 MR#6 = 0xc5a
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcdc
+MRW RK0 MR#6 = 0xc5c
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcde
+MRW RK0 MR#6 = 0xc5e
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xce0
+MRW RK0 MR#6 = 0xc60
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xce2
+MRW RK0 MR#6 = 0xc62
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xce4
+MRW RK0 MR#6 = 0xc64
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xce6
+MRW RK0 MR#6 = 0xc66
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xce8
+MRW RK0 MR#6 = 0xc68
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcea
+MRW RK0 MR#6 = 0xc6a
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcec
+MRW RK0 MR#6 = 0xc6c
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcee
+MRW RK0 MR#6 = 0xc6e
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcf0
+MRW RK0 MR#6 = 0xc70
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcf2
+MRW RK0 MR#6 = 0xc72
+MRW RK0 MR#6 = 0xcc0
+MRW RK0 MR#6 = 0xcf0
+MRW RK0 MR#6 = 0xc70
+BG num = 2
+DRAM FLOW DONE!!!
+Secure key exist
+L2C_type:256K_L2C+256K_SRAM
+L1D cache size: 32 KB (with set/asso/line==128/4/64)
+L1I cache size: 32 KB (with set/asso/line==256/2/64)
+L2U cache size: 256 KB (with set/asso/line==256/16/64)
+
+
+U-Boot 2014.04-rc1 (Mar 15 2024 - 15:13:21) AXON 1.6
+
+DRAM:  2 GiB
+AN7581GT
+Now running in RAM - U-Boot at: ffdb9000
+spi_nand_probe: mfr_id=0xef, dev_id=0xaa 0x23
+Set ECC threshold = 0x60
+Support SPI NAND erase statistic.
+Using Flash ECC.
+Detected SPI NAND Flash :  _SPI_NAND_DEVICE_ID_W25N04K, Flash Size=0x20000000
+bmt pool size: 250 
+BMT & BBT Init Success 
+FDT_MAGIC or IH_MAGIC check fail.
+Parse main image fail.
+In:    serial
+Out:   serial
+Err:   serial
+CPU0: found redistributor 0 region 0:00000000ffe31028
+Net:   ecnt_eth
+Uip activated
+No "gpio_active_high" at env file
+
+Not found TC Phy
+Not found TC Phy
+Not found TC Phy
+Not found TC Phy
+U-boot version: 1.6
+Hit any key to stop autoboot:  4  3  2  1  0 
+read: src=0x600000, len=0x100000, dst=0x81800000
+bootm flag=0, states=70f
+## Loading kernel from FIT Image at 81800000 ...
+   Using 'conf-uboot' configuration
+   Trying 'kernel-1' kernel subimage
+     Description:  ARM64 OpenWrt Linux-u-boot
+     Type:         Kernel Image
+     Compression:  lzma compressed
+     Data Start:   0x818000e8
+     Data Size:    292002 Bytes = 285.2 KiB
+     Architecture: AArch64
+     OS:           Linux
+     Load Address: 0x80200000
+     Entry Point:  0x80200000
+     Hash algo:    crc32
+     Hash value:   560523fd
+     Hash algo:    sha1
+     Hash value:   0524f3321c21317c52d659535ea3e6e0fe3fdd0c
+   Verifying Hash Integrity ... crc32+ sha1+ OK
+## Loading fdt from FIT Image at 81800000 ...
+   Using 'conf-uboot' configuration
+   Trying 'fdt-1' fdt subimage
+     Description:  ARM64 OpenWrt gemtek_xr1710g-ubi device tree blob
+     Type:         Flat Device Tree
+     Compression:  uncompressed
+     Data Start:   0x818476d0
+     Data Size:    14088 Bytes = 13.8 KiB
+     Architecture: AArch64
+     Hash algo:    crc32
+     Hash value:   34a20f62
+     Hash algo:    sha1
+     Hash value:   014837d775adc8ca2f1bf096dd3ab8ad072a6dd3
+   Verifying Hash Integrity ... crc32+ sha1+ OK
+   Loading fdt from 0x818476d0 to 0x82000000
+   Booting using the fdt blob at 0x82000000
+   Uncompressing Kernel Image ... OK
+   reserving fdt memory region: addr=80000000 size=200000
+   Loading Device Tree to 00000000abff9000, end 00000000abfff707 ... OK
+
+Starting kernel ...
+
+
+
+U-Boot 2026.07-OpenWrt-r38736+2-a3fda24cc5 (Dec 13 2026 - 16:14:30 +0000)
+
+CPU:   Airoha AN7581
+DRAM:  2 GiB
+Core:  35 devices, 24 uclasses, devicetree: separate
+Loading Environment from UBI... spi-nand: spi_nand nand@0: Winbond SPI NAND was found.
+spi-nand: spi_nand nand@0: 512 MiB, block size: 128 KiB, page size: 2048, OOB size: 128
+Read 16384 bytes from volume ubootenv to 00000000ffb21600
+Read 16384 bytes from volume ubootenv2 to 00000000ffb25640
+OK
+In:    serial
+Out:   serial
+Err:   serial
+Net:   eth0: airoha-gdm1
+off
+[?25l[2J[1;1H[1;1H[2K[2;3H      [0;34m( ( ( [1;39mOpenWrt[0;34m ) ) )[0K[3;1H[2K[10;1H[2K[11;3HPress UP/DOWN to move, ENTER to select, ESC to quit[0K[12;1H[2K[4;7H[7m1. Run default boot command.[0m[5;7H2. Boot system via TFTP.[6;7H3. Boot recovery via HTTP (RAM-only).[7;7H4. Reboot.[8;7H0. Exit[10;3HHit any key to stop autoboot: 1 [10;1H[2K[?25h[2J[1;1HU-Boot> <INTERRUPT>
+U-Boot> <INTERRUPT>
+U-Boot> <INTERRUPT>
+U-Boot> <INTERRUPT>
+U-Boot> <INTERRUPT>
+U-Boot> <INTERRUPT>
+U-Boot> <INTERRUPT>
+U-Boot> <INTERRUPT>
+U-Boot> run boot_tftp
+Using airoha-gdm1 device
+TFTP from server 192.168.1.254; our IP address is 192.168.1.1
+Filename 'openwrt-airoha-an7581-gemtek_xr1710g-ubi-initramfs-recovery.itb'.
+Load address: 0x89000000
+Loading: ##################################################  13.6 MiB
+	 587.9 KiB/s
+done
+Bytes transferred = 14288221 (da055d hex)
+## Loading kernel (any) from FIT Image at 89000000 ...
+   Using 'config-1' configuration
+   Trying 'kernel-1' kernel subimage
+     Description:  ARM64 OpenWrt Linux-7.4-rc4
+     Type:         Kernel Image
+     Compression:  lzma compressed
+     Data Start:   0x890000e8
+     Data Size:    14244147 Bytes = 13.6 MiB
+     Architecture: AArch64
+     OS:           Linux
+     Load Address: 0x80200000
+     Entry Point:  0x80200000
+     Hash algo:    crc32
+     Hash value:   b7db853a
+     Hash algo:    sha1
+     Hash value:   48233e297fe8d3146142e280cdc8882ff668e7e4
+   Verifying Hash Integrity ... crc32+ sha1+ OK
+## Loading fdt (any) from FIT Image at 89000000 ...
+   Using 'config-1' configuration
+   Trying 'fdt-1' fdt subimage
+     Description:  ARM64 OpenWrt gemtek_xr1710g-ubi device tree blob
+     Type:         Flat Device Tree
+     Compression:  uncompressed
+     Data Start:   0x89d95b60
+     Data Size:    33664 Bytes = 32.9 KiB
+     Architecture: AArch64
+     Hash algo:    crc32
+     Hash value:   94fe1324
+     Hash algo:    sha1
+     Hash value:   bee789d3644bd381c8880c3e3eaf7c6f39b2519f
+   Verifying Hash Integrity ... crc32+ sha1+ OK
+   Booting using the fdt blob at 0x89d95b60
+Working FDT set to 89d95b60
+   Uncompressing Kernel Image to 80200000
+   Loading Device Tree to 00000000feb1e000, end 00000000feb2937f ... OK
+Working FDT set to feb1e000
+
+Starting kernel ...
+
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd034]
+[    0.000000] Linux version 7.4-rc4 (lishujun@LISHUJUN) (aarch64-openwrt-linux-musl-gcc (OpenWrt GCC 15.3.0 toolchain-34bb5df7f3) 15.3.0, GNU ld (GNU Binutils) 2.46.1) #0 SMP PREEMPT Wed Dec 16 14:22:46 2026
+[    0.000000] KASLR enabled
+[    0.000000] Machine model: Gemtek XR1710G (UBI)
+[    0.000000] earlycon: ns16550 MMIO32:0x000000001fbf0000 (options '115200n8')
+[    0.000000] printk: legacy bootconsole [ns16550] enabled
+[    1.463124] qdma_eth0 (dummy): netif_napi_add_weight_locked() called with weight 128
+Cannot parse config file '/etc/fw_env.config': No such file or directory
+Failed to find NVMEM device
+Press the [f] key and hit [enter] to enter failsafe mode
+Press the [1], [2], [3] or [4] key and hit [enter] to select the debug level
+- generating board file -
+Please press Enter to activate this console.
+
+login[1143]: root login on 'ttyS0'
+
+
+BusyBox v1.38.0 (2026-05-13 02:19:59 UTC) built-in shell (ash)
+
+[38;5;39m  _______                     ________        __
+ |       |.-----.-----.-----.|  |  |  |.----.|  |_
+ |   -   ||  _  |  -__|     ||  |  |  ||   _||   _|
+ |_______||   __|_____|__|__||________||__|  |____|
+          |__| [0mW I R E L E S S   F R E E D O M
+ -----------------------------------------------------
+ OpenWrt SNAPSHOT, r38766+12-bb58ae7296
+ -----------------------------------------------------
+
+ === WARNING! =====================================
+ There is no root password defined on this device!
+ Use the "passwd" command to set up a new password
+ in order to prevent unauthorized SSH logins.
+ --------------------------------------------------
+
+root@(none):~# uname -a
+Linux (none) 7.4-rc4 #0 SMP PREEMPT Wed Dec 16 14:22:46 2026 aarch64 GNU/Linux
+root@(none):~# mount | head -n 10
+tmpfs on / type tmpfs (rw,relatime)
+proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)
+sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)
+cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate)
+tmpfs on /tmp type tmpfs (rw,nosuid,nodev,noatime)
+tmpfs on /tmp/.ujail type tmpfs (ro,nosuid,nodev,noexec,relatime,size=4k,mode=000)
+tmpfs on /dev type tmpfs (rw,nosuid,noexec,noatime,size=512k,mode=755)
+devpts on /dev/pts type devpts (rw,nosuid,noexec,noatime,mode=600,ptmxmode=000)
+debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,noatime)
+bpffs on /sys/fs/bpf type bpf (rw,nosuid,nodev,noexec,noatime,mode=700)
+root@(none):~# ip addr show dev br-lan || ip addr show
+Device "br-lan" does not exist.
+1: [1;36mlo: [0m<LOOPBACK> mtu 65536 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/loopback [1;33m00:00:00:00:00:00[0m brd [1;33m00:00:00:00:00:00[0m
+2: [1;36mcpu: [0m<BROADCAST,MULTICAST> mtu 1504 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+3: [1;36mwan: [0m<BROADCAST,MULTICAST> mtu 1500 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5d[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+4: [1;36mlan2: [0m<BROADCAST,MULTICAST> mtu 1500 qdisc mq state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+5: [1;36mlan3@cpu: [0m<BROADCAST,MULTICAST,M-DOWN> mtu 1500 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+6: [1;36mlan4@cpu: [0m<BROADCAST,MULTICAST,M-DOWN> mtu 1500 qdisc noop state [1;31mDOWN [0mgroup default qlen 1000
+    link/ether [1;33m00:58:28:d7:44:5e[0m brd [1;33mff:ff:ff:ff:ff:ff[0m
+root@(none):~# mkdir -p /etc/dropbear && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5A
+AAAIEldN1e1rLVCPt80WCiM+b7yKDcwmOckSkT+JgTxnPwg lishujun@LISHUJUN' >> /etc/dropb
+ear/authorized_keys && chmod 600 /etc/dropbear/authorized_keys
+root@(none):~# pgrep dropbear || /etc/init.d/dropbear start
+echo SERIAL_SETUP_DONE

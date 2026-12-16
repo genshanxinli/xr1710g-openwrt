@@ -1,0 +1,25 @@
+=== TIMESTAMP ===
+2026-12-16T15:15:05Z
+=== UNTOUCHED FLASH KERNEL ===
+Linux OpenWrt 7.4-rc4 #0 SMP PREEMPT Sun Dec 13 17:06:34 2026 aarch64 GNU/Linux
+DISTRIB_ID='OpenWrt'
+DISTRIB_RELEASE='SNAPSHOT'
+DISTRIB_REVISION='r38739-8eb91f28c9'
+DISTRIB_TARGET='airoha/an7581'
+DISTRIB_ARCH='aarch64_cortex-a53'
+DISTRIB_DESCRIPTION='OpenWrt SNAPSHOT r38739-8eb91f28c9'
+DISTRIB_TAINTS='no-all'
+MemTotal:        1854508 kB
+MemFree:         1658712 kB
+MemAvailable:    1577252 kB
+/dev/ubi0_4 on /overlay type ubifs (rw,noatime,assert=read-only,ubi=0,vol=4)
+overlayfs:/overlay on / type overlay (rw,noatime,lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work,xino=off)
+ls: /dev/airoha-npu-ctl: No such file or directory
+ls: /usr/bin/xr-box: No such file or directory
+=== HOST NETWORK RESTORED ===
+enp44s0          UP             192.168.111.212/24 fd0e:1b6f:65f9::355/128 fd0e:1b6f:65f9:0:b9de:c900:4b5c:15a5/64 fe80::da4d:f35e:6fef:79a7/64 
+wlan0            UP             192.168.31.31/24 fe80::198b:32c1:c827:c79/64 
+default via 192.168.31.1 dev wlan0 proto dhcp src 192.168.31.31 metric 600 
+default via 192.168.111.1 dev enp44s0 proto dhcp src 192.168.111.212 metric 20800 
+192.168.31.0/24 dev wlan0 proto kernel scope link src 192.168.31.31 metric 600 
+192.168.111.0/24 dev enp44s0 proto kernel scope link src 192.168.111.212 metric 800 

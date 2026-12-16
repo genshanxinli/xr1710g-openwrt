@@ -1,0 +1,8 @@
+{
+  "schema": "xr1710g.zero-cpu-cert.v1",
+  "signed": true,
+  "payload": {"schema":"xr1710g.zero-cpu-cert.v1","board":"gemtek,xr1710g-ubi","gates":{"G9":false,"G10":false,"G12":false,"all_pass":false},"failures":["G9: h2_cycles_per_frame 99999.0 > 1194","G9: s0_util_pct 100.00% > 90%","G9: 10G line rate below threshold (b0=0.93 b1=0.94 Gbps)","G10: u_cp 1.000000 > 0.008","G10: i_task_pct 0.000% < 99.8%","G12: soak_hours 0.0 < 72"],"metrics":{"h2_cycles_per_frame":99999.00,"s0_util_pct":100.00,"b0_gbps":0.93,"b1_gbps":0.94,"swiotlb_drop_pct":0.00,"runtime_ai_count":0,"cgroup2_slices_ok":true,"npud_cpu_s_per_s":0.000000,"npud_rss_mib":0.25,"u_cp":1.000000,"i_task_pct":0.000,"soak_hours":0.0,"wdt_count":0,"pcie_aer_count":0,"sram_leak_bytes":0,"phase3_gates_pass":true}},
+  "sha256": "f283eee2d8095d8b23710aa0093e673565e0e8b014265e2fd7f214b32b2c26f5",
+  "ed25519_pk": "8b14125cd4253b92f619d4f0f0810c2ad72e674dd6357f3f9702707ee7fc372a",
+  "ed25519_sig": "3ac892fff6c344a6e9586ffc76e0246d427c4a05926d9a678c506f927ba9aa32df699b4a5094c1cc63a3535899ec1177606e09578908eaee919d4a65a1613507"
+}

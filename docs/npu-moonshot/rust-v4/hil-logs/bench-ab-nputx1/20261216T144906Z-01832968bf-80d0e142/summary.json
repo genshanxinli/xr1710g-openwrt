@@ -1,0 +1,1441 @@
+{
+  "cells": [
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.0",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=push",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "token_info_present": null
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {},
+      "case": "B1.0",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=push",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "token_info_present": null
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {},
+      "case": "B1.0",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=reuse",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "token_info_present": null
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.0",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=push",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "token_info_present": null
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.1",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=reuse",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 683739805.4053783,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 0,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -0.01585538342115712,
+            "pass": true
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": true,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 683739805.4053783,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 0,
+        "returncode": 0
+      },
+      "case": "B1.1",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=push",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 683848214.9731284,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": 0,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -0.01585538342115712,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 683778520.8071415,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 0,
+        "returncode": 0
+      },
+      "case": "B1.1",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=reuse",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 687803093.9676753,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": 0,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -0.5885784706695852,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.1",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=push",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 683778520.8071415,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 0,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -0.5885784706695852,
+            "pass": true
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": true,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.2",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=reuse",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 312733997.4635938,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 239,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -2.6141727825102308,
+            "pass": true
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": true,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 312733997.4635938,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 239,
+        "returncode": 0
+      },
+      "case": "B1.2",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=push",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 320909404.5069433,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": 280,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -2.6141727825102308,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 344112226.9813543,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 268,
+        "returncode": 0
+      },
+      "case": "B1.2",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=reuse",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 318299962.8336319,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": 269,
+        "returncode": 0
+      },
+      "reason": "A/B threshold regression: throughput",
+      "reason_code": "threshold_regression",
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "FAIL",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": 7.501117985302237,
+            "pass": false
+          }
+        },
+        "pass": false
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.2",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=push",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 344112226.9813543,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 268,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": 7.501117985302237,
+            "pass": false
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": false,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.3",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=reuse",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 33124550.596269675,
+        "dut_cpu_pct": null,
+        "jitter_ms": 0.4303821332004692,
+        "loss_pct": 0.0,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": null,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "loss_pct": {
+            "allowed_pp": 0.1,
+            "delta_pp": 0.0,
+            "pass": true
+          },
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": 4.727420351308858,
+            "pass": true
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": true,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 33124550.596269675,
+        "dut_cpu_pct": null,
+        "jitter_ms": 0.4303821332004692,
+        "loss_pct": 0.0,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": null,
+        "returncode": 0
+      },
+      "case": "B1.3",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=push",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 31558613.850102022,
+        "dut_cpu_pct": null,
+        "jitter_ms": 0.03404596355431044,
+        "loss_pct": 0.0,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": null,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "loss_pct": {
+            "allowed_pp": 0.1,
+            "delta_pp": 0.0,
+            "pass": true
+          },
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": 4.727420351308858,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 29045229.195484933,
+        "dut_cpu_pct": null,
+        "jitter_ms": 1.8310639236467645,
+        "loss_pct": 0.0,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": null,
+        "returncode": 0
+      },
+      "case": "B1.3",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=reuse",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 29494591.266534045,
+        "dut_cpu_pct": null,
+        "jitter_ms": 0.1997267436729268,
+        "loss_pct": 0.0,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": null,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "loss_pct": {
+            "allowed_pp": 0.1,
+            "delta_pp": 0.0,
+            "pass": true
+          },
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -1.547111465448398,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.3",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=push",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 29045229.195484933,
+        "dut_cpu_pct": null,
+        "jitter_ms": 1.8310639236467645,
+        "loss_pct": 0.0,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": null,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "loss_pct": {
+            "allowed_pp": 0.1,
+            "delta_pp": 0.0,
+            "pass": true
+          },
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -1.547111465448398,
+            "pass": true
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": true,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.4",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=reuse",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 873096122.284787,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 22,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -4.512251416200349,
+            "pass": true
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": true,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 873096122.284787,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 22,
+        "returncode": 0
+      },
+      "case": "B1.4",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=push",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 912492414.4273727,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": 28,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": -4.512251416200349,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {
+        "bits_per_second": 932595020.554308,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 31,
+        "returncode": 0
+      },
+      "case": "B1.4",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=reuse",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 906870197.1076193,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "parse_error": null,
+        "retransmits": 0,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": 2.758413124637816,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.4",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=push",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "bits_per_second": 932595020.554308,
+        "dut_cpu_pct": null,
+        "jitter_ms": null,
+        "loss_pct": null,
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "parse_error": null,
+        "retransmits": 31,
+        "returncode": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {
+        "checks": {
+          "throughput": {
+            "allowed_pct": 5.0,
+            "drop_pct": 2.758413124637816,
+            "pass": true
+          }
+        },
+        "paired_arm": "zeroos_nputx1",
+        "pass": true,
+        "role": "baseline"
+      }
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.5",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=reuse",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "token_bands": [
+          {
+            "band": 0,
+            "queued": 0
+          },
+          {
+            "band": 1,
+            "queued": 0
+          },
+          {
+            "band": 2,
+            "queued": 0
+          }
+        ],
+        "token_info_present": true,
+        "token_queued_total": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {},
+      "case": "B1.5",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=push",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "token_bands": [
+          {
+            "band": 0,
+            "queued": 0
+          },
+          {
+            "band": 1,
+            "queued": 0
+          },
+          {
+            "band": 2,
+            "queued": 0
+          }
+        ],
+        "token_info_present": true,
+        "token_queued_total": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {},
+      "case": "B1.5",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=reuse",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "token_bands": [
+          {
+            "band": 0,
+            "queued": 0
+          },
+          {
+            "band": 1,
+            "queued": 0
+          },
+          {
+            "band": 2,
+            "queued": 0
+          }
+        ],
+        "token_info_present": true,
+        "token_queued_total": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B1.5",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=push",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B1",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "token_bands": [
+          {
+            "band": 0,
+            "queued": 0
+          },
+          {
+            "band": 1,
+            "queued": 0
+          },
+          {
+            "band": 2,
+            "queued": 0
+          }
+        ],
+        "token_info_present": true,
+        "token_queued_total": 0
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B3.0",
+      "evidence": [
+        "arm=clanker_nputx1",
+        "rv32_sha256=10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a",
+        "data_sha256=57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229",
+        "firmware_switch=reuse",
+        "firmware_version=TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B3",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "TLB7.8.0.0_v003.MT7996.735529c-dirty",
+        "token_info_present": null
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {},
+      "case": "B3.0",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=push",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B3",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "token_info_present": null
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 0,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "baseline": {},
+      "case": "B3.0",
+      "evidence": [
+        "arm=zeroos_nputx1",
+        "rv32_sha256=5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+        "data_sha256=df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+        "firmware_switch=reuse",
+        "firmware_version=ZeroOS-NPU-rs 0.1.0 nputx1",
+        "boot_id=22233509-8aca-4107-9bb6-844330c77b0f"
+      ],
+      "gate": "B3",
+      "health": {
+        "dmesg_faults": [],
+        "ok": true,
+        "recovery_fail_delta": 0,
+        "recovery_ok_delta": 0,
+        "stalled_beats": [],
+        "telemetry_degraded": false,
+        "traps_delta": 0,
+        "violations": [],
+        "wdt_delta": 0
+      },
+      "measurements": {
+        "ndbg_version": "ZeroOS-NPU-rs 0.1.0 nputx1",
+        "token_info_present": null
+      },
+      "reason": null,
+      "reason_code": null,
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "PASS",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    },
+    {
+      "arm": "clanker_nputx1",
+      "baseline": {},
+      "case": "B3.0",
+      "evidence": [],
+      "gate": "B3",
+      "health": {},
+      "measurements": {},
+      "reason": "GuardError: reload_failed",
+      "reason_code": "guard_error",
+      "repeat": 1,
+      "schema": "bench_b1_b7.v1",
+      "skip": null,
+      "status": "ERROR",
+      "telemetry_degraded": false,
+      "thresholds": {}
+    }
+  ],
+  "counts": {
+    "ERROR": 1,
+    "FAIL": 1,
+    "PASS": 26
+  },
+  "exit_code": 1,
+  "generated_utc": "2026-12-16T14:53:03Z",
+  "meta": {
+    "config_hash": "80d0e142e6063512847ceba02764d28a32da108c83064389f89dddf4e482a43b",
+    "manifest_hash": "65b68b6d5383580077cb826efb9cfbd0f42a2a932731999d016186c028773ca3",
+    "run_id": "20261216T144906Z-01832968bf-80d0e142"
+  },
+  "schema": "bench_b1_b7.v1"
+}

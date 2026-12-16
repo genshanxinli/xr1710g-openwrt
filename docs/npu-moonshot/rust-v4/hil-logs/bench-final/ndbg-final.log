@@ -1,0 +1,11 @@
+magic: NDBG (0x4e444247) layout: 1 size: 0x1000 harts: 8
+version: ZeroOS-NPU-rs 0.1.0 nputx1
+sram_allocs: 0 sram_used: 0 tdma_tx_full: 0
+hart0: loop=W3H0 beat=4464658 isr=0 mails=174 last=0x00000001 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart1: loop=ERXD beat=3051888 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart2: loop=ETXF beat=2014677 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart3: loop=EC3L beat=1531687 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart4: loop=ERFL beat=1085175 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart5: loop=HAR5 beat=1454161 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart6: loop=OPR6 beat=1594598 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart7: loop=TUNL beat=1456003 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000

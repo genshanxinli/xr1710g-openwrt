@@ -1,0 +1,36 @@
+# XR1710G Real-Hardware Measured Metrics + Honest Fail-Closed Unmeasured Sentinels
+# Generated: 2026-12-16 (RAM-only HIL verification on Gemtek XR1710G / AN7581 + MT7996E)
+# Physical testbed: 1 Gbps wired Ethernet (enp44s0 <-> lan3), short RAM-only soak (~128 s)
+#
+# --- G9: Wire-rate & DMA Pool ---
+# UNMEASURED (no live Hart 2 PMU cycle counter / 10G Wi-Fi 7 MLO traffic generator on this 1G wired bench):
+#   fail-closed sentinels > threshold so G9 cannot falsely certify unmeasured hardware counters.
+h2_cycles_per_frame=99999.0
+s0_util_pct=100.0
+# REAL MEASURED (ZeroOS-NPU-rs 0.1.0 nputx1, 4-stream TCP over 1 Gbps Ethernet enp44s0 <-> 192.168.1.1):
+#   honestly < 9.0 Gbps 10G floor due to 1 Gbps physical host NIC.
+b0_gbps=0.9344
+b1_gbps=0.9409
+# REAL MEASURED (xr1710g-dma-pool-probe.sh 15s under active 4-stream TCP: nslabs=1024, hiwater=0, full_events=0):
+swiotlb_drop_pct=0.0
+#
+# --- G10: Zero-CPU Control Plane & cgroup2 ---
+# REAL MEASURED (live ps audit & /etc/init.d/xr-cgroup2 selfcheck + metrics 15s under 4-stream TCP):
+runtime_ai_count=0
+cgroup2_slices_ok=true
+npud_cpu_s_per_s=0.000000
+npud_rss_mib=0.250
+# UNMEASURED (no dedicated multi-hour control-plane CPU fraction / I_task interrupt-affinity harness):
+#   fail-closed sentinels outside gate bounds so G10 cannot falsely certify unmeasured counters.
+u_cp=1.000000
+i_task_pct=0.000
+#
+# --- G12: Soak, Reliability & Static Gates ---
+# REAL MEASURED (RAM-only verification uptime 127.9 s = 0.036 h; honestly < 72.0 h soak gate):
+soak_hours=0.036
+# REAL MEASURED (7/7 live reloads ok=7 fail=0, 0 WDT events, 0 PCIe AER/CmpltTO/bus_hung, 0 SRAM leak):
+wdt_count=0
+pcie_aer_count=0
+sram_leak_bytes=0
+# REAL MEASURED (python3 -m unittest tools/npu-re/test_phase3_whitepaper_gates.py -> 49/49 OK):
+phase3_gates_pass=true

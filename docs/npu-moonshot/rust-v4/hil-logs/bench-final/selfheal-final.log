@@ -1,0 +1,14 @@
+mib15: 0x00000000 mib16: 0x00014300 bypass_mask=0x00 w3_flags=0x43 fw_version=1
+w3: magic=0x57334831 version=1 size=0x800 flags=0x00000043 tick_ms=50 next_tick=0 bypass_mask=0x00000000 stall_mask=0x00000000
+w3: wd_beat=694 overrun=0 host_ack_seq=0 prod_seq=0 host_seen=0 host_dropped=0
+ring: head=0 tail=0 posted=0 drop=0 coalesce=0 q8_timeout=0
+hart0: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart1: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart2: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart3: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart4: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart5: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart6: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart7: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+inject[0]: cmd=0x00000000 seq=0 ack=0 result=0x00000000
+inject[1]: cmd=0x00000000 seq=0 ack=0 result=0x00000000

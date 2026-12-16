@@ -1,0 +1,38 @@
+{
+  "board": "gemtek,xr1710g-ubi",
+  "mode": "ram-only-tftp-initramfs",
+  "firmware": "ZeroOS-NPU-rs 0.1.0 nputx1",
+  "firmware_rv32_sha256": "5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60",
+  "firmware_data_sha256": "df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16",
+  "testbed_limits": [
+    "Host NIC enp44s0 is 1000Mb/s Full (1 Gbps physical ceiling vs 9.0 Gbps 10G G9 gate)",
+    "RAM-only interactive verification window (~128 s = 0.036 h vs 72.0 h G12 soak gate)",
+    "No Wi-Fi 7 MLO STA / Hart-2 hardware cycle-counter probe attached for h2_cycles_per_frame, s0_util_pct, u_cp, i_task_pct"
+  ],
+  "measured": {
+    "b0_gbps": 0.9344,
+    "b1_gbps": 0.9409,
+    "swiotlb_drop_pct": 0.0,
+    "runtime_ai_count": 0,
+    "cgroup2_slices_ok": true,
+    "npud_cpu_s_per_s": 0.0,
+    "npud_rss_mib": 0.25,
+    "soak_hours": 0.036,
+    "wdt_count": 0,
+    "pcie_aer_count": 0,
+    "sram_leak_bytes": 0,
+    "phase3_gates_pass": true
+  },
+  "unmeasured_null": {
+    "h2_cycles_per_frame": null,
+    "s0_util_pct": null,
+    "u_cp": null,
+    "i_task_pct": null
+  },
+  "cli_fail_closed_sentinels": {
+    "h2_cycles_per_frame": 99999.0,
+    "s0_util_pct": 100.0,
+    "u_cp": 1.0,
+    "i_task_pct": 0.0
+  }
+}

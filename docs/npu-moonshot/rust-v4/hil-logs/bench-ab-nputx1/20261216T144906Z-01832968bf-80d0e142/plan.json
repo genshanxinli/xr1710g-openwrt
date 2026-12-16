@@ -1,0 +1,792 @@
+{
+  "arm_a": "clanker_nputx1",
+  "arm_b": "zeroos_nputx1",
+  "cells": [
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B1.0",
+      "gate": "B1",
+      "kind": "idle_health",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B1.1",
+      "gate": "B1",
+      "kind": "tcp_single",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B1.2",
+      "gate": "B1",
+      "kind": "tcp_4stream_bidir",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B1.3",
+      "gate": "B1",
+      "kind": "udp",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B1.4",
+      "gate": "B1",
+      "kind": "dut_local_cpu",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B1.5",
+      "gate": "B1",
+      "kind": "idle_token_baseline",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B3.0",
+      "gate": "B3",
+      "kind": "idle_rtt_baseline",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B3.1",
+      "gate": "B3",
+      "kind": "bufferbloat_no_aqm",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B3.2",
+      "gate": "B3",
+      "kind": "aqm_ecn",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B3.3",
+      "gate": "B3",
+      "kind": "npu_l4s_counters",
+      "repeats": 2,
+      "skip": {
+        "evidence": [],
+        "probe": "test -r /sys/kernel/debug/airoha_npu/telemetry",
+        "reason": "no NC_L4S_* runtime telemetry channel (requires b4_telemetry_v1 test patch)",
+        "reason_code": "no_telemetry",
+        "required": [
+          "optional b4_telemetry_v1 debugfs telemetry"
+        ],
+        "resume_cmd": "python3 tools/npu-re/bench_b1_b7.py run --gates B1,B3,B6",
+        "runbook": [
+          "可选用独立测试补丁暴露 L4S/tunnel 计数",
+          "无遥测时 B3.1/B3.2 仍可执行并标 PARTIAL"
+        ]
+      },
+      "status": "SKIP"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B6.0",
+      "gate": "B6",
+      "kind": "idle_reload",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B6.1",
+      "gate": "B6",
+      "kind": "mid_traffic_reload",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B6.2",
+      "gate": "B6",
+      "kind": "single_hart_fault_inject",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B6.3",
+      "gate": "B6",
+      "kind": "reload_soak",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    },
+    {
+      "arms": [
+        "clanker_nputx1",
+        "zeroos_nputx1"
+      ],
+      "case": "B6.4",
+      "gate": "B6",
+      "kind": "reload_busy_guard",
+      "repeats": 2,
+      "skip": null,
+      "status": "PENDING"
+    }
+  ],
+  "gates": [
+    "B1",
+    "B3",
+    "B6"
+  ],
+  "manifest_arms": {
+    "clanker_nputx0": {
+      "data": {
+        "path": ".npu-moonshot-tmp/stage-AN7581_MT7996_eagle_notx/en7581_MT7996_npu_data.bin",
+        "sha256": "c811f2845f1ba85901691057d53d2e904f41816971396c8312c56c293d3b1a5b"
+      },
+      "rv32": {
+        "path": ".npu-moonshot-tmp/stage-AN7581_MT7996_eagle_notx/en7581_MT7996_npu_rv32.bin",
+        "sha256": "4c7f8c1652bd71627b949990d84b2088604a175a78a62c03808a3ae2fe0e0620"
+      }
+    },
+    "clanker_nputx1": {
+      "data": {
+        "path": ".npu-moonshot-tmp/stage-AN7581_MT7996_eagle/en7581_MT7996_npu_data.bin",
+        "sha256": "57ad230fc55a79881d04b650658a5b9b6a862f43296d45178abf9a21bb89a229"
+      },
+      "rv32": {
+        "path": ".npu-moonshot-tmp/stage-AN7581_MT7996_eagle/en7581_MT7996_npu_rv32.bin",
+        "sha256": "10b8a3298d61f16e37ed487d6538eb0cb3ee9c9f00389ce1f683b878ce3de64a"
+      }
+    },
+    "stock": {
+      "data": {
+        "path": "build_dir/target-aarch64_cortex-a53_musl/linux-firmware-20261124/airoha/en7581_MT7996_npu_data.bin",
+        "sha256": "61a75afb052feed2ceb2f3023e16f50317c05c78f9c8e564bf01924ce39c7ec1"
+      },
+      "rv32": {
+        "path": "build_dir/target-aarch64_cortex-a53_musl/linux-firmware-20261124/airoha/en7581_MT7996_npu_rv32.bin",
+        "sha256": "e743d1b59a9ca6d043e38ff71075e8d28702a104b94abb17a4035514efda4643"
+      }
+    },
+    "zeroos_nputx0": {
+      "data": {
+        "path": "package/firmware/zeroos-npu-firmware/files/nputx0/en7581_MT7996_npu_data.bin",
+        "sha256": "8b3bb2190f9bf610b20368be460ac5b97c261a4ba76683567ada4b76cce98b4b"
+      },
+      "rv32": {
+        "path": "package/firmware/zeroos-npu-firmware/files/nputx0/en7581_MT7996_npu_rv32.bin",
+        "sha256": "c8b35cc85966d7b8f2613ab52b5dc1f3bfd95f33b53003e63f09a61b349a59bb"
+      }
+    },
+    "zeroos_nputx1": {
+      "data": {
+        "path": "package/firmware/zeroos-npu-firmware/files/nputx1/en7581_MT7996_npu_data.bin",
+        "sha256": "df165bf11836e6a5e06591167083013759d955138adb69a858a126f9d790fe16"
+      },
+      "rv32": {
+        "path": "package/firmware/zeroos-npu-firmware/files/nputx1/en7581_MT7996_npu_rv32.bin",
+        "sha256": "5079efb8d4618dcfb5c6aa90a9d698840f80ef34281b21754ee94d5c84a93d60"
+      }
+    }
+  },
+  "order": [
+    "A",
+    "B",
+    "B",
+    "A"
+  ],
+  "repeats": 2,
+  "schema": "bench_b1_b7.plan.v1",
+  "seed": 1710,
+  "work": [
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.0",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.0",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.0",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.0",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.1",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.1",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.1",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.1",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.2",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.2",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.2",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.2",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.3",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.3",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.3",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.3",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.4",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.4",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.4",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.4",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.5",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.5",
+      "gate": "B1",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B1.5",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B1.5",
+      "gate": "B1",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B3.0",
+      "gate": "B3",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B3.0",
+      "gate": "B3",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B3.0",
+      "gate": "B3",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B3.0",
+      "gate": "B3",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B3.1",
+      "gate": "B3",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B3.1",
+      "gate": "B3",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B3.1",
+      "gate": "B3",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B3.1",
+      "gate": "B3",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B3.2",
+      "gate": "B3",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B3.2",
+      "gate": "B3",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B3.2",
+      "gate": "B3",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B3.2",
+      "gate": "B3",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "n/a",
+      "case": "B3.3",
+      "gate": "B3",
+      "repeat": 0,
+      "skip": {
+        "evidence": [],
+        "probe": "test -r /sys/kernel/debug/airoha_npu/telemetry",
+        "reason": "no NC_L4S_* runtime telemetry channel (requires b4_telemetry_v1 test patch)",
+        "reason_code": "no_telemetry",
+        "required": [
+          "optional b4_telemetry_v1 debugfs telemetry"
+        ],
+        "resume_cmd": "python3 tools/npu-re/bench_b1_b7.py run --gates B1,B3,B6",
+        "runbook": [
+          "可选用独立测试补丁暴露 L4S/tunnel 计数",
+          "无遥测时 B3.1/B3.2 仍可执行并标 PARTIAL"
+        ]
+      },
+      "status": "SKIP"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.0",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.0",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.0",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.0",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.1",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.1",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.1",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.1",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.2",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.2",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.2",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.2",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.3",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.3",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.3",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.3",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.4",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.4",
+      "gate": "B6",
+      "repeat": 0,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "zeroos_nputx1",
+      "case": "B6.4",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "B",
+      "status": "PENDING"
+    },
+    {
+      "arm": "clanker_nputx1",
+      "case": "B6.4",
+      "gate": "B6",
+      "repeat": 1,
+      "skip": null,
+      "slot": "A",
+      "status": "PENDING"
+    }
+  ]
+}
