@@ -332,6 +332,58 @@ pub fn verify_signed_bundle(
     Ok((summary, pk))
 }
 
+/// Build a valid 32 KiB `OPA2` demo slot (`mark:<hex>`, `timeout`, or `trap`) for Hart 6 HIL.
+pub fn build_demo_slot(kind: &str, program_id: u32, generation: u32) -> Result<Vec<u8>, String> {
+    if let Some(hex_str) = kind.strip_prefix("mark:") {
+        let mark_val = u16::from_str_radix(hex_str.trim_start_matches("0x"), 16)
+            .map_err(|_| format!("invalid mark hex '{hex_str}'"))?;
+        let target: u32 = 0x3000_0000 | (mark_val as u32);
+        // RV32I `lui a0, hi; addi a0, a0, lo; ret`
+        // Because ADDI sign-extends 12-bit imm, add 0x1000 to hi if bit 11 is set.
+        let lo_u12 = target & 0xFFF;
+        let (hi20, lo_imm12) = if (lo_u12 & 0x800) != 0 {
+            ((((target >> 12) + 1) & 0xF_FFFF), ((lo_u12 as i32) - 0x1000) as u32 & 0xFFF)
+        } else {
+            ((target >> 12) & 0xF_FFFF, lo_u12)
+        };
+        let lui_a0 = (hi20 << 12) | (10 << 7) | 0x37;
+        let addi_a0 = (lo_imm12 << 20) | (10 << 15) | (10 << 7) | 0x13;
+        let ret_insn = 0x0000_8067u32;
+        let mut code = Vec::with_capacity(12);
+        code.extend_from_slice(&lui_a0.to_le_bytes());
+        code.extend_from_slice(&addi_a0.to_le_bytes());
+        code.extend_from_slice(&ret_insn.to_le_bytes());
+        return build_minimal_slot(program_id, generation, &code, &[]);
+    }
+
+    match kind {
+        "timeout" => {
+            // `j .` (infinite loop) + `ret`, max_cycles = 4000 so Timer 1 watchdog fires.
+            let mut code = Vec::with_capacity(8);
+            code.extend_from_slice(&0x0000_006Fu32.to_le_bytes());
+            code.extend_from_slice(&0x0000_8067u32.to_le_bytes());
+            let mut slot = build_minimal_slot(program_id, generation, &code, &[])?;
+            let max_cyc: u32 = 4000;
+            slot[0x2C..0x30].copy_from_slice(&max_cyc.to_le_bytes());
+            slot[SLOT_CERT_OFF + 0x18..SLOT_CERT_OFF + 0x1C]
+                .copy_from_slice(&max_cyc.to_le_bytes());
+            let crc = slot_crc32(&slot)?;
+            slot[SLOT_CRC_OFF..SLOT_CRC_OFF + 4].copy_from_slice(&crc.to_le_bytes());
+            Ok(slot)
+        }
+        "trap" => {
+            // Illegal instruction `0x0000_0000` + `ret` -> synchronous exception isolation.
+            let mut code = Vec::with_capacity(8);
+            code.extend_from_slice(&0x0000_0000u32.to_le_bytes());
+            code.extend_from_slice(&0x0000_8067u32.to_le_bytes());
+            build_minimal_slot(program_id, generation, &code, &[])
+        }
+        other => Err(format!(
+            "unknown demo kind '{other}' (expected mark:<hex>, timeout, or trap)"
+        )),
+    }
+}
+
 fn read_key32(path: &Path) -> Result<[u8; 32], String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let bytes = from_hex(&raw)?;
@@ -401,6 +453,32 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        "build-demo" => {
+            let out_path = args.get(1).ok_or(
+                "usage: xoc build-demo <out.bin> [mark:<hex>|timeout|trap] [program_id] [generation]",
+            )?;
+            let kind = args.get(2).map(|s| s.as_str()).unwrap_or("mark:1710");
+            let prog_id: u32 = args
+                .get(3)
+                .map(|s| s.parse::<u32>())
+                .transpose()
+                .map_err(|_| "invalid program_id")?
+                .unwrap_or(1);
+            let gen: u32 = args
+                .get(4)
+                .map(|s| s.parse::<u32>())
+                .transpose()
+                .map_err(|_| "invalid generation")?
+                .unwrap_or(1);
+            let slot = build_demo_slot(kind, prog_id, gen)?;
+            let summary = validate_slot(&slot)?;
+            fs::write(out_path, &slot).map_err(|e| format!("write {out_path}: {e}"))?;
+            println!(
+                "OPA2 demo built: out={out_path} kind={kind} prog_id={} gen={} code={}B crc32=0x{:08x}",
+                summary.program_id, summary.generation, summary.code_size, summary.crc32
+            );
+            Ok(())
+        }
         "keygen" => {
             let seed_path = args.get(1).ok_or("usage: xoc keygen <seed.hex>")?;
             let seed = read_key32(Path::new(seed_path))?;
@@ -410,7 +488,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {
             println!(
-                "Usage:\n  xoc verify-slot <slot.bin>\n  xoc sign <seed.hex> <slot.bin> <out.xos1>\n  xoc verify <bundle.xos1> <pubkey.hex | --allow-untrusted>\n  xoc keygen <seed.hex>"
+                "Usage:\n  xoc verify-slot <slot.bin>\n  xoc build-demo <out.bin> [mark:<hex>|timeout|trap] [program_id] [generation]\n  xoc sign <seed.hex> <slot.bin> <out.xos1>\n  xoc verify <bundle.xos1> <pubkey.hex | --allow-untrusted>\n  xoc keygen <seed.hex>"
             );
             Ok(())
         }
@@ -472,5 +550,21 @@ mod tests {
         let crc2 = slot_crc32(&slot2).unwrap();
         slot2[SLOT_CRC_OFF..SLOT_CRC_OFF + 4].copy_from_slice(&crc2.to_le_bytes());
         assert!(validate_slot(&slot2).is_err());
+    }
+
+    #[test]
+    fn xoc_build_demo_variants_validate_and_sign() {
+        let seed = [0x22u8; 32];
+        let pk = ed25519::public_key_from_seed(&seed);
+        for (kind, pid, gen) in [("mark:1710", 1, 1), ("timeout", 2, 2), ("trap", 3, 3)] {
+            let slot = build_demo_slot(kind, pid, gen).unwrap();
+            let sum = validate_slot(&slot).unwrap();
+            assert_eq!(sum.program_id, pid);
+            assert_eq!(sum.generation, gen);
+            let bundle = sign_slot_bundle(&seed, &slot).unwrap();
+            let (vsum, vpk) = verify_signed_bundle(&bundle, Some(&pk)).unwrap();
+            assert_eq!(vsum, sum);
+            assert_eq!(vpk, pk);
+        }
     }
 }

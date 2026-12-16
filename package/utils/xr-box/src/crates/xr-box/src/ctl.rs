@@ -4,9 +4,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::abi::{
-    decode_mib13_epoch, encode_mib13, RoDramWindow, AQM_MIB_FLAG_BRIDGE_L4S,
-    AQM_MIB_FLAG_CLASSIC_ECN, AQM_MIB_FLAG_DEBUG, AQM_MIB_FLAG_EN, AQM_MIB_FLAG_STA_DROP,
-    AQM_MIB_FLAG_STA_ECN,
+    crc32_update, decode_mib13_epoch, encode_mib13, RoDramWindow, WrDramWindow,
+    AQM_MIB_FLAG_BRIDGE_L4S, AQM_MIB_FLAG_CLASSIC_ECN, AQM_MIB_FLAG_DEBUG, AQM_MIB_FLAG_EN,
+    AQM_MIB_FLAG_STA_DROP, AQM_MIB_FLAG_STA_ECN,
 };
 use crate::common::{normalize_cidr, parse_u32};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
@@ -101,14 +101,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("msg rsp len={}", rsp.len());
             Ok(())
         }
-        "aot" => {
-            let ndbg = transport.dram_read(RoDramWindow::NdbgRo, 0, 16)?;
-            println!(
-                "aot_status: abi=v1 ndbg_prefix={}",
-                String::from_utf8_lossy(&ndbg).trim_end_matches('\0')
-            );
-            Ok(())
-        }
+        "aot" => cmd_aot(&mut *transport, &rest[1..], dry_run),
+        "pmu" => cmd_pmu(&mut *transport, &rest[1..]),
         "status" => {
             let info = transport.get_info()?;
             let mib13 = transport.get_mib(13)?;
@@ -281,8 +275,215 @@ fn cmd_ft(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> R
 fn print_help() {
     println!(
         "Usage: xr-box ctl [--debugfs DIR] [--dry-run] [--mock-transport] <command>\n\
-         Commands: status | info | show | read NODE | mib get/set | aqm status/set | ft status/sync | tr471 | aot"
+         Commands: status | info | show | read NODE | mib get/set | aqm status/set | ft status/sync | tr471 | aot [status|load SLOT FILE|unload SLOT] | pmu [window_s]"
     );
+}
+
+const NDBG_CNT_OFF: u32 = 0x280;
+const NDBG_CNT_BYTES: usize = 384; // 96 * 4 B
+const AOT_SLOT_SIZE: usize = 0x8000;
+const AOT_SLOT_MAGIC: u32 = 0x3241_504F; // "OPA2"
+const AOT_VERIFY_MAGIC: u32 = 0x4656_504F; // "OPVF"
+
+fn rd_le32(buf: &[u8], idx: usize) -> u32 {
+    let off = idx * 4;
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_ndbg_counters(transport: &mut dyn NpuTransport) -> Result<Vec<u8>, String> {
+    transport.dram_read(RoDramWindow::NdbgRo, NDBG_CNT_OFF, NDBG_CNT_BYTES)
+}
+
+fn validate_opa2_bytes(slot: &[u8]) -> Result<(u32, u32, u32), String> {
+    if slot.len() != AOT_SLOT_SIZE {
+        return Err(format!(
+            "AOT slot must be {} bytes, got {}",
+            AOT_SLOT_SIZE,
+            slot.len()
+        ));
+    }
+    let magic = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+    if magic != AOT_SLOT_MAGIC {
+        return Err(format!("bad OPA2 magic 0x{magic:08x}"));
+    }
+    let cert_magic = u32::from_le_bytes([slot[0x80], slot[0x81], slot[0x82], slot[0x83]]);
+    if cert_magic != AOT_VERIFY_MAGIC {
+        return Err(format!("bad OPVF cert magic 0x{cert_magic:08x}"));
+    }
+    let hdr_crc = u32::from_le_bytes([slot[0x7C], slot[0x7D], slot[0x7E], slot[0x7F]]);
+    let c1 = crc32_update(0, &slot[..0x7C]);
+    let computed = crc32_update(c1, &slot[0x80..]);
+    if hdr_crc != computed {
+        return Err(format!(
+            "OPA2 CRC32 mismatch: hdr=0x{hdr_crc:08x} computed=0x{computed:08x}"
+        ));
+    }
+    let prog_id = u32::from_le_bytes([slot[0x0C], slot[0x0D], slot[0x0E], slot[0x0F]]);
+    let gen = u32::from_le_bytes([slot[0x10], slot[0x11], slot[0x12], slot[0x13]]);
+    Ok((prog_id, gen, hdr_crc))
+}
+
+fn cmd_aot(
+    transport: &mut dyn NpuTransport,
+    args: &[String],
+    dry_run: bool,
+) -> Result<(), String> {
+    match args.first().map(|s| s.as_str()).unwrap_or("status") {
+        "status" => {
+            let cnt = read_ndbg_counters(transport)?;
+            let loaded_mask = rd_le32(&cnt, 52);
+            let exec_count = rd_le32(&cnt, 53);
+            let last_cycles = rd_le32(&cnt, 54);
+            let last_ret = rd_le32(&cnt, 55);
+            let fault_count = rd_le32(&cnt, 56);
+            let slot_gen = rd_le32(&cnt, 57);
+            let last_fault = rd_le32(&cnt, 58);
+            let bypass_state = rd_le32(&cnt, 59);
+            let last_slot = (slot_gen >> 24) & 0xFF;
+            let last_gen = slot_gen & 0x00FF_FFFF;
+            println!(
+                "aot_status: loaded_mask=0x{loaded_mask:x} exec_count={exec_count} \
+                 last_cycles={last_cycles} last_ret=0x{last_ret:08x} fault_count={fault_count} \
+                 last_slot={last_slot} last_gen={last_gen} last_fault=0x{last_fault:08x} \
+                 bypass_state={bypass_state}"
+            );
+            Ok(())
+        }
+        "load" => {
+            let slot_id = parse_u32(args.get(1).ok_or("usage: ctl aot load <slot 0..3> <file>")?)?;
+            if slot_id >= 4 {
+                return Err(format!("invalid AOT slot {slot_id} (must be 0..3)"));
+            }
+            let path = args.get(2).ok_or("usage: ctl aot load <slot 0..3> <file>")?;
+            let data = fs::read(Path::new(path)).map_err(|e| format!("read {path}: {e}"))?;
+            let (prog_id, gen, crc) = validate_opa2_bytes(&data)?;
+            if dry_run {
+                println!(
+                    "dry-run: load slot={slot_id} prog_id={prog_id} gen={gen} crc32=0x{crc:08x}"
+                );
+                return Ok(());
+            }
+            let base = slot_id * (AOT_SLOT_SIZE as u32);
+            let zero64 = [0u8; 64];
+            // 1) Invalidate header first so Hart 6 never observes partial slot state
+            transport.dram_write(WrDramWindow::AotSlot, base, &zero64)?;
+            // 2) Write [0x1000..0x8000) in 4 KiB chunks
+            let mut off = 0x1000usize;
+            while off < AOT_SLOT_SIZE {
+                transport.dram_write(
+                    WrDramWindow::AotSlot,
+                    base + off as u32,
+                    &data[off..off + 0x1000],
+                )?;
+                off += 0x1000;
+            }
+            // 3) Write [0x0040..0x1000) (4032 B, 64B-aligned)
+            transport.dram_write(WrDramWindow::AotSlot, base + 0x40, &data[0x40..0x1000])?;
+            // 4) Atomically publish [0x0000..0x0040) containing OPA2 magic LAST
+            transport.dram_write(WrDramWindow::AotSlot, base, &data[0..0x40])?;
+            println!(
+                "aot loaded: slot={slot_id} prog_id={prog_id} gen={gen} crc32=0x{crc:08x}"
+            );
+            Ok(())
+        }
+        "unload" => {
+            let slot_id = parse_u32(args.get(1).ok_or("usage: ctl aot unload <slot 0..3>")?)?;
+            if slot_id >= 4 {
+                return Err(format!("invalid AOT slot {slot_id} (must be 0..3)"));
+            }
+            if dry_run {
+                println!("dry-run: unload slot={slot_id}");
+                return Ok(());
+            }
+            let zero64 = [0u8; 64];
+            transport.dram_write(
+                WrDramWindow::AotSlot,
+                slot_id * (AOT_SLOT_SIZE as u32),
+                &zero64,
+            )?;
+            println!("aot unloaded: slot={slot_id}");
+            Ok(())
+        }
+        other => Err(format!("unknown aot subcommand: {other}")),
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct PmuAcc {
+    rx_pkts: u64,
+    tx_pkts: u64,
+    h2_work_cyc: u64,
+    h2_work_frames: u64,
+    h1_busy: u64,
+    h1_total: u64,
+    h2_busy: u64,
+    h2_total: u64,
+    h3_busy: u64,
+    h3_total: u64,
+    h4_busy: u64,
+    h4_total: u64,
+}
+
+fn pmu_step_add(acc: &mut PmuAcc, prev: &[u8], cur: &[u8]) {
+    let d = |idx: usize| -> u64 { rd_le32(cur, idx).wrapping_sub(rd_le32(prev, idx)) as u64 };
+    acc.rx_pkts += d(40);
+    acc.tx_pkts += d(41);
+    acc.h2_work_cyc += d(60);
+    acc.h2_work_frames += d(61);
+    acc.h1_busy += d(64);
+    acc.h1_total += d(65);
+    acc.h2_busy += d(66);
+    acc.h2_total += d(67);
+    acc.h3_busy += d(68);
+    acc.h3_total += d(69);
+    acc.h4_busy += d(70);
+    acc.h4_total += d(71);
+}
+
+fn pct(busy: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (busy as f64) * 100.0 / (total as f64)
+    }
+}
+
+fn cmd_pmu(transport: &mut dyn NpuTransport, args: &[String]) -> Result<(), String> {
+    let window_s = match args.first() {
+        Some(s) => parse_u32(s)?,
+        None => 3,
+    };
+    if window_s == 0 || window_s > 60 {
+        return Err("pmu window_s must be in 1..=60".to_string());
+    }
+    let mut prev = read_ndbg_counters(transport)?;
+    let mut acc = PmuAcc::default();
+    for _ in 0..window_s {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let cur = read_ndbg_counters(transport)?;
+        pmu_step_add(&mut acc, &prev, &cur);
+        prev = cur;
+    }
+    let h1 = pct(acc.h1_busy, acc.h1_total);
+    let h2 = pct(acc.h2_busy, acc.h2_total);
+    let h3 = pct(acc.h3_busy, acc.h3_total);
+    let h4 = pct(acc.h4_busy, acc.h4_total);
+    let s0 = pct(
+        acc.h1_busy + acc.h2_busy + acc.h3_busy + acc.h4_busy,
+        acc.h1_total + acc.h2_total + acc.h3_total + acc.h4_total,
+    );
+    let h2_cpf = if acc.h2_work_frames > 0 {
+        format!("{:.2}", (acc.h2_work_cyc as f64) / (acc.h2_work_frames as f64))
+    } else {
+        "unmeasured".to_string()
+    };
+    println!(
+        "window_s={window_s} wifi_rx_pkts={} wifi_tx_pkts={} \
+         h1_util_pct={h1:.2} h2_util_pct={h2:.2} h3_util_pct={h3:.2} h4_util_pct={h4:.2} \
+         s0_util_pct={s0:.2} h2_work_cycles={} h2_work_frames={} h2_cycles_per_frame={h2_cpf}",
+        acc.rx_pkts, acc.tx_pkts, acc.h2_work_cyc, acc.h2_work_frames
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -320,5 +521,36 @@ mod tests {
         assert!(run(&["--mock-transport".into(), "status".into()]).is_ok());
         assert!(run(&["--mock-transport".into(), "mib".into(), "get".into(), "13".into()]).is_ok());
         assert!(run(&["--mock-transport".into(), "mib".into(), "get".into(), "0".into()]).is_err());
+    }
+
+    #[test]
+    fn ctl_aot_validation_and_pmu_delta() {
+        let mut slot = vec![0u8; AOT_SLOT_SIZE];
+        slot[0..4].copy_from_slice(&AOT_SLOT_MAGIC.to_le_bytes());
+        slot[0x0C..0x10].copy_from_slice(&9u32.to_le_bytes());
+        slot[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+        slot[0x80..0x84].copy_from_slice(&AOT_VERIFY_MAGIC.to_le_bytes());
+        let c1 = crc32_update(0, &slot[..0x7C]);
+        let crc = crc32_update(c1, &slot[0x80..]);
+        slot[0x7C..0x80].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(validate_opa2_bytes(&slot).unwrap(), (9, 3, crc));
+        slot[0x100] ^= 1;
+        assert!(validate_opa2_bytes(&slot).is_err());
+
+        let mut prev = vec![0u8; NDBG_CNT_BYTES];
+        let mut cur = vec![0u8; NDBG_CNT_BYTES];
+        let wr = |b: &mut [u8], idx: usize, v: u32| {
+            b[idx * 4..idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        wr(&mut prev, 60, u32::MAX - 99);
+        wr(&mut cur, 60, 900); // wrap-around delta = 1000
+        wr(&mut cur, 61, 4);
+        wr(&mut cur, 66, 1000);
+        wr(&mut cur, 67, 4000);
+        let mut acc = PmuAcc::default();
+        pmu_step_add(&mut acc, &prev, &cur);
+        assert_eq!(acc.h2_work_cyc, 1000);
+        assert_eq!(acc.h2_work_frames, 4);
+        assert!((pct(acc.h2_busy, acc.h2_total) - 25.0).abs() < 0.01);
     }
 }
