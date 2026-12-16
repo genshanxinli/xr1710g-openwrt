@@ -1,0 +1,93 @@
+From: Wave 2 Neon 6 <wave2-agent6@xr1710g-npu-moonshot>
+Subject: [PATCH] mt7996: npu: add C11 _Static_assert ABI parity checks against airoha_npu_abi_gen.h
+
+Add compile-time C11 _Static_assert checks in mt7996/npu.c verifying layout,
+field offsets, and enum discriminant parity between:
+  - linux/soc/airoha/airoha_offload.h + mt7996/mt7996.h
+  - zeroos-npu-rs/generated/airoha_npu_abi_gen.h (single-source N0 ABI)
+
+Usage (one-click integration into OpenWrt mt76 package):
+  1. Copy this patch into package/kernel/mt76/patches/
+  2. Add -I$(TOPDIR)/zeroos-npu-rs/generated (and kernel_compat stdint shim if
+     needed under -nostdinc) to mt76 Makefile EXTRA_CFLAGS.
+  3. Because the block is guarded with __has_include("airoha_npu_abi_gen.h"),
+     standalone mt76 builds without the N0 generated header remain unaffected,
+     while XR1710G builds with -I.../zeroos-npu-rs/generated enforce ABI parity
+     on every compile.
+
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -12,6 +12,73 @@
+ #include "mt7996.h"
+ #include "mcu.h"
+ 
++#if defined(__has_include)
++#if __has_include("airoha_npu_abi_gen.h")
++#include "airoha_npu_abi_gen.h"
++
++/* N0 <-> mt7996/airoha_offload.h compile-time ABI parity guards (M5). */
++_Static_assert(sizeof(struct airoha_npu_rx_dma_desc) ==
++	       sizeof(struct airoha_abi_rx_dma_desc),
++	       "RX DMA desc sizeof mismatch vs N0");
++_Static_assert(offsetof(struct airoha_npu_rx_dma_desc, ctrl) ==
++	       offsetof(struct airoha_abi_rx_dma_desc, ctrl),
++	       "rx_dma_desc.ctrl offset mismatch vs N0");
++_Static_assert(offsetof(struct airoha_npu_rx_dma_desc, info) ==
++	       offsetof(struct airoha_abi_rx_dma_desc, info),
++	       "rx_dma_desc.info offset mismatch vs N0");
++_Static_assert(offsetof(struct airoha_npu_rx_dma_desc, data) ==
++	       offsetof(struct airoha_abi_rx_dma_desc, data),
++	       "rx_dma_desc.data offset mismatch vs N0");
++_Static_assert(offsetof(struct airoha_npu_rx_dma_desc, addr) ==
++	       offsetof(struct airoha_abi_rx_dma_desc, addr),
++	       "rx_dma_desc.addr offset mismatch vs N0");
++_Static_assert(offsetof(struct airoha_npu_rx_dma_desc, rsv) ==
++	       offsetof(struct airoha_abi_rx_dma_desc, rsv),
++	       "rx_dma_desc.rsv offset mismatch vs N0");
++
++_Static_assert(NPU_TXWI_LEN == 192u, "NPU_TXWI_LEN must be 192");
++_Static_assert(NPU_NUM_CORES == 8u, "NPU_NUM_CORES must be 8");
++_Static_assert(sizeof(struct airoha_npu_tx_dma_desc) ==
++	       sizeof(struct airoha_abi_tx_dma_desc),
++	       "TX DMA desc sizeof mismatch vs N0");
++_Static_assert(offsetof(struct airoha_npu_tx_dma_desc, txwi) ==
++	       offsetof(struct airoha_abi_tx_dma_desc, txwi),
++	       "tx_dma_desc.txwi offset mismatch vs N0");
++
++_Static_assert(sizeof(struct mt7996_npu_emlsr_event) ==
++	       sizeof(struct airoha_abi_npu_event),
++	       "mt7996_npu_emlsr_event sizeof mismatch vs N0");
++_Static_assert(sizeof(struct airoha_npu_event) ==
++	       sizeof(struct airoha_abi_npu_event),
++	       "airoha_npu_event sizeof mismatch vs N0");
++_Static_assert(offsetof(struct mt7996_npu_emlsr_event, live_sp) ==
++	       offsetof(struct airoha_abi_npu_event, live_sp),
++	       "mt7996_npu_emlsr_event.live_sp offset mismatch vs N0");
++
++_Static_assert(WLAN_FUNC_SET_WAIT_TOKEN_ID_SIZE == 33,
++	       "WLAN SET command count mismatch vs N0");
++_Static_assert(WLAN_FUNC_GET_WAIT_NPU_VERSION == 10,
++	       "WLAN GET command count mismatch vs N0");
++
++#if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
++_Static_assert((int)AIROHA_NPU_RO_TLM_RING == (int)AIROHA_RO_TLM_RING,
++	       "RO_TLM_RING enum mismatch");
++_Static_assert((int)AIROHA_NPU_RO_TR471 == (int)AIROHA_RO_TR471,
++	       "RO_TR471 enum mismatch");
++_Static_assert((int)AIROHA_NPU_RO_SHARED_STATE == (int)AIROHA_RO_SHARED_STATE,
++	       "RO_SHARED_STATE enum mismatch");
++_Static_assert((int)AIROHA_NPU_RO_NDBG == (int)AIROHA_RO_NDBG,
++	       "RO_NDBG enum mismatch");
++_Static_assert((int)AIROHA_NPU_WR_FASTTAB_CMD == (int)AIROHA_WR_FASTTABLE_CMD,
++	       "WR_FASTTABLE_CMD enum mismatch");
++_Static_assert((int)AIROHA_NPU_WR_AOT_SLOT == (int)AIROHA_WR_AOT_SLOT,
++	       "WR_AOT_SLOT enum mismatch");
++_Static_assert((int)AIROHA_NPU_WR_DP_ARENA_V2 == (int)AIROHA_WR_DP_ARENA_V2,
++	       "WR_DP_ARENA_V2 enum mismatch");
++#endif
++#endif /* __has_include("airoha_npu_abi_gen.h") */
++#endif /* defined(__has_include) */
++
+ #if MT7996_NPU_EMLSR_HOOKS
+ #define MT7996_NPU_EM_ARMED		BIT(0)
+ #define MT7996_NPU_EM_EMLSR		BIT(1)

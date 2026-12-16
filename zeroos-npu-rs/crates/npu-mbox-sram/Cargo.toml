@@ -1,0 +1,15 @@
+[package]
+name = "npu-mbox-sram"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[features]
+default = []
+rv32-verify = []
+
+[dependencies]
+npu-hal-iface = { path = "../npu-hal-iface" }
+npu-abi-spec = { path = "../npu-abi-spec" }
+npu-sram = { path = "../npu-sram" }
+npu-mbox-abi = { path = "../npu-mbox-abi" }

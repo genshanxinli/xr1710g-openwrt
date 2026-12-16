@@ -1,0 +1,19 @@
+[package]
+name = "npu-wifi-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["nputx1"]
+nputx1 = []
+nputx0 = []
+
+[dependencies]
+npu-hal-iface = { path = "../npu-hal-iface" }
+npu-eagle-wifi = { path = "../npu-eagle-wifi" }
+npu-qos-aqm = { path = "../npu-qos-aqm" }
+npu-runtime = { path = "../npu-runtime" }
+
+[dev-dependencies]
+npu-supervisor = { path = "../npu-supervisor" }

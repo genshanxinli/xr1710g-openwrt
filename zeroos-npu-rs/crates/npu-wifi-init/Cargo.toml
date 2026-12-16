@@ -1,0 +1,14 @@
+[package]
+name = "npu-wifi-init"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Eagle Wi-Fi initialization and 34 SET / 11 GET Mailbox host handshake for ZeroOS-NPU-rs"
+
+[dependencies]
+npu-abi-spec = { path = "../npu-abi-spec" }
+npu-eagle-wifi = { path = "../npu-eagle-wifi" }
+npu-hal-iface = { path = "../npu-hal-iface" }
+npu-mbox-abi = { path = "../npu-mbox-abi" }
+npu-qos-aqm = { path = "../npu-qos-aqm" }
+npu-sram = { path = "../npu-sram" }

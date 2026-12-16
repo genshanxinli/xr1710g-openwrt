@@ -184,8 +184,8 @@ class TestSramAndLinker(unittest.TestCase):
 
     def test_linker_dram_aot_tlm_tr471_windows(self):
         ld = self.ld
-        self.assertIn("__stack7 <= 0x84180000", ld)
-        self.assertIn("__image_end <= 0x84180000", ld)
+        self.assertIn("__stack7 <= 0x84040000", ld)
+        self.assertIn("__image_end <= 0x84040000", ld)
         self.assertRegex(ld, r"__op_slot_base\s*=\s*0x84180000")
         self.assertRegex(ld, r"__op_slot_size\s*=\s*0x8000")
         self.assertRegex(ld, r"__op_slot_count\s*=\s*4")

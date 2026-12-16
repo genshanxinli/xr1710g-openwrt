@@ -1,0 +1,8 @@
+[package]
+name = "npu-mbox-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+npu-abi-spec = { path = "../npu-abi-spec" }

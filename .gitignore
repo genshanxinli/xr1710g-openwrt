@@ -39,3 +39,11 @@ git-src
 __pycache__/
 /.scratch/
 /.npu-moonshot-tmp/
+/.tmp-hil/
+/work-parallel/
+/zeroos-npu-rs/target/
+/zeroos-npu-rs/.tmp-cache/
+/zeroos-npu-rs/ci/e2e-wire-tests/target/
+/tools/xr-rust-tools/target/
+/package/utils/xr-box/src/target/
+/package/kernel/airoha-npu-ctl-rust/host-tests/target/

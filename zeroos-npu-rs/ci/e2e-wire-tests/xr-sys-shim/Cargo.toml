@@ -1,0 +1,7 @@
+[package]
+name = "xr-sys"
+version = "0.1.0"
+edition = "2021"
+description = "Wire-intercepting in-memory shim for xr-box DeviceTransport E2E replay tests"
+
+[dependencies]

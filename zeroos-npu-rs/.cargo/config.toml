@@ -1,0 +1,8 @@
+# AN7581 NPU target configuration (Fix A5: explicit +zicsr,+zifencei, no RV32A)
+# Isolated inside zeroos-npu-rs/.cargo/config.toml (never in $(TOPDIR) or ancestors).
+
+[target.riscv32imc-unknown-none-elf]
+linker = "rust-lld"
+rustflags = [
+    "-C", "target-feature=+zicsr,+zifencei",
+]

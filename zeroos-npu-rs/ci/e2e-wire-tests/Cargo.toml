@@ -1,0 +1,11 @@
+[package]
+name = "e2e-wire-tests"
+version = "0.1.0"
+edition = "2021"
+description = "Wave 2 Neon 6: U1 (xr-box) <-> K2 (ctl_core) <-> N0 (npu-abi-spec) full-stack wire replay tests"
+
+[workspace]
+
+[dependencies]
+npu-abi-spec = { path = "../../crates/npu-abi-spec" }
+xr-sys = { path = "xr-sys-shim" }

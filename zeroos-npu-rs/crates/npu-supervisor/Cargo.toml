@@ -1,0 +1,8 @@
+[package]
+name = "npu-supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+npu-hal-iface = { path = "../npu-hal-iface" }

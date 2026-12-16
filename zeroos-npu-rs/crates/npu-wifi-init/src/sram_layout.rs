@@ -1,0 +1,209 @@
+//! Deterministic Buffer SRAM layout, MT7996 Eagle descriptor offsets, and
+//! AN7581 PCIe inbound window registers.
+//!
+//! All constants mirror `ClankerNPU/{npu_regs.h,npu_wifi.h,npu_wifi_eagle.c}`
+//! and `npu-sram`.
+
+use npu_sram::{
+    align_up_32, BufferSramRegion, BUFFER_SRAM_BASE, BUFFER_SRAM_SIZE, BUFFER_SRAM_TAIL_140_OFF,
+    BUFFER_SRAM_TAIL_41_OFF, EAGLE_BUFFER_SRAM_BLOCKS,
+};
+
+/// AN7581 PCIe 0/1/2 inbound window registers (`ClankerNPU/npu_regs.h:112-117`).
+pub const PCIE0_WIN_BASE: u32 = 0x1FC0_8030;
+pub const PCIE0_WIN_END: u32 = 0x1FC0_8034;
+pub const PCIE1_WIN_BASE: u32 = 0x1FC2_8030;
+pub const PCIE1_WIN_END: u32 = 0x1FC2_8034;
+pub const PCIE2_WIN_BASE: u32 = 0x1FC4_8030;
+pub const PCIE2_WIN_END: u32 = 0x1FC4_8034;
+
+/// Eagle ring indices carried in `WlanMboxHeader::ifindex` (`ClankerNPU/npu_wifi.h:284-294`).
+pub const EAGLE_RING_RX0: u8 = 0;
+pub const EAGLE_RING_RX1: u8 = 1;
+pub const EAGLE_RING_RX2: u8 = 2;
+pub const EAGLE_RING_MSDU_PG0: u8 = 5;
+pub const EAGLE_RING_MSDU_PG1: u8 = 6;
+pub const EAGLE_RING_MSDU_PG2: u8 = 7;
+pub const EAGLE_RING_IND_CMD0: u8 = 8;
+pub const EAGLE_RING_IND_CMD1: u8 = 9;
+pub const EAGLE_RING_TXDONE0: u8 = 10;
+pub const EAGLE_RING_TXDONE1: u8 = 11;
+pub const EAGLE_RING_ALL: u8 = 15;
+
+/// MT7996 Eagle ring geometry constants (`ClankerNPU/npu_wifi.h` & `npu_wifi_eagle.c`).
+pub const EAGLE_RX_RING_MAX_IDX: u32 = 1_535;
+pub const EAGLE_RX0_MAX_ENTRIES: u32 = 1_536;
+pub const EAGLE_RX1_MAX_ENTRIES: u32 = 1_024;
+pub const EAGLE_MSDU_PG_MAX_SIZES: [u32; 3] = [256, 512, 1_024];
+pub const EAGLE_TXDONE_MAX_ENTRIES: u32 = 512;
+pub const EAGLE_TXDONE_RING_BYTES: u32 = 0x2000;
+pub const EAGLE_TX_BUF_SLOT: u32 = 256;
+pub const EAGLE_TX_BUF_CLEAR_BYTES: u32 = 144;
+pub const EAGLE_TX_RING_ENTRIES: [u32; 2] = [512, 1_024];
+pub const EAGLE_RRO_MAX_SESSION: u32 = 1_024;
+pub const EAGLE_RRO_PARTICULAR_SESSION: u32 = 1_024;
+pub const EAGLE_RRO_ADDR_ELEM_SLOTS: usize = 128;
+pub const EAGLE_ICV_ERR_WORDS: u32 = 1_026;
+pub const EAGLE_TOKEN_ID_MIN: u32 = 0x07FF;
+pub const EAGLE_TOKEN_ID_MAX: u32 = 0x7000;
+pub const EAGLE_NPU_VERSION: u32 = (7u32 << 16) | 8;
+/// Maximum RX BufIDs fitting in Buffer SRAM Block 138 (`0x6000` B with 12 B header): `(0x6000 - 12) / 2 = 12_282`.
+pub const RX_BUFID_SRAM_CAPACITY: u32 = (0x6000 - 12) / 2;
+
+/// MT7996 Eagle PCIe window spans (`ClankerNPU/npu_wifi_eagle.c:1100-1101`).
+pub const EAGLE_RX0_WIN: u32 = 0x15020;
+pub const EAGLE_RX1_WIN: u32 = 0x0C020;
+/// 29-bit physical/bus address mask used by AN7581 PCIe windows & `GET_WAIT_RXDESC_BASE`.
+pub const EAGLE_BUS_ADDR_MASK: u32 = 0x1FFF_FFFF;
+
+/// MT7996 tri-band descriptor offsets inside SRAM block type 1 (`ClankerNPU/npu_wifi_eagle.c:223-226`).
+/// Indexed by `ring_id - 1` for `ring_id` in `1..=9`:
+/// 1=rx0, 2=rx1, 3=tx0, 4=tx1, 5=pg0 alias, 6=ind, 7=pg0, 8=pg1, 9=pg2.
+pub const MT7996_RING_DESC_OFFSETS: [u32; 9] = [
+    0x00000, 0x15020, 0x06020, 0x19040, 0x08020, 0x0F020, 0x08020, 0x09020, 0x0B020,
+];
+
+/// Well-known Buffer SRAM `addr_type` IDs from `npu-sram` and `ClankerNPU/npu_sram.c`.
+pub mod sram_type {
+    pub const PCIE_DESC_BLOCK: u16 = 1;
+    pub const TXQ_RING: u16 = 2;
+    pub const MSEG_RING: u16 = 3;
+    pub const DBG_CNT_5G: u16 = 9;
+    pub const DBG_CNT_2G: u16 = 10;
+    pub const DBG_CNT_TRI: u16 = 11;
+    pub const HOST_IN_RING: u16 = 14;
+    pub const HOST_OUT_RING: u16 = 15;
+    pub const TX_STAGE_RING0: u16 = 16;
+    pub const TX_STAGE_RING1: u16 = 17;
+    pub const TX_TOKEN_POOL: u16 = 18;
+    pub const ICV_ERR_TABLE: u16 = 22;
+    pub const TXDONE_ID_TABLE: u16 = 23;
+    pub const IND_CMD_STATE: u16 = 25;
+    pub const MSDU_PG_META: u16 = 26;
+    pub const TX_BUF_STATE: u16 = 28;
+    pub const MSDU_PG_BITMAP: u16 = 29;
+    pub const JUMBO_STACK_POOL: u16 = 31;
+    pub const STA_Q41: u16 = 41;
+    pub const RX_BUFID_POOL: u16 = 138;
+}
+
+/// Deterministic compile-time Buffer SRAM address lookup matching `npu-sram`.
+#[inline]
+pub const fn sram_block_addr(addr_type: u16) -> u32 {
+    if addr_type == sram_type::STA_Q41 {
+        return BUFFER_SRAM_BASE + BUFFER_SRAM_TAIL_41_OFF;
+    }
+    if addr_type == 140 {
+        return BUFFER_SRAM_BASE + BUFFER_SRAM_TAIL_140_OFF;
+    }
+    let mut off = 0u32;
+    let mut i = 0usize;
+    while i < EAGLE_BUFFER_SRAM_BLOCKS.len() {
+        let blk = EAGLE_BUFFER_SRAM_BLOCKS[i];
+        match blk.region {
+            BufferSramRegion::FixedTailAqmType41 | BufferSramRegion::FixedTailTunnelExtType140 => {}
+            _ => {
+                if blk.addr_type == addr_type {
+                    return BUFFER_SRAM_BASE + off;
+                }
+                off += align_up_32(blk.raw_size);
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Compute descriptor ring base inside the PCIe descriptor SRAM block (`ring_id` in `1..=9`),
+/// mirroring `eagle_ring_desc_base` in `ClankerNPU/npu_wifi_eagle.c:218-250`.
+#[inline]
+pub const fn eagle_ring_desc_base(pcie_desc_base: u32, ring_id: u32) -> u32 {
+    if pcie_desc_base == 0 || ring_id < 1 || ring_id > 9 {
+        return 0;
+    }
+    pcie_desc_base.wrapping_add(MT7996_RING_DESC_OFFSETS[(ring_id - 1) as usize])
+}
+
+/// Default SRAM-backed addresses for Eagle Wi-Fi pools and shared queues.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EagleSramMap {
+    pub pcie_desc_base: u32,
+    pub txq_base: u32,
+    pub mseg_base: u32,
+    pub dbg_cnt_2g: u32,
+    pub dbg_cnt_5g: u32,
+    pub dbg_cnt_tri: u32,
+    pub host_in_base: u32,
+    pub host_out_base: u32,
+    pub tx_stage_base: [u32; 2],
+    pub tx_token_pool_base: u32,
+    pub tx_jumbo_stack_base: u32,
+    pub icv_err_table: u32,
+    pub txdone_ids_base: u32,
+    pub ind_cmd_state_base: u32,
+    pub tx_buf_state_base: u32,
+    pub msdu_pg_bitmap_base: u32,
+    pub sta_q41_base: u32,
+    pub rx_bufid_pool_base: u32,
+}
+
+impl EagleSramMap {
+    /// Canonical AN7581 Buffer SRAM layout derived from `npu-sram`.
+    pub const fn default_an7581() -> Self {
+        // TX token pool block (type 18, 0x6800 B = 26,624 B) holds 13,056 normal u16 slots
+        // (12 + 26,112 = 26,124 B = 0x660C B <= 0x6800 B). The isolated 256-entry jumbo stack
+        // (4 + 512 = 516 B = 0x204 B) lives in dedicated block type 31 (0x620 B aligned) so
+        // there is zero overlap with normal tokens or type 22 ICV error table.
+        let tx_token_pool_base = sram_block_addr(sram_type::TX_TOKEN_POOL);
+        let tx_jumbo_stack_base = sram_block_addr(sram_type::JUMBO_STACK_POOL);
+        Self {
+            pcie_desc_base: sram_block_addr(sram_type::PCIE_DESC_BLOCK),
+            txq_base: sram_block_addr(sram_type::TXQ_RING),
+            mseg_base: sram_block_addr(sram_type::MSEG_RING),
+            dbg_cnt_2g: sram_block_addr(sram_type::DBG_CNT_2G),
+            dbg_cnt_5g: sram_block_addr(sram_type::DBG_CNT_5G),
+            dbg_cnt_tri: sram_block_addr(sram_type::DBG_CNT_TRI),
+            host_in_base: sram_block_addr(sram_type::HOST_IN_RING),
+            host_out_base: sram_block_addr(sram_type::HOST_OUT_RING),
+            tx_stage_base: [
+                sram_block_addr(sram_type::TX_STAGE_RING0),
+                sram_block_addr(sram_type::TX_STAGE_RING1),
+            ],
+            tx_token_pool_base,
+            tx_jumbo_stack_base,
+            icv_err_table: sram_block_addr(sram_type::ICV_ERR_TABLE),
+            txdone_ids_base: sram_block_addr(sram_type::TXDONE_ID_TABLE),
+            ind_cmd_state_base: sram_block_addr(sram_type::IND_CMD_STATE),
+            tx_buf_state_base: sram_block_addr(sram_type::TX_BUF_STATE),
+            msdu_pg_bitmap_base: sram_block_addr(sram_type::MSDU_PG_BITMAP),
+            sta_q41_base: sram_block_addr(sram_type::STA_Q41),
+            rx_bufid_pool_base: sram_block_addr(sram_type::RX_BUFID_POOL),
+        }
+    }
+}
+
+const _: () = {
+    let m = EagleSramMap::default_an7581();
+    let end = BUFFER_SRAM_BASE + BUFFER_SRAM_SIZE;
+    assert!(m.pcie_desc_base >= BUFFER_SRAM_BASE && m.pcie_desc_base < end);
+    assert!(m.txq_base >= BUFFER_SRAM_BASE && m.txq_base < end);
+    assert!(m.mseg_base >= BUFFER_SRAM_BASE && m.mseg_base < end);
+    assert!(m.dbg_cnt_2g >= BUFFER_SRAM_BASE && m.dbg_cnt_2g < end);
+    assert!(m.dbg_cnt_5g >= BUFFER_SRAM_BASE && m.dbg_cnt_5g < end);
+    assert!(m.dbg_cnt_tri >= BUFFER_SRAM_BASE && m.dbg_cnt_tri < end);
+    assert!(m.tx_stage_base[0] >= BUFFER_SRAM_BASE && m.tx_stage_base[0] < end);
+    assert!(m.tx_stage_base[1] >= BUFFER_SRAM_BASE && m.tx_stage_base[1] < end);
+    assert!(m.tx_token_pool_base >= BUFFER_SRAM_BASE && m.tx_token_pool_base < end);
+    assert!(m.tx_jumbo_stack_base >= BUFFER_SRAM_BASE && m.tx_jumbo_stack_base < end);
+    assert!(m.icv_err_table >= BUFFER_SRAM_BASE && m.icv_err_table < end);
+    assert!(m.txdone_ids_base >= BUFFER_SRAM_BASE && m.txdone_ids_base < end);
+    assert!(m.msdu_pg_bitmap_base >= BUFFER_SRAM_BASE && m.msdu_pg_bitmap_base < end);
+    assert!(m.sta_q41_base >= BUFFER_SRAM_BASE && m.sta_q41_base < end);
+    assert!(m.rx_bufid_pool_base >= BUFFER_SRAM_BASE && m.rx_bufid_pool_base < end);
+    // Disjointness proofs: normal token pool (0x660C B) does not touch ICV table,
+    // and jumbo stack (0x204 B) fits strictly inside block type 31 (0x620 B).
+    assert!(m.tx_token_pool_base + 0x660C <= m.icv_err_table);
+    assert!(m.tx_jumbo_stack_base >= m.icv_err_table + 0x1020);
+    assert!(m.tx_jumbo_stack_base + 0x204 <= m.tx_jumbo_stack_base + align_up_32(0x601));
+    assert!(m.rx_bufid_pool_base + 12 + RX_BUFID_SRAM_CAPACITY * 2 <= m.sta_q41_base);
+};

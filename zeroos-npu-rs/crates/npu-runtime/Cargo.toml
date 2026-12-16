@@ -1,0 +1,11 @@
+[package]
+name = "npu-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+npu-hal-iface = { path = "../npu-hal-iface" }
+npu-ppe-bridge = { path = "../npu-ppe-bridge" }
+npu-tunnel-acl = { path = "../npu-tunnel-acl" }
+npu-supervisor = { path = "../npu-supervisor" }

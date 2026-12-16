@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/npu-abi-spec",
+    "crates/npu-hal-iface",
+    "crates/npu-sram",
+    "crates/npu-mbox-abi",
+    "crates/npu-ppe-bridge",
+    "crates/npu-qos-aqm",
+    "crates/npu-eagle-wifi",
+    "crates/npu-tunnel-acl",
+    "crates/npu-supervisor",
+    "crates/npu-runtime",
+    "crates/npu-plic-timer",
+    "crates/npu-mbox-sram",
+    "crates/npu-wifi-init",
+    "crates/npu-wifi-hooks",
+    "crates/an7581-npu-hal",
+    "crates/npu-firmware",
+    "crates/n1-sim-tests",
+    "crates/n23-sim-tests",
+    "tools/abi-codegen",
+]
+default-members = [
+    "crates/npu-abi-spec",
+    "crates/npu-hal-iface",
+    "crates/npu-sram",
+    "crates/npu-mbox-abi",
+    "crates/npu-ppe-bridge",
+    "crates/npu-qos-aqm",
+    "crates/npu-eagle-wifi",
+    "crates/npu-tunnel-acl",
+    "crates/npu-supervisor",
+    "crates/npu-runtime",
+    "crates/npu-plic-timer",
+    "crates/npu-mbox-sram",
+    "crates/npu-wifi-init",
+    "crates/npu-wifi-hooks",
+    "crates/an7581-npu-hal",
+    "crates/n1-sim-tests",
+    "crates/n23-sim-tests",
+    "tools/abi-codegen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+panic = "abort"
+codegen-units = 1
+strip = false
+debug = false
+
+[profile.dev]
+panic = "unwind"

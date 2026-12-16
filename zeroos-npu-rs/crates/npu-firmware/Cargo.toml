@@ -1,0 +1,28 @@
+[package]
+name = "npu-firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["nputx1"]
+nputx1 = ["npu-wifi-hooks/nputx1"]
+nputx0 = ["npu-wifi-hooks/nputx0"]
+
+[[bin]]
+name = "npu-firmware"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+an7581-npu-hal = { path = "../an7581-npu-hal", features = ["panic-trap"] }
+npu-abi-spec = { path = "../npu-abi-spec" }
+npu-hal-iface = { path = "../npu-hal-iface" }
+npu-mbox-abi = { path = "../npu-mbox-abi" }
+npu-mbox-sram = { path = "../npu-mbox-sram" }
+npu-plic-timer = { path = "../npu-plic-timer" }
+npu-runtime = { path = "../npu-runtime" }
+npu-supervisor = { path = "../npu-supervisor" }
+npu-wifi-hooks = { path = "../npu-wifi-hooks", default-features = false }
+npu-wifi-init = { path = "../npu-wifi-init" }
