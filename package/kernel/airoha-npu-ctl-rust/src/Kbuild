@@ -1,0 +1,1 @@
+obj-m := airoha_npu_ctl_rust.o

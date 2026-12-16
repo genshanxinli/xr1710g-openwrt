@@ -1,0 +1,1 @@
+obj-m := xr1710g_silicon_probe_rust.o

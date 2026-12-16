@@ -1,0 +1,186 @@
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -271,6 +271,17 @@
+ 					  struct notifier_block *nb);
+ int airoha_npu_emlsr_update(struct airoha_npu *npu, u16 wcid, u32 meta,
+ 			    u32 ctl, u32 ba_epoch, u32 ba_state);
++enum airoha_npu_ro_win { AIROHA_NPU_RO_TLM_RING, AIROHA_NPU_RO_TR471, AIROHA_NPU_RO_SHARED_STATE, AIROHA_NPU_RO_NDBG };
++enum airoha_npu_wr_win { AIROHA_NPU_WR_FASTTAB_CMD, AIROHA_NPU_WR_AOT_SLOT, AIROHA_NPU_WR_DP_ARENA_V2 };
++typedef void (*airoha_npu_ctl_cb_t)(void *ctx, u32 kind, u32 code, const void *data, size_t len);
++struct airoha_npu *airoha_npu_ctl_get(void);
++void airoha_npu_ctl_put(struct airoha_npu *npu);
++int airoha_npu_ctl_mib_rw(struct airoha_npu *npu, u32 mib_idx, bool write, u32 *val);
++int airoha_npu_ctl_send_msg(struct airoha_npu *npu, int func_id, const void *req, u32 req_len, void *rsp, u32 rsp_len, gfp_t gfp);
++int airoha_npu_ctl_dram_copy_ro(struct airoha_npu *npu, enum airoha_npu_ro_win win, u32 off, void *dst, size_t len);
++int airoha_npu_ctl_dram_write_slot(struct airoha_npu *npu, enum airoha_npu_wr_win win, u32 off, const void *src, size_t len);
++int airoha_npu_ctl_register_cb(struct airoha_npu *npu, airoha_npu_ctl_cb_t cb, void *ctx);
++void airoha_npu_ctl_unregister_cb(struct airoha_npu *npu);
+ 
+ static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
+ {
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -1826,6 +1826,150 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_npu_emlsr_update);
+ 
++#define NPU_CTL_MIB_RD_MASK	0x3f13a000U
++#define NPU_CTL_MIB_WR_MASK	0x004ca000U
++#define NPU_CTL_DRAM_MAX_CHUNK	4096U
++static DEFINE_MUTEX(airoha_npu_ctl_lock);
++static DECLARE_WAIT_QUEUE_HEAD(airoha_npu_ctl_wq);
++static atomic_t airoha_npu_ctl_users = ATOMIC_INIT(0);
++static struct airoha_npu *airoha_npu_ctl_inst;
++static struct { struct notifier_block wdt_nb, evt_nb; airoha_npu_ctl_cb_t cb; void *ctx; bool reg; } airoha_npu_ctl_br;
++static void airoha_npu_ctl_detach(void *data)
++{
++	struct airoha_npu *npu = data;
++	mutex_lock(&airoha_npu_ctl_lock);
++	if (airoha_npu_ctl_inst == npu) airoha_npu_ctl_inst = NULL;
++	if (airoha_npu_ctl_br.reg) {
++		airoha_npu_unregister_event_notifier(npu, &airoha_npu_ctl_br.evt_nb);
++		airoha_npu_unregister_wdt_notifier(npu, &airoha_npu_ctl_br.wdt_nb);
++		airoha_npu_ctl_br.reg = false; airoha_npu_ctl_br.cb = NULL; airoha_npu_ctl_br.ctx = NULL;
++	}
++	mutex_unlock(&airoha_npu_ctl_lock);
++	wait_event(airoha_npu_ctl_wq, !atomic_read(&airoha_npu_ctl_users));
++}
++struct airoha_npu *airoha_npu_ctl_get(void)
++{
++	struct airoha_npu *npu;
++	mutex_lock(&airoha_npu_ctl_lock);
++	npu = airoha_npu_ctl_inst;
++	if (!npu || !try_module_get(THIS_MODULE)) { mutex_unlock(&airoha_npu_ctl_lock); return ERR_PTR(-ENODEV); }
++	atomic_inc(&airoha_npu_ctl_users); get_device(npu->dev);
++	mutex_unlock(&airoha_npu_ctl_lock);
++	return npu;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_get);
++void airoha_npu_ctl_put(struct airoha_npu *npu)
++{
++	if (!npu) return;
++	put_device(npu->dev);
++	if (atomic_dec_and_test(&airoha_npu_ctl_users)) wake_up_all(&airoha_npu_ctl_wq);
++	module_put(THIS_MODULE);
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_put);
++int airoha_npu_ctl_mib_rw(struct airoha_npu *npu, u32 mib_idx, bool write, u32 *val)
++{
++	u32 mask = write ? NPU_CTL_MIB_WR_MASK : NPU_CTL_MIB_RD_MASK;
++	if (!npu || !val) return -EINVAL;
++	if (mib_idx >= 32 || !(mask & BIT(mib_idx))) return -EACCES;
++	if (write && mib_idx == 13 && ((*val >> 24) != 0xa5U || (*val & 0x0000ffc0U))) return -EINVAL;
++	if (atomic_read(&npu->resetting)) return -EBUSY;
++	return write ? regmap_write(npu->regmap, REG_CR_NPU_MIB(mib_idx), *val)
++		     : regmap_read(npu->regmap, REG_CR_NPU_MIB(mib_idx), val);
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_mib_rw);
++int airoha_npu_ctl_send_msg(struct airoha_npu *npu, int func_id, const void *req,
++			    u32 req_len, void *rsp, u32 rsp_len, gfp_t gfp)
++{
++	if (!npu || !req || !req_len || req_len > AIROHA_NPU_MBOX_SIZE || rsp_len > req_len || (rsp_len && !rsp))
++		return -EINVAL;
++	return __airoha_npu_send_msg(npu, func_id, req, (int)req_len, rsp, (u16)rsp_len, gfp);
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_send_msg);
++int airoha_npu_ctl_dram_copy_ro(struct airoha_npu *npu, enum airoha_npu_ro_win win,
++				u32 off, void *dst, size_t len)
++{
++	static const phys_addr_t p[] = { NPU_TLM_RING_PHYS, NPU_TR471_PHYS, NPU_EMLSR_PHYS };
++	static const size_t s[] = { NPU_TLM_RING_SIZE, NPU_TR471_SIZE, 0x7a00U };
++	struct airoha_npu_priv *priv;
++	void __iomem *ptr;
++	if (!npu || !dst || !len || len > NPU_CTL_DRAM_MAX_CHUNK) return -EINVAL;
++	if (atomic_read(&npu->resetting)) return -EBUSY;
++	priv = container_of(npu, struct airoha_npu_priv, npu);
++	if (win == AIROHA_NPU_RO_NDBG) {
++		if (!priv->base) return -ENODEV;
++		if (off > 0x1000U || len > 0x1000U - off) return -ERANGE;
++		memcpy_fromio(dst, priv->base + NPU_NDBG_OFFSET + off, len);
++		return 0;
++	}
++	if ((u32)win >= ARRAY_SIZE(p)) return -EINVAL;
++	if (off > s[win] || len > s[win] - off) return -ERANGE;
++	ptr = airoha_npu_emlsr_dram_ptr(priv, p[win], s[win]);
++	if (!ptr) return -ENODEV;
++	memcpy_fromio(dst, ptr + off, len);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_dram_copy_ro);
++int airoha_npu_ctl_dram_write_slot(struct airoha_npu *npu, enum airoha_npu_wr_win win,
++				   u32 off, const void *src, size_t len)
++{
++	phys_addr_t phys = win == AIROHA_NPU_WR_FASTTAB_CMD ? 0x84140000ULL : 0x84180000ULL;
++	size_t wsz = win == AIROHA_NPU_WR_FASTTAB_CMD ? 0x40000U : 0x20000U;
++	struct airoha_npu_priv *priv;
++	void __iomem *ptr;
++	if (!npu || !src || !len || len > NPU_CTL_DRAM_MAX_CHUNK) return -EINVAL;
++	if (atomic_read(&npu->resetting)) return -EBUSY;
++	if (win == AIROHA_NPU_WR_DP_ARENA_V2) return -EOPNOTSUPP;
++	if (win != AIROHA_NPU_WR_FASTTAB_CMD && win != AIROHA_NPU_WR_AOT_SLOT) return -EINVAL;
++	if (phys < 0x84040000ULL) return -EACCES;
++	if ((off & 63U) || (len & 63U)) return -EINVAL;
++	if (off > wsz || len > wsz - off) return -ERANGE;
++	priv = container_of(npu, struct airoha_npu_priv, npu);
++	ptr = airoha_npu_emlsr_dram_ptr(priv, phys, wsz);
++	if (!ptr) return -ENODEV;
++	memcpy_toio(ptr + off, src, len);
++	wmb();
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_dram_write_slot);
++static int airoha_npu_ctl_nb_cb(struct notifier_block *nb, unsigned long act, void *d)
++{
++	bool evt = nb == &airoha_npu_ctl_br.evt_nb;
++	if (airoha_npu_ctl_br.cb)
++		airoha_npu_ctl_br.cb(airoha_npu_ctl_br.ctx, evt ? 2 : 1, (u32)act, d, evt && d ? sizeof(struct airoha_npu_event) : 0);
++	return NOTIFY_DONE;
++}
++
++int airoha_npu_ctl_register_cb(struct airoha_npu *npu, airoha_npu_ctl_cb_t cb, void *ctx)
++{
++	int err;
++	if (!npu || !cb) return -EINVAL;
++	mutex_lock(&airoha_npu_ctl_lock);
++	if (airoha_npu_ctl_inst != npu) { mutex_unlock(&airoha_npu_ctl_lock); return -ENODEV; }
++	if (airoha_npu_ctl_br.reg) { mutex_unlock(&airoha_npu_ctl_lock); return -EBUSY; }
++	airoha_npu_ctl_br.cb = cb; airoha_npu_ctl_br.ctx = ctx;
++	airoha_npu_ctl_br.wdt_nb.notifier_call = airoha_npu_ctl_nb_cb;
++	airoha_npu_ctl_br.evt_nb.notifier_call = airoha_npu_ctl_nb_cb;
++	err = airoha_npu_register_wdt_notifier(npu, &airoha_npu_ctl_br.wdt_nb);
++	if (!err && (err = airoha_npu_register_event_notifier(npu, &airoha_npu_ctl_br.evt_nb)))
++		airoha_npu_unregister_wdt_notifier(npu, &airoha_npu_ctl_br.wdt_nb);
++	if (err) { airoha_npu_ctl_br.cb = NULL; airoha_npu_ctl_br.ctx = NULL; }
++	else airoha_npu_ctl_br.reg = true;
++	mutex_unlock(&airoha_npu_ctl_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_register_cb);
++void airoha_npu_ctl_unregister_cb(struct airoha_npu *npu)
++{
++	mutex_lock(&airoha_npu_ctl_lock);
++	if (npu && airoha_npu_ctl_br.reg) {
++		airoha_npu_unregister_event_notifier(npu, &airoha_npu_ctl_br.evt_nb);
++		airoha_npu_unregister_wdt_notifier(npu, &airoha_npu_ctl_br.wdt_nb);
++		airoha_npu_ctl_br.reg = false; airoha_npu_ctl_br.cb = NULL; airoha_npu_ctl_br.ctx = NULL;
++	}
++	mutex_unlock(&airoha_npu_ctl_lock);
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_unregister_cb);
++
+ static const struct airoha_npu_soc_data en7581_npu_soc_data = {
+ 	.fw_rv32 = {
+ 		.name = NPU_EN7581_FIRMWARE_RV32,
+@@ -3418,8 +3564,10 @@
+ #endif
+ 
+ 	platform_set_drvdata(pdev, npu);
+-
+-	return 0;
++	mutex_lock(&airoha_npu_ctl_lock);
++	airoha_npu_ctl_inst = npu;
++	mutex_unlock(&airoha_npu_ctl_lock);
++	return devm_add_action_or_reset(dev, airoha_npu_ctl_detach, npu);
+ }
+ 
+ static struct platform_driver airoha_npu_driver = {
