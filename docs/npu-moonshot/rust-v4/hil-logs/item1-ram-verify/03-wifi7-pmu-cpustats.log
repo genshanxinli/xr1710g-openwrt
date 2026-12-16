@@ -1,0 +1,116 @@
+=== IW DEV ===
+phy#0
+	Interface phy0.1-ap0
+		ifindex 9
+		wdev 0x2
+		addr 00:58:28:d7:44:60
+		ssid OpenWrt
+		type AP
+		channel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz
+		txpower 28.00 dBm
+		multicast TXQ:
+			qsz-byt	qsz-pkt	flows	drops	marks	overlmt	hashcol	tx-bytes	tx-packets
+			0	0	0	0	0	0	0	0		0
+		Radios: 1
+	Interface phy0.0-ap0
+		ifindex 8
+		wdev 0x1
+		addr 00:58:28:d7:44:5f
+		ssid OpenWrt
+		type AP
+		channel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+		txpower 28.00 dBm
+		multicast TXQ:
+			qsz-byt	qsz-pkt	flows	drops	marks	overlmt	hashcol	tx-bytes	tx-packets
+			0	0	0	0	0	0	0	0		0
+		Radios: 0
+=== TOKEN_INFO ===
+=== Token Pool ===
+  token_count:     2 / 16384 (SW in-flight / pool size)
+  token_start:     8192
+  wed_token_count: 0
+  rx_token_size:   32768
+
+=== NPU Offload ===
+  status:          active
+  hw_token_range:  0 - 8191 (NPU firmware)
+  sw_token_range:  8192 - 24575 (host driver)
+
+=== NPU Queues ===
+     queue |  ndesc | queued |   head |   tail |
+  npu_rx0  |    512 |    511 |    511 |      0 |
+  npu_rx1  |    512 |    511 |    511 |      0 |
+
+=== TX Queues (per-band) ===
+     band |   type |  ndesc | queued |   head |   tail |
+  band 0  |    npu |   1024 |      1 |      1 |      0 |
+  band 1  |    npu |    512 |      1 |      1 |      0 |
+  band 2  |    npu |    512 |      1 |      1 |      0 |
+=== STATION DUMP ===
+DEV=phy0.1-ap0
+DEV=phy0.0-ap0
+=== DMESG CHECK (npu/mt7996/err) ===
+[   11.172117] mt7996e 0000:01:00.0: registering led 'mt76-phy0'
+[   40.104519] airoha-npu 1e900000.npu: NPU fw version: 7.8
+[   40.105751] mt7996e 0000:01:00.0: 
+[   40.237810] mt7996e 0000:01:00.0: NPU version: 7.8
+[   40.245769] mt7996e 0000:01:00.0: 
+[   40.245820] mt7996e 0000:01:00.0: NPU WDT L1 SER recovery completed
+[   40.245833] airoha-npu 1e900000.npu: NPU firmware reload completed in 353 ms (ok=1 fail=0)
+[   40.246855] airoha-npu 1e900000.npu: NPU manual reload rate-limited (1 ms < 2500 ms cooldown)
+[   43.460516] airoha-npu 1e900000.npu: NPU fw version: 7.8
+[   43.462543] mt7996e 0000:01:00.0: 
+[   43.585580] mt7996e 0000:01:00.0: NPU version: 7.8
+[   43.593686] mt7996e 0000:01:00.0: 
+[   43.593724] mt7996e 0000:01:00.0: NPU WDT L1 SER recovery completed
+[   43.593737] airoha-npu 1e900000.npu: NPU firmware reload completed in 343 ms (ok=2 fail=0)
+[   46.808517] airoha-npu 1e900000.npu: NPU fw version: 7.8
+[   46.809979] mt7996e 0000:01:00.0: 
+[   46.933007] mt7996e 0000:01:00.0: NPU version: 7.8
+[   46.941006] mt7996e 0000:01:00.0: 
+[   46.941050] mt7996e 0000:01:00.0: NPU WDT L1 SER recovery completed
+[   46.941062] airoha-npu 1e900000.npu: NPU firmware reload completed in 344 ms (ok=3 fail=0)
+[   63.652514] airoha-npu 1e900000.npu: NPU fw version: 7.8
+[   63.653979] mt7996e 0000:01:00.0: 
+[   63.776737] mt7996e 0000:01:00.0: NPU version: 7.8
+[   63.784747] mt7996e 0000:01:00.0: 
+[   63.784793] mt7996e 0000:01:00.0: NPU WDT L1 SER recovery completed
+[   63.784805] airoha-npu 1e900000.npu: NPU firmware reload completed in 341 ms (ok=4 fail=0)
+[   86.751522] mt7996e 0000:01:00.0 phy0.0-ap0: entered allmulticast mode
+[   86.751901] mt7996e 0000:01:00.0 phy0.0-ap0: entered promiscuous mode
+[   87.401195] mt7996e 0000:01:00.0 phy0.1-ap0: entered allmulticast mode
+[   87.401493] mt7996e 0000:01:00.0 phy0.1-ap0: entered promiscuous mode
+=== XR-BOX CTL PMU 5 ===
+window_s=5 wifi_rx_pkts=79 wifi_tx_pkts=0 h1_util_pct=6.60 h2_util_pct=8.14 h3_util_pct=7.94 h4_util_pct=32.30 s0_util_pct=13.75 h2_work_cycles=0 h2_work_frames=0 h2_cycles_per_frame=unmeasured
+=== XR-CGROUP2 CPUSTATS 10 ===
+window_s=10 ncpu=4 u_cp=0.007994 i_task_pct=99.775
+=== XR-CGROUP2 METRICS 5 ===
+slice=ctl.slice window_s=5 rss_bytes=262144 rss_kib=256 npud_rss_mib=0.250 cpu_s_per_s=0.000000 npud_cpu_s_per_s=0.000000
+=== NDBG & STATS ===
+wdt_events: 0
+recovery_ok: 4
+recovery_fail: 0
+recovering: 0
+last_wdt_core: -1
+last_pc: 0x00000000
+last_sp: 0x00000000
+last_lr: 0x00000000
+last_recovery_ms: 341
+reload_cooldown_ms: 2500
+core0_wdt: 0
+core1_wdt: 0
+core2_wdt: 0
+core3_wdt: 0
+core4_wdt: 0
+core5_wdt: 0
+core6_wdt: 0
+core7_wdt: 0
+version: ZeroOS-NPU-rs 0.1.0 nputx1
+hart0: loop=W3H0 beat=8825474 isr=0 mails=174 last=0x00000001 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart1: loop=ERXD beat=5610771 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart2: loop=ETXF beat=3698280 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart3: loop=EC3L beat=2789376 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart4: loop=ERFL beat=2051789 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart5: loop=HAR5 beat=2700482 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart6: loop=OPR6 beat=2866446 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart7: loop=TUNL beat=2700791 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000

@@ -1,0 +1,69 @@
+=== 2B. CONCURRENT RELOAD GUARD (-EBUSY) ===
+conc_a_rc=0
+conc_b_rc=1 err=ash: write error: Resource busy
+wdt_events: 0
+recovery_ok: 4
+recovery_fail: 0
+recovering: 0
+last_wdt_core: -1
+last_pc: 0x00000000
+last_sp: 0x00000000
+last_lr: 0x00000000
+last_recovery_ms: 341
+reload_cooldown_ms: 2500
+core0_wdt: 0
+core1_wdt: 0
+core2_wdt: 0
+core3_wdt: 0
+core4_wdt: 0
+core5_wdt: 0
+core6_wdt: 0
+core7_wdt: 0
+=== 3. HART 6 AOT LIVE E2E ===
+--- Initial AOT status ---
+aot_status: loaded_mask=0x0 exec_count=0 last_cycles=0 last_ret=0x00000000 fault_count=0 last_slot=0 last_gen=0 last_fault=0x00000000 bypass_state=0
+--- 3A. Load demo_mark.bin (mark:1710) ---
+aot loaded: slot=0 prog_id=1 gen=1 crc32=0x86645617
+aot_status: loaded_mask=0x1 exec_count=33477 last_cycles=477 last_ret=0x30001710 fault_count=0 last_slot=0 last_gen=1 last_fault=0x00000000 bypass_state=0
+telemetry: invalid layout/size (layout=1 size=0x100040 region=0x2 harts=2216296448 lanes=16384 buckets=16 drop_slots=24)
+hart0: loop=W3H0 beat=169664 isr=0 mails=174 last=0x00000001 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart1: loop=ERXD beat=98431 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart2: loop=ETXF beat=66441 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart3: loop=EC3L beat=51194 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart4: loop=ERFL beat=38863 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart5: loop=HAR5 beat=54988 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart6: loop=OPR6 beat=45135 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart7: loop=TUNL beat=55012 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+--- 3B. Unload slot 0 ---
+aot unloaded: slot=0
+aot_status: loaded_mask=0x0 exec_count=33792 last_cycles=521 last_ret=0x30001710 fault_count=0 last_slot=0 last_gen=1 last_fault=0x00000000 bypass_state=0
+--- 3C. Load demo_timeout.bin (Timer 1 hardware watchdog abort) ---
+aot loaded: slot=0 prog_id=2 gen=2 crc32=0xbea2ad0f
+aot_status: loaded_mask=0x1 exec_count=33792 last_cycles=6212 last_ret=0xf0000001 fault_count=3 last_slot=0 last_gen=2 last_fault=0x000a000b bypass_state=2
+wdt_events: 0
+recovery_ok: 4
+recovery_fail: 0
+last_recovery_ms: 341
+aot unloaded: slot=0
+aot_status: loaded_mask=0x0 exec_count=33792 last_cycles=6212 last_ret=0xf0000001 fault_count=3 last_slot=0 last_gen=2 last_fault=0x000a000b bypass_state=3
+--- 3D. Load demo_trap.bin (illegal instruction trap isolation) ---
+aot loaded: slot=0 prog_id=3 gen=3 crc32=0xe646b649
+aot_status: loaded_mask=0x1 exec_count=33792 last_cycles=2886 last_ret=0xf0000002 fault_count=6 last_slot=0 last_gen=3 last_fault=0x000b0002 bypass_state=2
+wdt_events: 0
+recovery_ok: 4
+recovery_fail: 0
+last_recovery_ms: 341
+aot unloaded: slot=0
+--- 3E. Re-load demo_mark.bin to prove clean recovery & resume ---
+aot loaded: slot=0 prog_id=1 gen=1 crc32=0x86645617
+aot_status: loaded_mask=0x1 exec_count=67276 last_cycles=535 last_ret=0x30001710 fault_count=6 last_slot=0 last_gen=1 last_fault=0x000b0002 bypass_state=0
+aot unloaded: slot=0
+aot_status: loaded_mask=0x0 exec_count=67392 last_cycles=635 last_ret=0x30001710 fault_count=6 last_slot=0 last_gen=1 last_fault=0x000b0002 bypass_state=0
+hart0: loop=W3H0 beat=1190510 isr=0 mails=174 last=0x00000001 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart1: loop=ERXD beat=748398 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart2: loop=ETXF beat=494697 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart3: loop=EC3L beat=373910 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart4: loop=ERFL beat=276259 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart5: loop=HAR5 beat=366897 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart6: loop=OPR6 beat=368108 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart7: loop=TUNL beat=366958 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000

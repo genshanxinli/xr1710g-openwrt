@@ -1,0 +1,51 @@
+=== 1. COLD BOOT STACK ===
+Linux OpenWrt 7.4-rc4 #0 SMP PREEMPT Wed Dec 16 15:16:21 2026 aarch64 GNU/Linux
+tmpfs on / type tmpfs (rw,relatime)
+tmpfs on /tmp type tmpfs (rw,nosuid,nodev,noatime)
+tmpfs on /tmp/.ujail type tmpfs (ro,nosuid,nodev,noexec,relatime,size=4k,mode=000)
+tmpfs on /dev type tmpfs (rw,nosuid,noexec,noatime,size=512k,mode=755)
+magic: NDBG (0x4e444247) layout: 1 size: 0x1000 harts: 8
+version: ZeroOS-NPU-rs 0.1.0 nputx1
+sram_allocs: 0 sram_used: 0 tdma_tx_full: 0
+hart0: loop=W3H0 beat=5459758 isr=0 mails=174 last=0x00000001 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart1: loop=ERXD beat=2809909 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart2: loop=ETXF beat=1916257 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart3: loop=EC3L beat=1492473 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart4: loop=ERFL beat=1142137 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart5: loop=HAR5 beat=1673746 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart6: loop=OPR6 beat=1798328 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+hart7: loop=TUNL beat=1674108 isr=0 mails=0 last=0x00000000 traps=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000
+--- selfheal ---
+mib15: 0x00000000 mib16: 0x00014300 bypass_mask=0x00 w3_flags=0x43 fw_version=1
+w3: magic=0x57334831 version=1 size=0x800 flags=0x00000043 tick_ms=50 next_tick=0 bypass_mask=0x00000000 stall_mask=0x00000000
+w3: wd_beat=762 overrun=0 host_ack_seq=0 prod_seq=0 host_seen=0 host_dropped=0
+ring: head=0 tail=0 posted=0 drop=0 coalesce=0 q8_timeout=0
+hart0: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart1: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart2: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart3: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart4: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart5: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart6: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+hart7: state=0 reason=0x00000000 last_beat=0 last_pc=0x00000000 live_pc=0x00000000 live_sp=0x00000000 live_ra=0x00000000 safe=0 trap_valid=0 mcause=0x00000000 mepc=0x00000000 mtval=0x00000000 ra=0x00000000 sp=0x00000000 bypass_seq=0 miss=0
+inject[0]: cmd=0x00000000 seq=0 ack=0 result=0x00000000
+inject[1]: cmd=0x00000000 seq=0 ack=0 result=0x00000000
+--- ctl status ---
+xr-box ctl status: abi=v1 caps=0x0000001f healthy=true mib13=0xa501000b mib15=0x00000000
+--- cgroup2 selfcheck ---
+PASS: cgroup2 unified mounted at /sys/fs/cgroup
+PASS: subtree_control includes cpu
+PASS: subtree_control includes memory
+PASS: subtree_control includes pids
+PASS: ctl.slice cpu.weight=300
+PASS: ctl.slice cpu.max=150000 100000
+PASS: obs.slice cpu.max=25000 100000
+PASS: xr-npud pid=1964 attached to ctl.slice
+=== 2. COOLDOWN GUARDRAIL TEST ===
+--- Reload #1 (should succeed) ---
+reload1_rc=0
+--- Immediate Reload #2 within <1s (MUST fail with -EAGAIN) ---
+reload2_rc=1 err=ash: write error: Resource temporarily unavailable
+--- Wait 3s, Reload #3 (should succeed) ---
+reload3_rc=0
+--- Wait 3s, Concurrent Reload B6.4 (-EBUSY guard) ---
