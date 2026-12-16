@@ -1,0 +1,84 @@
+From: XR1710G NPU Moonshot <npu-moonshot@local>
+Subject: [PATCH] net: airoha: npu: enforce 2500 ms manual reload cooldown guard
+
+Back-to-back manual NPU cluster reloads spaced closer than ~1s can collide
+with MT7996E L1 SER / thermal MCU polling and trigger ring 15 (-ETIMEDOUT).
+Enforce a 2500 ms cooldown between completed NPU reloads for manual
+debugfs reloads, returning -EAGAIN without touching hardware or incrementing
+recovery_fail. Genuine WDT recoveries (from_wdt == true) bypass the
+cooldown so fault recovery is never delayed.
+
+Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -64,6 +64,8 @@
+ #define NPU_TR471_MAGIC			0x54523731 /* "TR71" */
+ #define NPU_TR471_LAYOUT		1
+ 
++#define NPU_RELOAD_COOLDOWN_MS		2500
++
+ /* TLM_CTL fixed layout 1 (DRAM 0x841AB400..0x841AB7FF). */
+ #define NPU_TLM_CTL_MAGIC_OFF		0x000
+ #define NPU_TLM_CTL_LAYOUT_OFF		0x004
+@@ -480,6 +482,7 @@
+ 	u32 last_sp;
+ 	u32 last_lr;
+ 	u64 last_recovery_ms;
++	ktime_t last_reload_done;
+ 	struct dentry *debugfs_dir;
+ };
+ 
+@@ -1074,6 +1077,7 @@
+ 	struct airoha_npu *npu = &priv->npu;
+ 	ktime_t t0;
+ 	bool notifier_err = false;
++	bool did_boot = false;
+ 	unsigned long flags;
+ 	int i, err, ret = 0;
+ 
+@@ -1096,6 +1100,19 @@
+ 			ret = -EBUSY;
+ 			goto out_unlock;
+ 		}
++	
++
++		if (priv->last_reload_done) {
++			s64 since_ms = ktime_ms_delta(ktime_get(),
++						      priv->last_reload_done);
++			if (since_ms >= 0 && since_ms < NPU_RELOAD_COOLDOWN_MS) {
++				dev_warn_ratelimited(npu->dev,
++					"NPU manual reload rate-limited (%lld ms < %u ms cooldown)\n",
++					since_ms, NPU_RELOAD_COOLDOWN_MS);
++				ret = -EAGAIN;
++				goto out_unlock;
++			}
++		}
+ 	}
+ 
+ 	t0 = ktime_get();
+@@ -1167,6 +1184,7 @@
+ 		mutex_unlock(&priv->mbox[i].mutex);
+ 	}
+ 
++	did_boot = true;
+ 	ret = airoha_npu_boot_cluster(priv, true);
+ 	if (ret) {
+ 		priv->recovery_fail++;
+@@ -1210,6 +1228,8 @@
+ 		 priv->recovery_fail);
+ 
+ out_unlock:
++	if (did_boot)
++		priv->last_reload_done = ktime_get();
+ 	atomic_set(&priv->recovering, 0);
+ 	mutex_unlock(&priv->recovery_mutex);
+ 	return ret;
+@@ -2028,6 +2048,7 @@
+ 	seq_printf(m, "last_lr: 0x%08x\n", READ_ONCE(priv->last_lr));
+ 	seq_printf(m, "last_recovery_ms: %llu\n",
+ 		   READ_ONCE(priv->last_recovery_ms));
++	seq_printf(m, "reload_cooldown_ms: %u\n", NPU_RELOAD_COOLDOWN_MS);
+ 	for (i = 0; i < NPU_NUM_CORES; i++)
+ 		seq_printf(m, "core%d_wdt: %lld\n", i,
+ 			   atomic64_read(&priv->core_wdt[i]));

@@ -10,6 +10,15 @@ use crate::tlm::{TlmRing, LANE_BYPASS, LANE_OPERATOR};
 pub const OP_SLOT_MAGIC: u32 = 0x3241_504F; // "OPA2"
 pub const OP_VERIFY_MAGIC: u32 = 0x4656_504F; // "OPVF"
 pub const OP_SLOT_HEADER_BYTES: u32 = 64;
+pub const OP_OPA2_HDR_BYTES: u32 = 128;
+pub const OP_OPA2_CODE_OFF: u32 = 0x0100;
+pub const OP_OPA2_RODATA_OFF: u32 = 0x7000;
+pub const OP_OPA2_VERIFIER_PROFILE: u32 = 0x0001_0001;
+pub const OP_OPA2_ABI_MAJOR: u16 = 2;
+pub const OP_OPA2_ABI_MINOR: u16 = 12;
+pub const OP_OPA2_MAX_INSNS: u32 = 1024;
+pub const OP_OPA2_MAX_LOOP_DEPTH: u32 = 4;
+pub const OP_OPA2_PKT_CAP: u32 = 256;
 pub const OP_MAX_CODE_SIZE: u32 = 0x6F00;
 pub const OP_MAX_RODATA_SIZE: u32 = 0x1000;
 pub const OP_MAX_CYCLES: u32 = 120_000;
@@ -50,6 +59,8 @@ pub struct OperatorSlotMeta {
     pub loaded: bool,
     pub verified: bool,
     pub enabled: bool,
+    pub program_id: u32,
+    pub generation: u32,
     pub code_size: u32,
     pub rodata_size: u32,
     pub entry_offset: u32,
@@ -67,6 +78,8 @@ impl OperatorSlotMeta {
             loaded: false,
             verified: false,
             enabled: false,
+            program_id: 0,
+            generation: 0,
             code_size: 0,
             rodata_size: 0,
             entry_offset: 0,
@@ -223,6 +236,8 @@ impl OperatorGovernance {
             loaded: true,
             verified: true,
             enabled: true,
+            program_id: 0,
+            generation: 0,
             code_size,
             rodata_size,
             entry_offset,
@@ -236,6 +251,180 @@ impl OperatorGovernance {
             *slot = meta;
         }
         Ok(meta)
+    }
+
+    /// Pure-Rust bitwise IEEE 802.3 CRC32 step over one little-endian 32-bit word (zero table, zero div).
+    #[inline]
+    pub const fn crc32_word(crc: u32, word: u32) -> u32 {
+        let mut c = !crc;
+        let mut b = 0u32;
+        while b < 4 {
+            c ^= (word >> (b << 3)) & 0xFF;
+            let mut bit = 0u32;
+            while bit < 8 {
+                let mask = (c & 1).wrapping_neg();
+                c = (c >> 1) ^ (0xEDB8_8320 & mask);
+                bit += 1;
+            }
+            b += 1;
+        }
+        !c
+    }
+
+    /// Verify and load a standard 32 KiB `OPA2`/`OPVF` slot image produced by `xoc` / `npu_aot.py`.
+    /// `read_base` should point to the uncached DRAM alias on RV32 (`0x4418_0000 + slot * 0x8000`).
+    pub fn load_and_verify_opa2_slot<M: MmioOps, C: CacheOps>(
+        &mut self,
+        mmio: &M,
+        cache: &C,
+        slot_id: u8,
+        read_base: u32,
+    ) -> Result<OperatorSlotMeta, OperatorFault> {
+        let cached_base = match Self::slot_base(slot_id) {
+            Some(b) => b,
+            None => return Err(OperatorFault::InvalidSlot),
+        };
+        cache.fence_rw();
+
+        let magic = mmio.read32(read_base);
+        if magic != OP_SLOT_MAGIC {
+            return Err(OperatorFault::BadMagic);
+        }
+        let ver_flags_hsz = mmio.read32(read_base + 0x04);
+        let hdr_version = (ver_flags_hsz & 0xFF) as u8;
+        let flags = ((ver_flags_hsz >> 8) & 0xFF) as u8;
+        let hdr_size = (ver_flags_hsz >> 16) as u16;
+        if hdr_version != 1 || (flags & !0x03) != 0 || hdr_size != OP_OPA2_HDR_BYTES as u16 {
+            return Err(OperatorFault::BadMagic);
+        }
+        let abi_word = mmio.read32(read_base + 0x08);
+        let abi_major = (abi_word & 0xFFFF) as u16;
+        let abi_minor = (abi_word >> 16) as u16;
+        if abi_major != OP_OPA2_ABI_MAJOR || abi_minor != OP_OPA2_ABI_MINOR {
+            return Err(OperatorFault::BadMagic);
+        }
+
+        let program_id = mmio.read32(read_base + 0x0C);
+        let generation = mmio.read32(read_base + 0x10);
+        let code_offset = mmio.read32(read_base + 0x18);
+        let code_size = mmio.read32(read_base + 0x1C);
+        let rodata_offset = mmio.read32(read_base + 0x20);
+        let rodata_size = mmio.read32(read_base + 0x24);
+        let entry_offset = mmio.read32(read_base + 0x28);
+        let max_cycles = mmio.read32(read_base + 0x2C);
+        let max_stack = mmio.read32(read_base + 0x30);
+        let verifier_profile = mmio.read32(read_base + 0x34);
+        let hdr_crc = mmio.read32(read_base + 0x7C);
+
+        if code_offset != OP_OPA2_CODE_OFF
+            || code_size == 0
+            || (code_size & 3) != 0
+            || code_size > OP_MAX_CODE_SIZE
+        {
+            return Err(OperatorFault::CodeTooLarge);
+        }
+        if rodata_offset != OP_OPA2_RODATA_OFF
+            || (rodata_size & 3) != 0
+            || rodata_size > OP_MAX_RODATA_SIZE
+        {
+            return Err(OperatorFault::RodataTooLarge);
+        }
+        if entry_offset != OP_OPA2_CODE_OFF
+            || (entry_offset & 3) != 0
+            || entry_offset >= code_offset.saturating_add(code_size)
+        {
+            return Err(OperatorFault::EntryOutOfBounds);
+        }
+        if max_cycles == 0 || max_cycles > OP_MAX_CYCLES {
+            return Err(OperatorFault::BudgetTooLarge);
+        }
+        if max_stack == 0 || max_stack > OP_MAX_STACK {
+            return Err(OperatorFault::StackTooLarge);
+        }
+        if verifier_profile != OP_OPA2_VERIFIER_PROFILE {
+            return Err(OperatorFault::BadVerifyMagic);
+        }
+
+        // Verify OPVF cert at 0x80..0xFF
+        let cert_base = read_base + 0x80;
+        if mmio.read32(cert_base) != OP_VERIFY_MAGIC
+            || mmio.read32(cert_base + 0x04) != OP_OPA2_VERIFIER_PROFILE
+        {
+            return Err(OperatorFault::BadVerifyMagic);
+        }
+        let insn_count = mmio.read32(cert_base + 0x08);
+        let loop_depth = mmio.read32(cert_base + 0x0C);
+        let max_pkt_read = mmio.read32(cert_base + 0x10);
+        if insn_count == 0
+            || insn_count > OP_OPA2_MAX_INSNS
+            || loop_depth > OP_OPA2_MAX_LOOP_DEPTH
+            || max_pkt_read > OP_OPA2_PKT_CAP
+            || mmio.read32(cert_base + 0x14) != max_stack
+            || mmio.read32(cert_base + 0x18) != max_cycles
+            || mmio.read32(cert_base + 0x1C) != code_size
+        {
+            return Err(OperatorFault::BadVerifyMagic);
+        }
+
+        // Full 32 KiB IEEE CRC32 over [0x00..0x7C) and [0x80..0x8000)
+        let mut crc = 0u32;
+        let mut off = 0u32;
+        while off < 0x7C {
+            crc = Self::crc32_word(crc, mmio.read32(read_base + off));
+            off = off.saturating_add(4);
+        }
+        off = 0x80;
+        while off < regs::OP_SLOT_SIZE {
+            crc = Self::crc32_word(crc, mmio.read32(read_base + off));
+            off = off.saturating_add(4);
+        }
+        if crc != hdr_crc {
+            return Err(OperatorFault::ChecksumMismatch);
+        }
+
+        // Invalidate cached D-cache lines for this slot so any cached reads are coherent.
+        cache.dcache_inv_range(cached_base, regs::OP_SLOT_SIZE);
+        cache.fence_rw();
+
+        let meta = OperatorSlotMeta {
+            slot_id,
+            loaded: true,
+            verified: true,
+            enabled: true,
+            program_id,
+            generation,
+            code_size,
+            rodata_size,
+            entry_offset,
+            max_cycles,
+            max_stack,
+            checksum: hdr_crc,
+            exec_count: 0,
+            last_cycles: 0,
+        };
+        if let Some(slot) = self.slots.get_mut(slot_id as usize) {
+            *slot = meta;
+        }
+        Ok(meta)
+    }
+
+    pub fn unload_slot(&mut self, slot_id: u8) {
+        if let Some(slot) = self.slots.get_mut(slot_id as usize) {
+            *slot = OperatorSlotMeta::empty(slot_id);
+        }
+    }
+
+    #[inline]
+    pub fn loaded_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0usize;
+        while i < OP_SLOT_COUNT {
+            if self.slots[i].verified && self.slots[i].enabled {
+                mask |= 1u32 << (i as u32);
+            }
+            i += 1;
+        }
+        mask
     }
 
     pub fn set_slot_enabled(&mut self, slot_id: u8, enabled: bool) -> bool {

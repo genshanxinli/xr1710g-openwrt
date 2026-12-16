@@ -352,6 +352,13 @@ impl Hart6SandboxHook {
         {
             write_mtvec(op_trap_vector as *const () as usize as u32);
             let plic = npu_plic_timer::An7581Plic::new();
+            plic.set_threshold(&Hart6RawMmio, 0);
+            let _ = plic.set_priority(
+                &Hart6RawMmio,
+                OP_PLIC_SRC_TIMER1,
+                npu_plic_timer::PLIC_DEFAULT_PRIORITY,
+            );
+            let _ = plic.disable(&Hart6RawMmio, OP_PLIC_SRC_MBOX);
             let _ = plic.enable(&Hart6RawMmio, OP_PLIC_SRC_TIMER1);
         }
         #[cfg(not(target_arch = "riscv32"))]
@@ -414,13 +421,27 @@ impl OperatorSandboxHook for Hart6SandboxHook {
 
             let wd_ticks = compute_watchdog_ticks(max_cycles, self.cycles_per_tick_shift);
             let _ = timer.arm_raw(&Hart6RawMmio, 1, wd_ticks);
+
+            // Populate deterministic op_pkt_ctx header at OP_CTX_ADDR (0x3E90_4100)
+            // and flush I-cache so Hart 6 fetches newly loaded slot instructions coherently.
+            unsafe {
+                let ctx = OP_CTX_ADDR as *mut u32;
+                core::ptr::write_volatile(ctx.add(0), 64); // pkt_len
+                core::ptr::write_volatile(ctx.add(1), 64); // cap_len
+                core::ptr::write_volatile(ctx.add(2), 1);  // ingress
+                core::ptr::write_volatile(ctx.add(3), 0);  // reason
+                core::ptr::write_volatile(ctx.add(4), 0);  // mark
+                core::ptr::write_volatile(ctx.add(5), 0);  // flags
+                core::ptr::write_volatile(ctx.add(6), 1);  // ifindex
+                core::ptr::write_volatile(ctx.add(7), 0);  // queue
+            }
             an7581_npu_hal::fence_rw();
+            an7581_npu_hal::fence_i();
 
             let ret = unsafe { op_enter(entry_addr) };
 
             let _ = timer.stop_clear(&Hart6RawMmio, 1);
             an7581_npu_hal::fence_rw();
-            let _ = plic.enable(&Hart6RawMmio, OP_PLIC_SRC_MBOX);
 
             let save = OP_SAVE_BASE as *const OpSaveState;
             let (start, end, aborted, cause, mepc, mtval) = unsafe {

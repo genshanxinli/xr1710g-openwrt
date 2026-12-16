@@ -90,6 +90,28 @@ pub enum NdbgCounter {
     MboxErrs = 48,
     SramErrs = 49,
     TrapErrs = 50,
+    // Hart 6 AOT status counters (slots 52..59)
+    AotLoadedMask = 52,
+    AotExecCount = 53,
+    AotLastCycles = 54,
+    AotLastRet = 55,
+    AotFaultCount = 56,
+    AotLastSlotGen = 57,
+    AotLastFault = 58,
+    AotBypassState = 59,
+    // Lock-free per-hart PMU counters (slots 60..71, disjoint per hart)
+    H2WorkCycles = 60,
+    H2WorkFrames = 61,
+    H1WorkCycles = 62,
+    H1WorkFrames = 63,
+    H1BusyCycles = 64,
+    H1TotalCycles = 65,
+    H2BusyCycles = 66,
+    H2TotalCycles = 67,
+    H3BusyCycles = 68,
+    H3TotalCycles = 69,
+    H4BusyCycles = 70,
+    H4TotalCycles = 71,
 }
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

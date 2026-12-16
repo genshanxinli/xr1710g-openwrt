@@ -684,16 +684,33 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
 #[inline(never)]
 fn run_hart1_erxd(wifi: *mut HotEagleWifiHooks) -> ! {
     let hal = DynHartHal { hart_id: 1 };
+    let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_work_cyc = 0u32;
+    let mut acc_frames = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(1, beat, false);
-        let _ = NdbgWindow::new().beat(&hal, 1);
+        let _ = ndbg.beat(&hal, 1);
         if !wifi_is_active() {
+            let now = hal.mcycle();
+            acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
+            last_cyc = now;
+            acc_iters = acc_iters.wrapping_add(1);
+            if acc_iters >= 16 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H1TotalCycles, acc_total);
+                acc_total = 0;
+                acc_iters = 0;
+            }
             record_local_beat(1, beat, true);
             delay_cycles(&hal, 40_000);
             continue;
         }
+        let p0 = hal.mcycle();
         let work = unsafe {
             HotEagleWifiHooks::poll_hart1_erxd_disjoint(
                 &mut (*wifi).inner.erxd,
@@ -704,6 +721,31 @@ fn run_hart1_erxd(wifi: *mut HotEagleWifiHooks) -> ! {
                 &hal,
             )
         };
+        let p1 = hal.mcycle();
+        let dt = p1.wrapping_sub(p0);
+        let loop_dt = p1.wrapping_sub(last_cyc);
+        last_cyc = p1;
+        acc_busy = acc_busy.wrapping_add(dt);
+        acc_total = acc_total.wrapping_add(loop_dt);
+        if work > 0 {
+            acc_work_cyc = acc_work_cyc.wrapping_add(dt);
+            acc_frames = acc_frames.wrapping_add(work);
+        }
+        acc_iters = acc_iters.wrapping_add(1);
+        if acc_iters >= 64 || work > 0 {
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H1BusyCycles, acc_busy);
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H1TotalCycles, acc_total);
+            if acc_frames > 0 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H1WorkCycles, acc_work_cyc);
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H1WorkFrames, acc_frames);
+                let _ = ndbg.add_counter(&hal, NdbgCounter::WifiRxPkts, acc_frames);
+                acc_work_cyc = 0;
+                acc_frames = 0;
+            }
+            acc_busy = 0;
+            acc_total = 0;
+            acc_iters = 0;
+        }
         record_local_beat(1, beat, true);
         if work == 0 {
             delay_cycles(&hal, 8_000);
@@ -714,17 +756,34 @@ fn run_hart1_erxd(wifi: *mut HotEagleWifiHooks) -> ! {
 #[inline(never)]
 fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
     let hal = DynHartHal { hart_id: 2 };
+    let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
     let mut tdma_rr = 0u8;
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_work_cyc = 0u32;
+    let mut acc_frames = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(2, beat, false);
-        let _ = NdbgWindow::new().beat(&hal, 2);
+        let _ = ndbg.beat(&hal, 2);
         if !wifi_is_active() {
+            let now = hal.mcycle();
+            acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
+            last_cyc = now;
+            acc_iters = acc_iters.wrapping_add(1);
+            if acc_iters >= 16 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H2TotalCycles, acc_total);
+                acc_total = 0;
+                acc_iters = 0;
+            }
             record_local_beat(2, beat, true);
             delay_cycles(&hal, 40_000);
             continue;
         }
+        let p0 = hal.mcycle();
         let work = unsafe {
             HotEagleWifiHooks::poll_hart2_etxf_disjoint(
                 &mut (*wifi).inner.etxf,
@@ -734,6 +793,31 @@ fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
                 &hal,
             )
         };
+        let p1 = hal.mcycle();
+        let dt = p1.wrapping_sub(p0);
+        let loop_dt = p1.wrapping_sub(last_cyc);
+        last_cyc = p1;
+        acc_busy = acc_busy.wrapping_add(dt);
+        acc_total = acc_total.wrapping_add(loop_dt);
+        if work > 0 {
+            acc_work_cyc = acc_work_cyc.wrapping_add(dt);
+            acc_frames = acc_frames.wrapping_add(work);
+        }
+        acc_iters = acc_iters.wrapping_add(1);
+        if acc_iters >= 64 || work > 0 {
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H2BusyCycles, acc_busy);
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H2TotalCycles, acc_total);
+            if acc_frames > 0 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H2WorkCycles, acc_work_cyc);
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H2WorkFrames, acc_frames);
+                let _ = ndbg.add_counter(&hal, NdbgCounter::WifiTxPkts, acc_frames);
+                acc_work_cyc = 0;
+                acc_frames = 0;
+            }
+            acc_busy = 0;
+            acc_total = 0;
+            acc_iters = 0;
+        }
         record_local_beat(2, beat, true);
         if work == 0 {
             delay_cycles(&hal, 12_000);
@@ -744,16 +828,31 @@ fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
 #[inline(never)]
 fn run_hart3_ec3l(wifi: *mut HotEagleWifiHooks) -> ! {
     let hal = DynHartHal { hart_id: 3 };
+    let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(3, beat, false);
-        let _ = NdbgWindow::new().beat(&hal, 3);
+        let _ = ndbg.beat(&hal, 3);
         if !wifi_is_active() {
+            let now = hal.mcycle();
+            acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
+            last_cyc = now;
+            acc_iters = acc_iters.wrapping_add(1);
+            if acc_iters >= 16 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H3TotalCycles, acc_total);
+                acc_total = 0;
+                acc_iters = 0;
+            }
             record_local_beat(3, beat, true);
             delay_cycles(&hal, 40_000);
             continue;
         }
+        let p0 = hal.mcycle();
         let work = unsafe {
             HotEagleWifiHooks::poll_hart3_ec3l_disjoint(
                 &mut (*wifi).inner.ec3l,
@@ -762,6 +861,18 @@ fn run_hart3_ec3l(wifi: *mut HotEagleWifiHooks) -> ! {
                 &hal,
             )
         };
+        let p1 = hal.mcycle();
+        acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
+        acc_total = acc_total.wrapping_add(p1.wrapping_sub(last_cyc));
+        last_cyc = p1;
+        acc_iters = acc_iters.wrapping_add(1);
+        if acc_iters >= 64 || work > 0 {
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H3BusyCycles, acc_busy);
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H3TotalCycles, acc_total);
+            acc_busy = 0;
+            acc_total = 0;
+            acc_iters = 0;
+        }
         record_local_beat(3, beat, true);
         if work == 0 {
             delay_cycles(&hal, 16_000);
@@ -772,16 +883,31 @@ fn run_hart3_ec3l(wifi: *mut HotEagleWifiHooks) -> ! {
 #[inline(never)]
 fn run_hart4_erfl(wifi: *mut HotEagleWifiHooks) -> ! {
     let hal = DynHartHal { hart_id: 4 };
+    let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(4, beat, false);
-        let _ = NdbgWindow::new().beat(&hal, 4);
+        let _ = ndbg.beat(&hal, 4);
         if !wifi_is_active() {
+            let now = hal.mcycle();
+            acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
+            last_cyc = now;
+            acc_iters = acc_iters.wrapping_add(1);
+            if acc_iters >= 16 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H4TotalCycles, acc_total);
+                acc_total = 0;
+                acc_iters = 0;
+            }
             record_local_beat(4, beat, true);
             delay_cycles(&hal, 40_000);
             continue;
         }
+        let p0 = hal.mcycle();
         let work = unsafe {
             HotEagleWifiHooks::poll_hart4_erfl_disjoint(
                 &mut (*wifi).inner.erfl,
@@ -790,6 +916,18 @@ fn run_hart4_erfl(wifi: *mut HotEagleWifiHooks) -> ! {
                 &hal,
             )
         };
+        let p1 = hal.mcycle();
+        acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
+        acc_total = acc_total.wrapping_add(p1.wrapping_sub(last_cyc));
+        last_cyc = p1;
+        acc_iters = acc_iters.wrapping_add(1);
+        if acc_iters >= 64 || work > 0 {
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H4BusyCycles, acc_busy);
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H4TotalCycles, acc_total);
+            acc_busy = 0;
+            acc_total = 0;
+            acc_iters = 0;
+        }
         record_local_beat(4, beat, true);
         if work == 0 {
             delay_cycles(&hal, 16_000);
@@ -818,16 +956,123 @@ fn run_hart5_tunnel_acl(rt: *mut NpuRuntime) -> ! {
 #[inline(never)]
 fn run_hart6_governance(rt: *mut NpuRuntime, sandbox: *mut Hart6SandboxHook) -> ! {
     let hal = DynHartHal { hart_id: 6 };
+    let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut seen_sig: [(u32, u32, u32); 4] = [(0, 0, 0); 4];
+    let mut scan_div: u32 = 0;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(6, beat, false);
-        let _ = NdbgWindow::new().beat(&hal, 6);
+        let _ = ndbg.beat(&hal, 6);
+        scan_div = scan_div.wrapping_add(1);
+        if scan_div >= 64 {
+            scan_div = 0;
+            let mut s = 0usize;
+            while s < regs::OP_SLOT_COUNT {
+                let cached_base = regs::OP_SLOT_BASE + (s as u32) * regs::OP_SLOT_SIZE;
+                #[cfg(target_arch = "riscv32")]
+                let read_base = cached_base.wrapping_sub(DRAM_UNCACHED_DELTA as u32);
+                #[cfg(not(target_arch = "riscv32"))]
+                let read_base = cached_base;
+
+                let magic = hal.read32(read_base);
+                let gen = hal.read32(read_base + 0x10);
+                let crc = hal.read32(read_base + 0x7C);
+                if (magic, gen, crc) != seen_sig[s] {
+                    seen_sig[s] = (magic, gen, crc);
+                    unsafe {
+                        if magic == 0 {
+                            (*rt).operator.unload_slot(s as u8);
+                            let _ = (*rt).operator.try_recover(&hal);
+                            ndbg.set_counter(
+                                &hal,
+                                NdbgCounter::AotLoadedMask,
+                                (*rt).operator.loaded_mask(),
+                            );
+                            ndbg.set_counter(
+                                &hal,
+                                NdbgCounter::AotBypassState,
+                                (*rt).operator.bypass_stats().state as u32,
+                            );
+                        } else if magic == npu_supervisor::operator::OP_SLOT_MAGIC {
+                            match (*rt)
+                                .operator
+                                .load_and_verify_opa2_slot(&hal, &hal, s as u8, read_base)
+                            {
+                                Ok(meta) => {
+                                    fence_i();
+                                    ndbg.set_counter(
+                                        &hal,
+                                        NdbgCounter::AotLoadedMask,
+                                        (*rt).operator.loaded_mask(),
+                                    );
+                                    ndbg.set_counter(
+                                        &hal,
+                                        NdbgCounter::AotLastSlotGen,
+                                        ((s as u32) << 24) | (meta.generation & 0x00FF_FFFF),
+                                    );
+                                    ndbg.set_counter(
+                                        &hal,
+                                        NdbgCounter::AotBypassState,
+                                        (*rt).operator.bypass_stats().state as u32,
+                                    );
+                                }
+                                Err(fault) => {
+                                    (*rt).operator.unload_slot(s as u8);
+                                    let _ = ndbg.inc_counter(&hal, NdbgCounter::AotFaultCount);
+                                    ndbg.set_counter(
+                                        &hal,
+                                        NdbgCounter::AotLastFault,
+                                        0x8000_0000 | (fault as u32),
+                                    );
+                                    ndbg.set_counter(
+                                        &hal,
+                                        NdbgCounter::AotLoadedMask,
+                                        (*rt).operator.loaded_mask(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                s += 1;
+            }
+        }
         let is_bypass = unsafe {
             let _ = (*rt).dp_arena.poll_mib30(&hal);
-            let _ = (*rt)
+            match (*rt)
                 .operator
-                .poll_tick(&hal, &hal, &hal, &mut (*rt).tlm, &mut *sandbox);
+                .poll_tick(&hal, &hal, &hal, &mut (*rt).tlm, &mut *sandbox)
+            {
+                Ok(Some((_slot_id, cycles))) => {
+                    let _ = ndbg.inc_counter(&hal, NdbgCounter::AotExecCount);
+                    ndbg.set_counter(&hal, NdbgCounter::AotLastCycles, cycles);
+                    ndbg.set_counter(&hal, NdbgCounter::AotLastRet, (*sandbox).last_ret);
+                    ndbg.set_counter(
+                        &hal,
+                        NdbgCounter::AotBypassState,
+                        (*rt).operator.bypass_stats().state as u32,
+                    );
+                }
+                Ok(None) => {}
+                Err(fault) => {
+                    if fault != npu_supervisor::operator::OperatorFault::Bypassed {
+                        let _ = ndbg.inc_counter(&hal, NdbgCounter::AotFaultCount);
+                        ndbg.set_counter(&hal, NdbgCounter::AotLastCycles, (*sandbox).last_cycles);
+                        ndbg.set_counter(&hal, NdbgCounter::AotLastRet, (*sandbox).last_ret);
+                        ndbg.set_counter(
+                            &hal,
+                            NdbgCounter::AotLastFault,
+                            ((fault as u32) << 16) | ((*sandbox).last_cause & 0xFFFF),
+                        );
+                        ndbg.set_counter(
+                            &hal,
+                            NdbgCounter::AotBypassState,
+                            (*rt).operator.bypass_stats().state as u32,
+                        );
+                    }
+                }
+            }
             (*rt).operator.is_bypass()
         };
         record_local_beat(6, beat, !is_bypass);

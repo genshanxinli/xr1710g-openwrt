@@ -528,4 +528,85 @@ mod tests {
         let run_b = run_once();
         assert_eq!(run_a, run_b, "8-hart schedule must be bit-for-bit deterministic");
     }
+
+    fn write_valid_opa2_slot(hal: &SimBusHal, slot_id: u8, code: &[u32], generation: u32) {
+        let base = regs::OP_SLOT_BASE + (slot_id as u32) * regs::OP_SLOT_SIZE;
+        let mut off = 0u32;
+        while off < regs::OP_SLOT_SIZE {
+            hal.write32(base + off, 0);
+            off += 4;
+        }
+        let code_size = (code.len() * 4) as u32;
+        hal.write32(base + 0x00, OP_SLOT_MAGIC);
+        hal.write32(base + 0x04, 1 | (0x03 << 8) | (128 << 16));
+        hal.write32(base + 0x08, 2 | (12 << 16));
+        hal.write32(base + 0x0C, 7);
+        hal.write32(base + 0x10, generation);
+        hal.write32(base + 0x18, 0x0100);
+        hal.write32(base + 0x1C, code_size);
+        hal.write32(base + 0x20, 0x7000);
+        hal.write32(base + 0x24, 0);
+        hal.write32(base + 0x28, 0x0100);
+        hal.write32(base + 0x2C, 8000);
+        hal.write32(base + 0x30, 64);
+        hal.write32(base + 0x34, 0x0001_0001);
+
+        let cert = base + 0x80;
+        hal.write32(cert + 0x00, OP_VERIFY_MAGIC);
+        hal.write32(cert + 0x04, 0x0001_0001);
+        hal.write32(cert + 0x08, code.len() as u32);
+        hal.write32(cert + 0x0C, 0);
+        hal.write32(cert + 0x10, 64);
+        hal.write32(cert + 0x14, 64);
+        hal.write32(cert + 0x18, 8000);
+        hal.write32(cert + 0x1C, code_size);
+
+        for (i, &w) in code.iter().enumerate() {
+            hal.write32(base + 0x0100 + (i as u32) * 4, w);
+        }
+
+        let mut crc = 0u32;
+        let mut p = 0u32;
+        while p < 0x7C {
+            crc = OperatorGovernance::crc32_word(crc, hal.read32(base + p));
+            p += 4;
+        }
+        p = 0x80;
+        while p < regs::OP_SLOT_SIZE {
+            crc = OperatorGovernance::crc32_word(crc, hal.read32(base + p));
+            p += 4;
+        }
+        hal.write32(base + 0x7C, crc);
+    }
+
+    #[test]
+    fn test_opa2_slot_load_tamper_and_unload() {
+        let hal = SimBusHal::new(6, 100);
+        let mut gov = OperatorGovernance::new(3);
+        gov.init(&hal, &hal);
+        let code = [0x0000_8067u32];
+        write_valid_opa2_slot(&hal, 0, &code, 42);
+        let Ok(meta) = gov.load_and_verify_opa2_slot(&hal, &hal, 0, regs::OP_SLOT_BASE) else {
+            panic!("valid OPA2");
+        };
+        assert_eq!(meta.generation, 42);
+        assert_eq!(meta.program_id, 7);
+        assert_eq!(gov.loaded_mask(), 0x1);
+
+        hal.write32(regs::OP_SLOT_BASE + 0x0100, 0x0000_0013);
+        assert!(
+            gov.load_and_verify_opa2_slot(&hal, &hal, 0, regs::OP_SLOT_BASE)
+                == Err(OperatorFault::ChecksumMismatch)
+        );
+
+        write_valid_opa2_slot(&hal, 1, &code, 9);
+        let s1 = regs::OP_SLOT_BASE + regs::OP_SLOT_SIZE;
+        hal.write32(s1 + 0x80, 0xDEAD_BEEF);
+        assert!(
+            gov.load_and_verify_opa2_slot(&hal, &hal, 1, s1) == Err(OperatorFault::BadVerifyMagic)
+        );
+
+        gov.unload_slot(0);
+        assert_eq!(gov.loaded_mask(), 0);
+    }
 }
