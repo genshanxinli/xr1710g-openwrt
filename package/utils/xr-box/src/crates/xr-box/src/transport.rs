@@ -1,0 +1,399 @@
+//! Transport abstraction for `/dev/airoha-npu-ctl` + `airoha-npu-evt` multicast
+//! using fixed `#[repr(C)]` N0 ioctl frames (`CtlMibReq`, `CtlSendMsgReq`,
+//! `CtlDramReq`, `CtlInfoRsp`), plus an in-memory `MockTransport` for host tests.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
+
+use crate::abi::{
+    check_mib_read, check_mib_write, CtlHeader, NpuEvent, NpuInfo, RoDramWindow, WrDramWindow,
+    IOCTL_DRAM_READ, IOCTL_DRAM_WRITE, IOCTL_GET_INFO, IOCTL_GET_MIB, IOCTL_SEND_MSG,
+    IOCTL_SET_MIB, MAX_MBOX_PAYLOAD, MIB_READ_MASK, MIB_WRITE_MASK, NPU_CTL_DEVICE,
+};
+
+pub trait NpuTransport {
+    fn get_info(&mut self) -> Result<NpuInfo, String>;
+    fn get_mib(&mut self, idx: u32) -> Result<u32, String>;
+    fn set_mib(&mut self, idx: u32, val: u32) -> Result<(), String>;
+    fn send_msg(&mut self, func_id: u32, payload: &[u8]) -> Result<Vec<u8>, String>;
+    fn dram_read(&mut self, win: RoDramWindow, off: u32, len: usize) -> Result<Vec<u8>, String>;
+    fn dram_write(&mut self, win: WrDramWindow, off: u32, data: &[u8]) -> Result<(), String>;
+    fn poll_event(&mut self) -> Result<Option<NpuEvent>, String>;
+}
+
+/// Real Linux device transport backed by fixed-size `xr_sys::ioctl_mut` frames
+/// and a persistent `xr_sys::NetlinkSocket`.
+pub struct DeviceTransport {
+    dev_path: String,
+    generation: u32,
+    mcast_group_id: u32,
+    netlink: Option<xr_sys::NetlinkSocket>,
+}
+
+impl DeviceTransport {
+    pub fn new(dev_path: Option<&str>, mcast_group_id: u32) -> Self {
+        Self {
+            dev_path: dev_path.unwrap_or(NPU_CTL_DEVICE).to_string(),
+            generation: 1,
+            mcast_group_id,
+            netlink: None,
+        }
+    }
+
+    fn exec_fixed_ioctl(
+        &mut self,
+        req_code: usize,
+        buf: &mut [u8],
+        crc_end: usize,
+        validate_rsp_hdr: bool,
+    ) -> Result<Option<CtlHeader>, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.dev_path)
+            .map_err(|e| format!("open {} failed: {e}", self.dev_path))?;
+
+        self.generation = self.generation.wrapping_add(1);
+        let payload = &buf[CtlHeader::SIZE..crc_end];
+        let hdr = CtlHeader::new(0, self.generation, payload);
+        buf[..CtlHeader::SIZE].copy_from_slice(&hdr.to_le_bytes());
+
+        xr_sys::ioctl_mut(file.as_raw_fd(), req_code, buf)
+            .map_err(|e| format!("ioctl(0x{req_code:08x}) failed: {e}"))?;
+
+        if !validate_rsp_hdr {
+            return Ok(None);
+        }
+        let rsp_hdr = CtlHeader::from_le_bytes(buf)?;
+        let plen = rsp_hdr.payload_len as usize;
+        if CtlHeader::SIZE + plen > buf.len() {
+            return Err(format!(
+                "invalid ioctl response payload_len={plen} > {}",
+                buf.len() - CtlHeader::SIZE
+            ));
+        }
+        rsp_hdr.validate(&buf[CtlHeader::SIZE..CtlHeader::SIZE + plen])?;
+        Ok(Some(rsp_hdr))
+    }
+}
+
+fn build_send_msg_frame(generation: u32, func_id: u32, payload: &[u8]) -> Result<[u8; 288], String> {
+    if payload.is_empty() || payload.len() > MAX_MBOX_PAYLOAD {
+        return Err(format!(
+            "invalid mailbox payload len {} (expected 1..={})",
+            payload.len(),
+            MAX_MBOX_PAYLOAD
+        ));
+    }
+    let mut buf = [0u8; 288];
+    buf[20..24].copy_from_slice(&func_id.to_le_bytes());
+    buf[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf[28..32].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf[32..32 + payload.len()].copy_from_slice(payload);
+    let end = 32 + payload.len();
+    let hdr = CtlHeader::new(0, generation, &buf[CtlHeader::SIZE..end]);
+    buf[..CtlHeader::SIZE].copy_from_slice(&hdr.to_le_bytes());
+    Ok(buf)
+}
+
+fn build_dram_read_frame(generation: u32, win: RoDramWindow, off: u32, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; 36 + len];
+    buf[20..24].copy_from_slice(&(win as u32).to_le_bytes());
+    buf[24..28].copy_from_slice(&off.to_le_bytes());
+    buf[28..32].copy_from_slice(&(len as u32).to_le_bytes());
+    buf[32..36].copy_from_slice(&0u32.to_le_bytes());
+    let hdr = CtlHeader::new(0, generation, &buf[CtlHeader::SIZE..36]);
+    buf[..CtlHeader::SIZE].copy_from_slice(&hdr.to_le_bytes());
+    buf
+}
+
+fn build_dram_write_frame(generation: u32, win: WrDramWindow, off: u32, data: &[u8]) -> Vec<u8> {
+    let mut buf = vec![0u8; 36 + data.len()];
+    buf[20..24].copy_from_slice(&(win as u32).to_le_bytes());
+    buf[24..28].copy_from_slice(&off.to_le_bytes());
+    buf[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    buf[32..36].copy_from_slice(&0u32.to_le_bytes());
+    buf[36..36 + data.len()].copy_from_slice(data);
+    let hdr = CtlHeader::new(0, generation, &buf[CtlHeader::SIZE..]);
+    buf[..CtlHeader::SIZE].copy_from_slice(&hdr.to_le_bytes());
+    buf
+}
+
+impl NpuTransport for DeviceTransport {
+    fn get_info(&mut self) -> Result<NpuInfo, String> {
+        // Fixed 36-byte CtlInfoRsp
+        let mut buf = [0u8; 36];
+        let hdr = self
+            .exec_fixed_ioctl(IOCTL_GET_INFO, &mut buf, 36, true)?
+            .ok_or_else(|| "missing GET_INFO response header".to_string())?;
+        let p = &buf[CtlHeader::SIZE..];
+        let abi_version = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        let capabilities = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+        let mib_read_mask = u32::from_le_bytes([p[8], p[9], p[10], p[11]]);
+        let mib_write_mask = u32::from_le_bytes([p[12], p[13], p[14], p[15]]);
+        Ok(NpuInfo {
+            abi_version,
+            capabilities,
+            mib_read_mask,
+            mib_write_mask,
+            generation: hdr.generation,
+            healthy: abi_version >= 1 && (mib_read_mask & (1 << 13)) != 0,
+        })
+    }
+
+    fn get_mib(&mut self, idx: u32) -> Result<u32, String> {
+        check_mib_read(idx)?;
+        // Fixed 28-byte CtlMibReq
+        let mut buf = [0u8; 28];
+        buf[20..24].copy_from_slice(&idx.to_le_bytes());
+        let _ = self.exec_fixed_ioctl(IOCTL_GET_MIB, &mut buf, 28, true)?;
+        Ok(u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]))
+    }
+
+    fn set_mib(&mut self, idx: u32, val: u32) -> Result<(), String> {
+        check_mib_write(idx, val)?;
+        // Fixed 28-byte CtlMibReq
+        let mut buf = [0u8; 28];
+        buf[20..24].copy_from_slice(&idx.to_le_bytes());
+        buf[24..28].copy_from_slice(&val.to_le_bytes());
+        let _ = self.exec_fixed_ioctl(IOCTL_SET_MIB, &mut buf, 28, false)?;
+        Ok(())
+    }
+
+    fn send_msg(&mut self, func_id: u32, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let mut buf = build_send_msg_frame(self.generation.wrapping_add(1), func_id, payload)?;
+        let crc_end = 32 + payload.len();
+        let _ = self.exec_fixed_ioctl(IOCTL_SEND_MSG, &mut buf, crc_end, true)?;
+        let rsp_len = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]) as usize;
+        let clamped = rsp_len.min(MAX_MBOX_PAYLOAD);
+        Ok(buf[32..32 + clamped].to_vec())
+    }
+
+    fn dram_read(&mut self, win: RoDramWindow, off: u32, len: usize) -> Result<Vec<u8>, String> {
+        win.validate_range(off, len)?;
+        let mut buf = build_dram_read_frame(self.generation.wrapping_add(1), win, off, len);
+        let _ = self.exec_fixed_ioctl(IOCTL_DRAM_READ, &mut buf, 36, false)?;
+        Ok(buf[36..36 + len].to_vec())
+    }
+
+    fn dram_write(&mut self, win: WrDramWindow, off: u32, data: &[u8]) -> Result<(), String> {
+        win.validate_write(off, data.len(), false)?;
+        let mut buf = build_dram_write_frame(self.generation.wrapping_add(1), win, off, data);
+        let crc_end = buf.len();
+        let _ = self.exec_fixed_ioctl(IOCTL_DRAM_WRITE, &mut buf, crc_end, false)?;
+        Ok(())
+    }
+
+    fn poll_event(&mut self) -> Result<Option<NpuEvent>, String> {
+        if self.netlink.is_none() {
+            let sock = xr_sys::NetlinkSocket::open_multicast(self.mcast_group_id)
+                .map_err(|e| format!("open AF_NETLINK multicast failed: {e}"))?;
+            self.netlink = Some(sock);
+        }
+        let sock = self.netlink.as_ref().unwrap();
+        let mut buf = [0u8; 1024];
+        let n = sock
+            .recv_msg(&mut buf)
+            .map_err(|e| format!("netlink recv failed: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        // Parse 16-byte Linux nlmsghdr: len(u32), type(u16), flags(u16), seq(u32), pid(u32)
+        if n < 16 {
+            return Err(format!("truncated netlink message: {n} < 16"));
+        }
+        let seq = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let nlmsg_type = u16::from_le_bytes([buf[4], buf[5]]);
+        let body = &buf[16..n];
+        let detail = format!(
+            "nlmsg_type=0x{nlmsg_type:04x} body_len={} body_hex={}",
+            body.len(),
+            body.iter()
+                .take(32)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        Ok(Some(NpuEvent {
+            seq,
+            kind: "netlink_evt".to_string(),
+            mib13: 0,
+            mib15: 0,
+            detail,
+        }))
+    }
+}
+
+/// Deterministic in-memory mock transport for `--mock-transport` & host tests.
+pub struct MockTransport {
+    pub info: NpuInfo,
+    pub mibs: BTreeMap<u32, u32>,
+    pub ro_dram: BTreeMap<u32, Vec<u8>>,
+    pub wr_dram: BTreeMap<u32, Vec<u8>>,
+    pub events: VecDeque<NpuEvent>,
+    pub fail_next_health_probe: bool,
+    pub fail_next_health_probe_err: bool,
+    pub abi_v2: bool,
+}
+
+impl MockTransport {
+    pub fn new() -> Self {
+        let mut mibs = BTreeMap::new();
+        mibs.insert(13, 0xA501_0001);
+        mibs.insert(15, 0x0000_0001);
+        mibs.insert(16, 0x0000_0000);
+        mibs.insert(17, 0x0000_0000);
+        mibs.insert(18, 0x0000_0000);
+        mibs.insert(19, 0x0000_0000);
+        mibs.insert(20, 0x0000_0008);
+        mibs.insert(22, 0x0000_0000);
+        mibs.insert(24, 0x0000_03E8);
+        mibs.insert(25, 0x0000_0000);
+        mibs.insert(26, 0x0000_0000);
+        mibs.insert(27, 0x0000_0001);
+        mibs.insert(28, 0x0000_0000);
+        mibs.insert(29, 0x0000_0000);
+
+        let mut ro_dram = BTreeMap::new();
+        ro_dram.insert(RoDramWindow::TlmRing as u32, vec![0x5Au8; 256]);
+        ro_dram.insert(RoDramWindow::Tr471Page as u32, vec![0x00u8; 256]);
+        ro_dram.insert(RoDramWindow::SharedState as u32, vec![0xA5u8; 256]);
+        ro_dram.insert(RoDramWindow::NdbgRo as u32, b"NDBG_OK_XR1710G\0".to_vec());
+
+        let mut events = VecDeque::new();
+        events.push_back(NpuEvent {
+            seq: 1,
+            kind: "w3_selfheal_ok".to_string(),
+            mib13: 0xA501_0001,
+            mib15: 1,
+            detail: "hart0 heartbeat ok; wdt=0; aer=0".to_string(),
+        });
+
+        Self {
+            info: NpuInfo {
+                abi_version: 1,
+                capabilities: 0x0000_000F,
+                mib_read_mask: MIB_READ_MASK,
+                mib_write_mask: MIB_WRITE_MASK,
+                generation: 1,
+                healthy: true,
+            },
+            mibs,
+            ro_dram,
+            wr_dram: BTreeMap::new(),
+            events,
+            fail_next_health_probe: false,
+            fail_next_health_probe_err: false,
+            abi_v2: false,
+        }
+    }
+}
+
+impl Default for MockTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NpuTransport for MockTransport {
+    fn get_info(&mut self) -> Result<NpuInfo, String> {
+        if self.fail_next_health_probe_err {
+            self.fail_next_health_probe_err = false;
+            return Err("simulated ioctl EIO during health probe".to_string());
+        }
+        let mut info = self.info.clone();
+        if self.fail_next_health_probe {
+            self.fail_next_health_probe = false;
+            info.healthy = false;
+        }
+        Ok(info)
+    }
+
+    fn get_mib(&mut self, idx: u32) -> Result<u32, String> {
+        check_mib_read(idx)?;
+        Ok(*self.mibs.get(&idx).unwrap_or(&0))
+    }
+
+    fn set_mib(&mut self, idx: u32, val: u32) -> Result<(), String> {
+        check_mib_write(idx, val)?;
+        self.mibs.insert(idx, val);
+        self.info.generation = self.info.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    fn send_msg(&mut self, func_id: u32, payload: &[u8]) -> Result<Vec<u8>, String> {
+        if payload.len() > MAX_MBOX_PAYLOAD {
+            return Err(format!(
+                "mailbox payload {} > {}",
+                payload.len(),
+                MAX_MBOX_PAYLOAD
+            ));
+        }
+        let mut rsp = Vec::with_capacity(4 + payload.len());
+        rsp.extend_from_slice(&func_id.to_le_bytes());
+        rsp.extend_from_slice(payload);
+        Ok(rsp)
+    }
+
+    fn dram_read(&mut self, win: RoDramWindow, off: u32, len: usize) -> Result<Vec<u8>, String> {
+        win.validate_range(off, len)?;
+        let buf = self.ro_dram.get(&(win as u32));
+        let mut out = vec![0u8; len];
+        if let Some(src) = buf {
+            let start = off as usize;
+            if start < src.len() {
+                let copy_n = (src.len() - start).min(len);
+                out[..copy_n].copy_from_slice(&src[start..start + copy_n]);
+            }
+        }
+        Ok(out)
+    }
+
+    fn dram_write(&mut self, win: WrDramWindow, off: u32, data: &[u8]) -> Result<(), String> {
+        win.validate_write(off, data.len(), self.abi_v2)?;
+        let entry = self.wr_dram.entry(win as u32).or_default();
+        let end = off as usize + data.len();
+        if entry.len() < end {
+            entry.resize(end, 0);
+        }
+        entry[off as usize..end].copy_from_slice(data);
+        self.info.generation = self.info.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    fn poll_event(&mut self) -> Result<Option<NpuEvent>, String> {
+        Ok(self.events.pop_front())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn k2_wire_frames_match_kernel_protocol() {
+        // SendMsg: payload_len = 12 + req_len, rsp_len <= req_len
+        let msg = build_send_msg_frame(5, 2, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        let hdr = CtlHeader::from_le_bytes(&msg[..20]).unwrap();
+        assert_eq!(hdr.payload_len, 16);
+        assert!(hdr.validate(&msg[20..36]).is_ok());
+        assert_eq!(u32::from_le_bytes(msg[24..28].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(msg[28..32].try_into().unwrap()), 4);
+        assert!(build_send_msg_frame(5, 2, &[]).is_err());
+
+        // DramRead: 36 B descriptor + len B trailing buffer, CRC over 16 B meta
+        let rframe = build_dram_read_frame(9, RoDramWindow::TlmRing, 64, 128);
+        assert_eq!(rframe.len(), 36 + 128);
+        let rhdr = CtlHeader::from_le_bytes(&rframe[..20]).unwrap();
+        assert_eq!(rhdr.payload_len, 16);
+        assert!(rhdr.validate(&rframe[20..36]).is_ok());
+
+        // DramWrite: 36 B descriptor + data, CRC over 16 B meta + data
+        let data = [0x5Au8; 64];
+        let wframe = build_dram_write_frame(11, WrDramWindow::FastTableCmdSlot, 0, &data);
+        assert_eq!(wframe.len(), 36 + 64);
+        let whdr = CtlHeader::from_le_bytes(&wframe[..20]).unwrap();
+        assert_eq!(whdr.payload_len, 16 + 64);
+        assert!(whdr.validate(&wframe[20..]).is_ok());
+    }
+}

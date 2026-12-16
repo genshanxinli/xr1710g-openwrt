@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xr-crypto",
+    "crates/xoc",
+    "crates/xr-cert",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

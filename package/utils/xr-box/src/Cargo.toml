@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xr-sys",
+    "crates/xr-box",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

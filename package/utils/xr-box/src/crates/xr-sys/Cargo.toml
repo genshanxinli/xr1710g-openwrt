@@ -1,0 +1,7 @@
+[package]
+name = "xr-sys"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal Linux ioctl and AF_NETLINK multicast syscall glue for xr-box"
+
+[dependencies]

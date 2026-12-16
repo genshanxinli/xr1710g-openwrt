@@ -1,0 +1,8 @@
+[package]
+name = "xr-cert"
+version = "0.1.0"
+edition = "2021"
+description = "XR1710G G9/G10/G12 gate evaluator and Zero-CPU Certificate JSON issuer"
+
+[dependencies]
+xr-crypto = { path = "../xr-crypto" }

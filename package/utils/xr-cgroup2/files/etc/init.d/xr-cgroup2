@@ -1,0 +1,164 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# XR1710G Stage U1 cgroup2 unified hierarchy & slice setup (fixes Review A7).
+# Creates ctl.slice (xr-npud control plane) and obs.slice (telemetry/observers),
+# enforces cpu/memory/pids quotas, and reports RSS + CPU-s/s metrics for G10.
+
+START=15
+STOP=90
+USE_PROCD=1
+
+EXTRA_COMMANDS="selfcheck metrics attach_npud"
+EXTRA_HELP="        selfcheck    Verify cgroup2 mount, controllers, quotas, and ctl/obs slices
+        metrics      Sample xr-npud RSS (MiB/KiB) and CPU-s/s from ctl.slice
+        attach_npud  Move running xr-npud PID(s) into ctl.slice"
+
+CGROUP_ROOT="${XR_CGROUP_ROOT:-/sys/fs/cgroup}"
+CTL_SLICE="$CGROUP_ROOT/ctl.slice"
+OBS_SLICE="$CGROUP_ROOT/obs.slice"
+LOG_TAG="xr-cgroup2"
+
+log_info() {
+	logger -t "$LOG_TAG" "$@" 2>/dev/null || true
+	echo "$LOG_TAG: $*"
+}
+
+ensure_cgroup2_mounted() {
+	mkdir -p "$CGROUP_ROOT"
+	if [ -f "$CGROUP_ROOT/cgroup.controllers" ]; then
+		return 0
+	fi
+	if ! grep -qw cgroup2 /proc/filesystems 2>/dev/null; then
+		log_info "ERROR: kernel lacks cgroup2 filesystem support"
+		return 1
+	fi
+	mount -t cgroup2 -o nsdelegate,memory_recursiveprot none "$CGROUP_ROOT" 2>/dev/null || \
+		mount -t cgroup2 none "$CGROUP_ROOT"
+}
+
+enable_controllers() {
+	local avail want=""
+	avail="$(cat "$CGROUP_ROOT/cgroup.controllers" 2>/dev/null || true)"
+	for ctrl in cpu memory pids; do
+		case " $avail " in
+		*" $ctrl "*) want="$want +$ctrl" ;;
+		*) log_info "WARN: controller '$ctrl' unavailable in kernel" ;;
+		esac
+	done
+	want="${want# }"
+	if [ -n "$want" ]; then
+		printf '%s\n' "$want" > "$CGROUP_ROOT/cgroup.subtree_control" 2>/dev/null || \
+			log_info "WARN: failed to enable subtree_control ($want)"
+	fi
+}
+
+setup_slices() {
+	mkdir -p "$CTL_SLICE" "$OBS_SLICE"
+
+	# ctl.slice: xr-npud control plane (weight 300, 1.5 cores burst cap)
+	[ -w "$CTL_SLICE/cpu.weight" ] && printf '300\n' > "$CTL_SLICE/cpu.weight" 2>/dev/null || true
+	[ -w "$CTL_SLICE/cpu.max" ] && printf '150000 100000\n' > "$CTL_SLICE/cpu.max" 2>/dev/null || true
+	[ -w "$CTL_SLICE/memory.high" ] && printf '16777216\n' > "$CTL_SLICE/memory.high" 2>/dev/null || true
+	[ -w "$CTL_SLICE/pids.max" ] && printf '64\n' > "$CTL_SLICE/pids.max" 2>/dev/null || true
+
+	# obs.slice: passive observers / telemetry (0.25 core cap)
+	[ -w "$OBS_SLICE/cpu.max" ] && printf '25000 100000\n' > "$OBS_SLICE/cpu.max" 2>/dev/null || true
+	[ -w "$OBS_SLICE/pids.max" ] && printf '32\n' > "$OBS_SLICE/pids.max" 2>/dev/null || true
+}
+
+attach_npud() {
+	local pids pid
+	pids="$(pidof xr-npud 2>/dev/null || true)"
+	[ -n "$pids" ] || return 0
+	for pid in $pids; do
+		if [ -w "$CTL_SLICE/cgroup.procs" ]; then
+			printf '%s\n' "$pid" > "$CTL_SLICE/cgroup.procs" 2>/dev/null && \
+				log_info "attached xr-npud pid=$pid to ctl.slice"
+		fi
+	done
+}
+
+start_service() {
+	ensure_cgroup2_mounted || return 1
+	enable_controllers
+	setup_slices
+	attach_npud
+
+	if [ -x /usr/sbin/xr-npud ]; then
+		procd_open_instance xr-npud
+		# Self-attach into ctl.slice before exec so every procd respawn stays confined
+		procd_set_param command /bin/sh -c \
+			"echo \$\$ > '$CTL_SLICE/cgroup.procs' 2>/dev/null || true; exec /usr/sbin/xr-npud"
+		procd_set_param respawn 30 5 0
+		procd_close_instance
+	fi
+}
+
+selfcheck() {
+	local rc=0 sub ctl_w ctl_m obs_m npud_pids pid
+	if [ ! -f "$CGROUP_ROOT/cgroup.controllers" ]; then
+		echo "FAIL: cgroup2 not mounted at $CGROUP_ROOT"
+		return 1
+	fi
+	echo "PASS: cgroup2 unified mounted at $CGROUP_ROOT"
+
+	sub="$(cat "$CGROUP_ROOT/cgroup.subtree_control" 2>/dev/null || true)"
+	for ctrl in cpu memory pids; do
+		case " $sub " in
+		*" $ctrl "*) echo "PASS: subtree_control includes $ctrl" ;;
+		*) echo "FAIL: subtree_control missing $ctrl (got: $sub)"; rc=1 ;;
+		esac
+	done
+
+	if [ ! -d "$CTL_SLICE" ] || [ ! -d "$OBS_SLICE" ]; then
+		echo "FAIL: missing ctl.slice or obs.slice under $CGROUP_ROOT"
+		return 1
+	fi
+
+	ctl_w="$(cat "$CTL_SLICE/cpu.weight" 2>/dev/null || echo n/a)"
+	ctl_m="$(cat "$CTL_SLICE/cpu.max" 2>/dev/null || echo n/a)"
+	obs_m="$(cat "$OBS_SLICE/cpu.max" 2>/dev/null || echo n/a)"
+
+	[ "$ctl_w" = "300" ] && echo "PASS: ctl.slice cpu.weight=300" || { echo "FAIL: ctl.slice cpu.weight=$ctl_w (expected 300)"; rc=1; }
+	[ "$ctl_m" = "150000 100000" ] && echo "PASS: ctl.slice cpu.max=150000 100000" || { echo "FAIL: ctl.slice cpu.max=$ctl_m (expected 150000 100000)"; rc=1; }
+	[ "$obs_m" = "25000 100000" ] && echo "PASS: obs.slice cpu.max=25000 100000" || { echo "FAIL: obs.slice cpu.max=$obs_m (expected 25000 100000)"; rc=1; }
+
+	npud_pids="$(pidof xr-npud 2>/dev/null || true)"
+	if [ -n "$npud_pids" ]; then
+		for pid in $npud_pids; do
+			if grep -qx "$pid" "$CTL_SLICE/cgroup.procs" 2>/dev/null; then
+				echo "PASS: xr-npud pid=$pid attached to ctl.slice"
+			else
+				echo "FAIL: xr-npud pid=$pid NOT in ctl.slice/cgroup.procs"
+				rc=1
+			fi
+		done
+	else
+		echo "INFO: xr-npud not running (skipped PID membership check)"
+	fi
+	return "$rc"
+}
+
+metrics() {
+	local window="${1:-5}"
+	local u1 u2 rss_bytes rss_kib npud_rss_mib cpu_s_per_s
+	case "$window" in
+	''|*[!0-9]*|0)
+		echo "ERROR: window must be a positive integer (got '$window')" >&2
+		return 1
+		;;
+	esac
+	if [ ! -r "$CTL_SLICE/cpu.stat" ]; then
+		echo "ERROR: $CTL_SLICE/cpu.stat unreadable" >&2
+		return 1
+	fi
+	u1="$(awk '/^usage_usec / { print $2 }' "$CTL_SLICE/cpu.stat")"
+	sleep "$window"
+	u2="$(awk '/^usage_usec / { print $2 }' "$CTL_SLICE/cpu.stat")"
+	rss_bytes="$(cat "$CTL_SLICE/memory.current" 2>/dev/null || echo 0)"
+	rss_kib=$((rss_bytes / 1024))
+	npud_rss_mib="$(awk -v b="$rss_bytes" 'BEGIN { printf "%.3f", b / 1048576.0 }')"
+	cpu_s_per_s="$(awk -v a="${u1:-0}" -v b="${u2:-0}" -v w="$window" 'BEGIN { printf "%.6f", (b - a) / (w * 1000000.0) }')"
+	echo "slice=ctl.slice window_s=$window rss_bytes=$rss_bytes rss_kib=$rss_kib npud_rss_mib=$npud_rss_mib cpu_s_per_s=$cpu_s_per_s npud_cpu_s_per_s=$cpu_s_per_s"
+}

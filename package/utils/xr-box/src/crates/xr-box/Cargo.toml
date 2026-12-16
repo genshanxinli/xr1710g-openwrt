@@ -1,0 +1,8 @@
+[package]
+name = "xr-box"
+version = "0.1.0"
+edition = "2021"
+description = "XR1710G multi-call pure-Rust userspace control, daemon, and hotplug binary"
+
+[dependencies]
+xr-sys = { path = "../xr-sys" }

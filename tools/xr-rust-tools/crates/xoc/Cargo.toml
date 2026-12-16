@@ -1,0 +1,8 @@
+[package]
+name = "xoc"
+version = "0.1.0"
+edition = "2021"
+description = "XR1710G offline AOT container verifier and Ed25519 cryptographic signing release tool"
+
+[dependencies]
+xr-crypto = { path = "../xr-crypto" }
