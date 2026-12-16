@@ -8,7 +8,7 @@
 
 use npu_hal_iface::{regs, CacheOps, CycleCounter, MmioOps};
 
-pub const W3_MAGIC: u32 = 0x5733_5348; // "W3SH"
+pub const W3_MAGIC: u32 = 0x5733_4831; // "W3H1" (Linux airoha_npu.c NPU_W3_MAGIC)
 pub const W3_VERSION: u32 = 1;
 pub const W3_MIB_MAGIC: u32 = 0x5733;
 pub const W3_NOTIFY_MAGIC: u32 = 0x5733_4E4F; // "W3NO"
@@ -150,6 +150,12 @@ impl W3Supervisor {
         while off < regs::SRAM_GUARD1_SIZE {
             hal.write32(regs::SRAM_GUARD1_BASE + off, regs::SRAM_GUARD_CANARY);
             off += 4;
+        }
+        // Clear stale W3 window before writing header (0x3E907800..0x3E908000)
+        let mut woff = 0u32;
+        while woff < regs::W3_SIZE {
+            hal.write32(regs::W3_BASE + woff, 0);
+            woff += 4;
         }
         // Write W3 header into .sram_priv (0x3E907800)
         hal.write32(regs::W3_BASE + 0x00, W3_MAGIC);

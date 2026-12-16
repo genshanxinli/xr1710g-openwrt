@@ -20,6 +20,8 @@ compile_error!(
 #[cfg(not(any(feature = "nputx0", feature = "nputx1")))]
 compile_error!("Exactly one of `nputx0` or `nputx1` must be enabled.");
 
+pub use npu_eagle_wifi;
+
 use npu_eagle_wifi::{
     Ec3lConfig, Ec3lState, EmlsrTable, ErflConfig, ErflState, ErxdConfig, ErxdState, EtxfConfig,
     EtxfState, MsduPgPool, NpuTxMode, RxBufIdPool, TxTokenPool, EAGLE_TX_HOST_BUDGET,

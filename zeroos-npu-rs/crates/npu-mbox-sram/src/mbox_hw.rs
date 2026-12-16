@@ -415,9 +415,20 @@ impl MboxHw {
             return Err(MboxIsrError::CoreMismatch { core, mbox_idx });
         }
 
-        // Write-1-to-clear interrupt status and verify clear (`npu_mbox.c:43-50`).
-        hal.write32(MBOX_INT_STS, 1u32 << mbox_idx);
-        let sts_after = hal.read32(MBOX_INT_STS);
+        // Write-1-to-clear interrupt status with fence and bounded verification (`npu_mbox.c:43-50`).
+        // Fence drains the posted MMIO store before reading back MBOX_INT_STS under AXI load.
+        let bit = 1u32 << mbox_idx;
+        let mut sts_after = bit;
+        let mut tries = 0u32;
+        while tries < 4 {
+            hal.write32(MBOX_INT_STS, bit);
+            hal.fence_rw();
+            sts_after = hal.read32(MBOX_INT_STS);
+            if ((sts_after >> mbox_idx) & 1) == 0 {
+                break;
+            }
+            tries += 1;
+        }
         if ((sts_after >> mbox_idx) & 1) != 0 {
             self.error_count = self.error_count.wrapping_add(1);
             if let Some(dbg) = ndbg {
