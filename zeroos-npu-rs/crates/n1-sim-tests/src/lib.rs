@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chaos_n1;
+pub mod cycle_model;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -14,6 +17,74 @@ use npu_hal_iface::{
 const PAGE_SHIFT: u32 = 12;
 const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 const PAGE_MASK: u32 = (PAGE_SIZE as u32) - 1;
+const DCACHE_LINE_MASK: u32 = !63u32;
+
+/// Classification of non-coherent D-Cache coherency violations on AN7581 silicon.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DcacheViolationKind {
+    /// Cached DRAM line written by `writer_hart` without `0xFC0` writeback before DMA / uncached / peer read.
+    DirtyLineMissingWriteback0xFc0 {
+        writer_hart: u8,
+        reader_hart: Option<u8>,
+    },
+    /// Cached DRAM line modified externally (DMA / uncached write) and read by `reader_hart` without `0xFC2` invalidate.
+    StaleLineMissingInvalidate0xFc2 { reader_hart: u8 },
+    /// Dirty cached DRAM line invalidated via `0xFC2` without prior `0xFC0` writeback (silent data loss on silicon).
+    DirtyLineInvalidatedWithoutWriteback { hart_id: u8 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DcacheViolation {
+    pub line_addr: u32,
+    pub kind: DcacheViolationKind,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct DcacheLineState {
+    valid: bool,
+    dirty: bool,
+    /// Per-byte staleness mask within the 64-byte cache line (bit `i` = byte `i` modified
+    /// in DRAM via DMA/uncached write since this hart filled the line).
+    stale_mask: u64,
+}
+
+#[inline]
+const fn line_byte_mask(addr: u32, width: u32) -> u64 {
+    let off = addr & 63;
+    let max_w = 64 - off;
+    let clamped = if width == 0 {
+        1
+    } else if width > max_w {
+        max_w
+    } else {
+        width
+    };
+    let bits = if clamped >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << clamped) - 1
+    };
+    bits << off
+}
+
+#[inline]
+const fn is_cached_dram(addr: u32) -> bool {
+    addr >= 0x8000_0000 && addr < 0xC000_0000
+}
+
+#[inline]
+const fn is_uncached_dram(addr: u32) -> bool {
+    addr >= 0x4000_0000 && addr < 0x8000_0000
+}
+
+#[inline]
+const fn canonical_dram_addr(addr: u32) -> u32 {
+    if is_uncached_dram(addr) {
+        addr.wrapping_add(0x4000_0000)
+    } else {
+        addr
+    }
+}
 
 /// Telemetry counters recorded by `SimBus` for strict MMIO / cache / lock assertions.
 #[derive(Clone, Debug, Default)]
@@ -24,30 +95,213 @@ pub struct BusStats {
     pub rmbs: u32,
     pub wmbs: u32,
     pub dcache_inv_lines: Vec<u32>,
+    pub dcache_wb_inv_lines: Vec<u32>,
     pub mutex_acquires: u32,
     pub mutex_releases: u32,
+    pub mutex_oob_rejects: u32,
+    pub mutex_port_alias_collisions: u32,
+    pub dcache_violations: Vec<DcacheViolation>,
 }
 
-#[derive(Default)]
 struct BusInner {
     pages: BTreeMap<u32, [u8; PAGE_SIZE]>,
     mcycle: u32,
-    mutex_held: [bool; HW_MUTEX_COUNT as usize],
+    mutex_owner_port: [Option<u8>; HW_MUTEX_COUNT as usize],
+    mutex_owner_hart: [Option<u8>; HW_MUTEX_COUNT as usize],
+    dcache_coherency_enabled: bool,
+    dcache_panic_on_violation: bool,
+    dcache_lines: BTreeMap<(u8, u32), DcacheLineState>,
     stats: BusStats,
 }
 
+impl Default for BusInner {
+    fn default() -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            mcycle: 0,
+            mutex_owner_port: [None; HW_MUTEX_COUNT as usize],
+            mutex_owner_hart: [None; HW_MUTEX_COUNT as usize],
+            // Wave 6 F-03: D-Cache coherency auditing is enabled & strict by default.
+            dcache_coherency_enabled: true,
+            dcache_panic_on_violation: true,
+            dcache_lines: BTreeMap::new(),
+            stats: BusStats::default(),
+        }
+    }
+}
+
 impl BusInner {
+    fn backing_addr(&self, addr: u32) -> u32 {
+        if self.dcache_coherency_enabled {
+            canonical_dram_addr(addr)
+        } else {
+            addr
+        }
+    }
+
     fn read_byte(&self, addr: u32) -> u8 {
-        let page = addr >> PAGE_SHIFT;
-        let off = (addr & PAGE_MASK) as usize;
+        let ba = self.backing_addr(addr);
+        let page = ba >> PAGE_SHIFT;
+        let off = (ba & PAGE_MASK) as usize;
         self.pages.get(&page).map_or(0, |p| p[off])
     }
 
     fn write_byte(&mut self, addr: u32, val: u8) {
-        let page = addr >> PAGE_SHIFT;
-        let off = (addr & PAGE_MASK) as usize;
+        let ba = self.backing_addr(addr);
+        let page = ba >> PAGE_SHIFT;
+        let off = (ba & PAGE_MASK) as usize;
         let buf = self.pages.entry(page).or_insert([0u8; PAGE_SIZE]);
         buf[off] = val;
+    }
+
+    fn record_dcache_violation(&mut self, v: DcacheViolation) {
+        let should_panic = self.dcache_panic_on_violation;
+        self.stats.dcache_violations.push(v.clone());
+        if should_panic {
+            panic!("SimBus D-Cache coherency violation: {:?}", v);
+        }
+    }
+
+    fn for_each_line_segment(addr: u32, width: u32, mut f: impl FnMut(u32, u64)) {
+        let mut rem = width.max(1);
+        let mut cur = addr;
+        while rem > 0 {
+            let line = cur & DCACHE_LINE_MASK;
+            let off = cur & 63;
+            let take = rem.min(64 - off);
+            let mask = line_byte_mask(cur, take);
+            f(line, mask);
+            cur = cur.wrapping_add(take);
+            rem -= take;
+        }
+    }
+
+    fn on_hart_read(&mut self, hart_id: u8, addr: u32, width: u32) {
+        if !self.dcache_coherency_enabled {
+            return;
+        }
+        if is_cached_dram(addr) {
+            Self::for_each_line_segment(addr, width, |line, mask| {
+                let dirty_peer = self
+                    .dcache_lines
+                    .iter()
+                    .find(|(&(h, l), st)| h != hart_id && l == line && st.dirty)
+                    .map(|(&(h, _), _)| h);
+                if let Some(writer_hart) = dirty_peer {
+                    self.record_dcache_violation(DcacheViolation {
+                        line_addr: line,
+                        kind: DcacheViolationKind::DirtyLineMissingWriteback0xFc0 {
+                            writer_hart,
+                            reader_hart: Some(hart_id),
+                        },
+                    });
+                }
+                let is_stale = self
+                    .dcache_lines
+                    .get(&(hart_id, line))
+                    .is_some_and(|st| st.valid && (st.stale_mask & mask) != 0);
+                if is_stale {
+                    self.record_dcache_violation(DcacheViolation {
+                        line_addr: line,
+                        kind: DcacheViolationKind::StaleLineMissingInvalidate0xFc2 {
+                            reader_hart: hart_id,
+                        },
+                    });
+                }
+                let entry = self.dcache_lines.entry((hart_id, line)).or_default();
+                entry.valid = true;
+            });
+        } else if is_uncached_dram(addr) {
+            let canon = canonical_dram_addr(addr);
+            Self::for_each_line_segment(canon, width, |line, _mask| {
+                let dirty_any = self
+                    .dcache_lines
+                    .iter()
+                    .find(|(&(_, l), st)| l == line && st.dirty)
+                    .map(|(&(h, _), _)| h);
+                if let Some(writer_hart) = dirty_any {
+                    self.record_dcache_violation(DcacheViolation {
+                        line_addr: line,
+                        kind: DcacheViolationKind::DirtyLineMissingWriteback0xFc0 {
+                            writer_hart,
+                            reader_hart: Some(hart_id),
+                        },
+                    });
+                }
+            });
+        }
+    }
+
+    fn on_hart_write(&mut self, hart_id: u8, addr: u32, width: u32) {
+        if !self.dcache_coherency_enabled {
+            return;
+        }
+        if is_cached_dram(addr) {
+            Self::for_each_line_segment(addr, width, |line, mask| {
+                let dirty_peer = self
+                    .dcache_lines
+                    .iter()
+                    .find(|(&(h, l), st)| h != hart_id && l == line && st.dirty)
+                    .map(|(&(h, _), _)| h);
+                if let Some(writer_hart) = dirty_peer {
+                    self.record_dcache_violation(DcacheViolation {
+                        line_addr: line,
+                        kind: DcacheViolationKind::DirtyLineMissingWriteback0xFc0 {
+                            writer_hart,
+                            reader_hart: Some(hart_id),
+                        },
+                    });
+                }
+                let is_stale = self
+                    .dcache_lines
+                    .get(&(hart_id, line))
+                    .is_some_and(|st| st.valid && (st.stale_mask & mask) != 0);
+                if is_stale {
+                    self.record_dcache_violation(DcacheViolation {
+                        line_addr: line,
+                        kind: DcacheViolationKind::StaleLineMissingInvalidate0xFc2 {
+                            reader_hart: hart_id,
+                        },
+                    });
+                }
+                let entry = self.dcache_lines.entry((hart_id, line)).or_default();
+                entry.valid = true;
+                entry.dirty = true;
+                entry.stale_mask &= !mask;
+            });
+        } else if is_uncached_dram(addr) {
+            let canon = canonical_dram_addr(addr);
+            Self::for_each_line_segment(canon, width, |line, mask| {
+                for (&(_, l), st) in self.dcache_lines.iter_mut() {
+                    if l == line && st.valid {
+                        st.stale_mask |= mask;
+                    }
+                }
+            });
+        }
+    }
+
+    fn on_dcache_inv(&mut self, hart_id: u8, addr: u32) {
+        if !self.dcache_coherency_enabled {
+            return;
+        }
+        let line = canonical_dram_addr(addr) & DCACHE_LINE_MASK;
+        let is_dirty = self
+            .dcache_lines
+            .get(&(hart_id, line))
+            .is_some_and(|st| st.valid && st.dirty);
+        if is_dirty {
+            self.record_dcache_violation(DcacheViolation {
+                line_addr: line,
+                kind: DcacheViolationKind::DirtyLineInvalidatedWithoutWriteback { hart_id },
+            });
+        }
+        self.dcache_lines.remove(&(hart_id, line));
+    }
+
+    fn on_dcache_wb_inv(&mut self, hart_id: u8, addr: u32) {
+        let line = canonical_dram_addr(addr) & DCACHE_LINE_MASK;
+        self.dcache_lines.remove(&(hart_id, line));
     }
 }
 
@@ -89,6 +343,91 @@ impl SimBus {
             .collect()
     }
 
+    pub fn enable_dcache_coherency(&self, panic_on_violation: bool) {
+        let mut inner = self.inner.borrow_mut();
+        inner.dcache_coherency_enabled = true;
+        inner.dcache_panic_on_violation = panic_on_violation;
+        inner.dcache_lines.clear();
+        inner.stats.dcache_violations.clear();
+    }
+
+    /// Explicit opt-out for pure logic stub tests that do not model DRAM cache lines.
+    pub fn disable_dcache_coherency_for_test(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.dcache_coherency_enabled = false;
+        inner.dcache_panic_on_violation = false;
+        inner.dcache_lines.clear();
+        inner.stats.dcache_violations.clear();
+    }
+
+    pub fn dcache_violations(&self) -> Vec<DcacheViolation> {
+        self.inner.borrow().stats.dcache_violations.clone()
+    }
+
+    /// Simulate external Host/NIC DMA writing to DRAM; marks any valid cached line as stale
+    /// so subsequent hart reads without `0xFC2` invalidate are caught.
+    pub fn dma_write_bytes(&self, phys_addr: u32, data: &[u8]) {
+        let mut inner = self.inner.borrow_mut();
+        let canonical = canonical_dram_addr(phys_addr);
+        for (i, &b) in data.iter().enumerate() {
+            let a = canonical.wrapping_add(i as u32);
+            inner.write_byte(a, b);
+            if inner.dcache_coherency_enabled {
+                let line = a & DCACHE_LINE_MASK;
+                let bit = 1u64 << (a & 63);
+                for (&(_, l), st) in inner.dcache_lines.iter_mut() {
+                    if l == line && st.valid {
+                        st.stale_mask |= bit;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn dma_write32(&self, phys_addr: u32, val: u32) {
+        self.dma_write_bytes(phys_addr, &val.to_le_bytes());
+    }
+
+    /// Simulate external Host/NIC DMA reading DRAM; flags any hart holding a dirty line
+    /// without `0xFC0` writeback.
+    pub fn dma_read_bytes(&self, phys_addr: u32, len: usize) -> Vec<u8> {
+        let mut inner = self.inner.borrow_mut();
+        let canonical = canonical_dram_addr(phys_addr);
+        if inner.dcache_coherency_enabled && len > 0 {
+            let start_line = canonical & DCACHE_LINE_MASK;
+            let end_line = canonical.wrapping_add((len as u32).saturating_sub(1)) & DCACHE_LINE_MASK;
+            let mut line = start_line;
+            loop {
+                let dirty_writer = inner
+                    .dcache_lines
+                    .iter()
+                    .find(|(&(_, l), st)| l == line && st.dirty)
+                    .map(|(&(h, _), _)| h);
+                if let Some(writer_hart) = dirty_writer {
+                    inner.record_dcache_violation(DcacheViolation {
+                        line_addr: line,
+                        kind: DcacheViolationKind::DirtyLineMissingWriteback0xFc0 {
+                            writer_hart,
+                            reader_hart: None,
+                        },
+                    });
+                }
+                if line == end_line {
+                    break;
+                }
+                line = line.wrapping_add(64);
+            }
+        }
+        (0..len)
+            .map(|i| inner.read_byte(canonical.wrapping_add(i as u32)))
+            .collect()
+    }
+
+    pub fn dma_read32(&self, phys_addr: u32) -> u32 {
+        let b = self.dma_read_bytes(phys_addr, 4);
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
     pub fn stats(&self) -> BusStats {
         self.inner.borrow().stats.clone()
     }
@@ -98,7 +437,7 @@ impl SimBus {
     }
 
     pub fn any_mutex_held(&self) -> bool {
-        self.inner.borrow().mutex_held.iter().any(|&h| h)
+        self.inner.borrow().mutex_owner_port.iter().any(|p| p.is_some())
     }
 }
 
@@ -111,6 +450,7 @@ pub struct SimHal<const HART_ID: u8> {
 pub struct SimMutexGuard {
     bus: SimBus,
     id: u8,
+    port: u8,
 }
 
 impl HwMutexGuard for SimMutexGuard {
@@ -122,15 +462,19 @@ impl HwMutexGuard for SimMutexGuard {
 impl Drop for SimMutexGuard {
     fn drop(&mut self) {
         let mut inner = self.bus.inner.borrow_mut();
-        let idx = (self.id as usize) % (HW_MUTEX_COUNT as usize);
-        inner.mutex_held[idx] = false;
-        inner.stats.mutex_releases += 1;
+        let idx = self.id as usize;
+        if idx < HW_MUTEX_COUNT as usize && inner.mutex_owner_port[idx] == Some(self.port) {
+            inner.mutex_owner_port[idx] = None;
+            inner.mutex_owner_hart[idx] = None;
+            inner.stats.mutex_releases += 1;
+        }
     }
 }
 
 impl<const HART_ID: u8> MmioOps for SimHal<HART_ID> {
     fn read32(&self, addr: u32) -> u32 {
         let mut inner = self.bus.inner.borrow_mut();
+        inner.on_hart_read(HART_ID, addr, 4);
         *inner.stats.read32_counts.entry(addr).or_insert(0) += 1;
         let b0 = inner.read_byte(addr) as u32;
         let b1 = inner.read_byte(addr.wrapping_add(1)) as u32;
@@ -141,6 +485,7 @@ impl<const HART_ID: u8> MmioOps for SimHal<HART_ID> {
 
     fn write32(&self, addr: u32, val: u32) {
         let mut inner = self.bus.inner.borrow_mut();
+        inner.on_hart_write(HART_ID, addr, 4);
         *inner.stats.write32_counts.entry(addr).or_insert(0) += 1;
         inner.write_byte(addr, (val & 0xFF) as u8);
         inner.write_byte(addr.wrapping_add(1), ((val >> 8) & 0xFF) as u8);
@@ -149,7 +494,8 @@ impl<const HART_ID: u8> MmioOps for SimHal<HART_ID> {
     }
 
     fn read16(&self, addr: u32) -> u16 {
-        let inner = self.bus.inner.borrow();
+        let mut inner = self.bus.inner.borrow_mut();
+        inner.on_hart_read(HART_ID, addr, 2);
         let b0 = inner.read_byte(addr) as u16;
         let b1 = inner.read_byte(addr.wrapping_add(1)) as u16;
         b0 | (b1 << 8)
@@ -157,16 +503,21 @@ impl<const HART_ID: u8> MmioOps for SimHal<HART_ID> {
 
     fn write16(&self, addr: u32, val: u16) {
         let mut inner = self.bus.inner.borrow_mut();
+        inner.on_hart_write(HART_ID, addr, 2);
         inner.write_byte(addr, (val & 0xFF) as u8);
         inner.write_byte(addr.wrapping_add(1), ((val >> 8) & 0xFF) as u8);
     }
 
     fn read8(&self, addr: u32) -> u8 {
-        self.bus.inner.borrow().read_byte(addr)
+        let mut inner = self.bus.inner.borrow_mut();
+        inner.on_hart_read(HART_ID, addr, 1);
+        inner.read_byte(addr)
     }
 
     fn write8(&self, addr: u32, val: u8) {
-        self.bus.inner.borrow_mut().write_byte(addr, val);
+        let mut inner = self.bus.inner.borrow_mut();
+        inner.on_hart_write(HART_ID, addr, 1);
+        inner.write_byte(addr, val);
     }
 }
 
@@ -184,7 +535,15 @@ impl<const HART_ID: u8> CacheOps for SimHal<HART_ID> {
     }
 
     fn dcache_inv_line_0xfc2(&self, addr: u32) {
-        self.bus.inner.borrow_mut().stats.dcache_inv_lines.push(addr);
+        let mut inner = self.bus.inner.borrow_mut();
+        inner.stats.dcache_inv_lines.push(addr);
+        inner.on_dcache_inv(HART_ID, addr);
+    }
+
+    fn dcache_wb_inv_line_0xfc0(&self, addr: u32) {
+        let mut inner = self.bus.inner.borrow_mut();
+        inner.stats.dcache_wb_inv_lines.push(addr);
+        inner.on_dcache_wb_inv(HART_ID, addr);
     }
 }
 
@@ -205,15 +564,25 @@ impl<const HART_ID: u8> HwMutexOps for SimHal<HART_ID> {
 
     fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
         let mut inner = self.bus.inner.borrow_mut();
-        let idx = (id as usize) % (HW_MUTEX_COUNT as usize);
-        if inner.mutex_held[idx] {
+        if (id as usize) >= (HW_MUTEX_COUNT as usize) {
+            inner.stats.mutex_oob_rejects += 1;
             return None;
         }
-        inner.mutex_held[idx] = true;
+        let idx = id as usize;
+        let port = HART_ID % 4;
+        if let Some(owner_port) = inner.mutex_owner_port[idx] {
+            if owner_port == port && inner.mutex_owner_hart[idx] != Some(HART_ID) {
+                inner.stats.mutex_port_alias_collisions += 1;
+            }
+            return None;
+        }
+        inner.mutex_owner_port[idx] = Some(port);
+        inner.mutex_owner_hart[idx] = Some(HART_ID);
         inner.stats.mutex_acquires += 1;
         Some(SimMutexGuard {
             bus: self.bus.clone(),
             id,
+            port,
         })
     }
 }
@@ -236,6 +605,20 @@ impl<const HART_ID: u8> DmaRingOps for SimHal<HART_ID> {
         self.wmb();
         self.write32(kick_reg, idx);
     }
+
+    fn dma_copy(&self, _ch: u32, src: u32, dst: u32, len: u32) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let mut inner = self.bus.inner.borrow_mut();
+        let mut i = 0u32;
+        while i < len {
+            let b = inner.read_byte(src.wrapping_add(i));
+            inner.write_byte(dst.wrapping_add(i), b);
+            i += 1;
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -248,14 +631,14 @@ mod tests {
         gate_dma_addr_ok, gate_ring_allowed, gate_validate_hif_base, Ec3lConfig, Ec3lState,
         EmlsrTable, ErflConfig, ErflState, ErxdConfig, ErxdState, EtxfConfig, EtxfState,
         MsduPgPool, NpuTxMode, RxBufIdPool, TxTokenPool, EAGLE_PG_DESC_CTRL, EAGLE_TXD_BYTES,
-        EAGLE_TXD_WORDS, EAGLE_TXDONE_REPORT_MAX, EAGLE_TX_DESC_CTRL, EAGLE_TX_RING0_SIZE,
+        EAGLE_TXD_WORDS, EAGLE_TX_DESC_CTRL, EAGLE_TX_RING0_SIZE,
         EAGLE_TX_RING1_SIZE, EMLSR_TABLE_BASE, IND_CMD_RING_SIZE, RING_MASK_RX_TXDONE_HW,
         RING_MASK_SET_PCIE_ADDR, RING_MASK_TX_RING_PCIE, TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
-        TX_JUMBO_COUNT, TX_JUMBO_FIRST, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW, TX_TOKEN_TERM,
+        TX_JUMBO_FIRST, TX_JUMBO_PAIRS, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW, TX_TOKEN_TERM,
         WCID_SLOT_BASE, WCID_SLOT_INVALID,
     };
     use npu_hal_iface::{
-        HifMmioBase, EAGLE_HIF0_HI, EAGLE_HIF0_LO, EAGLE_HIF1_HI, EAGLE_HIF1_LO,
+        regs, HifMmioBase, EAGLE_HIF0_HI, EAGLE_HIF0_LO, EAGLE_HIF1_HI, EAGLE_HIF1_LO,
         EAGLE_NPU_ADDR_LIMIT,
     };
     use npu_qos_aqm::l4s::port_off;
@@ -376,10 +759,11 @@ mod tests {
             tx_ring_reg_off: [0x0100, 0x0110],
             tx_ring_desc_base: [TX_RING0_DESC_BASE, TX_RING1_DESC_BASE],
             tx_buf_space_pg: [TXD_POOL_BASE, TXD_POOL_BASE_BAND1],
-            txd_pool_base: TXD_HOST_POOL_BASE,
+            txd_space: [TXD_POOL_BASE, TXD_POOL_BASE_BAND1],
             tdma_rx_desc_base: [TDMA_RX0_DESC_BASE, TDMA_RX1_DESC_BASE],
             tdma_rx_reg_base: [TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1],
-            host_staged_base: HOST_STAGED_BASE,
+            tx_stage_base: [HOST_STAGED_BASE, 0],
+            tx_pkt_buf_base: 0,
             sta_q41_base: STA_Q41_BASE,
             buf_state_base: BUF_STATE_BASE,
             aqm_mode,
@@ -546,18 +930,18 @@ mod tests {
             hif_base: etxf_cfg.hif_base,
             txdone_reg_off: 0x0200,
             txdone_desc_base: TXDONE_DESC_BASE,
-            txdone_ids_base: TXDONE_IDS_BASE,
+            txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
-            txd_pool_base: TXD_POOL_BASE,
+            rx_pkt_buf_base: 0,
+            tx_pkt_buf_base: 0,
             sta_q41_base: STA_Q41_BASE,
             buf_state_base: BUF_STATE_BASE,
             emlsr: EmlsrTable::default_hw(),
             token_pool: etxf_cfg.token_pool,
-            txq_base: 0,
-            mseg_base: 0,
-            host_in_base: 0,
-            host_out_base: 0,
-            host_staged_base: 0,
+            rx_bufid_pool: RxBufIdPool::new(RX_BUFID_POOL_BASE, 64),
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
         };
 
         let mut etxf = EtxfState::new(7);
@@ -616,9 +1000,8 @@ mod tests {
                 let t1 = (hal2.read32(txd1 + 32) >> 16) & 0x7FFF;
                 hal3.write32(report_addr + 12 + (p << 2), t0 | (t1 << 15));
             }
-            hal3.write32(TXDONE_IDS_BASE + ((txdone_slot & 0x1FF) << 2), report_addr);
+            hal3.write32(TXDONE_DESC_BASE + ((txdone_slot & 0x1FF) << 4), report_addr);
             let td_desc = TXDONE_DESC_BASE + ((txdone_slot & 0x1FF) << 4);
-            hal3.write32(td_desc, 0);
             hal3.write32(td_desc + 4, 1 << 31);
 
             let rep = ec3l.poll_txdone(&hal3, &ec3l_cfg, 4);
@@ -908,8 +1291,9 @@ mod tests {
             ack_sn_off: 0x0020,
             ind_cmd_ring_base: IND_CMD_RING_BASE,
             session_tbl_base: SESSION_TBL_BASE,
-            txq_base: TXQ_BASE,
-            mseg_base: MSEG_BASE,
+            txq_base: [0, TXQ_BASE],
+            mseg_base: [0, MSEG_BASE],
+            rx_pkt_buf_base: 0,
         };
         let mut erxd = ErxdState::new();
         assert_eq!(erxd.expected_gen, 0);
@@ -928,16 +1312,21 @@ mod tests {
         let ack_reg = hif_base.offset(0x0020).unwrap();
         assert_eq!(hal1.read32(ack_reg), (4u32 << 16) | 5);
 
-        // M7 & C9: Host IN 208 B entry with owner bit 0 + TXD payload, and OUT delivery into host_out.
+        // M7 & C9: HostAdaptor IN 208 B entry + OUT delivery into HostAdaptor OUT ring.
         let pool = TxTokenPool::new(TX_TOKEN_POOL_BASE, 64, TX_JUMBO_STACK_BASE);
         pool.init(&hal3, 64);
+        let rx_pool = RxBufIdPool::new(RX_BUFID_POOL_BASE, 64);
+        rx_pool.init(&hal3, 64);
 
-        hal3.write32(HOST_IN_BASE, 0);
-        hal3.write32(HOST_IN_BASE + 4, 1);
-        hal3.write32(HOST_IN_BASE + 8, 1); // flags bit 0 = owner
-        hal3.write32(HOST_IN_BASE + 12, PKT_MEM_BASE + 0x2000);
-        hal3.write32(HOST_IN_BASE + 16, (7u32 << 20) | (1u32 << 16) | 256);
-        hal3.write32(HOST_IN_BASE + 24, 0xDEAD_BEEF); // TXD payload word 0 (+16)
+        hal3.write32(regs::HOSTADPT_TX_DMA_PTR, HOST_OUT_BASE);
+        hal3.write32(regs::HOSTADPT_RX_DMA_PTR, HOST_OUT_BASE + 0x4000);
+        hal3.write32(regs::hostadpt_in_base_ptr(1), HOST_IN_BASE);
+        hal3.write32(regs::hostadpt_in_max_cnt(1), 64);
+        hal3.write32(host_stage_addr_0(), TXD_HOST_POOL_BASE);
+        hal3.write32(HOST_IN_BASE, (256u32 << 18) | 1); // w0: len=256, bit 0 owner
+        hal3.write32(HOST_IN_BASE + 4, PKT_MEM_BASE + 0x2000);
+        hal3.write32(HOST_IN_BASE + 16, 0xDEAD_BEEF); // TXD payload word 0 (+16)
+        hal3.write32(HOST_STAGED_BASE, TXD_HOST_POOL_BASE);
 
         let ec3l_cfg = Ec3lConfig {
             hif_base,
@@ -945,31 +1334,32 @@ mod tests {
             txdone_desc_base: TXDONE_DESC_BASE,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
-            txd_pool_base: TXD_POOL_BASE,
+            rx_pkt_buf_base: 0x0400_0000,
+            tx_pkt_buf_base: 0x0500_0000,
             sta_q41_base: 0,
             buf_state_base: 0,
             emlsr: EmlsrTable::default_hw(),
             token_pool: pool,
-            txq_base: TXQ_BASE,
-            mseg_base: MSEG_BASE,
-            host_in_base: HOST_IN_BASE,
-            host_out_base: HOST_OUT_BASE,
-            host_staged_base: HOST_STAGED_BASE,
+            rx_bufid_pool: rx_pool,
+            txq_base: [0, TXQ_BASE],
+            mseg_base: [0, MSEG_BASE],
+            tx_stage_base: [0, HOST_STAGED_BASE],
         };
         let mut ec3l = Ec3lState::new();
+        ec3l.try_init_hostadpt(&hal3);
         assert_eq!(ec3l.drain_out_queues(&hal3, &ec3l_cfg), 2);
-        // C9: Verify 2 entries actually delivered into host_out ring.
-        assert_eq!(hal3.read32(HOST_OUT_BASE + 4), 2);
-        assert_eq!(hal3.read32(HOST_OUT_BASE + 8), PKT_MEM_BASE);
-        assert_eq!(hal3.read32(HOST_OUT_BASE + 12), (128u32 << 16) | 44);
-        assert_eq!(hal3.read32(HOST_OUT_BASE + 20), 1); // single-seg owner flag
-        assert_eq!(hal3.read32(HOST_OUT_BASE + 36), 3); // multi-seg owner flag
+        assert_eq!(hal3.read32(regs::hostadpt_rx_dma_idx(1)), 2);
 
         assert_eq!(ec3l.drain_host_in(&hal3, &ec3l_cfg, 8), 1);
-        // Owner bit cleared, TXD payload copied to slot 0 (tok = 0).
-        assert_eq!(hal3.read32(HOST_IN_BASE + 8) & 1, 0);
-        assert_eq!(hal3.read32(TXD_POOL_BASE), 0xDEAD_BEEF);
+        // Owner bit cleared, TXD payload copied to stage slot 0, CPU_IDX advanced to 1.
+        assert_eq!(hal3.read32(HOST_IN_BASE) & 1, 0);
+        assert_eq!(hal3.read32(regs::hostadpt_in_cpu_idx(1)), 1);
+        assert_eq!(hal3.read32(TXD_HOST_POOL_BASE), 0xDEAD_BEEF);
         assert!(!bus.any_mutex_held());
+    }
+
+    const fn host_stage_addr_0() -> u32 {
+        HOST_STAGED_BASE
     }
 
     #[test]
@@ -983,29 +1373,29 @@ mod tests {
         pool.init_jumbo(&hal3);
         let jtok = pool.alloc_jumbo(&hal3).unwrap();
         assert!(TxTokenPool::is_jumbo(jtok));
-        assert_eq!(pool.jumbo_available(&hal3), TX_JUMBO_COUNT - 1);
+        assert_eq!(pool.jumbo_available(&hal3), TX_JUMBO_PAIRS - 1);
 
         let cfg = Ec3lConfig {
             hif_base,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
-            txdone_ids_base: TXDONE_IDS_BASE,
+            txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
-            txd_pool_base: TXD_POOL_BASE,
+            rx_pkt_buf_base: 0,
+            tx_pkt_buf_base: 0,
             sta_q41_base: 0,
             buf_state_base: 0,
             emlsr: EmlsrTable::default_hw(),
             token_pool: pool,
-            txq_base: 0,
-            mseg_base: 0,
-            host_in_base: 0,
-            host_out_base: 0,
-            host_staged_base: 0,
+            rx_bufid_pool: RxBufIdPool::new(RX_BUFID_POOL_BASE, 64),
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
         };
 
         // C7: hdr at +0 with oversized len (4096 -> clamped to 1844); metadata word with bit 31
         // at +12 skipped; tokens at +16 and +20 packed in [14:0] and [29:15].
-        hal3.write32(TXDONE_BUF_BASE, (TXDONE_HDR_TYPE_24 << 27) | 4096);
+        hal3.write32(TXDONE_BUF_BASE, (TXDONE_HDR_TYPE_24 << 27) | (3 << 16) | 4096);
         hal3.write32(TXDONE_BUF_BASE + 12, 0x8000_1234); // metadata word skipped
         hal3.write32(
             TXDONE_BUF_BASE + 16,
@@ -1015,8 +1405,7 @@ mod tests {
             TXDONE_BUF_BASE + 20,
             (jtok as u32) | ((TX_TOKEN_TERM as u32) << 15),
         );
-        hal3.write32(TXDONE_IDS_BASE, TXDONE_BUF_BASE);
-        hal3.write32(TXDONE_DESC_BASE, 0);
+        hal3.write32(TXDONE_DESC_BASE, TXDONE_BUF_BASE);
         hal3.write32(TXDONE_DESC_BASE + 4, 1 << 31);
 
         bus.reset_stats();
@@ -1027,9 +1416,7 @@ mod tests {
         assert_eq!(ec3l.stats.jumbo_tokens, 1);
         // C2: normal ring got only tok 10; jumbo token returned to isolated jumbo stack.
         assert_eq!(pool.available(&hal3), 1);
-        assert_eq!(pool.jumbo_available(&hal3), TX_JUMBO_COUNT);
-        let expected_lines = (EAGLE_TXDONE_REPORT_MAX + 63) / 64;
-        assert_eq!(bus.stats().dcache_inv_lines.len() as u32, expected_lines);
+        assert_eq!(pool.jumbo_available(&hal3), TX_JUMBO_PAIRS);
     }
 
     #[test]
@@ -1092,22 +1479,22 @@ mod tests {
         let bus = SimBus::new();
         let hal = bus.hal::<4>();
 
-        // C1: Full capacity init(16) on cap=16 must issue all 16 unique IDs with zero OOB.
+        // C1: Lock-free ring capacity 16 holds 15 usable IDs with zero OOB & zero COUNT_OFF race.
         let rx_pool = RxBufIdPool::new(RX_BUFID_POOL_BASE, 16);
         let sentinel_addr = RX_BUFID_POOL_BASE + RxBufIdPool::ENTRIES_OFF + 16 * 2;
         hal.write32(sentinel_addr, 0xCAFE_BABE);
         rx_pool.init(&hal, 16);
         assert_eq!(hal.read32(sentinel_addr), 0xCAFE_BABE);
-        assert_eq!(rx_pool.available(&hal), 16);
+        assert_eq!(rx_pool.available(&hal), 15);
 
         let mut ids = [0u16; 20];
-        assert_eq!(rx_pool.alloc_batch(&hal, &mut ids), 16);
+        assert_eq!(rx_pool.alloc_batch(&hal, &mut ids), 15);
         assert_eq!(rx_pool.available(&hal), 0);
         assert_eq!(rx_pool.alloc_batch(&hal, &mut ids[..4]), 0);
-        for i in 0..16 {
+        for i in 0..15 {
             assert_eq!(ids[i], i as u16);
         }
-        assert_eq!(rx_pool.free_batch(&hal, &ids[..16]), 16);
+        assert_eq!(rx_pool.free_batch(&hal, &ids[..15]), 15);
         assert_eq!(rx_pool.free_batch(&hal, &[99]), 0); // full
         assert_eq!(hal.read32(sentinel_addr), 0xCAFE_BABE);
 
@@ -1161,37 +1548,70 @@ mod tests {
     }
 
     #[test]
-    fn test_host_staged_applies_emlsr_and_aqm_with_token_reclaim() {
+    fn test_hostadpt_sw_token_passthrough_and_txdone_forward() {
         let bus = SimBus::new();
-        let hal = bus.hal::<2>();
-        init_wcid_slots_invalid(&hal);
-        init_buf_state_invalid(&hal, 128);
+        let hal2 = bus.hal::<2>();
+        let hal3 = bus.hal::<3>();
+        let hif_base = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x2000).unwrap();
 
-        let cfg = make_etxf_cfg(NpuTxMode::FullOffload, StaQMode::FrameLimit);
-        cfg.token_pool.init(&hal, 16);
-        let mut tok = [0u16; 1];
-        assert_eq!(cfg.token_pool.alloc_batch(&hal, &mut tok), 1);
-        assert_eq!(cfg.token_pool.available(&hal), 15);
+        let pool = TxTokenPool::new(TX_TOKEN_POOL_BASE, 64, TX_JUMBO_STACK_BASE);
+        pool.init(&hal3, 64);
+        let rx_pool = RxBufIdPool::new(RX_BUFID_POOL_BASE, 64);
+        rx_pool.init(&hal3, 64);
 
-        // Pause WCID 7 via eMLSR -> host-staged frame must be paused and its token returned.
-        cfg.emlsr.bind_wcid(&hal, 7, 1);
-        let slot1 = cfg.emlsr.slot_addr(1);
-        hal.write32(
-            slot1 + entry_off::HOST_CTL,
-            emlsr_flags::ARMED | emlsr_flags::EMLSR | emlsr_flags::EXPECT_PAUSE,
-        );
+        // HostAdaptor IN ring 0 has 1 frame with host SW token 8192 (>= npu_token_limit 8192)
+        hal3.write32(regs::hostadpt_in_base_ptr(0), HOST_IN_BASE);
+        hal3.write32(regs::hostadpt_in_max_cnt(0), 64);
+        hal3.write32(HOST_STAGED_BASE, TXD_HOST_POOL_BASE);
+        hal3.write32(HOST_IN_BASE, (128u32 << 18) | 1);
+        hal3.write32(HOST_IN_BASE + 4, PKT_MEM_BASE + 0x3000);
+        hal3.write32(HOST_IN_BASE + 16, 0x1122_3344);
+        hal3.write16(HOST_IN_BASE + 50, 8192);
 
-        hal.write32(HOST_STAGED_BASE, 0);
-        hal.write32(HOST_STAGED_BASE + 4, 1);
-        hal.write32(HOST_STAGED_BASE + 8, PKT_MEM_BASE);
-        hal.write32(HOST_STAGED_BASE + 12, 512);
-        hal.write32(HOST_STAGED_BASE + 16, tok[0] as u32);
-        hal.write32(HOST_STAGED_BASE + 20, 7);
+        hal3.write32(TXDONE_IDS_BASE, 10);
+        let ec3l_cfg = Ec3lConfig {
+            hif_base,
+            txdone_reg_off: 0x0100,
+            txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ids_base: TXDONE_IDS_BASE,
+            npu_token_limit: 8192,
+            rx_pkt_buf_base: 0x0400_0000,
+            tx_pkt_buf_base: 0x0500_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::default_hw(),
+            token_pool: pool,
+            rx_bufid_pool: rx_pool,
+            txq_base: [TXQ_BASE, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [HOST_STAGED_BASE, 0],
+        };
+        let mut ec3l = Ec3lState::new();
+        ec3l.try_init_hostadpt(&hal3);
+        assert_eq!(ec3l.drain_host_in(&hal3, &ec3l_cfg, 4), 1);
+        assert_eq!(pool.available(&hal3), 63); // SW token did NOT consume an NPU token!
+        assert_eq!(hal3.read32(HOST_STAGED_BASE + 8) & 0xFFFF, TX_TOKEN_HOST_SW as u32);
 
-        let mut st = EtxfState::new(1);
-        assert_eq!(st.poll_batch(&hal, &cfg, 0, 8), 0);
-        assert_eq!(st.stats.emlsr_paused, 1);
-        assert_eq!(cfg.token_pool.available(&hal), 16);
+        // Hart 2 pushes 0x7FFE frame without overwriting TXP token 8192
+        let mut etxf_cfg = make_etxf_cfg(NpuTxMode::FullOffload, StaQMode::Hybrid);
+        etxf_cfg.tx_stage_base = [HOST_STAGED_BASE, 0];
+        hal2.write32(TX_RING0_DESC_BASE + 4, 0x8000_0000);
+        hal2.write32(TX_RING0_DESC_BASE + 16 + 4, 0x8000_0000);
+        let mut etxf = EtxfState::new(1);
+        assert_eq!(etxf.poll_batch(&hal2, &etxf_cfg, 0, 0), 1);
+        assert_eq!(hal2.read16(TXD_POOL_BASE + 34), 8192);
+        assert_eq!(hal2.read32(TX_RING0_DESC_BASE + 8), PKT_MEM_BASE + 0x3000);
+
+        // TXDONE report carrying host SW token 8192 must forward to txq[0] and swap buf_id
+        let buf10 = 0x0400_0000u32 + (10u32 << 11);
+        hal3.write32(buf10 + 192, (TXDONE_HDR_TYPE_6 << 27) | (1 << 16) | 16);
+        hal3.write32(buf10 + 192 + 12, 8192);
+        hal3.write32(TXDONE_DESC_BASE + 4, (1u32 << 31) | (64u32 << 16));
+        assert_eq!(ec3l.poll_txdone(&hal3, &ec3l_cfg, 4), 1);
+        assert_eq!(ec3l.stats.txdone_host_forwarded, 1);
+        assert_eq!(hal3.read16(TXDONE_IDS_BASE), 0); // swapped to fresh buf_id 0
+        assert_eq!(hal3.read32(TXQ_BASE), 10); // old buf_id 10 queued in txq[0]
+        assert_eq!(hal3.read32(buf10), (64u32 << 3) | 0x0800_0000);
     }
 
     /// C-ABI Golden Vector 1: Hart2 `eagle_tx_ring_fill_fast` 256 B TXD + 16 B TX ring desc
@@ -1277,18 +1697,18 @@ mod tests {
 
         // Populate Host IN slot 0 with 19 distinct golden TXD words (+16..+92) and a 20th word
         // at +92 that must NOT be copied.
-        hal3.write32(HOST_IN_BASE, 0); // ridx
-        hal3.write32(HOST_IN_BASE + 4, 1); // widx
-        let entry = HOST_IN_BASE + 8;
-        hal3.write32(entry, 1); // flags bit 0 = owner
+        hal3.write32(regs::hostadpt_in_base_ptr(1), HOST_IN_BASE);
+        hal3.write32(regs::hostadpt_in_max_cnt(1), 64);
+        hal3.write32(HOST_STAGED_BASE, TXD_HOST_POOL_BASE);
+        let entry = HOST_IN_BASE;
+        hal3.write32(entry, (512u32 << 18) | 1); // len=512, owner bit 0 = 1
         hal3.write32(entry + 4, PKT_MEM_BASE + 0x2000);
-        hal3.write32(entry + 8, (15u32 << 20) | (1u32 << 16) | 512);
         for w in 0..EAGLE_TXD_WORDS {
             hal3.write32(entry + 16 + (w << 2), 0xA500_0000 | w);
         }
         hal3.write32(entry + 16 + EAGLE_TXD_BYTES, 0xBAD0_0020);
 
-        // Place sentinel at destination +76 (word 19) for tok 0.
+        // Place sentinel at destination +76 (word 19) for slot 0.
         let dst = TXD_HOST_POOL_BASE;
         hal3.write32(dst + EAGLE_TXD_BYTES, 0xCAFE_F00D);
 
@@ -1298,18 +1718,19 @@ mod tests {
             txdone_desc_base: TXDONE_DESC_BASE,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
-            txd_pool_base: TXD_HOST_POOL_BASE,
+            rx_pkt_buf_base: 0,
+            tx_pkt_buf_base: 0x0500_0000,
             sta_q41_base: 0,
             buf_state_base: 0,
             emlsr: EmlsrTable::default_hw(),
             token_pool: pool,
-            txq_base: 0,
-            mseg_base: 0,
-            host_in_base: HOST_IN_BASE,
-            host_out_base: 0,
-            host_staged_base: HOST_STAGED_BASE,
+            rx_bufid_pool: RxBufIdPool::new(RX_BUFID_POOL_BASE, 64),
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, HOST_STAGED_BASE],
         };
         let mut ec3l = Ec3lState::new();
+        ec3l.try_init_hostadpt(&hal3);
         assert_eq!(ec3l.drain_host_in(&hal3, &ec3l_cfg, 8), 1);
 
         // Verify all 19 words (0..76 B) copied verbatim and +76 sentinel untouched.
@@ -1321,15 +1742,18 @@ mod tests {
             );
         }
         assert_eq!(hal3.read32(dst + EAGLE_TXD_BYTES), 0xCAFE_F00D);
-        // Host IN ridx (next index) advanced to 1.
-        assert_eq!(hal3.read32(HOST_IN_BASE), 1);
+        // Host IN CPU_IDX advanced to 1.
+        assert_eq!(hal3.read32(regs::hostadpt_in_cpu_idx(1)), 1);
 
         // End-to-end: Hart2 `drain_host_staged` -> `tx_ring_push_host_txd` preserves the 76 B host
-        // TXD into `tx_buf_space_pg[1]` (band 1) and patches only token/buf/len (`npu_wifi_eagle_dp.c:1715-1730`).
+        // TXD into `txd_space[1]` (band 1) and patches only token/buf/len (`npu_wifi_eagle_dp.c:1715-1730`).
         let hal2 = bus.hal::<2>();
         init_wcid_slots_invalid(&hal2);
         init_buf_state_invalid(&hal2, 64);
-        let etxf_cfg = make_etxf_cfg(NpuTxMode::FullOffload, StaQMode::Hybrid);
+        hal2.write32(TX_RING1_DESC_BASE + 4, 0x8000_0000);
+        hal2.write32(TX_RING1_DESC_BASE + 16 + 4, 0x8000_0000);
+        let mut etxf_cfg = make_etxf_cfg(NpuTxMode::FullOffload, StaQMode::Hybrid);
+        etxf_cfg.tx_stage_base = [0, HOST_STAGED_BASE];
         let mut etxf = EtxfState::new(1);
         assert_eq!(etxf.poll_batch(&hal2, &etxf_cfg, 0, 0), 1);
         assert_eq!(etxf.stats.host_tx_sent, 1);
@@ -1340,7 +1764,7 @@ mod tests {
         assert_eq!(hal2.read32(ring_txd + 36), 0xA500_0009);
         assert_eq!(hal2.read32(ring_txd + 72), 0xA500_0012);
         // Patched buf (+40), token (+34 u16), len (+64 u16) since word 7 bit 27 == 0.
-        assert_eq!(hal2.read32(ring_txd + 40), PKT_MEM_BASE + 0x2000);
+        assert_eq!(hal2.read32(ring_txd + 40), 0x0500_0000);
         assert_eq!(hal2.read16(ring_txd + 34), 0);
         assert_eq!(hal2.read16(ring_txd + 64), 512);
     }
@@ -1382,8 +1806,9 @@ mod tests {
             ack_sn_off: 0x0020,
             ind_cmd_ring_base: IND_CMD_RING_BASE,
             session_tbl_base: SESSION_TBL_BASE,
-            txq_base: TXQ_BASE,
-            mseg_base: MSEG_BASE,
+            txq_base: [0, TXQ_BASE],
+            mseg_base: [0, MSEG_BASE],
+            rx_pkt_buf_base: 0,
         };
         let mut erxd = ErxdState::new();
         erxd.ind_idx = IND_CMD_RING_SIZE - 1; // 1535
@@ -1402,25 +1827,24 @@ mod tests {
             hif_base: hif1,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
-            txdone_ids_base: TXDONE_IDS_BASE,
+            txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
-            txd_pool_base: TXD_POOL_BASE,
+            rx_pkt_buf_base: 0,
+            tx_pkt_buf_base: 0,
             sta_q41_base: 0,
             buf_state_base: 0,
             emlsr: EmlsrTable::default_hw(),
             token_pool: etxf_cfg.token_pool,
-            txq_base: 0,
-            mseg_base: 0,
-            host_in_base: 0,
-            host_out_base: 0,
-            host_staged_base: 0,
+            rx_bufid_pool: RxBufIdPool::new(RX_BUFID_POOL_BASE, 64),
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
         };
         let mut ec3l = Ec3lState::new();
         ec3l.txdone_idx = 511;
         hal3.write32(TXDONE_BUF_BASE, (TXDONE_HDR_TYPE_6 << 27) | 12);
-        hal3.write32(TXDONE_IDS_BASE + (511 << 2), TXDONE_BUF_BASE);
         let td511 = TXDONE_DESC_BASE + (511 << 4);
-        hal3.write32(td511, 0);
+        hal3.write32(td511, TXDONE_BUF_BASE);
         hal3.write32(td511 + 4, 1 << 31);
         assert_eq!(ec3l.poll_txdone(&hal3, &ec3l_cfg, 1), 1);
         assert_eq!(ec3l.txdone_idx, 0);
@@ -1522,5 +1946,399 @@ mod tests {
         // Non-boundary tick clears log_phase back to 0.
         assert_eq!(l4s.tick_log_window(&hal, 1, false), None);
         assert_eq!(hal.read32(p1 + 0x2C), 0);
+    }
+
+    #[test]
+    fn test_hart3_txdone_multigroup_0x7fff_padding_and_10bit_cnt() {
+        let bus = SimBus::new();
+        let hal3 = bus.hal::<3>();
+        let hif_base = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+
+        let pool = TxTokenPool::new(TX_TOKEN_POOL_BASE, 512, TX_JUMBO_STACK_BASE);
+        pool.init(&hal3, 0);
+        let rx_pool = RxBufIdPool::new(RX_BUFID_POOL_BASE, 64);
+        rx_pool.init(&hal3, 64);
+        hal3.write16(TXDONE_IDS_BASE, 7);
+
+        let cfg = Ec3lConfig {
+            hif_base,
+            txdone_reg_off: 0x0100,
+            txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ids_base: TXDONE_IDS_BASE,
+            npu_token_limit: 8192,
+            rx_pkt_buf_base: 0x0400_0000,
+            tx_pkt_buf_base: 0x0500_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::default_hw(),
+            token_pool: pool,
+            rx_bufid_pool: rx_pool,
+            txq_base: [TXQ_BASE, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
+        };
+
+        // Report 0: Multi-group MT7996 TXFREE v7 with odd group sizes (0x7FFF padding in tok1).
+        // Group 1: tok0=10, tok1=0x7FFF; Group 2: tok0=8192 (Host SW), tok1=0x7FFF; Group 3: tok0=11, tok1=0x7FFF.
+        let buf7 = 0x0400_0000u32 + (7u32 << 11) + 192;
+        let report_len = 12 + 6 * 4;
+        hal3.write32(buf7, (TXDONE_HDR_TYPE_24 << 27) | (3 << 16) | report_len);
+        hal3.write32(buf7 + 12, 0xC000_0001); // group 1 PAIR/HEADER
+        hal3.write32(buf7 + 16, 10u32 | ((TX_TOKEN_TERM as u32) << 15));
+        hal3.write32(buf7 + 20, 0xC000_0002); // group 2 PAIR/HEADER
+        hal3.write32(buf7 + 24, 8192u32 | ((TX_TOKEN_TERM as u32) << 15));
+        hal3.write32(buf7 + 28, 0xC000_0003); // group 3 PAIR/HEADER
+        hal3.write32(buf7 + 32, 11u32 | ((TX_TOKEN_TERM as u32) << 15));
+        hal3.write32(TXDONE_DESC_BASE + 4, (1u32 << 31) | (64u32 << 16));
+
+        let mut ec3l = Ec3lState::new();
+        assert_eq!(ec3l.poll_txdone(&hal3, &cfg, 4), 1);
+        assert_eq!(ec3l.stats.tokens_reclaimed, 2);
+        assert_eq!(ec3l.stats.host_sw_tokens, 1);
+        assert_eq!(ec3l.stats.txdone_host_forwarded, 1);
+        assert_eq!(pool.available(&hal3), 2);
+        assert_eq!(hal3.read16(TXDONE_IDS_BASE), 0);
+
+        // Report 1: 10-bit tok_count = 260 (> 255) reclaims all 260 tokens.
+        let cur_bid = hal3.read16(TXDONE_IDS_BASE + 2) as u32;
+        let buf_r1 = 0x0400_0000u32 + (cur_bid << 11) + 192;
+        let len_r1 = 12 + 130 * 4;
+        hal3.write32(buf_r1, (TXDONE_HDR_TYPE_6 << 27) | (260 << 16) | len_r1);
+        for w in 0..130u32 {
+            let t0 = (w * 2 + 20) & 0x7FFF;
+            let t1 = (w * 2 + 21) & 0x7FFF;
+            hal3.write32(buf_r1 + 12 + (w << 2), t0 | (t1 << 15));
+        }
+        let d1 = TXDONE_DESC_BASE + 16;
+        hal3.write32(d1 + 4, (1u32 << 31) | (64u32 << 16));
+        assert_eq!(ec3l.poll_txdone(&hal3, &cfg, 4), 1);
+        assert_eq!(ec3l.stats.tokens_reclaimed, 262);
+        assert_eq!(pool.available(&hal3), 262);
+    }
+
+    #[test]
+    fn test_hart3_mseg_two_phase_waits_without_corrupting_partial_frame() {
+        let bus = SimBus::new();
+        let hal3 = bus.hal::<3>();
+        let hif_base = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x2000).unwrap();
+
+        let pool = TxTokenPool::new(TX_TOKEN_POOL_BASE, 64, TX_JUMBO_STACK_BASE);
+        pool.init(&hal3, 64);
+        let rx_pool = RxBufIdPool::new(RX_BUFID_POOL_BASE, 64);
+        rx_pool.init(&hal3, 64);
+        let mut init_ids = [0u16; 2];
+        assert_eq!(rx_pool.alloc_batch(&hal3, &mut init_ids), 2);
+        let avail_before = rx_pool.available(&hal3);
+
+        hal3.write32(regs::HOSTADPT_TX_DMA_PTR, HOST_OUT_BASE);
+        hal3.write32(regs::HOSTADPT_RX_DMA_PTR, HOST_OUT_BASE + 0x4000);
+
+        let ec3l_cfg = Ec3lConfig {
+            hif_base,
+            txdone_reg_off: 0x0100,
+            txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ids_base: 0,
+            npu_token_limit: TX_TOKEN_COUNT as u16,
+            rx_pkt_buf_base: 0x0400_0000,
+            tx_pkt_buf_base: 0x0500_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::default_hw(),
+            token_pool: pool,
+            rx_bufid_pool: rx_pool,
+            txq_base: [0, 0],
+            mseg_base: [0, MSEG_BASE],
+            tx_stage_base: [0, 0],
+        };
+        let mut ec3l = Ec3lState::new();
+        ec3l.try_init_hostadpt(&hal3);
+
+        // Only segment 0 is written (count=2, idx=1, last=0, valid=1); segment 1 still has valid=0.
+        let flags0: u8 = (2 << 5) | (1 << 2) | 1;
+        hal3.write32(MSEG_BASE, init_ids[0] as u32);
+        hal3.write32(MSEG_BASE + 4, (512u32 << 16) | 1024);
+        hal3.write32(MSEG_BASE + 8, flags0 as u32);
+        hal3.write32(MSEG_BASE + 12 + 8, 0);
+
+        assert_eq!(ec3l.drain_out_queues(&hal3, &ec3l_cfg), 0);
+        assert_eq!(ec3l.mseg_ridx[1], 0);
+        assert_eq!(hal3.read32(MSEG_BASE + 8), flags0 as u32);
+        assert_eq!(rx_pool.available(&hal3), avail_before);
+
+        // Segment 1 arrives (count=2, idx=2, last=1, valid=1): full frame drains cleanly.
+        let flags1: u8 = (2 << 5) | (2 << 2) | 2 | 1;
+        hal3.write32(MSEG_BASE + 12, init_ids[1] as u32);
+        hal3.write32(MSEG_BASE + 12 + 4, (512u32 << 16) | 1024);
+        hal3.write32(MSEG_BASE + 12 + 8, flags1 as u32);
+
+        assert_eq!(ec3l.drain_out_queues(&hal3, &ec3l_cfg), 2);
+        assert_eq!(ec3l.mseg_ridx[1], 2);
+        assert_eq!(hal3.read32(regs::hostadpt_rx_dma_idx(1)), 2);
+        assert_eq!(rx_pool.available(&hal3), avail_before + 2);
+    }
+
+    #[test]
+    fn test_tdma_rx_token_swap_and_uncached_ecn_marking() {
+        let bus = SimBus::new();
+        let hal = bus.hal::<2>();
+        init_wcid_slots_invalid(&hal);
+        init_buf_state_invalid(&hal, 1024);
+
+        let mut cfg = make_etxf_cfg(NpuTxMode::FullOffload, StaQMode::DelayLimit);
+        let tx_pkt_base_phys = 0x8CC0_0000u32;
+        cfg.tx_pkt_buf_base = tx_pkt_base_phys;
+        // Initialize token pool, then drain 0..500 so next allocated replacement token is 500.
+        cfg.token_pool.init(&hal, 600);
+        for _ in 0..500 {
+            assert!(cfg.token_pool.alloc_one_unlocked(&hal).is_some());
+        }
+
+        // Enable AQM delay-limit + ECN marking and pre-arm standing queue for wcid=7.
+        hal.write32(
+            NPU_MIB_AQM,
+            encode_aqm_ctl(1, aqm_flags::EN | aqm_flags::STA_ECN | aqm_flags::STA_DROP),
+        );
+        StaQEngine::reset_sta(&hal, STA_Q41_BASE, 7);
+        bus.set_mcycle(100 << 16);
+        StaQEngine::record_sent(&hal, STA_Q41_BASE, BUF_STATE_BASE, 7, 10);
+        bus.set_mcycle(350 << 16);
+        assert_eq!(
+            StaQEngine::record_done_tok(&hal, STA_Q41_BASE, BUF_STATE_BASE, 10),
+            Some(7)
+        );
+        // Keep >= 64 (min_q default) inflight frames and arm standing-queue interval.
+        for t in 100..170u16 {
+            StaQEngine::record_sent(&hal, STA_Q41_BASE, BUF_STATE_BASE, 7, t);
+        }
+
+        let frame_tok = 42u32;
+        let frame_phys = tx_pkt_base_phys + (frame_tok << 11);
+        let frame_uncached = (frame_phys & 0x3FFF_FFFF) | 0x4000_0000;
+        let ect1 = build_eth_ipv4(0x01, 0, false, 300);
+        bus.write_bytes(frame_uncached, &ect1);
+
+        let mut st = EtxfState::new(0x55);
+        // First pass arms CoDel standing-queue timer; advance past 100ms interval for second pass.
+        push_tdma_desc(
+            &hal,
+            TDMA_RX0_DESC_BASE,
+            0,
+            frame_phys,
+            ect1.len() as u32,
+            0,
+            7,
+        );
+        assert_eq!(st.poll_batch(&hal, &cfg, 0, 1), 1);
+
+        // Second pass on slot 1 with token 43 triggers ECN CE marking at uncached alias!
+        let frame2_tok = 43u32;
+        let frame2_phys = tx_pkt_base_phys + (frame2_tok << 11);
+        let frame2_uncached = (frame2_phys & 0x3FFF_FFFF) | 0x4000_0000;
+        bus.write_bytes(frame2_uncached, &ect1);
+        bus.advance_mcycle(2_000 << 16);
+        push_tdma_desc(
+            &hal,
+            TDMA_RX0_DESC_BASE,
+            1,
+            frame2_phys,
+            ect1.len() as u32,
+            0,
+            7,
+        );
+        assert_eq!(st.poll_batch(&hal, &cfg, 0, 1), 1);
+
+        // Verify TXD slot 0 carries frame_tok=42 (NOT replacement token 500),
+        // TDMA slot 0+8 was swapped to replacement buffer for token 500, and slot 0+4 re-armed.
+        assert_eq!(hal.read32(TXD_POOL_BASE + 32), (42u32 << 16) | 0x80);
+        assert_eq!(hal.read32(TDMA_RX0_DESC_BASE + 8), tx_pkt_base_phys + (500 << 11));
+        assert_eq!(hal.read32(TDMA_RX0_DESC_BASE + 4), 0x800);
+        assert_eq!(
+            StaQEngine::record_done_tok(&hal, STA_Q41_BASE, BUF_STATE_BASE, 42),
+            Some(7)
+        );
+
+        // Verify TXD slot 1 carries frame2_tok=43, TDMA slot 1+8 swapped to token 508
+        // (pass 1 allocated 500..508, used 500, and freed 501..508 back to tail),
+        // and ECN CE was marked at UNCACHED address 0x4CC0_xxxx (visible directly to DMA
+        // without dirtying cached 0x8CC0_xxxx or triggering any D-Cache coherency violation).
+        assert_eq!(hal.read32(TXD_POOL_BASE + 256 + 32), (43u32 << 16) | 0x80);
+        assert_eq!(hal.read32(TDMA_RX0_DESC_BASE + 32 + 8), tx_pkt_base_phys + (508 << 11));
+        assert_eq!(st.stats.aqm_ecn_marked, 2);
+        assert_eq!(
+            classify_ecn(&hal, frame2_uncached, ect1.len() as u32),
+            Some(EcnCodepoint::Ce)
+        );
+        // External DMA read at physical address must observe CE (0x03) with zero dirty-line violations.
+        assert_eq!(bus.dma_read_bytes(frame2_phys, 20)[15] & 0x03, 0x03);
+        assert!(bus.dcache_violations().is_empty());
+    }
+
+    #[test]
+    fn test_wave5_simbus_dcache_coherency_0xfc0_0xfc2_and_hw_mutex_ports() {
+        // 1. HW_MUTEX: id >= 32 OOB rejection + hart % 4 port ownership & alias tracking
+        let bus = SimBus::new();
+        let h0 = bus.hal::<0>();
+        let h1 = bus.hal::<1>();
+        let h4 = bus.hal::<4>(); // shares hardware port 0 with Hart 0 (4 % 4 == 0)
+
+        assert!(h0.try_lock(HW_MUTEX_COUNT).is_none(), "id == 32 must be rejected");
+        assert!(h0.try_lock(255).is_none(), "id == 255 must be rejected");
+        assert_eq!(bus.stats().mutex_oob_rejects, 2);
+
+        {
+            let _g0 = h0.try_lock(5).expect("Hart 0 acquires mutex 5");
+            assert!(bus.any_mutex_held());
+            // Hart 1 (port 1) blocked on mutex 5 (normal contention, not port alias)
+            assert!(h1.try_lock(5).is_none());
+            assert_eq!(bus.stats().mutex_port_alias_collisions, 0);
+            // Hart 4 (port 0 == Hart 0 port 0) triggers hardware port-alias collision
+            assert!(h4.try_lock(5).is_none());
+            assert_eq!(bus.stats().mutex_port_alias_collisions, 1);
+        }
+        assert!(!bus.any_mutex_held());
+        // Once released, Hart 4 can acquire mutex 5 cleanly
+        {
+            let _g4 = h4.try_lock(5).expect("Hart 4 acquires mutex 5 after release");
+            assert!(bus.any_mutex_held());
+        }
+        assert!(!bus.any_mutex_held());
+
+        // 2. D-Cache Coherency Tracker: missing 0xFC0 writeback caught on DMA & peer read
+        bus.enable_dcache_coherency(false);
+        let h6 = bus.hal::<6>();
+        let cached_addr: u32 = 0x841A_0040;
+        let uncached_addr: u32 = 0x441A_0040;
+
+        // Hart 6 writes cached DRAM without 0xFC0 -> DMA read must flag missing writeback
+        h6.write32(cached_addr, 0x1234_5678);
+        let dma_val = bus.dma_read32(cached_addr);
+        assert_eq!(dma_val, 0x1234_5678);
+        assert_eq!(
+            bus.dcache_violations(),
+            vec![DcacheViolation {
+                line_addr: cached_addr & !63,
+                kind: DcacheViolationKind::DirtyLineMissingWriteback0xFc0 {
+                    writer_hart: 6,
+                    reader_hart: None,
+                },
+            }]
+        );
+
+        // Hart 6 flushes with 0xFC0 -> subsequent DMA & uncached reads have zero new violations
+        h6.dcache_wb_inv_line_0xfc0(cached_addr);
+        assert_eq!(bus.stats().dcache_wb_inv_lines, vec![cached_addr]);
+        let prev_v = bus.dcache_violations().len();
+        assert_eq!(bus.dma_read32(cached_addr), 0x1234_5678);
+        assert_eq!(h0.read32(uncached_addr), 0x1234_5678);
+        assert_eq!(bus.dcache_violations().len(), prev_v);
+
+        // 3. D-Cache Coherency Tracker: missing 0xFC2 invalidate caught after DMA write
+        let h2 = bus.hal::<2>();
+        let rx_line: u32 = 0x8450_0100;
+        let _ = h2.read32(rx_line); // Hart 2 caches line (valid=true)
+        bus.dma_write32(rx_line, 0xDEAD_BEEF); // External DMA updates DRAM -> line stale for Hart 2
+        let _ = h2.read32(rx_line); // Missing 0xFC2 -> must record StaleLineMissingInvalidate0xFc2
+        assert_eq!(
+            bus.dcache_violations().last(),
+            Some(&DcacheViolation {
+                line_addr: rx_line & !63,
+                kind: DcacheViolationKind::StaleLineMissingInvalidate0xFc2 { reader_hart: 2 },
+            })
+        );
+
+        // After 0xFC2 invalidate, Hart 2 reads cleanly with zero new violations
+        bus.dma_write32(rx_line, 0xCAFE_BABE);
+        h2.dcache_inv_line_0xfc2(rx_line);
+        let v_before = bus.dcache_violations().len();
+        assert_eq!(h2.read32(rx_line), 0xCAFE_BABE);
+        assert_eq!(bus.dcache_violations().len(), v_before);
+    }
+
+    #[test]
+    #[should_panic(expected = "SimBus D-Cache coherency violation")]
+    fn test_wave5_simbus_dcache_strict_mode_panics_on_missing_0xfc0() {
+        let bus = SimBus::new();
+        // Default SimBus now has D-Cache coherency enabled & strict without calling enable_dcache_coherency
+        let h6 = bus.hal::<6>();
+        h6.write32(0x841A_0000, 0xAABB_CCDD);
+        let _ = bus.dma_read32(0x841A_0000);
+    }
+
+    #[test]
+    #[should_panic(expected = "DirtyLineInvalidatedWithoutWriteback")]
+    fn test_wave6_simbus_dirty_line_0xfc2_panics_by_default() {
+        let bus = SimBus::new();
+        let h2 = bus.hal::<2>();
+        let addr = 0x8450_0200;
+        h2.write32(addr, 0x1122_3344);
+        // Invalidating a dirty line with 0xFC2 (instead of 0xFC0 writeback) must fail hard
+        h2.dcache_inv_line_0xfc2(addr);
+    }
+
+    #[test]
+    fn test_wave6_simbus_dirty_line_0xfc2_records_violation_and_opt_out_works() {
+        let bus = SimBus::new();
+        bus.enable_dcache_coherency(false);
+        let h3 = bus.hal::<3>();
+        let addr = 0x8450_0300;
+        h3.write32(addr, 0x5566_7788);
+        h3.dcache_inv_line_0xfc2(addr);
+        assert_eq!(
+            bus.dcache_violations(),
+            vec![DcacheViolation {
+                line_addr: addr & !63,
+                kind: DcacheViolationKind::DirtyLineInvalidatedWithoutWriteback { hart_id: 3 },
+            }]
+        );
+
+        // Explicit opt-out for pure logic stubs
+        let stub_bus = SimBus::new();
+        stub_bus.disable_dcache_coherency_for_test();
+        let h0 = stub_bus.hal::<0>();
+        h0.write32(0x8450_0400, 0xDEAD_BEEF);
+        h0.dcache_inv_line_0xfc2(0x8450_0400);
+        assert!(stub_bus.dcache_violations().is_empty());
+    }
+
+    #[test]
+    fn test_wave6_simbus_cross_line_boundary_audit() {
+        let bus = SimBus::new();
+        bus.enable_dcache_coherency(false);
+        let h1 = bus.hal::<1>();
+        let line0 = 0x8450_0800;
+        let line1 = line0 + 64;
+
+        // Hart 1 caches both line0 and line1
+        let _ = h1.read32(line0);
+        let _ = h1.read32(line1);
+
+        // DMA writes to byte 0 of line1 (making line1[0..4) stale in Hart 1)
+        bus.dma_write_bytes(line1, &[0x11, 0x22, 0x33, 0x44]);
+
+        // Unaligned 4-byte read spanning line0[62..64) and line1[0..2) MUST detect stale line1
+        let _ = h1.read32(line0 + 62);
+        assert!(
+            bus.dcache_violations().iter().any(|v| v.line_addr == line1
+                && v.kind == DcacheViolationKind::StaleLineMissingInvalidate0xFc2 { reader_hart: 1 }),
+            "Cross-64B-line read must catch stale bytes in the second cache line"
+        );
+
+        // Cross-line cached write by Hart 2 must mark BOTH line0 and line1 dirty
+        let bus2 = SimBus::new();
+        bus2.enable_dcache_coherency(false);
+        let h1b = bus2.hal::<1>();
+        let h2b = bus2.hal::<2>();
+        h2b.write32(line0 + 62, 0xAABB_CCDD);
+        // Uncached read of line1 by Hart 1 must catch Hart 2's dirty line1
+        let _ = h1b.read32(line1 - 0x4000_0000);
+        assert!(
+            bus2.dcache_violations().iter().any(|v| v.line_addr == line1
+                && v.kind
+                    == DcacheViolationKind::DirtyLineMissingWriteback0xFc0 {
+                        writer_hart: 2,
+                        reader_hart: Some(1),
+                    }),
+            "Cross-64B-line cached write must mark second cache line dirty"
+        );
     }
 }

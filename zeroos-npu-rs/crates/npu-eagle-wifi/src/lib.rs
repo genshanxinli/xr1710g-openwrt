@@ -32,13 +32,13 @@ pub use emlsr::{
     WCID_SLOT_COUNT, WCID_SLOT_INVALID, WCID_SLOT_PHYS,
 };
 pub use gate::{
-    gate_dma_addr_ok, gate_ring_allowed, gate_validate_hif_base, RING_MASK_GET_RXDESC,
-    RING_MASK_RX_TXDONE_HW, RING_MASK_SET_DESC, RING_MASK_SET_PCIE_ADDR, RING_MASK_TX_BUF_HW,
-    RING_MASK_TX_RING_PCIE,
+    gate_dma_addr_ok, gate_dma_range_ok, gate_ring_allowed, gate_validate_hif_base,
+    RING_MASK_GET_RXDESC, RING_MASK_RX_TXDONE_HW, RING_MASK_SET_DESC, RING_MASK_SET_PCIE_ADDR,
+    RING_MASK_TX_BUF_HW, RING_MASK_TX_RING_PCIE,
 };
 pub use hart1_erxd::{
-    ErxdConfig, ErxdState, ErxdStats, IND_CMD_RING_SIZE, MSDU_PG_MAX_RXD, RXD1_MSEG_BIT,
-    TXQ_RING_SIZE,
+    ErxdConfig, ErxdState, ErxdStats, IND_CMD_RING_SIZE, MSDU_PG_MAX_RXD, RXD1_LS0_BIT,
+    RXD1_MSEG_BIT, TXQ_RING_SIZE,
 };
 pub use hart2_etxf::{
     EtxfConfig, EtxfState, EtxfStats, NpuTxMode, EAGLE_PKT_BUF_SHIFT, EAGLE_PKT_HEADROOM,
@@ -54,3 +54,55 @@ pub use hart4_erfl::{
     ErflConfig, ErflState, ErflStats, EAGLE_PG_DESC_CTRL, EAGLE_RX_DESC_CTRL, MSDU_PG_RING0_SIZE,
     MSDU_PG_RING1_SIZE, MSDU_PG_RING2_SIZE,
 };
+
+#[inline(always)]
+pub(crate) const fn to_uncached_addr(addr: u32) -> u32 {
+    if addr >= 0x4000_0000 {
+        (addr & 0x3FFF_FFFF) | 0x4000_0000
+    } else {
+        addr
+    }
+}
+
+#[inline(always)]
+pub(crate) const fn to_dma_phys_addr(addr: u32) -> u32 {
+    if addr >= 0x4000_0000 {
+        (addr & 0x3FFF_FFFF) | 0x8000_0000
+    } else {
+        addr
+    }
+}
+
+#[inline(always)]
+pub(crate) const fn eagle_buf_uncached(rx_pkt_buf_base: u32, buf_id: u32) -> u32 {
+    to_uncached_addr(rx_pkt_buf_base).wrapping_add(buf_id << EAGLE_PKT_BUF_SHIFT)
+}
+
+#[inline(always)]
+pub(crate) const fn eagle_buf_phys(rx_pkt_buf_base: u32, buf_id: u32) -> u32 {
+    to_dma_phys_addr(rx_pkt_buf_base.wrapping_add(buf_id << EAGLE_PKT_BUF_SHIFT))
+        .wrapping_add(EAGLE_PKT_HEADROOM)
+}
+
+#[cold]
+#[inline(never)]
+const fn resolve_hif_reg_slow(reg_off: u32) -> Option<u32> {
+    if let Some(b) = npu_hal_iface::HifMmioBase::new(0, reg_off) {
+        return Some(b.addr());
+    }
+    if let Some(b) = npu_hal_iface::HifMmioBase::new(1, reg_off) {
+        return Some(b.addr());
+    }
+    None
+}
+
+/// Resolve a ring MMIO register offset relative to `base`, or fall back to a
+/// validated absolute HIF0/HIF1 MMIO address for dual-HIF topologies (MT7996E
+/// PCIe0 + PCIe2 where Band 2 rings live in `HIF1 = 0x2800_xxxx`).
+#[inline(always)]
+pub(crate) const fn resolve_hif_reg(base: npu_hal_iface::HifMmioBase, reg_off: u32) -> Option<u32> {
+    if let Some(a) = base.offset(reg_off) {
+        return Some(a);
+    }
+    resolve_hif_reg_slow(reg_off)
+}

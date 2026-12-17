@@ -320,6 +320,30 @@ impl An7581Timer {
         true
     }
 
+    /// Arm a timer with explicit MMIO ordering fences between reload and enable
+    /// (matches `ClankerNPU/npu_op.c:op_timer1_arm`).
+    pub fn arm_raw_fenced<H: MmioOps + npu_hal_iface::CacheOps>(
+        &self,
+        hal: &H,
+        id: u8,
+        reload_ticks: u32,
+    ) -> bool {
+        let Some(desc) = timer_desc(id) else {
+            return false;
+        };
+        let ticks = if reload_ticks == 0 { 1 } else { reload_ticks };
+        let en_mask = 1u32 << desc.enable_bit;
+        let clr_mask = 1u32 << desc.clr_bit;
+        let prev = hal.read32(NPU_TIMER0_BASE);
+        hal.write32(NPU_TIMER0_BASE, (prev & NPU_TIMER_CTRL_KEEP & !en_mask) | clr_mask);
+        hal.write32(desc.reload_reg, ticks);
+        hal.fence_rw();
+        let cur = hal.read32(NPU_TIMER0_BASE);
+        hal.write32(NPU_TIMER0_BASE, (cur & NPU_TIMER_CTRL_KEEP) | en_mask);
+        hal.fence_rw();
+        true
+    }
+
     /// Stop a timer and clear any pending interrupt bit.
     pub fn stop_clear<M: MmioOps>(&self, mmio: &M, id: u8) -> bool {
         let Some(desc) = timer_desc(id) else {
@@ -478,5 +502,45 @@ mod tests {
         mmio.set(0x1EC1_0130, 0xDEAD_BEEF);
         assert_eq!(timer.read_counter(&mmio, 3), Some(0xDEAD_BEEF));
         assert_eq!(timer.read_counter(&mmio, 4), None);
+    }
+
+    #[test]
+    fn timer_arm_raw_fenced_orders_reload_before_enable() {
+        struct FencedMmio {
+            inner: MockMmio,
+            ops: core::cell::RefCell<Vec<(u32, u32)>>,
+        }
+        impl MmioOps for FencedMmio {
+            fn read32(&self, addr: u32) -> u32 {
+                self.inner.read32(addr)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.inner.write32(addr, val);
+                self.ops.borrow_mut().push((addr, val));
+            }
+        }
+        impl npu_hal_iface::CacheOps for FencedMmio {
+            fn fence_rw(&self) {
+                self.ops.borrow_mut().push((0xFFFF_FFFF, 0));
+            }
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+
+        let hal = FencedMmio {
+            inner: MockMmio::new(),
+            ops: core::cell::RefCell::new(Vec::new()),
+        };
+        let timer = An7581Timer::new();
+        assert!(timer.arm_raw_fenced(&hal, 1, 0));
+        let ops = hal.ops.borrow();
+        // Expect: stop/clear ctrl -> reload(1) -> fence -> enable ctrl -> fence
+        assert_eq!(ops.len(), 5);
+        assert_eq!(ops[0].0, NPU_TIMER0_BASE);
+        assert_eq!(ops[1], (0x1EC1_010C, 1));
+        assert_eq!(ops[2], (0xFFFF_FFFF, 0));
+        assert_eq!(ops[3].0, NPU_TIMER0_BASE);
+        assert_ne!(ops[3].1 & (1 << 1), 0);
+        assert_eq!(ops[4], (0xFFFF_FFFF, 0));
+        assert!(!timer.arm_raw_fenced(&hal, 4, 100));
     }
 }

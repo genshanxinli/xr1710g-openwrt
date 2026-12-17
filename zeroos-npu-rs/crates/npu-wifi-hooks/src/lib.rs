@@ -4,7 +4,7 @@
 //! Real 8-Hart Eagle Wi-Fi `Neon4WifiHooks` binding for `npu-runtime`.
 //!
 //! Bridges `npu_runtime::Neon4WifiHooks` (Harts 1–4) directly to `npu-eagle-wifi`:
-//! - Hart 1 (`ERXD`): `ErxdState::poll_batch` (RRO v3 RX descriptor / MSDU page processing)
+//! - Hart 1 (`ERXD`): `ErxdState::poll_batch_rro_v3` (RRO v3 RX descriptor / MSDU page processing)
 //! - Hart 2 (`ETXF`): `EtxfState::poll_batch` (`nputx0` = `-DEAGLE_NO_TX_PUSH` vs `nputx1`)
 //! - Hart 3 (`EC3L`): `Ec3lState::{poll_txdone, drain_host_in, drain_out_queues}`
 //! - Hart 4 (`ERFL`): `ErflState::{refill_rx_ring, refill_pg_ring}`
@@ -132,6 +132,26 @@ impl<H: MmioOps + CacheOps + CycleCounter> MmioOps for MmioEagleHal<'_, H> {
     fn write32(&self, addr: u32, val: u32) {
         self.hal.write32(addr, val)
     }
+
+    #[inline(always)]
+    fn read16(&self, addr: u32) -> u16 {
+        self.hal.read16(addr)
+    }
+
+    #[inline(always)]
+    fn write16(&self, addr: u32, val: u16) {
+        self.hal.write16(addr, val)
+    }
+
+    #[inline(always)]
+    fn read8(&self, addr: u32) -> u8 {
+        self.hal.read8(addr)
+    }
+
+    #[inline(always)]
+    fn write8(&self, addr: u32, val: u8) {
+        self.hal.write8(addr, val)
+    }
 }
 
 impl<H: MmioOps + CacheOps + CycleCounter> CacheOps for MmioEagleHal<'_, H> {
@@ -146,8 +166,23 @@ impl<H: MmioOps + CacheOps + CycleCounter> CacheOps for MmioEagleHal<'_, H> {
     }
 
     #[inline(always)]
+    fn rmb(&self) {
+        self.hal.rmb()
+    }
+
+    #[inline(always)]
+    fn wmb(&self) {
+        self.hal.wmb()
+    }
+
+    #[inline(always)]
     fn dcache_inv_line_0xfc2(&self, addr: u32) {
         self.hal.dcache_inv_line_0xfc2(addr)
+    }
+
+    #[inline(always)]
+    fn dcache_wb_inv_line_0xfc0(&self, addr: u32) {
+        self.hal.dcache_wb_inv_line_0xfc0(addr)
     }
 }
 
@@ -195,6 +230,33 @@ impl<H: MmioOps + CacheOps + CycleCounter> HwMutexOps for MmioEagleHal<'_, H> {
     }
 }
 
+/// Maximum bounded spin iterations waiting for hardware DMA copy completion.
+pub const DMA_COPY_POLL_TIMEOUT_SPINS: u32 = 4096;
+
+impl<'a, H: MmioOps + CacheOps + CycleCounter> MmioEagleHal<'a, H> {
+    /// Bounded completion poll for hardware DMA copy status register.
+    /// Returns `false` on bus error (`0xFFFF_FFFF`) or if `max_spins` elapses.
+    #[inline(always)]
+    pub fn poll_dma_copy_done(&self, mask: u32, max_spins: u32) -> bool {
+        let mut spins = 0u32;
+        while spins < max_spins {
+            let sts = self.hal.read32(regs::DMA_COPY_STATUS);
+            if sts == u32::MAX {
+                return false;
+            }
+            if (sts & mask) != 0 {
+                self.hal.fence_rw();
+                self.hal.write32(regs::DMA_COPY_STATUS, mask);
+                self.hal.fence_rw();
+                return true;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        false
+    }
+}
+
 impl<H: MmioOps + CacheOps + CycleCounter> DmaRingOps for MmioEagleHal<'_, H> {
     #[inline(always)]
     fn ring_read_didx(&self, base: u32) -> u32 {
@@ -230,15 +292,36 @@ impl<H: MmioOps + CacheOps + CycleCounter> DmaRingOps for MmioEagleHal<'_, H> {
 
     #[inline(always)]
     fn dma_copy(&self, ch: u32, src: u32, dst: u32, len: u32) -> bool {
-        if ch >= 8 || len == 0 {
+        if ch >= 8
+            || len == 0
+            || len > 0xFFFF
+            || src == 0
+            || dst == 0
+            || src == u32::MAX
+            || dst == u32::MAX
+        {
             return false;
         }
+        let mask = 1u32 << ch;
         self.hal.write32(regs::dma_copy_src(ch), src);
         self.hal.write32(regs::dma_copy_dst(ch), dst);
+        self.hal.write32(regs::dma_copy_ctrl(ch), (len << 16) | 0x23);
         self.hal.fence_rw();
-        self.hal
-            .write32(regs::dma_copy_ctrl(ch), (len & 0xFFFF) | (1u32 << 31));
-        true
+        #[cfg(target_arch = "riscv32")]
+        {
+            self.poll_dma_copy_done(mask, DMA_COPY_POLL_TIMEOUT_SPINS)
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            let sts = self.hal.read32(regs::DMA_COPY_STATUS);
+            if sts == u32::MAX {
+                return false;
+            }
+            if (sts & mask) != 0 {
+                self.hal.write32(regs::DMA_COPY_STATUS, mask);
+            }
+            true
+        }
     }
 }
 
@@ -256,6 +339,8 @@ pub struct EagleWifiHooks {
     pub etxf_budget: u32,
     pub ec3l_budget: u32,
     pub erfl_budget: u32,
+    /// RRO v3 address-element table bases (128 groups × 8 sessions, populated from `WifiInitContext`).
+    pub rro_addr_elem_bases: [u32; 128],
     #[cfg(feature = "nputx1")]
     tdma_rr: u8,
 }
@@ -288,6 +373,7 @@ impl EagleWifiHooks {
             etxf_budget: EAGLE_TX_HOST_BUDGET,
             ec3l_budget: 32,
             erfl_budget: 64,
+            rro_addr_elem_bases: [0; 128],
             #[cfg(feature = "nputx1")]
             tdma_rr: 0,
         }
@@ -310,8 +396,9 @@ impl EagleWifiHooks {
             ack_sn_off: 0x0000_050C,
             ind_cmd_ring_base: 0,
             session_tbl_base: 0,
-            txq_base: 0,
-            mseg_base: 0,
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            rx_pkt_buf_base: 0,
         };
         let etxf_cfg = EtxfConfig {
             mode: BUILD_NPU_TX_MODE,
@@ -319,10 +406,11 @@ impl EagleWifiHooks {
             tx_ring_reg_off: [0x0000_0300, 0x0000_0310],
             tx_ring_desc_base: [0, 0],
             tx_buf_space_pg: [0, 0],
-            txd_pool_base: 0,
+            txd_space: [0, 0],
             tdma_rx_desc_base: [0, 0],
             tdma_rx_reg_base: [TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1],
-            host_staged_base: 0,
+            tx_stage_base: [0, 0],
+            tx_pkt_buf_base: 0,
             sta_q41_base: 0,
             buf_state_base: 0,
             aqm_mode: StaQMode::Hybrid,
@@ -335,16 +423,16 @@ impl EagleWifiHooks {
             txdone_desc_base: 0,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
-            txd_pool_base: 0,
+            rx_pkt_buf_base: 0,
+            tx_pkt_buf_base: 0,
             sta_q41_base: 0,
             buf_state_base: 0,
             emlsr,
             token_pool,
-            txq_base: 0,
-            mseg_base: 0,
-            host_in_base: 0,
-            host_out_base: 0,
-            host_staged_base: 0,
+            rx_bufid_pool,
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
         };
         let erfl_cfg = ErflConfig {
             hif_base,
@@ -379,13 +467,21 @@ impl EagleWifiHooks {
     }
 
     /// S0 hot-path body for Hart 1 (`ERXD`), inlined into `.text.hot` entry shim by `npu-firmware`.
+    /// Unified with `npu-firmware` to execute the real MT7996E RRO v3 path (`poll_batch_rro_v3`).
     #[inline(always)]
     pub fn hot_hart1_erxd<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
         if self.erxd_cfg.ind_cmd_ring_base == 0 {
             return 0;
         }
         let eagle_hal = MmioEagleHal::new(hal, 1);
-        self.erxd.poll_batch(&eagle_hal, &self.erxd_cfg, self.erxd_budget)
+        self.erxd.poll_batch_rro_v3(
+            &eagle_hal,
+            &self.erxd_cfg,
+            &self.rro_addr_elem_bases,
+            &self.erfl_cfg.msdu_pg_pool,
+            &self.ec3l_cfg.rx_bufid_pool,
+            self.erxd_budget,
+        )
     }
 
     /// S0 hot-path body for Hart 2 (`ETXF`), inlined into `.text.hot` entry shim by `npu-firmware`.
@@ -399,7 +495,7 @@ impl EagleWifiHooks {
         }
         #[cfg(feature = "nputx1")]
         {
-            if self.etxf_cfg.txd_pool_base == 0 || self.etxf_cfg.tx_ring_desc_base[0] == 0 {
+            if self.etxf_cfg.txd_space[0] == 0 || self.etxf_cfg.tx_ring_desc_base[0] == 0 {
                 return 0;
             }
             let eagle_hal = MmioEagleHal::new(hal, 2);
@@ -414,9 +510,13 @@ impl EagleWifiHooks {
     #[inline(never)]
     fn cold_ec3l_host_queues<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
         let eagle_hal = MmioEagleHal::new(hal, 3);
+        self.ec3l.try_init_hostadpt(&eagle_hal);
+        #[cfg(feature = "nputx1")]
         let host_in = self
             .ec3l
             .drain_host_in(&eagle_hal, &self.ec3l_cfg, self.ec3l_budget);
+        #[cfg(feature = "nputx0")]
+        let host_in = 0u32;
         let out = self.ec3l.drain_out_queues(&eagle_hal, &self.ec3l_cfg);
         host_in.wrapping_add(out)
     }
@@ -424,7 +524,7 @@ impl EagleWifiHooks {
     /// S0 hot-path body for Hart 3 (`EC3L`), inlined into `.text.hot` entry shim by `npu-firmware`.
     #[inline(always)]
     pub fn hot_hart3_ec3l<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
-        if self.ec3l_cfg.txdone_desc_base == 0 && self.ec3l_cfg.txq_base == 0 {
+        if self.ec3l_cfg.txdone_desc_base == 0 && self.ec3l_cfg.txq_base[1] == 0 {
             return 0;
         }
         let eagle_hal = MmioEagleHal::new(hal, 3);
@@ -511,6 +611,7 @@ mod tests {
         hart: u8,
         mem: RefCell<BTreeMap<u32, u32>>,
         cycles: RefCell<u32>,
+        wb_inv_addrs: RefCell<std::vec::Vec<u32>>,
     }
 
     impl MockHal {
@@ -519,6 +620,7 @@ mod tests {
                 hart,
                 mem: RefCell::new(BTreeMap::new()),
                 cycles: RefCell::new(100),
+                wb_inv_addrs: RefCell::new(std::vec::Vec::new()),
             }
         }
         fn set(&self, addr: u32, val: u32) {
@@ -541,6 +643,9 @@ mod tests {
     impl CacheOps for MockHal {
         fn fence_rw(&self) {}
         fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        fn dcache_wb_inv_line_0xfc0(&self, addr: u32) {
+            self.wb_inv_addrs.borrow_mut().push(addr);
+        }
     }
 
     impl CycleCounter for MockHal {
@@ -554,6 +659,22 @@ mod tests {
     impl HartInfo for MockHal {
         fn hart_id(&self) -> u8 {
             self.hart
+        }
+    }
+
+    struct NoopMockGuard(u8);
+    impl npu_hal_iface::HwMutexGuard for NoopMockGuard {
+        fn mutex_id(&self) -> u8 {
+            self.0
+        }
+    }
+    impl HwMutexOps for MockHal {
+        type Guard<'g>
+            = NoopMockGuard
+        where
+            Self: 'g;
+        fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
+            (id < 32).then_some(NoopMockGuard(id))
         }
     }
 
@@ -598,20 +719,20 @@ mod tests {
         let mut sandbox = NullSandboxHook;
         let hal2 = MockHal::new(2);
 
-        let host_staged = 0x4401_0000;
+        let tx_stage0 = 0x4401_0000;
         let tx_ring0 = 0x4402_0000;
-        let txd_pool = 0x4404_0000;
-        wifi.etxf_cfg.host_staged_base = host_staged;
+        let txd_space0 = 0x4404_0000;
+        let stage_txd = 0x4405_0000;
+        wifi.etxf_cfg.tx_stage_base = [tx_stage0, 0];
         wifi.etxf_cfg.tx_ring_desc_base[0] = tx_ring0;
-        wifi.etxf_cfg.tx_buf_space_pg = [txd_pool, txd_pool];
-        wifi.etxf_cfg.txd_pool_base = txd_pool;
+        wifi.etxf_cfg.txd_space = [txd_space0, txd_space0];
 
-        hal2.set(host_staged, 0);
-        hal2.set(host_staged + 4, 1);
-        hal2.set(host_staged + 8, 0x4408_0000);
-        hal2.set(host_staged + 12, 128);
-        hal2.set(host_staged + 16, 5);
-        hal2.set(host_staged + 20, 1);
+        hal2.set(tx_ring0 + 4, 0x8000_0000);
+        hal2.set(tx_ring0 + 16 + 4, 0x8000_0000);
+        hal2.set(tx_stage0, stage_txd);
+        hal2.set(tx_stage0 + 4, 0x4408_0000);
+        hal2.set(tx_stage0 + 8, (128 << 16) | 5);
+        hal2.set(tx_stage0 + 12, 1);
 
         let rep = rt
             .step_current_hart(&hal2, &mut wifi, &mut sandbox)
@@ -637,7 +758,7 @@ mod tests {
             assert_eq!(wifi.etxf.stats.host_tx_sent, 1);
             assert_eq!(wifi.etxf.stats.kicks, 1);
             assert_eq!(hal2.get(band0_cidx_reg), 1);
-            assert_eq!(hal2.get(tx_ring0), (txd_pool & 0x3FFF_FFFF) | 0x8000_0000);
+            assert_eq!(hal2.get(tx_ring0), (txd_space0 & 0x3FFF_FFFF) | 0x8000_0000);
         }
     }
 
@@ -648,29 +769,38 @@ mod tests {
         let mut sandbox = NullSandboxHook;
         let hal = MockHal::new(1);
 
-        let ind_ring = 0x4405_0000;
-        let sess_tbl = 0x4406_0000;
-        let elem_ring = 0x4407_0000;
-        let msdu_pg = 0x4408_0000;
-        let txq = 0x4409_0000;
-        let host_out = 0x440A_0000;
+        let ind_ring = 0x4505_0000;
+        let sess_tbl = 0x4506_0000;
+        let elem_ring = 0x4507_0000;
+        let msdu_pg = 0x4508_0000;
+        let txq1 = 0x4509_0000;
+        let host_out0 = 0x450A_0000;
+        let host_out1 = 0x450B_0000;
+        let rx_pkt_buf = 0x0400_0000;
 
         wifi.erxd_cfg.ind_cmd_ring_base = ind_ring;
         wifi.erxd_cfg.session_tbl_base = sess_tbl;
-        wifi.erxd_cfg.txq_base = txq;
-        wifi.ec3l_cfg.txq_base = txq;
-        wifi.ec3l_cfg.host_out_base = host_out;
+        wifi.erxd_cfg.txq_base = [0, txq1];
+        wifi.erxd_cfg.rx_pkt_buf_base = rx_pkt_buf;
+        wifi.rro_addr_elem_bases[0] = elem_ring;
+        wifi.ec3l_cfg.txq_base = [0, txq1];
+        wifi.ec3l_cfg.rx_pkt_buf_base = rx_pkt_buf;
+        wifi.ec3l_cfg.rx_bufid_pool = RxBufIdPool::new(0x450C_0000, 64);
+        wifi.ec3l_cfg.rx_bufid_pool.init(&hal, 32);
 
-        hal.set(ind_ring, 1);
+        hal.set(regs::HOSTADPT_TX_DMA_PTR, host_out0);
+        hal.set(regs::HOSTADPT_RX_DMA_PTR, host_out1);
+        // RRO v3 ind_cmd[0]: seq_id=0, start_seq=0, ind_reason=0, ind_count=1, gen=0.
+        hal.set(ind_ring, 0);
         hal.set(ind_ring + 4, 1);
-        // Mark entry[1] with gen=1 (!= expected_gen=0) so poll_batch stops after 1 command.
+        // Mark entry[1] with gen=1 (!= expected_gen=0) so poll_batch_rro_v3 stops after 1 command.
         hal.set(ind_ring + 12, 1 << 29);
-        hal.set(sess_tbl + 8, elem_ring);
-        hal.set(sess_tbl + 12, 0x3F);
+        // addr_elem[0]: cur_phys = msdu_pg, rxd_count = 1 (bits 14:4), signature = 0 (bits 31:24).
         hal.set(elem_ring, msdu_pg);
         hal.set(elem_ring + 4, 1 << 4);
-        hal.set(msdu_pg, 0x440B_0000);
-        hal.set(msdu_pg + 4, 512 << 16);
+        hal.set(msdu_pg, 0x450E_0000);
+        // LS0 = bit 30 = 1 (single-seg), pkt_len = 512
+        hal.set(msdu_pg + 4, (1 << 31) | (1 << 30) | (512 << 16));
         hal.set(msdu_pg + 16, 7);
         hal.set(msdu_pg + 124, 0);
 
@@ -687,6 +817,36 @@ mod tests {
             .expect("hart 3 step");
         assert_eq!(r3.work_units, 1);
         assert_eq!(wifi.ec3l.stats.out_txq_drained, 1);
-        assert_eq!(hal3.get(host_out + 4), 1);
+        assert_eq!(hal3.get(regs::hostadpt_rx_dma_idx(1)), 1);
+        assert_eq!(hal3.get(host_out1) & 1, 1);
+    }
+
+    #[test]
+    fn mmio_eagle_hal_forwards_0xfc0_and_guards_dma_copy() {
+        let hal = MockHal::new(1);
+        let eagle_hal = MmioEagleHal::new(&hal, 1);
+
+        // 1. Verify dcache_wb_inv_line_0xfc0 forwards to inner HAL (not silent no-op).
+        eagle_hal.dcache_wb_inv_line_0xfc0(0x8500_0040);
+        assert_eq!(*hal.wb_inv_addrs.borrow(), std::vec![0x8500_0040]);
+
+        // 2. Verify invalid dma_copy args (zero / u32::MAX src/dst, bad ch, len=0) fail cleanly.
+        assert!(!eagle_hal.dma_copy(8, 0x8500_0000, 0x8501_0000, 64));
+        assert!(!eagle_hal.dma_copy(0, 0x8500_0000, 0x8501_0000, 0));
+        assert!(!eagle_hal.dma_copy(0, 0, 0x8501_0000, 64));
+        assert!(!eagle_hal.dma_copy(0, 0x8500_0000, 0, 64));
+        assert!(!eagle_hal.dma_copy(0, u32::MAX, 0x8501_0000, 64));
+        assert!(!eagle_hal.dma_copy(0, 0x8500_0000, u32::MAX, 64));
+
+        // 3. Verify bus-error status (0xFFFF_FFFF) fails both dma_copy and poll_dma_copy_done.
+        hal.set(regs::DMA_COPY_STATUS, u32::MAX);
+        assert!(!eagle_hal.dma_copy(0, 0x8500_0000, 0x8501_0000, 64));
+        assert!(!eagle_hal.poll_dma_copy_done(1, 16));
+
+        // 4. Verify bounded timeout returns false when status bit never asserts, and true when set.
+        hal.set(regs::DMA_COPY_STATUS, 0);
+        assert!(!eagle_hal.poll_dma_copy_done(1, 16));
+        hal.set(regs::DMA_COPY_STATUS, 1);
+        assert!(eagle_hal.poll_dma_copy_done(1, 16));
     }
 }

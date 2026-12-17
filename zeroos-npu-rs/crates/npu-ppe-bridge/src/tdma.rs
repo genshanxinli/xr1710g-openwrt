@@ -29,11 +29,13 @@ pub const fn tdma_tx_cpu_idx(ring: u32) -> u32 {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TdmaError {
     InvalidRing,
+    InvalidLen,
     RingFull,
     DmaTimeout,
+    BusFault,
 }
 
-/// Hardware DMA copy engine (`0x1FB30000`) with bounded polling.
+/// Hardware DMA copy engine (`0x1FB30000`) with bounded polling and `0xFFFF_FFFF` bus-fault guard.
 pub fn bridge_dma_copy<H: MmioOps + CacheOps>(
     hal: &H,
     channel: u32,
@@ -41,6 +43,9 @@ pub fn bridge_dma_copy<H: MmioOps + CacheOps>(
     dst: u32,
     len: u32,
 ) -> Result<(), TdmaError> {
+    if len == 0 || len > 0xFFFF {
+        return Err(TdmaError::InvalidLen);
+    }
     let ch = channel & 7;
     let mask = 1u32 << ch;
     hal.write32(regs::dma_copy_src(ch), src);
@@ -49,7 +54,14 @@ pub fn bridge_dma_copy<H: MmioOps + CacheOps>(
     hal.fence_rw();
 
     let mut spins = 0u32;
-    while (hal.read32(regs::DMA_COPY_STATUS) & mask) == 0 {
+    loop {
+        let status = hal.read32(regs::DMA_COPY_STATUS);
+        if status == u32::MAX {
+            return Err(TdmaError::BusFault);
+        }
+        if (status & mask) != 0 {
+            break;
+        }
         spins = spins.wrapping_add(1);
         if spins >= TDMA_DMA_POLL_LIMIT {
             return Err(TdmaError::DmaTimeout);
@@ -100,7 +112,14 @@ impl TdmaTxRing {
         pkt_len: u16,
         fport: u8,
     ) -> Result<u32, TdmaError> {
-        let dma_idx = hal.read32(tdma_tx_dma_idx(self.ring_id as u32)) & TDMA_RING_MASK;
+        if self.base_addr == 0 {
+            return Err(TdmaError::InvalidRing);
+        }
+        let raw_dma_idx = hal.read32(tdma_tx_dma_idx(self.ring_id as u32));
+        if raw_dma_idx == u32::MAX {
+            return Err(TdmaError::InvalidRing);
+        }
+        let dma_idx = raw_dma_idx & TDMA_RING_MASK;
         let next = (self.sw_idx.wrapping_add(1)) & TDMA_RING_MASK;
         if next == dma_idx {
             self.full_drops = self.full_drops.wrapping_add(1);
@@ -110,6 +129,7 @@ impl TdmaTxRing {
         let desc_addr = self.base_addr.wrapping_add(self.sw_idx * TDMA_DESC_BYTES);
         hal.write32(desc_addr + 0x04, buf_addr & 0x3FFF_FFFF);
         hal.write32(desc_addr + 0x08, (fport as u32) & 0x0F);
+        hal.wmb();
         hal.write32(
             desc_addr + 0x00,
             ((pkt_len as u32) & 0x3FFF) | 0x4000_0000, // ready/owner bit
@@ -122,10 +142,14 @@ impl TdmaTxRing {
     }
 
     /// Check whether hardware DMA index has caught up with software index.
+    /// Returns `false` on bus-hang sentinel (`u32::MAX`).
     #[inline]
     pub fn is_idle<H: MmioOps>(&self, hal: &H) -> bool {
-        let dma_idx = hal.read32(tdma_tx_dma_idx(self.ring_id as u32)) & TDMA_RING_MASK;
-        dma_idx == self.sw_idx
+        let raw_dma_idx = hal.read32(tdma_tx_dma_idx(self.ring_id as u32));
+        if raw_dma_idx == u32::MAX {
+            return false;
+        }
+        (raw_dma_idx & TDMA_RING_MASK) == self.sw_idx
     }
 }
 
@@ -161,5 +185,81 @@ impl TdmaScheduler {
             Some(r) => r.submit(hal, buf_addr, pkt_len, fport),
             None => Err(TdmaError::InvalidRing),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use core::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    struct MockTdmaHal {
+        regs: RefCell<BTreeMap<u32, u32>>,
+        auto_done: bool,
+    }
+    impl MockTdmaHal {
+        fn new(auto_done: bool) -> Self {
+            Self {
+                regs: RefCell::new(BTreeMap::new()),
+                auto_done,
+            }
+        }
+    }
+    impl MmioOps for MockTdmaHal {
+        fn read32(&self, addr: u32) -> u32 {
+            if addr == regs::DMA_COPY_STATUS && self.auto_done {
+                return 0xFF;
+            }
+            *self.regs.borrow().get(&addr).unwrap_or(&0)
+        }
+        fn write32(&self, addr: u32, val: u32) {
+            self.regs.borrow_mut().insert(addr, val);
+        }
+    }
+    impl CacheOps for MockTdmaHal {
+        fn fence_rw(&self) {}
+        fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+    }
+
+    #[test]
+    fn tdma_dma_copy_bounds_and_ring_submit() {
+        let hal = MockTdmaHal::new(true);
+        assert_eq!(bridge_dma_copy(&hal, 3, 0x4000, 0x5000, 0), Err(TdmaError::InvalidLen));
+        assert_eq!(
+            bridge_dma_copy(&hal, 3, 0x4000, 0x5000, 0x1_0000),
+            Err(TdmaError::InvalidLen)
+        );
+        assert_eq!(bridge_dma_copy(&hal, 3, 0x4000, 0x5000, 256), Ok(()));
+
+        let hal_to = MockTdmaHal::new(false);
+        assert_eq!(
+            bridge_dma_copy(&hal_to, 3, 0x4000, 0x5000, 64),
+            Err(TdmaError::DmaTimeout)
+        );
+
+        let mut zero_ring = TdmaTxRing::new(0, 0);
+        assert_eq!(zero_ring.submit(&hal, 0x4400_0000, 64, 1), Err(TdmaError::InvalidRing));
+
+        let mut sched = TdmaScheduler::new(0x3E82_0000, 0x3E83_0000);
+        sched.init_all(&hal);
+        assert_eq!(sched.submit(&hal, 0, 0x4400_1000, 128, 2), Ok(1));
+        assert_eq!(hal.read32(0x3E82_0000), 128 | 0x4000_0000);
+        assert_eq!(hal.read32(tdma_tx_cpu_idx(0)), 1);
+
+        // Bus-hang sentinel (u32::MAX) on tdma_tx_dma_idx must return InvalidRing without advancing sw_idx.
+        hal.write32(tdma_tx_dma_idx(0), u32::MAX);
+        assert!(!sched.rings[0].is_idle(&hal));
+        assert_eq!(sched.submit(&hal, 0, 0x4400_1000, 128, 2), Err(TdmaError::InvalidRing));
+        assert_eq!(sched.rings[0].sw_idx, 1);
+
+        // Bus-hang sentinel (u32::MAX) on DMA_COPY_STATUS must return BusFault instead of false Ok(()).
+        let hal_fault = MockTdmaHal::new(false);
+        hal_fault.write32(regs::DMA_COPY_STATUS, u32::MAX);
+        assert_eq!(
+            bridge_dma_copy(&hal_fault, 3, 0x4000, 0x5000, 64),
+            Err(TdmaError::BusFault)
+        );
     }
 }

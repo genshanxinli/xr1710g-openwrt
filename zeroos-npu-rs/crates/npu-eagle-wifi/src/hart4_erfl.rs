@@ -24,6 +24,8 @@ pub const EAGLE_PG_DESC_CTRL: u32 = 0x0080_0100;
 
 /// RX data ring refill batch and kick cadence.
 pub const ERFL_BUFID_BATCH: usize = 32;
+/// Compact stack chunk size inside `refill_rx_ring_fill` to keep its RV32 callee frame `<= 128 B`.
+const ERFL_RX_FILL_CHUNK: usize = 16;
 pub const ERFL_RX_KICK_BATCH: u32 = 128;
 
 /// MSDU PG ring sizes (power of 2) and kick cadence.
@@ -78,8 +80,10 @@ pub struct ErflStats {
 pub struct ErflState {
     pub rx_cidx: [u32; 2],
     pub rx_gen: [u8; 2],
+    pub rx_didx_cached: [u32; 2],
     pub pg_cidx: [u32; 3],
     pub pg_gen: [u8; 3],
+    pub pg_didx_cached: [u32; 3],
     pub pg_alloc_cursor: u32,
     pub stats: ErflStats,
 }
@@ -90,8 +94,10 @@ impl ErflState {
         Self {
             rx_cidx: [0, 0],
             rx_gen: [1, 1],
+            rx_didx_cached: [u32::MAX, u32::MAX],
             pg_cidx: [0, 0, 0],
             pg_gen: [1, 1, 1],
+            pg_didx_cached: [u32::MAX, u32::MAX, u32::MAX],
             pg_alloc_cursor: 0,
             stats: ErflStats {
                 rx_refilled: 0,
@@ -114,6 +120,111 @@ impl ErflState {
         }
     }
 
+    /// Out-of-line RX data ring refill body (`#[inline(never)]`) with `<= 128 B` RV32 stack frame
+    /// (7 register args + 32 B chunk scratchpad) so it never bloats `poll_hart4_erfl_disjoint`.
+    #[inline(never)]
+    fn refill_rx_ring_fill<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErflConfig,
+        r: usize,
+        reg_base: u32,
+        didx: u32,
+        avail: u32,
+    ) -> u32 {
+        let mut bufids = [0u16; ERFL_RX_FILL_CHUNK];
+        let desc_base = cfg.rx_ring_desc_base[r];
+        let size = cfg.rx_ring_mask[r].wrapping_add(1);
+        let mut cidx = self.rx_cidx[r];
+        if cidx >= size {
+            cidx = 0;
+        }
+        let mut refilled = 0u32;
+        let mut pending_kick = 0u32;
+        let rx_buf_base = cfg.rx_buf_base;
+        let mut gen_bits = ((self.rx_gen[r] & 0x0F) as u32) << 28;
+
+        while refilled < avail {
+            let want = (avail - refilled).min(ERFL_RX_FILL_CHUNK as u32) as usize;
+            let got = match bufids.get_mut(..want) {
+                Some(slice) => cfg.rx_bufid_pool.alloc_batch_fenced(hal, slice),
+                None => 0,
+            };
+            if got == 0 {
+                self.stats.pool_empty = self.stats.pool_empty.wrapping_add(1);
+                break;
+            }
+
+            // Phase 1: write payload/addr/gen words (+0, +8, +12) for the entire batch.
+            let batch_start_cidx = cidx;
+            let mut i = 0usize;
+            while i < got {
+                let bid = bufids[i & (ERFL_RX_FILL_CHUNK - 1)];
+                let pkt_addr = rx_buf_base.wrapping_add((bid as u32) << EAGLE_PKT_BUF_SHIFT);
+                let desc = desc_base.wrapping_add(cidx << 4);
+
+                hal.write32(desc, pkt_addr);
+                hal.write32(desc.wrapping_add(8), (bid as u32) << 16);
+                hal.write32(desc.wrapping_add(12), gen_bits);
+
+                cidx = cidx.wrapping_add(1);
+                if cidx >= size {
+                    cidx = 0;
+                    let next_gen = self.rx_gen[r].wrapping_add(1) & 0x0F;
+                    self.rx_gen[r] = next_gen;
+                    gen_bits = (next_gen as u32) << 28;
+                    self.stats.rx_gen_wraps = self.stats.rx_gen_wraps.wrapping_add(1);
+                }
+
+                i += 1;
+            }
+
+            // Order all batch payload/addr/gen stores before publishing CTRL (DDONE=0).
+            hal.fence_rw();
+
+            // Phase 2: publish CTRL (+4 = EAGLE_RX_DESC_CTRL, clearing DDONE bit 31).
+            let mut pub_cidx = batch_start_cidx;
+            let mut j = 0usize;
+            while j < got {
+                let desc = desc_base.wrapping_add(pub_cidx << 4);
+                hal.write32(desc.wrapping_add(4), EAGLE_RX_DESC_CTRL);
+                pub_cidx = pub_cidx.wrapping_add(1);
+                if pub_cidx >= size {
+                    pub_cidx = 0;
+                }
+                j += 1;
+            }
+
+            refilled = refilled.wrapping_add(got as u32);
+            pending_kick = pending_kick.wrapping_add(got as u32);
+
+            if pending_kick >= ERFL_RX_KICK_BATCH {
+                // `DmaRingOps::ring_write_cidx` already issues `fence rw, rw` on riscv32;
+                // keep the explicit barrier only on non-riscv32 mock HALs.
+                let last_idx = if cidx == 0 { size - 1 } else { cidx - 1 };
+                #[cfg(not(target_arch = "riscv32"))]
+                hal.fence_rw();
+                hal.ring_write_cidx(reg_base, last_idx);
+                self.stats.rx_kicks = self.stats.rx_kicks.wrapping_add(1);
+                pending_kick = 0;
+            }
+        }
+
+        self.rx_cidx[r] = cidx;
+        if cidx == didx {
+            self.rx_didx_cached[r] = u32::MAX;
+        }
+        self.stats.rx_refilled = self.stats.rx_refilled.wrapping_add(refilled);
+        if pending_kick > 0 {
+            let last_idx = if cidx == 0 { size - 1 } else { cidx - 1 };
+            #[cfg(not(target_arch = "riscv32"))]
+            hal.fence_rw();
+            hal.ring_write_cidx(reg_base, last_idx);
+            self.stats.rx_kicks = self.stats.rx_kicks.wrapping_add(1);
+        }
+        refilled
+    }
+
     /// S0 hot path: sweep RX data ring `ring & 1` up to hardware `DIDX`,
     /// batch-allocate 32 BufIDs, write exact C RX descriptor (`+0 = rx_buf_base + (bid << 11)`,
     /// `+4 = 0x0700_0100`, `+8 = bid << 16`, `+12 = (rx_gen & 0xF) << 28`),
@@ -132,20 +243,33 @@ impl ErflState {
         if desc_base == 0 || mask == 0 || budget == 0 {
             return 0;
         }
-        let reg_base = match cfg.hif_base.offset(cfg.rx_ring_reg_off[r]) {
+        let reg_base = match crate::resolve_hif_reg(cfg.hif_base, cfg.rx_ring_reg_off[r]) {
             Some(a) => a,
             None => return 0,
         };
 
         let size = mask.wrapping_add(1);
-        let didx = hal.ring_read_didx(reg_base) & 0xFFFF;
-        if didx >= size {
-            return 0;
-        }
         let mut cidx = self.rx_cidx[r];
         if cidx >= size {
             cidx = 0;
         }
+        let cached = self.rx_didx_cached[r];
+        let didx = if cached < size && cached != cidx {
+            cached
+        } else {
+            let raw_didx = hal.ring_read_didx(reg_base);
+            if raw_didx == u32::MAX {
+                self.rx_didx_cached[r] = u32::MAX;
+                return 0;
+            }
+            let hw_didx = raw_didx & 0xFFFF;
+            if hw_didx >= size {
+                self.rx_didx_cached[r] = u32::MAX;
+                return 0;
+            }
+            self.rx_didx_cached[r] = hw_didx;
+            hw_didx
+        };
         let mut avail = if didx >= cidx {
             didx - cidx
         } else {
@@ -155,74 +279,19 @@ impl ErflState {
             avail = budget;
         }
         if avail == 0 {
+            self.rx_didx_cached[r] = u32::MAX;
             return 0;
         }
 
-        let mut bufids = [0u16; ERFL_BUFID_BATCH];
-        let mut refilled = 0u32;
-        let mut pending_kick = 0u32;
-
-        while refilled < avail {
-            let want = (avail - refilled).min(ERFL_BUFID_BATCH as u32) as usize;
-            let got = match bufids.get_mut(..want) {
-                Some(slice) => cfg.rx_bufid_pool.alloc_batch(hal, slice),
-                None => 0,
-            };
-            if got == 0 {
-                self.stats.pool_empty = self.stats.pool_empty.wrapping_add(1);
-                break;
-            }
-
-            let mut i = 0usize;
-            while i < got {
-                let bid = bufids[i & (ERFL_BUFID_BATCH - 1)];
-                let pkt_addr = cfg
-                    .rx_buf_base
-                    .wrapping_add((bid as u32) << EAGLE_PKT_BUF_SHIFT);
-                let desc = desc_base.wrapping_add(cidx << 4);
-                let gen_bits = ((self.rx_gen[r] & 0x0F) as u32) << 28;
-
-                hal.write32(desc, pkt_addr);
-                hal.write32(desc.wrapping_add(8), (bid as u32) << 16);
-                hal.write32(desc.wrapping_add(12), gen_bits);
-                hal.fence_rw();
-                hal.write32(desc.wrapping_add(4), EAGLE_RX_DESC_CTRL);
-
-                cidx = cidx.wrapping_add(1);
-                if cidx >= size {
-                    cidx = 0;
-                    self.rx_gen[r] = self.rx_gen[r].wrapping_add(1) & 0x0F;
-                    self.stats.rx_gen_wraps = self.stats.rx_gen_wraps.wrapping_add(1);
-                }
-
-                refilled += 1;
-                pending_kick += 1;
-                i += 1;
-            }
-
-            if pending_kick >= ERFL_RX_KICK_BATCH {
-                // Exact C `npu_wifi_eagle_dp.c:2147-2148,2162-2163`: write last-refilled slot.
-                let last_idx = if cidx == 0 { size - 1 } else { cidx - 1 };
-                hal.ring_write_cidx(reg_base, last_idx);
-                self.stats.rx_kicks = self.stats.rx_kicks.wrapping_add(1);
-                pending_kick = 0;
-            }
-        }
-
-        self.rx_cidx[r] = cidx;
-        self.stats.rx_refilled = self.stats.rx_refilled.wrapping_add(refilled);
-        if pending_kick > 0 {
-            let last_idx = if cidx == 0 { size - 1 } else { cidx - 1 };
-            hal.ring_write_cidx(reg_base, last_idx);
-            self.stats.rx_kicks = self.stats.rx_kicks.wrapping_add(1);
-        }
-        refilled
+        self.refill_rx_ring_fill(hal, cfg, r, reg_base, didx, avail)
     }
 
     /// Refill one of the 3 MSDU PG rings (`0`: 256, `1`: 512, `2`: 1024),
-    /// write exact C PG descriptor (`+0 = pg_addr`, `+8 = pg_id << 16`, `+12 = (pg_gen & 0xF) << 28`,
-    /// `fence_rw()`, `+4 = 0x0080_0100`), wrap 4-bit `pg_gen` at slot 0, and kick last-refilled slot
-    /// every 16 + tail.
+    /// batch-allocating up to `ERFL_PG_KICK_BATCH` pages per HW mutex 19 acquisition,
+    /// writing exact C PG descriptor (`+0 = pg_addr`, `+8 = pg_id << 16`, `+12 = (pg_gen & 0xF) << 28`,
+    /// `+4 = 0x0080_0100`), wrapping 4-bit `pg_gen` at slot 0, and kicking
+    /// last-refilled slot with `fence_rw()` every 16 + tail.
+    #[inline(never)]
     pub fn refill_pg_ring<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
         &mut self,
         hal: &H,
@@ -235,62 +304,105 @@ impl ErflState {
         if desc_base == 0 || budget == 0 {
             return 0;
         }
-        let reg_base = match cfg.hif_base.offset(cfg.pg_ring_reg_off[r]) {
+        let reg_base = match crate::resolve_hif_reg(cfg.hif_base, cfg.pg_ring_reg_off[r]) {
             Some(a) => a,
             None => return 0,
         };
 
         let mask = Self::pg_ring_mask(r);
-        let didx_raw = hal.ring_read_didx(reg_base) & 0xFFFF;
-        if didx_raw > mask {
-            return 0;
-        }
-        let didx = didx_raw & mask;
+        let size = mask.wrapping_add(1);
         let mut cidx = self.pg_cidx[r] & mask;
+        let cached = self.pg_didx_cached[r];
+        let didx = if cached < size && cached != cidx {
+            cached
+        } else {
+            // Guard against PCIe L1 SER bus-hang (0xFFFF_FFFF) and out-of-range
+            // `(raw_didx & 0xFFFF) >= size` before updating cached DIDX.
+            let raw_didx = hal.ring_read_didx(reg_base);
+            if raw_didx == u32::MAX {
+                self.pg_didx_cached[r] = u32::MAX;
+                return 0;
+            }
+            let hw_didx = raw_didx & 0xFFFF;
+            if hw_didx >= size {
+                self.pg_didx_cached[r] = u32::MAX;
+                return 0;
+            }
+            self.pg_didx_cached[r] = hw_didx;
+            hw_didx
+        };
         let mut avail = didx.wrapping_sub(cidx) & mask;
         if avail > budget {
             avail = budget;
         }
         if avail == 0 {
+            self.pg_didx_cached[r] = u32::MAX;
             return 0;
         }
 
+        let mut pg_ids = [0u16; ERFL_PG_KICK_BATCH as usize];
         let mut refilled = 0u32;
         let mut pending_kick = 0u32;
+        let mut gen_bits = ((self.pg_gen[r] & 0x0F) as u32) << 28;
 
         while refilled < avail {
-            let pg_id = match cfg
-                .msdu_pg_pool
-                .alloc_one(hal, &mut self.pg_alloc_cursor)
-            {
-                Some(id) => id,
-                None => {
-                    self.stats.pool_empty = self.stats.pool_empty.wrapping_add(1);
-                    break;
-                }
+            let want = (avail - refilled).min(ERFL_PG_KICK_BATCH) as usize;
+            let got = match pg_ids.get_mut(..want) {
+                Some(slice) => cfg
+                    .msdu_pg_pool
+                    .alloc_batch(hal, &mut self.pg_alloc_cursor, slice),
+                None => 0,
             };
-            let pg_addr = cfg.msdu_pg_pool.page_addr(pg_id);
-            let desc = desc_base.wrapping_add(cidx << 4);
-            let gen_bits = ((self.pg_gen[r] & 0x0F) as u32) << 28;
-
-            hal.write32(desc, pg_addr);
-            hal.write32(desc.wrapping_add(8), (pg_id as u32) << 16);
-            hal.write32(desc.wrapping_add(12), gen_bits);
-            hal.fence_rw();
-            hal.write32(desc.wrapping_add(4), EAGLE_PG_DESC_CTRL);
-
-            cidx = cidx.wrapping_add(1) & mask;
-            if cidx == 0 {
-                self.pg_gen[r] = self.pg_gen[r].wrapping_add(1) & 0x0F;
-                self.stats.pg_gen_wraps = self.stats.pg_gen_wraps.wrapping_add(1);
+            if got == 0 {
+                self.stats.pool_empty = self.stats.pool_empty.wrapping_add(1);
+                break;
             }
 
-            refilled += 1;
-            pending_kick += 1;
+            // Phase 1: write payload/addr/gen words (+0, +8, +12) for the entire batch.
+            let batch_start_cidx = cidx;
+            let mut i = 0usize;
+            while i < got {
+                let pg_id = pg_ids[i & ((ERFL_PG_KICK_BATCH as usize) - 1)];
+                let pg_addr = cfg.msdu_pg_pool.page_addr(pg_id);
+                let desc = desc_base.wrapping_add(cidx << 4);
+
+                hal.write32(desc, pg_addr);
+                hal.write32(desc.wrapping_add(8), (pg_id as u32) << 16);
+                hal.write32(desc.wrapping_add(12), gen_bits);
+
+                cidx = cidx.wrapping_add(1) & mask;
+                if cidx == 0 {
+                    let next_gen = self.pg_gen[r].wrapping_add(1) & 0x0F;
+                    self.pg_gen[r] = next_gen;
+                    gen_bits = (next_gen as u32) << 28;
+                    self.stats.pg_gen_wraps = self.stats.pg_gen_wraps.wrapping_add(1);
+                }
+
+                i += 1;
+            }
+
+            // Order all batch payload/addr/gen stores before publishing CTRL (DDONE=0).
+            hal.fence_rw();
+
+            // Phase 2: publish CTRL (+4 = EAGLE_PG_DESC_CTRL, clearing DDONE bit 31).
+            let mut pub_cidx = batch_start_cidx;
+            let mut j = 0usize;
+            while j < got {
+                let desc = desc_base.wrapping_add(pub_cidx << 4);
+                hal.write32(desc.wrapping_add(4), EAGLE_PG_DESC_CTRL);
+                pub_cidx = pub_cidx.wrapping_add(1) & mask;
+                j += 1;
+            }
+
+            refilled = refilled.wrapping_add(got as u32);
+            pending_kick = pending_kick.wrapping_add(got as u32);
 
             if pending_kick >= ERFL_PG_KICK_BATCH {
-                // Exact C `npu_wifi_eagle_dp.c:1985-1986,2021-2022`: write last-refilled slot.
+                // `DmaRingOps::ring_write_cidx` already issues `fence rw, rw` on riscv32;
+                // keep the explicit barrier only on non-riscv32 mock HALs.
                 let last_idx = cidx.wrapping_sub(1) & mask;
+                #[cfg(not(target_arch = "riscv32"))]
+                hal.fence_rw();
                 hal.ring_write_cidx(reg_base, last_idx);
                 self.stats.pg_kicks = self.stats.pg_kicks.wrapping_add(1);
                 pending_kick = 0;
@@ -298,9 +410,14 @@ impl ErflState {
         }
 
         self.pg_cidx[r] = cidx;
+        if cidx == didx {
+            self.pg_didx_cached[r] = u32::MAX;
+        }
         self.stats.pg_refilled = self.stats.pg_refilled.wrapping_add(refilled);
         if pending_kick > 0 {
             let last_idx = cidx.wrapping_sub(1) & mask;
+            #[cfg(not(target_arch = "riscv32"))]
+            hal.fence_rw();
             hal.ring_write_cidx(reg_base, last_idx);
             self.stats.pg_kicks = self.stats.pg_kicks.wrapping_add(1);
         }

@@ -4,7 +4,7 @@
 use core::mem::{offset_of, size_of};
 
 use npu_abi_spec::ctl::RoWindow;
-use npu_hal_iface::{regs, CacheOps, MmioOps};
+use npu_hal_iface::{regs, CacheOps, HwMutexOps, MmioOps};
 use npu_sram::{NDBG_BASE, NDBG_END, NDBG_SIZE};
 
 pub const NDBG_BASE_FIXED: u32 = regs::NDBG_BASE_FIXED;
@@ -479,17 +479,67 @@ impl NdbgWindow {
         self.base + off::CNT_BASE + ((counter as u32) << 2)
     }
 
+    /// Non-atomic best-effort counter increment for single-writer hart counters.
+    ///
+    /// Note: AN7581 Andes N25F has `RV32A = 0` (no hardware atomic RMW instructions).
+    /// For counters shared across multiple harts, use [`Self::inc_counter_locked`] /
+    /// [`Self::add_counter_locked`] guarded by a hardware mutex slot.
     #[inline(always)]
     pub fn inc_counter<H: MmioOps>(&self, hal: &H, counter: NdbgCounter) -> u32 {
         self.add_counter(hal, counter, 1)
     }
 
+    /// Non-atomic best-effort counter add for single-writer hart counters (`RV32A = 0`).
+    /// For multi-hart shared counters, use [`Self::add_counter_locked`].
     #[inline(always)]
     pub fn add_counter<H: MmioOps>(&self, hal: &H, counter: NdbgCounter, delta: u32) -> u32 {
         let addr = self.counter_addr(counter);
         let next = hal.read32(addr).wrapping_add(delta);
         hal.write32(addr, next);
         next
+    }
+
+    /// Hardware-mutex-serialized counter add for multi-hart shared NDBG counters
+    /// on AN7581 (`RV32A = 0`). Returns `Some(new_val)` if `mutex_slot` was acquired
+    /// within `max_spins`, or `None` on lock contention timeout (never hangs).
+    #[inline]
+    pub fn add_counter_locked<H: MmioOps + CacheOps + HwMutexOps>(
+        &self,
+        hal: &H,
+        mutex_slot: u8,
+        max_spins: u32,
+        counter: NdbgCounter,
+        delta: u32,
+    ) -> Option<u32> {
+        let mut spins = 0u32;
+        let _guard = loop {
+            if let Some(g) = hal.try_lock(mutex_slot) {
+                break g;
+            }
+            spins = spins.wrapping_add(1);
+            if spins >= max_spins {
+                return None;
+            }
+        };
+        hal.rmb();
+        let addr = self.counter_addr(counter);
+        let next = hal.read32(addr).wrapping_add(delta);
+        hal.write32(addr, next);
+        hal.wmb();
+        drop(_guard);
+        Some(next)
+    }
+
+    /// Hardware-mutex-serialized `+1` increment for multi-hart shared NDBG counters.
+    #[inline]
+    pub fn inc_counter_locked<H: MmioOps + CacheOps + HwMutexOps>(
+        &self,
+        hal: &H,
+        mutex_slot: u8,
+        max_spins: u32,
+        counter: NdbgCounter,
+    ) -> Option<u32> {
+        self.add_counter_locked(hal, mutex_slot, max_spins, counter, 1)
     }
 
     #[inline(always)]
@@ -502,7 +552,11 @@ impl NdbgWindow {
         hal.read32(self.counter_addr(counter))
     }
 
-    pub fn trace<H: MmioOps>(
+    /// Appends one 16-byte trace record for `hart`.
+    /// Publishes payload words (`tick, id, a, b`) FIRST, issues `hal.wmb()`,
+    /// and updates `HART_TRACE_WR` strictly LAST so the ARM host never reads a
+    /// half-written trace slot.
+    pub fn trace<H: MmioOps + CacheOps>(
         &self,
         hal: &H,
         hart: u8,
@@ -519,7 +573,6 @@ impl NdbgWindow {
             return false;
         }
         let wr = hal.read32(hb + off::HART_TRACE_WR);
-        hal.write32(hb + off::HART_TRACE_WR, wr.wrapping_add(1));
         let slot = wr & ((NDBG_TRACE_DEPTH as u32) - 1);
         let entry_addr = self.base
             + off::TRACE_BASE
@@ -529,6 +582,8 @@ impl NdbgWindow {
         hal.write32(entry_addr + 4, id);
         hal.write32(entry_addr + 8, a);
         hal.write32(entry_addr + 12, b);
+        hal.wmb();
+        hal.write32(hb + off::HART_TRACE_WR, wr.wrapping_add(1));
         true
     }
     pub fn read_trace<H: MmioOps>(&self, hal: &H, hart: u8, slot: usize) -> Option<NdbgTrace> {
@@ -721,5 +776,104 @@ mod tests {
         assert_eq!(ndbg.poll_and_service(&hal, 3, 0), Some(NdbgStatus::Ok));
         assert_eq!(ndbg.read_counter(&hal, NdbgCounter::WifiTxPkts), 0);
         assert_eq!(ndbg.read_hart(&hal, 0).unwrap().trace_wr, 0);
+    }
+
+    #[test]
+    fn ndbg_trace_writes_payload_before_wr_with_wmb_and_locked_counter() {
+        extern crate std;
+        use std::vec::Vec;
+
+        #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+        enum Ev {
+            Write(u32, u32),
+            Wmb,
+            Lock(u32),
+            Unlock(u32),
+        }
+
+        struct OrderedHal {
+            mem: RefCell<[u32; NDBG_WORDS]>,
+            log: RefCell<Vec<Ev>>,
+            locked: RefCell<bool>,
+        }
+        impl OrderedHal {
+            fn new() -> Self {
+                Self {
+                    mem: RefCell::new([0; NDBG_WORDS]),
+                    log: RefCell::new(Vec::new()),
+                    locked: RefCell::new(false),
+                }
+            }
+        }
+        impl MmioOps for OrderedHal {
+            fn read32(&self, addr: u32) -> u32 {
+                self.mem.borrow()[((addr - NDBG_BASE_FIXED) >> 2) as usize]
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.mem.borrow_mut()[((addr - NDBG_BASE_FIXED) >> 2) as usize] = val;
+                self.log.borrow_mut().push(Ev::Write(addr, val));
+            }
+        }
+        impl CacheOps for OrderedHal {
+            fn fence_rw(&self) {}
+            fn wmb(&self) {
+                self.log.borrow_mut().push(Ev::Wmb);
+            }
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+        struct OrderedGuard<'a> {
+            hal: &'a OrderedHal,
+            slot: u8,
+        }
+        impl<'a> Drop for OrderedGuard<'a> {
+            fn drop(&mut self) {
+                *self.hal.locked.borrow_mut() = false;
+                self.hal.log.borrow_mut().push(Ev::Unlock(self.slot as u32));
+            }
+        }
+        impl<'a> npu_hal_iface::HwMutexGuard for OrderedGuard<'a> {
+            fn mutex_id(&self) -> u8 {
+                self.slot
+            }
+        }
+        impl HwMutexOps for OrderedHal {
+            type Guard<'a> = OrderedGuard<'a>;
+            fn try_lock(&self, slot: u8) -> Option<Self::Guard<'_>> {
+                let mut l = self.locked.borrow_mut();
+                if *l {
+                    None
+                } else {
+                    *l = true;
+                    self.log.borrow_mut().push(Ev::Lock(slot as u32));
+                    Some(OrderedGuard { hal: self, slot })
+                }
+            }
+        }
+
+        let hal = OrderedHal::new();
+        let ndbg = NdbgWindow::new();
+        ndbg.init(&hal, b"v2");
+        ndbg.set_trace_mask(&hal, NdbgSubsys::Mbox.mask_bit());
+        hal.log.borrow_mut().clear();
+
+        assert!(ndbg.trace(&hal, 2, NdbgSubsys::Mbox, 0x42, 0x11, 0x22, 1234));
+        let entry_addr = NDBG_BASE_FIXED + off::TRACE_BASE + (2 * NDBG_TRACE_DEPTH as u32) * off::TRACE_STRIDE;
+        let wr_addr = NDBG_BASE_FIXED + off::HART_BASE + 2 * off::HART_STRIDE + off::HART_TRACE_WR;
+        let log = hal.log.borrow();
+        let wmb_pos = log.iter().position(|&e| e == Ev::Wmb).expect("trace must issue wmb()");
+        let wr_pos = log.iter().position(|&e| e == Ev::Write(wr_addr, 1)).expect("trace must publish wr");
+        let payload_last = log
+            .iter()
+            .rposition(|&e| matches!(e, Ev::Write(a, _) if a >= entry_addr && a <= entry_addr + 12))
+            .expect("trace must write payload");
+        assert!(payload_last < wmb_pos && wmb_pos < wr_pos);
+        drop(log);
+
+        // Verify locked counter acquires/releases mutex and returns None on contention timeout.
+        hal.log.borrow_mut().clear();
+        assert_eq!(ndbg.add_counter_locked(&hal, 3, 8, NdbgCounter::MboxErrs, 5), Some(5));
+        assert_eq!(ndbg.inc_counter_locked(&hal, 3, 8, NdbgCounter::MboxErrs), Some(6));
+        *hal.locked.borrow_mut() = true;
+        assert_eq!(ndbg.inc_counter_locked(&hal, 3, 4, NdbgCounter::MboxErrs), None);
     }
 }

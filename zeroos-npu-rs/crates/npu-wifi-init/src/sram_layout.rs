@@ -17,6 +17,23 @@ pub const PCIE1_WIN_END: u32 = 0x1FC2_8034;
 pub const PCIE2_WIN_BASE: u32 = 0x1FC4_8030;
 pub const PCIE2_WIN_END: u32 = 0x1FC4_8034;
 
+/// AN7581 TDMA MMIO registers & geometry (`ClankerNPU/npu_wifi.h:17-57`, `npu_tdma.c:385-563`).
+pub const TDMA_TX_RING0_BASE: u32 = 0x1FB5_0800;
+pub const TDMA_TX_RING0_CFG: u32 = 0x1FB5_0804;
+pub const TDMA_TX_RING0_IDX: u32 = 0x1FB5_0808;
+pub const TDMA_GLB_CFG: u32 = 0x1FB5_0A04;
+pub const TDMA_INT_CFG0: u32 = 0x1FB5_0A28;
+pub const TDMA_INT_CFG1: u32 = 0x1FB5_0A2C;
+pub const TDMA_WIFI_BUF_CFG: u32 = 0x1FB5_0FE8;
+pub const TDMA_FC_CFG0: u32 = 0x1FB5_21F0;
+pub const TDMA_FC_CFG2: u32 = 0x1FB5_2230;
+pub const TDMA_RX_CFG: u32 = 0x1FB5_4710;
+pub const TDMA_TX_RING0_DESCS: u32 = 2_048;
+pub const TDMA_RX_RINGS: usize = 2;
+pub const TDMA_RX_RING_DESCS: u32 = 1_024;
+pub const TDMA_RX_DESC_SIZE: u32 = 32;
+pub const TDMA_RX_RING_STRIDE: u32 = 0x8000;
+
 /// Eagle ring indices carried in `WlanMboxHeader::ifindex` (`ClankerNPU/npu_wifi.h:284-294`).
 pub const EAGLE_RING_RX0: u8 = 0;
 pub const EAGLE_RING_RX1: u8 = 1;
@@ -66,13 +83,13 @@ pub const MT7996_RING_DESC_OFFSETS: [u32; 9] = [
 /// Well-known Buffer SRAM `addr_type` IDs from `npu-sram` and `ClankerNPU/npu_sram.c`.
 pub mod sram_type {
     pub const PCIE_DESC_BLOCK: u16 = 1;
-    pub const TXQ_RING: u16 = 2;
-    pub const MSEG_RING: u16 = 3;
+    pub const TXQ_RING0: u16 = 2;
+    pub const TXQ_RING1: u16 = 3;
     pub const DBG_CNT_5G: u16 = 9;
     pub const DBG_CNT_2G: u16 = 10;
     pub const DBG_CNT_TRI: u16 = 11;
-    pub const HOST_IN_RING: u16 = 14;
-    pub const HOST_OUT_RING: u16 = 15;
+    pub const MSEG_RING0: u16 = 14;
+    pub const MSEG_RING1: u16 = 15;
     pub const TX_STAGE_RING0: u16 = 16;
     pub const TX_STAGE_RING1: u16 = 17;
     pub const TX_TOKEN_POOL: u16 = 18;
@@ -84,6 +101,8 @@ pub mod sram_type {
     pub const MSDU_PG_BITMAP: u16 = 29;
     pub const JUMBO_STACK_POOL: u16 = 31;
     pub const STA_Q41: u16 = 41;
+    pub const TDMA_TX_RING: u16 = 132;
+    pub const TDMA_RX_RING: u16 = 133;
     pub const RX_BUFID_POOL: u16 = 138;
 }
 
@@ -128,13 +147,11 @@ pub const fn eagle_ring_desc_base(pcie_desc_base: u32, ring_id: u32) -> u32 {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EagleSramMap {
     pub pcie_desc_base: u32,
-    pub txq_base: u32,
-    pub mseg_base: u32,
+    pub txq_base: [u32; 2],
+    pub mseg_base: [u32; 2],
     pub dbg_cnt_2g: u32,
     pub dbg_cnt_5g: u32,
     pub dbg_cnt_tri: u32,
-    pub host_in_base: u32,
-    pub host_out_base: u32,
     pub tx_stage_base: [u32; 2],
     pub tx_token_pool_base: u32,
     pub tx_jumbo_stack_base: u32,
@@ -144,6 +161,8 @@ pub struct EagleSramMap {
     pub tx_buf_state_base: u32,
     pub msdu_pg_bitmap_base: u32,
     pub sta_q41_base: u32,
+    pub tdma_tx_ring_base: u32,
+    pub tdma_rx_ring_base: u32,
     pub rx_bufid_pool_base: u32,
 }
 
@@ -151,20 +170,24 @@ impl EagleSramMap {
     /// Canonical AN7581 Buffer SRAM layout derived from `npu-sram`.
     pub const fn default_an7581() -> Self {
         // TX token pool block (type 18, 0x6800 B = 26,624 B) holds 13,056 normal u16 slots
-        // (12 + 26,112 = 26,124 B = 0x660C B <= 0x6800 B). The isolated 256-entry jumbo stack
-        // (4 + 512 = 516 B = 0x204 B) lives in dedicated block type 31 (0x620 B aligned) so
-        // there is zero overlap with normal tokens or type 22 ICV error table.
+        // (12 + 26,112 = 26,124 B = 0x660C B <= 0x6800 B). The isolated 128-pair jumbo stack
+        // + 128-bit double-free bitmap (4 + 256 + 16 = 276 B = 0x114 B) lives in dedicated
+        // block type 31 (0x620 B aligned) so there is zero overlap with normal tokens or type 22 ICV error table.
         let tx_token_pool_base = sram_block_addr(sram_type::TX_TOKEN_POOL);
         let tx_jumbo_stack_base = sram_block_addr(sram_type::JUMBO_STACK_POOL);
         Self {
             pcie_desc_base: sram_block_addr(sram_type::PCIE_DESC_BLOCK),
-            txq_base: sram_block_addr(sram_type::TXQ_RING),
-            mseg_base: sram_block_addr(sram_type::MSEG_RING),
+            txq_base: [
+                sram_block_addr(sram_type::TXQ_RING0),
+                sram_block_addr(sram_type::TXQ_RING1),
+            ],
+            mseg_base: [
+                sram_block_addr(sram_type::MSEG_RING0),
+                sram_block_addr(sram_type::MSEG_RING1),
+            ],
             dbg_cnt_2g: sram_block_addr(sram_type::DBG_CNT_2G),
             dbg_cnt_5g: sram_block_addr(sram_type::DBG_CNT_5G),
             dbg_cnt_tri: sram_block_addr(sram_type::DBG_CNT_TRI),
-            host_in_base: sram_block_addr(sram_type::HOST_IN_RING),
-            host_out_base: sram_block_addr(sram_type::HOST_OUT_RING),
             tx_stage_base: [
                 sram_block_addr(sram_type::TX_STAGE_RING0),
                 sram_block_addr(sram_type::TX_STAGE_RING1),
@@ -177,6 +200,8 @@ impl EagleSramMap {
             tx_buf_state_base: sram_block_addr(sram_type::TX_BUF_STATE),
             msdu_pg_bitmap_base: sram_block_addr(sram_type::MSDU_PG_BITMAP),
             sta_q41_base: sram_block_addr(sram_type::STA_Q41),
+            tdma_tx_ring_base: sram_block_addr(sram_type::TDMA_TX_RING),
+            tdma_rx_ring_base: sram_block_addr(sram_type::TDMA_RX_RING),
             rx_bufid_pool_base: sram_block_addr(sram_type::RX_BUFID_POOL),
         }
     }
@@ -186,8 +211,10 @@ const _: () = {
     let m = EagleSramMap::default_an7581();
     let end = BUFFER_SRAM_BASE + BUFFER_SRAM_SIZE;
     assert!(m.pcie_desc_base >= BUFFER_SRAM_BASE && m.pcie_desc_base < end);
-    assert!(m.txq_base >= BUFFER_SRAM_BASE && m.txq_base < end);
-    assert!(m.mseg_base >= BUFFER_SRAM_BASE && m.mseg_base < end);
+    assert!(m.txq_base[0] >= BUFFER_SRAM_BASE && m.txq_base[0] < end);
+    assert!(m.txq_base[1] >= BUFFER_SRAM_BASE && m.txq_base[1] < end);
+    assert!(m.mseg_base[0] >= BUFFER_SRAM_BASE && m.mseg_base[0] < end);
+    assert!(m.mseg_base[1] >= BUFFER_SRAM_BASE && m.mseg_base[1] < end);
     assert!(m.dbg_cnt_2g >= BUFFER_SRAM_BASE && m.dbg_cnt_2g < end);
     assert!(m.dbg_cnt_5g >= BUFFER_SRAM_BASE && m.dbg_cnt_5g < end);
     assert!(m.dbg_cnt_tri >= BUFFER_SRAM_BASE && m.dbg_cnt_tri < end);
@@ -199,11 +226,25 @@ const _: () = {
     assert!(m.txdone_ids_base >= BUFFER_SRAM_BASE && m.txdone_ids_base < end);
     assert!(m.msdu_pg_bitmap_base >= BUFFER_SRAM_BASE && m.msdu_pg_bitmap_base < end);
     assert!(m.sta_q41_base >= BUFFER_SRAM_BASE && m.sta_q41_base < end);
+    assert!(m.tdma_tx_ring_base >= BUFFER_SRAM_BASE && m.tdma_tx_ring_base + 0x10000 <= m.tdma_rx_ring_base);
+    assert!(m.tdma_rx_ring_base + 0x10000 <= m.rx_bufid_pool_base);
+    assert!(TDMA_RX_RING_DESCS * TDMA_RX_DESC_SIZE == TDMA_RX_RING_STRIDE);
+    assert!(TDMA_RX_RING_STRIDE * (TDMA_RX_RINGS as u32) == 0x10000);
+    assert!(TDMA_TX_RING0_DESCS * 32 == 0x10000);
     assert!(m.rx_bufid_pool_base >= BUFFER_SRAM_BASE && m.rx_bufid_pool_base < end);
-    // Disjointness proofs: normal token pool (0x660C B) does not touch ICV table,
-    // and jumbo stack (0x204 B) fits strictly inside block type 31 (0x620 B).
-    assert!(m.tx_token_pool_base + 0x660C <= m.icv_err_table);
+    // Disjointness & L1 SER clear-span proofs:
+    // - normal token pool (0x660E B) does not touch ICV table,
+    // - 128-pair jumbo stack + 128-bit bitmap (0x114 B) fits strictly inside block type 31 (0x620 B),
+    // - TX staging rings (type 16/17) hold 512 x 16 B = 0x2000 B each without overlapping,
+    // - TX buf_state (type 28) holds TX_TOKEN_COUNT x u16 = 0x6800 B without touching MSDU PG bitmap.
+    assert!(m.tx_token_pool_base + 0x660E <= m.icv_err_table);
     assert!(m.tx_jumbo_stack_base >= m.icv_err_table + 0x1020);
-    assert!(m.tx_jumbo_stack_base + 0x204 <= m.tx_jumbo_stack_base + align_up_32(0x601));
+    assert!(
+        m.tx_jumbo_stack_base + npu_eagle_wifi::TxTokenPool::JUMBO_REGION_BYTES
+            <= m.tx_jumbo_stack_base + align_up_32(0x601)
+    );
+    assert!(m.tx_stage_base[0] + 512 * 16 <= m.tx_stage_base[1]);
+    assert!(m.tx_stage_base[1] + 512 * 16 <= m.tx_token_pool_base);
+    assert!(m.tx_buf_state_base + npu_eagle_wifi::TX_TOKEN_COUNT * 2 <= m.msdu_pg_bitmap_base);
     assert!(m.rx_bufid_pool_base + 12 + RX_BUFID_SRAM_CAPACITY * 2 <= m.sta_q41_base);
 };

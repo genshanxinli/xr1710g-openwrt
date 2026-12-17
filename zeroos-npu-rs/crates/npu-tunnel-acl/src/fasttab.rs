@@ -1,208 +1,216 @@
-//! FastTable 16 KiB SipHash-2-4 ACL Engine (Hart 5).
+//! FastTable 16 KiB CIDR/ACL & Stateless SipHash-2-4 SYN-Cookie Engine (Hart 5).
 //!
-//! Aligned with `ClankerNPU/npu_fasttab.h` and `npu_fasttab.c`:
-//! - Strict 16 KiB window at `FASTTAB_PHYS = 0x841A7400` (uncached alias `FASTTAB_BASE = 0x441A7400`,
+//! Strictly aligned with `ClankerNPU/npu_fasttab.h`, `ClankerNPU/npu_fasttab.c`,
+//! and `npu-abi-spec/src/w3.rs`:
+//! - Fixed 16 KiB slab at `FASTTAB_PHYS = 0x841A7400` (uncached alias `FASTTAB_BASE = 0x441A7400`,
 //!   `FASTTAB_SIZE = 0x4000`):
-//!   - `+0x0000..+0x0100` (256 B): Header (`"FT16"`, version, generation, active counts, stats, SipHash key)
-//!   - `+0x0100..+0x26C0` (9,664 B): 302 IPv4 buckets × 4 ways × 8 B (`tag_hi: u32`, `meta: u32`)
-//!   - `+0x26C0..+0x3AC0` (5,120 B): 80 IPv6 buckets × 4 ways × 16 B (`tag: u64`, `meta: u32`, `hits: u32`)
-//!   - Total = 15,040 B <= 16,384 B (`0x4000`), enforced by compile-time assertions on both layout and `size_of::<FastTable>()`.
-//! - 64-byte command block parsed from DRAM (`0x84000000..0x841FFFFF`, 64-byte aligned)
-//! - MIB handshake: `MIB17` (FT_CAP), `MIB18` (FT_CMD_PHYS), `MIB19` (FT_DOORBELL),
-//!   `MIB20` (FT_ACK), `MIB28` (FT_STATE), `MIB29` (FT_COUNTERS)
+//!   - `+0x0000..+0x0100` (256 B): `ft_hdr` (`magic = 0x4654_3100`, `version = 1`, `flags`,
+//!     dynamic v4/v6 layout, prefix-length tables, `key_cur`/`key_prev`/`key_gen`, `counters[24]`)
+//!   - `+0x0100..+0x4000` (16,128 B): 4-way IPv4 (`8 B` slot) + 4-way IPv6 (`20 B` slot) slab
+//!     (default `cap_kb = 16, v4_pct = 60` => `v4_buckets = 302`, `v6_buckets = 80`)
+//! - 64-byte command block (`ft_cmd`) strictly confined to the dedicated host command window
+//!   `FT_CMD_WIN_BASE..FT_CMD_WIN_END` (`0x8414_0000..0x8418_0000`, 64-byte aligned), accessed
+//!   via uncached DRAM alias `(phys & 0x3FFF_FFFF) | 0x4000_0000` (never `0xFC2` cache ops).
+//! - MIB handshake:
+//!   - `MIB17` (`NPU_MIB_FT_CAP`): `0x4654_0110` (`(0x4654 << 16) | (1 << 8) | 16`)
+//!   - `MIB18` (`NPU_MIB_FT_CMD_PHYS`): host physical command block address
+//!   - `MIB19` (`NPU_MIB_FT_DOORBELL`): non-zero host sequence number
+//!   - `MIB20` (`NPU_MIB_FT_ACK`): raw `seq`, written strictly LAST after slab + cmd store +
+//!     header sync + MIB28/29 sync + `fence_rw()`
+//!   - `MIB28` (`NPU_MIB_FT_STATE`): `(generation << 8) | (flags & 0xFF)`
+//!   - `MIB29` (`NPU_MIB_FT_COUNTERS`): `((drops & 0xFFFF) << 16) | (hits & 0xFFFF)`
 //! - Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero panics, zero heap.
 
 use npu_hal_iface::{regs, CacheOps, MmioOps};
 
-pub const FT_HDR_MAGIC: u32 = 0x4654_3136; // "FT16"
-pub const FT_CAP_MAGIC: u32 = 0x4654_0001; // "FT" + v1
+pub const FT_HDR_MAGIC: u32 = 0x4654_3100; // "FT1\0" (ClankerNPU FT_MAGIC)
+pub const FT_CAP_MAGIC_HI: u32 = 0x4654; // "FT"
+pub const FT_CAP_VERSION: u32 = 1;
+pub const FT_CAP_KB: u32 = 16;
+pub const FT_CAP_MAGIC: u32 = (FT_CAP_MAGIC_HI << 16) | (FT_CAP_VERSION << 8) | (FT_CAP_KB & 0xFF);
 pub const FT_CMD_MAGIC: u32 = 0x4654_4331; // "FTC1"
-pub const FT_VERSION: u32 = 1;
+pub const FT_VERSION: u16 = 1;
 pub const FT_CMD_BYTES: u32 = 64;
+pub const FT_DEFAULT_V4_PCT: u32 = 60;
+pub const FT_DEFAULT_SEED: u32 = 0x9E37_79B9;
+
+/// Dedicated host-shared 64 B command window (`0x8414_0000..0x8418_0000`).
+/// Excludes NPU firmware/stacks (`0x8400_0000..0x8404_0000`), DP Arena (`0x8404_0000..0x8414_0000`),
+/// and NPU private control pages/BSS (`0x8418_0000..0x8420_0000`).
+pub const FT_CMD_WIN_BASE: u32 = 0x8414_0000;
+pub const FT_CMD_WIN_END: u32 = 0x8418_0000;
 
 pub const FT_HDR_BYTES: u32 = 0x0100; // 256 B
-pub const FT_V4_BUCKETS: usize = 302;
-pub const FT_V6_BUCKETS: usize = 80;
+pub const FT_SLAB_BYTES: usize = (regs::FASTTAB_SIZE - FT_HDR_BYTES) as usize; // 16,128 B
 pub const FT_WAYS: usize = 4;
-pub const FT_V4_ENTRY_BYTES: u32 = 8;
-pub const FT_V6_ENTRY_BYTES: u32 = 16;
-pub const FT_V4_TABLE_OFF: u32 = FT_HDR_BYTES;
-pub const FT_V6_TABLE_OFF: u32 =
-    FT_V4_TABLE_OFF + (FT_V4_BUCKETS as u32) * (FT_WAYS as u32) * FT_V4_ENTRY_BYTES;
-pub const FT_TOTAL_WINDOW_BYTES: u32 =
-    FT_V6_TABLE_OFF + (FT_V6_BUCKETS as u32) * (FT_WAYS as u32) * FT_V6_ENTRY_BYTES;
+pub const FT_V4_SLOT_SIZE: u32 = 8;
+pub const FT_V6_SLOT_SIZE: u32 = 20;
+pub const FT_V4_BUCKET_BYTES: u32 = FT_V4_SLOT_SIZE * (FT_WAYS as u32); // 32 B
+pub const FT_V6_BUCKET_BYTES: u32 = FT_V6_SLOT_SIZE * (FT_WAYS as u32); // 80 B
+pub const FT_DEFAULT_V4_BUCKETS: u32 = 302;
+pub const FT_DEFAULT_V6_BUCKETS: u32 = 80;
+pub const FT_MAX_V4_LENS: usize = 8;
+pub const FT_MAX_V6_LENS: usize = 4;
+pub const FT_DOMAINS: usize = 3;
+pub const FT_NCOUNTERS: usize = 24;
 
-pub const FT_ACK_OK: u32 = 0x0000_0000;
-pub const FT_ACK_ERR_BAD_ADDR: u32 = 0xE001_0000;
-pub const FT_ACK_ERR_BAD_MAGIC: u32 = 0xE002_0000;
-pub const FT_ACK_ERR_BAD_VER: u32 = 0xE003_0000;
-pub const FT_ACK_ERR_BAD_OP: u32 = 0xE004_0000;
-pub const FT_ACK_ERR_FULL: u32 = 0xE005_0000;
-pub const FT_ACK_ERR_NOT_FOUND: u32 = 0xE006_0000;
+pub const FT_DOM_DIRECT: u32 = 0;
+pub const FT_DOM_ACL_SRC: u32 = 1;
+pub const FT_DOM_ACL_DST: u32 = 2;
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FastTabAction {
-    Allow = 0,
-    Drop = 1,
-    MarkDscp = 2,
-    RateLimit = 3,
-}
+pub const FT_F_ENABLED: u16 = 1 << 0;
+pub const FT_F_COOKIE_GATE: u16 = 1 << 1;
+pub const FT_F_KEYS_VALID: u16 = 1 << 2;
+pub const FT_F_DIRECT_OK: u16 = 1 << 3;
 
-impl FastTabAction {
-    #[inline]
-    pub const fn from_u8(v: u8) -> Self {
-        match v & 0x03 {
-            0 => Self::Allow,
-            1 => Self::Drop,
-            2 => Self::MarkDscp,
-            _ => Self::RateLimit,
-        }
-    }
-}
+pub const FT_META_VALID: u16 = 1 << 10;
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+pub const FT_C_V4_ENTRIES: usize = 0;
+pub const FT_C_V6_ENTRIES: usize = 1;
+pub const FT_C_INSERTS: usize = 2;
+pub const FT_C_DELETES: usize = 3;
+pub const FT_C_FLUSHES: usize = 4;
+pub const FT_C_LOOKUPS: usize = 5;
+pub const FT_C_HITS: usize = 6;
+pub const FT_C_DROPS: usize = 7;
+pub const FT_C_DIRECT: usize = 8;
+pub const FT_C_MISSES: usize = 9;
+pub const FT_C_DISABLED: usize = 10;
+pub const FT_C_BUCKET_FULL: usize = 11;
+pub const FT_C_BADPKT: usize = 12;
+pub const FT_C_COOKIE_OK: usize = 13;
+pub const FT_C_COOKIE_BAD: usize = 14;
+pub const FT_C_CMDS: usize = 15;
+pub const FT_C_CMD_ERR: usize = 16;
+pub const FT_C_KEY_ROT: usize = 17;
+pub const FT_C_LEN_FULL: usize = 18;
+pub const FT_C_COLLISIONS: usize = 19;
+pub const FT_C_EGRESS_BUSY: usize = 20;
+pub const FT_C_EGRESS_DROP: usize = 21;
+pub const FT_C_POLL_PKTS: usize = 22;
+pub const FT_C_HOST: usize = 23;
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[repr(u32)]
+pub enum FastTabAction {
+    Host = 0,
+    Direct = 1,
+    Drop = 2,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u16)]
 pub enum FastTabOp {
-    Nop = 0,
-    AddV4 = 1,
-    DelV4 = 2,
-    AddV6 = 3,
-    DelV6 = 4,
-    Flush = 5,
-    SetKey = 6,
-    GetStats = 7,
+    GetInfo = 1,
+    Insert = 2,
+    Delete = 3,
+    Flush = 4,
+    SetEnabled = 5,
+    SetLayout = 6,
+    SetKey = 7,
+    SetCookieGate = 8,
+    GetStats = 9,
+    Lookup = 10,
+    PruneLens = 11,
+    SetDirect = 12,
 }
 
 impl FastTabOp {
     #[inline]
-    pub const fn from_u32(v: u32) -> Option<Self> {
+    pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
-            0 => Some(Self::Nop),
-            1 => Some(Self::AddV4),
-            2 => Some(Self::DelV4),
-            3 => Some(Self::AddV6),
-            4 => Some(Self::DelV6),
-            5 => Some(Self::Flush),
-            6 => Some(Self::SetKey),
-            7 => Some(Self::GetStats),
+            1 => Some(Self::GetInfo),
+            2 => Some(Self::Insert),
+            3 => Some(Self::Delete),
+            4 => Some(Self::Flush),
+            5 => Some(Self::SetEnabled),
+            6 => Some(Self::SetLayout),
+            7 => Some(Self::SetKey),
+            8 => Some(Self::SetCookieGate),
+            9 => Some(Self::GetStats),
+            10 => Some(Self::Lookup),
+            11 => Some(Self::PruneLens),
+            12 => Some(Self::SetDirect),
             _ => None,
         }
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(i32)]
 pub enum FastTabError {
-    BadAlignmentOrRange,
-    BadMagic,
-    BadVersion,
-    BadOpcode,
-    BucketFull,
-    NotFound,
+    BadArg = 1,
+    NoSpc = 2,
+    NotFound = 3,
+    Busy = 4,
+    Disabled = 5,
+    Unsup = 6,
+    Io = 7,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub struct FastTabDecision {
-    pub matched: bool,
-    pub action: FastTabAction,
-    pub dscp_or_tag: u8,
-    pub rule_id: u16,
+impl FastTabError {
+    #[inline]
+    pub const fn to_wire_status(self) -> u32 {
+        (-(self as i32)) as u32
+    }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct FastTabCmd {
     pub magic: u32,
-    pub version: u32,
-    pub op: u32,
+    pub version: u16,
+    pub opcode: u16,
     pub seq: u32,
-    pub src_ip: [u32; 4],
-    pub dst_ip: [u32; 4],
-    pub ports: u32,
-    pub proto_act: u32,
-    pub rule_id: u32,
-    pub extra: u32,
+    pub status: u32,
+    pub result: u32,
+    pub arg0: u32,
+    pub arg1: u32,
+    pub arg2: u32,
+    pub addr: [u32; 4],
+    pub key: [u8; 16],
 }
 
-/// Compact 8-byte IPv4 entry matching the 16 KiB DRAM window layout.
-/// `meta` bit layout: `[0]=valid | [2:1]=action | [8:3]=dscp | [15:9]=proto_lo | [31:16]=rule_id`.
-#[derive(Copy, Clone, PartialEq, Eq)]
-#[repr(C)]
-struct V4Entry {
-    tag_hi: u32,
-    meta: u32,
-}
-
-impl V4Entry {
-    const fn empty() -> Self {
-        Self { tag_hi: 0, meta: 0 }
-    }
-    #[inline]
-    const fn is_valid(self) -> bool {
-        (self.meta & 1) != 0
-    }
-    #[inline]
-    const fn pack_meta(action: FastTabAction, dscp: u8, proto: u8, rule_id: u16) -> u32 {
-        1u32 | (((action as u32) & 3) << 1)
-            | (((dscp as u32) & 0x3F) << 3)
-            | (((proto as u32) & 0x7F) << 9)
-            | ((rule_id as u32) << 16)
-    }
-    #[inline]
-    const fn action(self) -> FastTabAction {
-        FastTabAction::from_u8(((self.meta >> 1) & 3) as u8)
-    }
-    #[inline]
-    const fn dscp(self) -> u8 {
-        ((self.meta >> 3) & 0x3F) as u8
-    }
-    #[inline]
-    const fn proto_lo(self) -> u8 {
-        ((self.meta >> 9) & 0x7F) as u8
-    }
-    #[inline]
-    const fn rule_id(self) -> u16 {
-        (self.meta >> 16) as u16
+impl FastTabCmd {
+    pub const fn zeroed() -> Self {
+        Self {
+            magic: 0,
+            version: 0,
+            opcode: 0,
+            seq: 0,
+            status: 0,
+            result: 0,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            addr: [0; 4],
+            key: [0; 16],
+        }
     }
 }
 
-/// Compact 16-byte IPv6 entry matching the 16 KiB DRAM window layout.
-#[derive(Copy, Clone, PartialEq, Eq)]
-#[repr(C)]
-struct V6Entry {
-    tag: u64,
-    meta: u32,
-    hits: u32,
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct SynTuple {
+    pub family: u8,
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+    pub sport: u16,
+    pub dport: u16,
 }
 
-impl V6Entry {
-    const fn empty() -> Self {
-        Self { tag: 0, meta: 0, hits: 0 }
-    }
-    #[inline]
-    const fn is_valid(self) -> bool {
-        (self.meta & 1) != 0
-    }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub struct FastTabStats {
-    pub generation: u32,
-    pub active_v4: u32,
-    pub active_v6: u32,
-    pub hits: u32,
-    pub drops: u32,
-    pub misses: u32,
-    pub bad_cmd_rejects: u32,
-    pub last_doorbell: u32,
-}
-
-/// Validates command physical address: 64-byte aligned and strictly within
-/// `0x84000000..0x841FFFFF` with room for a 64-byte block.
+/// Validates host command physical address: 64-byte aligned and strictly inside
+/// `FT_CMD_WIN_BASE..FT_CMD_WIN_END` (`0x8414_0000..0x8418_0000`) with room for 64 bytes.
 #[inline]
 pub const fn cmd_phys_ok(phys: u32) -> bool {
-    (phys & (FT_CMD_BYTES - 1)) == 0
-        && phys >= regs::DRAM_WINDOW_BASE
-        && phys <= (regs::DRAM_WINDOW_END - FT_CMD_BYTES)
+    phys != 0
+        && (phys & (FT_CMD_BYTES - 1)) == 0
+        && phys >= FT_CMD_WIN_BASE
+        && phys <= (FT_CMD_WIN_END - FT_CMD_BYTES)
+}
+
+/// Maps a validated host physical DRAM address to the NPU uncached DRAM alias (`0x44xx_xxxx`).
+#[inline]
+pub const fn cmd_uncached_addr(phys: u32) -> u32 {
+    (phys & 0x3FFF_FFFF) | regs::NPU_ADDR_MASK
 }
 
 #[inline]
@@ -223,32 +231,57 @@ fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     *v2 = v2.rotate_left(32);
 }
 
-pub fn siphash24_words(k0: u64, k1: u64, words: &[u64]) -> u64 {
+#[inline]
+fn rd64le_at(p: &[u8], off: usize) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        if let Some(&b) = p.get(off.saturating_add(i)) {
+            v |= (b as u64) << (i * 8);
+        }
+        i += 1;
+    }
+    v
+}
+
+/// Exact ClankerNPU `ft_siphash24` over byte slice with 16-byte LE key.
+pub fn siphash24_bytes(key: &[u8; 16], data: &[u8]) -> u64 {
+    let k0 = u64::from_le_bytes([
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+    ]);
+    let k1 = u64::from_le_bytes([
+        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+    ]);
     let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
     let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
     let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
     let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
 
-    let mut i = 0usize;
-    while i < words.len() {
-        let m = match words.get(i) {
-            Some(&w) => w,
-            None => 0,
-        };
+    let mut b = ((data.len() & 0xFF) as u64) << 56;
+    let mut off = 0usize;
+    while data.len().saturating_sub(off) >= 8 {
+        let m = rd64le_at(data, off);
         v3 ^= m;
         sipround(&mut v0, &mut v1, &mut v2, &mut v3);
         sipround(&mut v0, &mut v1, &mut v2, &mut v3);
         v0 ^= m;
+        off += 8;
+    }
+    let rem = data.len().saturating_sub(off);
+    let mut i = 0usize;
+    while i < rem {
+        if let Some(&byte) = data.get(off.saturating_add(i)) {
+            b |= (byte as u64) << (i * 8);
+        }
         i += 1;
     }
 
-    let b = ((words.len() as u64) << 3) << 56;
     v3 ^= b;
     sipround(&mut v0, &mut v1, &mut v2, &mut v3);
     sipround(&mut v0, &mut v1, &mut v2, &mut v3);
     v0 ^= b;
 
-    v2 ^= 0xff;
+    v2 ^= 0xFF;
     sipround(&mut v0, &mut v1, &mut v2, &mut v3);
     sipround(&mut v0, &mut v1, &mut v2, &mut v3);
     sipround(&mut v0, &mut v1, &mut v2, &mut v3);
@@ -257,471 +290,1396 @@ pub fn siphash24_words(k0: u64, k1: u64, words: &[u64]) -> u64 {
     v0 ^ v1 ^ v2 ^ v3
 }
 
-pub struct FastTable {
-    k0: u64,
-    k1: u64,
-    v4: [[V4Entry; FT_WAYS]; FT_V4_BUCKETS],
-    v6: [[V6Entry; FT_WAYS]; FT_V6_BUCKETS],
-    generation: u32,
-    active_v4: u32,
-    active_v6: u32,
-    hits: u32,
-    drops: u32,
-    misses: u32,
-    bad_cmd_rejects: u32,
-    last_doorbell: u32,
+/// Exact ClankerNPU `ft_syn_cookie` (`"XR17SC01" || family || src || dst || sport || dport`).
+pub fn syn_cookie(key: &[u8; 16], t: &SynTuple) -> u32 {
+    let alen = match t.family {
+        4 => 4usize,
+        6 => 16usize,
+        _ => return 0,
+    };
+    let mut msg = [0u8; 48];
+    let tag = b"XR17SC01";
+    for (d, &s) in msg.iter_mut().zip(tag.iter()) {
+        *d = s;
+    }
+    msg[8] = t.family;
+    let mut i = 0usize;
+    while i < alen {
+        if let (Some(d), Some(&s)) = (msg.get_mut(12 + i), t.src.get(i)) {
+            *d = s;
+        }
+        if let (Some(d), Some(&s)) = (msg.get_mut(12 + alen + i), t.dst.get(i)) {
+            *d = s;
+        }
+        i += 1;
+    }
+    let port_off = 12 + 2 * alen;
+    if let Some(d) = msg.get_mut(port_off) {
+        *d = (t.sport >> 8) as u8;
+    }
+    if let Some(d) = msg.get_mut(port_off + 1) {
+        *d = t.sport as u8;
+    }
+    if let Some(d) = msg.get_mut(port_off + 2) {
+        *d = (t.dport >> 8) as u8;
+    }
+    if let Some(d) = msg.get_mut(port_off + 3) {
+        *d = t.dport as u8;
+    }
+    let total = 16 + 2 * alen;
+    match msg.get(..total) {
+        Some(slice) => siphash24_bytes(key, slice) as u32,
+        None => 0,
+    }
 }
 
-// Compile-time proof: both the DRAM window layout and the in-memory `FastTable` fit strictly within 16 KiB (`0x4000`).
+#[inline]
+const fn ct_eq32(a: u32, b: u32) -> bool {
+    let mut x = a ^ b;
+    x |= 0u32.wrapping_sub(x);
+    (1u32 ^ (x >> 31)) != 0
+}
+
+#[inline]
+const fn ft_mix32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x
+}
+
+#[inline]
+const fn ft_bucket(hash: u32, buckets: u32) -> u32 {
+    (((hash as u64) * (buckets as u64)) >> 32) as u32
+}
+
+#[inline]
+fn ft_mask(family: u32, addr: &[u32; 4], plen: u32) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    let words = if family == 4 { 1 } else { 4 };
+    let mut i = 0usize;
+    while i < words {
+        let word_bit = (i as u32) * 32;
+        let bits = if plen > word_bit { plen - word_bit } else { 0 };
+        if let (Some(o), Some(&a)) = (out.get_mut(i), addr.get(i)) {
+            if bits >= 32 {
+                *o = a;
+            } else if bits > 0 {
+                *o = a & (!0u32 << (32 - bits));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[inline]
+fn ft_len_find(arr: &[u8], n: u8, plen: u32) -> Option<usize> {
+    let lim = (n as usize).min(arr.len());
+    let mut i = 0usize;
+    while i < lim {
+        if let Some(&v) = arr.get(i) {
+            if v as u32 == plen {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+const fn pack_meta(dom: u32, plen: u32) -> u16 {
+    FT_META_VALID | (((dom & 3) as u16) << 8) | ((plen & 0xFF) as u16)
+}
+
+#[inline]
+const fn pack_u32_le(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
+/// Hart 5 FastTable 16 KiB CIDR/ACL + SYN-Cookie engine.
+/// Fits strictly within 16 KiB (`size_of::<FastTable>() <= 0x4000`).
+pub struct FastTable {
+    flags: u16,
+    v4_pct: u8,
+    _pad0: u8,
+    cap_bytes: u32,
+    v4_off: u32,
+    v4_buckets: u32,
+    v4_slots: u32,
+    v6_off: u32,
+    v6_buckets: u32,
+    v6_slots: u32,
+    seed: u32,
+    generation: u32,
+    key_gen: u32,
+    last_seq: u32,
+    v4_lens: [[u8; FT_MAX_V4_LENS]; FT_DOMAINS],
+    v4_n: [u8; FT_DOMAINS],
+    v6_lens: [[u8; FT_MAX_V6_LENS]; FT_DOMAINS],
+    v6_n: [u8; FT_DOMAINS],
+    key_cur: [u8; 16],
+    key_prev: [u8; 16],
+    counters: [u32; FT_NCOUNTERS],
+    slab: [u8; FT_SLAB_BYTES],
+}
+
+// Compile-time proofs matching `ClankerNPU/npu_fasttab.c:28-58`.
 const _: () = {
-    assert!(core::mem::size_of::<V4Entry>() == FT_V4_ENTRY_BYTES as usize);
-    assert!(core::mem::size_of::<V6Entry>() == FT_V6_ENTRY_BYTES as usize);
-    assert!(FT_TOTAL_WINDOW_BYTES <= regs::FASTTAB_SIZE);
+    assert!(FT_HDR_BYTES == 0x0100);
+    assert!(FT_CAP_KB * 1024 == regs::FASTTAB_SIZE);
+    assert!(FT_V4_BUCKET_BYTES == 32);
+    assert!(FT_V6_BUCKET_BYTES == 80);
+    assert!(
+        ((FT_CAP_KB * 1024 - FT_HDR_BYTES) * FT_DEFAULT_V4_PCT / 100) / FT_V4_BUCKET_BYTES
+            == FT_DEFAULT_V4_BUCKETS
+    );
+    assert!(
+        (FT_CAP_KB * 1024
+            - FT_HDR_BYTES
+            - FT_DEFAULT_V4_BUCKETS * FT_V4_BUCKET_BYTES)
+            / FT_V6_BUCKET_BYTES
+            == FT_DEFAULT_V6_BUCKETS
+    );
     assert!(core::mem::size_of::<FastTable>() <= regs::FASTTAB_SIZE as usize);
 };
 
 impl FastTable {
     pub const fn new() -> Self {
+        let usable = regs::FASTTAB_SIZE - FT_HDR_BYTES;
+        let v4_bytes = ((usable * FT_DEFAULT_V4_PCT / 100) / FT_V4_BUCKET_BYTES) * FT_V4_BUCKET_BYTES;
+        let v6_bytes = ((usable - v4_bytes) / FT_V6_BUCKET_BYTES) * FT_V6_BUCKET_BYTES;
+        let v4_buckets = v4_bytes / FT_V4_BUCKET_BYTES;
+        let v6_buckets = v6_bytes / FT_V6_BUCKET_BYTES;
         Self {
-            k0: 0x0706_0504_0302_0100,
-            k1: 0x0f0e_0d0c_0b0a_0908,
-            v4: [[V4Entry::empty(); FT_WAYS]; FT_V4_BUCKETS],
-            v6: [[V6Entry::empty(); FT_WAYS]; FT_V6_BUCKETS],
+            flags: 0,
+            v4_pct: FT_DEFAULT_V4_PCT as u8,
+            _pad0: 0,
+            cap_bytes: regs::FASTTAB_SIZE,
+            v4_off: FT_HDR_BYTES,
+            v4_buckets,
+            v4_slots: v4_buckets * (FT_WAYS as u32),
+            v6_off: FT_HDR_BYTES + v4_bytes,
+            v6_buckets,
+            v6_slots: v6_buckets * (FT_WAYS as u32),
+            seed: FT_DEFAULT_SEED,
             generation: 1,
-            active_v4: 0,
-            active_v6: 0,
-            hits: 0,
-            drops: 0,
-            misses: 0,
-            bad_cmd_rejects: 0,
-            last_doorbell: 0,
+            key_gen: 0,
+            last_seq: 0,
+            v4_lens: [[0; FT_MAX_V4_LENS]; FT_DOMAINS],
+            v4_n: [0; FT_DOMAINS],
+            v6_lens: [[0; FT_MAX_V6_LENS]; FT_DOMAINS],
+            v6_n: [0; FT_DOMAINS],
+            key_cur: [0; 16],
+            key_prev: [0; 16],
+            counters: [0; FT_NCOUNTERS],
+            slab: [0; FT_SLAB_BYTES],
         }
     }
 
     #[inline]
-    const fn v4_slot_addr(bucket: usize, way: usize) -> u32 {
-        regs::FASTTAB_BASE + FT_V4_TABLE_OFF + ((bucket * FT_WAYS + way) as u32) * FT_V4_ENTRY_BYTES
+    pub const fn flags(&self) -> u16 {
+        self.flags
     }
 
     #[inline]
-    const fn v6_slot_addr(bucket: usize, way: usize) -> u32 {
-        regs::FASTTAB_BASE + FT_V6_TABLE_OFF + ((bucket * FT_WAYS + way) as u32) * FT_V6_ENTRY_BYTES
+    pub const fn generation(&self) -> u32 {
+        self.generation
     }
 
-    /// Writes the 256-byte FastTable header to the fixed 16 KiB DRAM window (`FASTTAB_BASE = 0x441A7400`).
+    #[inline]
+    pub const fn v4_buckets(&self) -> u32 {
+        self.v4_buckets
+    }
+
+    #[inline]
+    pub const fn v6_buckets(&self) -> u32 {
+        self.v6_buckets
+    }
+
+    #[inline]
+    pub const fn counter(&self, idx: usize) -> u32 {
+        if idx < FT_NCOUNTERS {
+            self.counters[idx]
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn hash(&self, dom: u32, family: u32, plen: u32, net: &[u32; 4]) -> u32 {
+        let mut h = ft_mix32(self.seed ^ ((dom << 24) | (family << 16) | plen));
+        let n = if family == 4 { 1 } else { 4 };
+        let mut i = 0usize;
+        while i < n {
+            if let Some(&w) = net.get(i) {
+                h = ft_mix32(h ^ w);
+            }
+            i += 1;
+        }
+        h
+    }
+
+    #[inline]
+    fn slab_read_u32(&self, slab_off: usize) -> u32 {
+        let Some(s) = self.slab.get(slab_off..slab_off.saturating_add(4)) else {
+            return 0;
+        };
+        let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) =
+            (s.first(), s.get(1), s.get(2), s.get(3))
+        else {
+            return 0;
+        };
+        u32::from_le_bytes([b0, b1, b2, b3])
+    }
+
+    #[inline]
+    fn slab_read_u16(&self, slab_off: usize) -> u16 {
+        let Some(s) = self.slab.get(slab_off..slab_off.saturating_add(2)) else {
+            return 0;
+        };
+        let (Some(&b0), Some(&b1)) = (s.first(), s.get(1)) else {
+            return 0;
+        };
+        u16::from_le_bytes([b0, b1])
+    }
+
+    #[inline]
+    fn slab_write_u32(&mut self, slab_off: usize, val: u32) {
+        if let Some(dst) = self.slab.get_mut(slab_off..slab_off.saturating_add(4)) {
+            let b = val.to_le_bytes();
+            for (d, &s) in dst.iter_mut().zip(b.iter()) {
+                *d = s;
+            }
+        }
+    }
+
+    #[inline]
+    fn slab_write_u16(&mut self, slab_off: usize, val: u16) {
+        if let Some(dst) = self.slab.get_mut(slab_off..slab_off.saturating_add(2)) {
+            let b = val.to_le_bytes();
+            for (d, &s) in dst.iter_mut().zip(b.iter()) {
+                *d = s;
+            }
+        }
+    }
+
+    #[inline]
+    fn slot_slab_off(&self, family: u32, bucket: u32, way: u32) -> usize {
+        let (base_off, bs, ss) = if family == 4 {
+            (self.v4_off, FT_V4_BUCKET_BYTES, FT_V4_SLOT_SIZE)
+        } else {
+            (self.v6_off, FT_V6_BUCKET_BYTES, FT_V6_SLOT_SIZE)
+        };
+        let win_off = base_off.saturating_add(bucket.saturating_mul(bs)).saturating_add(way.saturating_mul(ss));
+        win_off.saturating_sub(FT_HDR_BYTES) as usize
+    }
+
+    fn apply_layout(&mut self, cap_kb: u32, v4_pct: u32) -> Result<(), FastTabError> {
+        if cap_kb != FT_CAP_KB || !(25..=75).contains(&v4_pct) {
+            return Err(FastTabError::BadArg);
+        }
+        let cap = cap_kb * 1024;
+        let usable = cap - FT_HDR_BYTES;
+        let v4_bytes = ((usable * v4_pct / 100) / FT_V4_BUCKET_BYTES) * FT_V4_BUCKET_BYTES;
+        if v4_bytes < 16 * FT_V4_BUCKET_BYTES {
+            return Err(FastTabError::BadArg);
+        }
+        let v6_bytes = ((usable - v4_bytes) / FT_V6_BUCKET_BYTES) * FT_V6_BUCKET_BYTES;
+        if v6_bytes < 16 * FT_V6_BUCKET_BYTES {
+            return Err(FastTabError::BadArg);
+        }
+        self.cap_bytes = cap;
+        self.v4_pct = v4_pct as u8;
+        self.v4_off = FT_HDR_BYTES;
+        self.v4_buckets = v4_bytes / FT_V4_BUCKET_BYTES;
+        self.v4_slots = self.v4_buckets * (FT_WAYS as u32);
+        self.v6_off = FT_HDR_BYTES + v4_bytes;
+        self.v6_buckets = v6_bytes / FT_V6_BUCKET_BYTES;
+        self.v6_slots = self.v6_buckets * (FT_WAYS as u32);
+        Ok(())
+    }
+
+    fn clear_tables(&mut self) {
+        self.slab.fill(0);
+        self.v4_lens = [[0; FT_MAX_V4_LENS]; FT_DOMAINS];
+        self.v4_n = [0; FT_DOMAINS];
+        self.v6_lens = [[0; FT_MAX_V6_LENS]; FT_DOMAINS];
+        self.v6_n = [0; FT_DOMAINS];
+        self.counters[FT_C_V4_ENTRIES] = 0;
+        self.counters[FT_C_V6_ENTRIES] = 0;
+    }
+
+    fn len_ensure(&mut self, dom: usize, family: u32, plen: u32) -> Result<(), FastTabError> {
+        if family == 4 {
+            let (Some(lens), Some(n_ref)) = (self.v4_lens.get_mut(dom), self.v4_n.get_mut(dom)) else {
+                return Err(FastTabError::BadArg);
+            };
+            if ft_len_find(lens, *n_ref, plen).is_some() {
+                return Ok(());
+            }
+            if (*n_ref as usize) >= FT_MAX_V4_LENS {
+                self.counters[FT_C_LEN_FULL] = self.counters[FT_C_LEN_FULL].wrapping_add(1);
+                return Err(FastTabError::NoSpc);
+            }
+            let mut k = *n_ref as usize;
+            while k > 0 {
+                let prev = match lens.get(k - 1) {
+                    Some(&v) => v,
+                    None => break,
+                };
+                if (prev as u32) >= plen {
+                    break;
+                }
+                if let Some(dst) = lens.get_mut(k) {
+                    *dst = prev;
+                }
+                k -= 1;
+            }
+            if let Some(dst) = lens.get_mut(k) {
+                *dst = plen as u8;
+            }
+            *n_ref = n_ref.saturating_add(1);
+        } else {
+            let (Some(lens), Some(n_ref)) = (self.v6_lens.get_mut(dom), self.v6_n.get_mut(dom)) else {
+                return Err(FastTabError::BadArg);
+            };
+            if ft_len_find(lens, *n_ref, plen).is_some() {
+                return Ok(());
+            }
+            if (*n_ref as usize) >= FT_MAX_V6_LENS {
+                self.counters[FT_C_LEN_FULL] = self.counters[FT_C_LEN_FULL].wrapping_add(1);
+                return Err(FastTabError::NoSpc);
+            }
+            let mut k = *n_ref as usize;
+            while k > 0 {
+                let prev = match lens.get(k - 1) {
+                    Some(&v) => v,
+                    None => break,
+                };
+                if (prev as u32) >= plen {
+                    break;
+                }
+                if let Some(dst) = lens.get_mut(k) {
+                    *dst = prev;
+                }
+                k -= 1;
+            }
+            if let Some(dst) = lens.get_mut(k) {
+                *dst = plen as u8;
+            }
+            *n_ref = n_ref.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Insert a CIDR entry into `dom` (`0..=2`), `family` (`4` or `6`).
+    /// Returns `Ok(0)` for new insert, `Ok(1)` for idempotent duplicate upsert.
+    pub fn insert(&mut self, dom: u32, family: u32, addr: &[u32; 4], plen: u32) -> Result<u32, FastTabError> {
+        if (dom as usize) >= FT_DOMAINS || (family != 4 && family != 6) {
+            return Err(FastTabError::BadArg);
+        }
+        if (family == 4 && plen > 32) || (family == 6 && plen > 128) {
+            return Err(FastTabError::BadArg);
+        }
+        let net = ft_mask(family, addr, plen);
+        let hash = self.hash(dom, family, plen, &net);
+        let buckets = if family == 4 { self.v4_buckets } else { self.v6_buckets };
+        let bkt = ft_bucket(hash, buckets);
+
+        let mut empty_off: Option<usize> = None;
+        let mut way = 0u32;
+        while way < FT_WAYS as u32 {
+            let off = self.slot_slab_off(family, bkt, way);
+            if family == 4 {
+                let meta = self.slab_read_u16(off + 4);
+                if (meta & FT_META_VALID) == 0 {
+                    if empty_off.is_none() {
+                        empty_off = Some(off);
+                    }
+                } else if (meta & 0xFF) as u32 == plen
+                    && ((meta >> 8) & 3) as u32 == dom
+                    && self.slab_read_u32(off) == net[0]
+                {
+                    self.counters[FT_C_COLLISIONS] = self.counters[FT_C_COLLISIONS].wrapping_add(1);
+                    return Ok(1);
+                }
+            } else {
+                let meta = self.slab_read_u16(off + 16);
+                if (meta & FT_META_VALID) == 0 {
+                    if empty_off.is_none() {
+                        empty_off = Some(off);
+                    }
+                } else if (meta & 0xFF) as u32 == plen
+                    && ((meta >> 8) & 3) as u32 == dom
+                    && self.slab_read_u32(off) == net[0]
+                    && self.slab_read_u32(off + 4) == net[1]
+                    && self.slab_read_u32(off + 8) == net[2]
+                    && self.slab_read_u32(off + 12) == net[3]
+                {
+                    self.counters[FT_C_COLLISIONS] = self.counters[FT_C_COLLISIONS].wrapping_add(1);
+                    return Ok(1);
+                }
+            }
+            way += 1;
+        }
+
+        let Some(slot_off) = empty_off else {
+            self.counters[FT_C_BUCKET_FULL] = self.counters[FT_C_BUCKET_FULL].wrapping_add(1);
+            return Err(FastTabError::NoSpc);
+        };
+        self.len_ensure(dom as usize, family, plen)?;
+
+        let meta = pack_meta(dom, plen);
+        if family == 4 {
+            self.slab_write_u32(slot_off, net[0]);
+            self.slab_write_u16(slot_off + 4, meta);
+            self.slab_write_u16(slot_off + 6, 0);
+            self.counters[FT_C_V4_ENTRIES] = self.counters[FT_C_V4_ENTRIES].wrapping_add(1);
+        } else {
+            self.slab_write_u32(slot_off, net[0]);
+            self.slab_write_u32(slot_off + 4, net[1]);
+            self.slab_write_u32(slot_off + 8, net[2]);
+            self.slab_write_u32(slot_off + 12, net[3]);
+            self.slab_write_u16(slot_off + 16, meta);
+            self.slab_write_u16(slot_off + 18, 0);
+            self.counters[FT_C_V6_ENTRIES] = self.counters[FT_C_V6_ENTRIES].wrapping_add(1);
+        }
+        self.counters[FT_C_INSERTS] = self.counters[FT_C_INSERTS].wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        Ok(0)
+    }
+
+    pub fn delete(&mut self, dom: u32, family: u32, addr: &[u32; 4], plen: u32) -> Result<(), FastTabError> {
+        if (dom as usize) >= FT_DOMAINS || (family != 4 && family != 6) {
+            return Err(FastTabError::BadArg);
+        }
+        if (family == 4 && plen > 32) || (family == 6 && plen > 128) {
+            return Err(FastTabError::BadArg);
+        }
+        let net = ft_mask(family, addr, plen);
+        let hash = self.hash(dom, family, plen, &net);
+        let buckets = if family == 4 { self.v4_buckets } else { self.v6_buckets };
+        let bkt = ft_bucket(hash, buckets);
+
+        let mut way = 0u32;
+        while way < FT_WAYS as u32 {
+            let off = self.slot_slab_off(family, bkt, way);
+            if family == 4 {
+                let meta = self.slab_read_u16(off + 4);
+                if (meta & FT_META_VALID) != 0
+                    && (meta & 0xFF) as u32 == plen
+                    && ((meta >> 8) & 3) as u32 == dom
+                    && self.slab_read_u32(off) == net[0]
+                {
+                    self.slab_write_u16(off + 4, 0);
+                    self.counters[FT_C_V4_ENTRIES] = self.counters[FT_C_V4_ENTRIES].saturating_sub(1);
+                    self.counters[FT_C_DELETES] = self.counters[FT_C_DELETES].wrapping_add(1);
+                    self.generation = self.generation.wrapping_add(1);
+                    return Ok(());
+                }
+            } else {
+                let meta = self.slab_read_u16(off + 16);
+                if (meta & FT_META_VALID) != 0
+                    && (meta & 0xFF) as u32 == plen
+                    && ((meta >> 8) & 3) as u32 == dom
+                    && self.slab_read_u32(off) == net[0]
+                    && self.slab_read_u32(off + 4) == net[1]
+                    && self.slab_read_u32(off + 8) == net[2]
+                    && self.slab_read_u32(off + 12) == net[3]
+                {
+                    self.slab_write_u16(off + 16, 0);
+                    self.counters[FT_C_V6_ENTRIES] = self.counters[FT_C_V6_ENTRIES].saturating_sub(1);
+                    self.counters[FT_C_DELETES] = self.counters[FT_C_DELETES].wrapping_add(1);
+                    self.generation = self.generation.wrapping_add(1);
+                    return Ok(());
+                }
+            }
+            way += 1;
+        }
+        Err(FastTabError::NotFound)
+    }
+
+    pub fn lookup(&self, dom: u32, family: u32, addr: &[u32; 4]) -> Option<u32> {
+        if (dom as usize) >= FT_DOMAINS || (family != 4 && family != 6) {
+            return None;
+        }
+        let d = dom as usize;
+        let (n, buckets) = if family == 4 {
+            ((*self.v4_n.get(d)?) as usize, self.v4_buckets)
+        } else {
+            ((*self.v6_n.get(d)?) as usize, self.v6_buckets)
+        };
+        let mut i = 0usize;
+        while i < n {
+            let plen = if family == 4 {
+                (*self.v4_lens.get(d)?.get(i)?) as u32
+            } else {
+                (*self.v6_lens.get(d)?.get(i)?) as u32
+            };
+            let net = ft_mask(family, addr, plen);
+            let hash = self.hash(dom, family, plen, &net);
+            let bkt = ft_bucket(hash, buckets);
+            let mut way = 0u32;
+            while way < FT_WAYS as u32 {
+                let off = self.slot_slab_off(family, bkt, way);
+                if family == 4 {
+                    let meta = self.slab_read_u16(off + 4);
+                    if (meta & FT_META_VALID) != 0
+                        && (meta & 0xFF) as u32 == plen
+                        && ((meta >> 8) & 3) as u32 == dom
+                        && self.slab_read_u32(off) == net[0]
+                    {
+                        return Some(plen);
+                    }
+                } else {
+                    let meta = self.slab_read_u16(off + 16);
+                    if (meta & FT_META_VALID) != 0
+                        && (meta & 0xFF) as u32 == plen
+                        && ((meta >> 8) & 3) as u32 == dom
+                        && self.slab_read_u32(off) == net[0]
+                        && self.slab_read_u32(off + 4) == net[1]
+                        && self.slab_read_u32(off + 8) == net[2]
+                        && self.slab_read_u32(off + 12) == net[3]
+                    {
+                        return Some(plen);
+                    }
+                }
+                way += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn classify(&mut self, family: u32, src: &[u32; 4], dst: &[u32; 4]) -> FastTabAction {
+        self.counters[FT_C_LOOKUPS] = self.counters[FT_C_LOOKUPS].wrapping_add(1);
+        if (self.flags & FT_F_ENABLED) == 0 {
+            self.counters[FT_C_DISABLED] = self.counters[FT_C_DISABLED].wrapping_add(1);
+            return FastTabAction::Host;
+        }
+        if self.lookup(FT_DOM_ACL_SRC, family, src).is_some()
+            || self.lookup(FT_DOM_ACL_DST, family, dst).is_some()
+        {
+            self.counters[FT_C_HITS] = self.counters[FT_C_HITS].wrapping_add(1);
+            self.counters[FT_C_DROPS] = self.counters[FT_C_DROPS].wrapping_add(1);
+            return FastTabAction::Drop;
+        }
+        if (self.flags & FT_F_DIRECT_OK) != 0 && self.lookup(FT_DOM_DIRECT, family, dst).is_some() {
+            self.counters[FT_C_HITS] = self.counters[FT_C_HITS].wrapping_add(1);
+            self.counters[FT_C_DIRECT] = self.counters[FT_C_DIRECT].wrapping_add(1);
+            return FastTabAction::Direct;
+        }
+        self.counters[FT_C_MISSES] = self.counters[FT_C_MISSES].wrapping_add(1);
+        FastTabAction::Host
+    }
+
+    pub fn cookie_verify(&self, t: &SynTuple, ack_seq: u32) -> bool {
+        if (self.flags & FT_F_KEYS_VALID) == 0 || ack_seq == 0 {
+            return false;
+        }
+        let target = ack_seq.wrapping_sub(1);
+        let c1 = syn_cookie(&self.key_cur, t);
+        let c2 = syn_cookie(&self.key_prev, t);
+        ((ct_eq32(c1, target) as u8) | (ct_eq32(c2, target) as u8)) != 0
+    }
+
+    pub fn flush(&mut self, scope: u32) -> Result<(), FastTabError> {
+        if scope == 0 {
+            self.clear_tables();
+        } else if (1..=3).contains(&scope) {
+            let dom = scope - 1;
+            let mut i = 0u32;
+            while i < self.v4_slots {
+                let off = (self.v4_off - FT_HDR_BYTES + i * FT_V4_SLOT_SIZE) as usize;
+                let meta = self.slab_read_u16(off + 4);
+                if (meta & FT_META_VALID) != 0 && ((meta >> 8) & 3) as u32 == dom {
+                    self.slab_write_u16(off + 4, 0);
+                    self.counters[FT_C_V4_ENTRIES] = self.counters[FT_C_V4_ENTRIES].saturating_sub(1);
+                }
+                i += 1;
+            }
+            let mut j = 0u32;
+            while j < self.v6_slots {
+                let off = (self.v6_off - FT_HDR_BYTES + j * FT_V6_SLOT_SIZE) as usize;
+                let meta = self.slab_read_u16(off + 16);
+                if (meta & FT_META_VALID) != 0 && ((meta >> 8) & 3) as u32 == dom {
+                    self.slab_write_u16(off + 16, 0);
+                    self.counters[FT_C_V6_ENTRIES] = self.counters[FT_C_V6_ENTRIES].saturating_sub(1);
+                }
+                j += 1;
+            }
+            let d = dom as usize;
+            if let Some(a) = self.v4_lens.get_mut(d) {
+                *a = [0; FT_MAX_V4_LENS];
+            }
+            if let Some(n) = self.v4_n.get_mut(d) {
+                *n = 0;
+            }
+            if let Some(a) = self.v6_lens.get_mut(d) {
+                *a = [0; FT_MAX_V6_LENS];
+            }
+            if let Some(n) = self.v6_n.get_mut(d) {
+                *n = 0;
+            }
+        } else {
+            return Err(FastTabError::BadArg);
+        }
+        self.counters[FT_C_FLUSHES] = self.counters[FT_C_FLUSHES].wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn set_enabled(&mut self, on: u32) -> Result<u32, FastTabError> {
+        if on > 1 {
+            return Err(FastTabError::BadArg);
+        }
+        let old = if (self.flags & FT_F_ENABLED) != 0 { 1 } else { 0 };
+        if on != 0 {
+            self.flags |= FT_F_ENABLED;
+        } else {
+            self.flags &= !FT_F_ENABLED;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        Ok(old)
+    }
+
+    pub fn set_cookie_gate(&mut self, on: u32) -> Result<u32, FastTabError> {
+        if on > 1 {
+            return Err(FastTabError::BadArg);
+        }
+        let old = if (self.flags & FT_F_COOKIE_GATE) != 0 { 1 } else { 0 };
+        if on != 0 {
+            self.flags |= FT_F_COOKIE_GATE;
+        } else {
+            self.flags &= !FT_F_COOKIE_GATE;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        Ok(old)
+    }
+
+    pub fn set_direct(&mut self, on: u32) -> Result<u32, FastTabError> {
+        if on > 1 {
+            return Err(FastTabError::BadArg);
+        }
+        let old = if (self.flags & FT_F_DIRECT_OK) != 0 { 1 } else { 0 };
+        if on != 0 {
+            self.flags |= FT_F_DIRECT_OK;
+        } else {
+            self.flags &= !FT_F_DIRECT_OK;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        Ok(old)
+    }
+
+    pub fn set_layout(&mut self, cap_kb: u32, v4_pct: u32) -> Result<(), FastTabError> {
+        if (self.flags & FT_F_ENABLED) != 0 {
+            return Err(FastTabError::Busy);
+        }
+        self.apply_layout(cap_kb, v4_pct)?;
+        self.clear_tables();
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn set_key(&mut self, key: [u8; 16]) {
+        if (self.flags & FT_F_KEYS_VALID) == 0 {
+            self.key_cur = key;
+            self.key_prev = key;
+            self.flags |= FT_F_KEYS_VALID;
+            self.key_gen = 1;
+        } else {
+            self.key_prev = self.key_cur;
+            self.key_cur = key;
+            self.key_gen = self.key_gen.wrapping_add(1);
+        }
+        self.counters[FT_C_KEY_ROT] = self.counters[FT_C_KEY_ROT].wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn prune_lens(&mut self) -> Result<(), FastTabError> {
+        self.v4_lens = [[0; FT_MAX_V4_LENS]; FT_DOMAINS];
+        self.v4_n = [0; FT_DOMAINS];
+        self.v6_lens = [[0; FT_MAX_V6_LENS]; FT_DOMAINS];
+        self.v6_n = [0; FT_DOMAINS];
+
+        let mut i = 0u32;
+        while i < self.v4_slots {
+            let off = (self.v4_off - FT_HDR_BYTES + i * FT_V4_SLOT_SIZE) as usize;
+            let meta = self.slab_read_u16(off + 4);
+            if (meta & FT_META_VALID) != 0 {
+                let dom = ((meta >> 8) & 3) as usize;
+                let plen = (meta & 0xFF) as u32;
+                if dom < FT_DOMAINS {
+                    self.len_ensure(dom, 4, plen)?;
+                }
+            }
+            i += 1;
+        }
+        let mut j = 0u32;
+        while j < self.v6_slots {
+            let off = (self.v6_off - FT_HDR_BYTES + j * FT_V6_SLOT_SIZE) as usize;
+            let meta = self.slab_read_u16(off + 16);
+            if (meta & FT_META_VALID) != 0 {
+                let dom = ((meta >> 8) & 3) as usize;
+                let plen = (meta & 0xFF) as u32;
+                if dom < FT_DOMAINS {
+                    self.len_ensure(dom, 6, plen)?;
+                }
+            }
+            j += 1;
+        }
+        Ok(())
+    }
+
+    /// Execute a parsed 64-byte ClankerNPU `ft_cmd` block (all 12 opcodes).
+    pub fn exec_cmd(&mut self, c: &mut FastTabCmd) -> Result<(), FastTabError> {
+        self.counters[FT_C_CMDS] = self.counters[FT_C_CMDS].wrapping_add(1);
+        if c.magic != FT_CMD_MAGIC || c.version != FT_VERSION || c.seq == 0 {
+            c.status = FastTabError::BadArg.to_wire_status();
+            c.result = 0;
+            self.counters[FT_C_CMD_ERR] = self.counters[FT_C_CMD_ERR].wrapping_add(1);
+            return Err(FastTabError::BadArg);
+        }
+        let res = match FastTabOp::from_u16(c.opcode) {
+            Some(FastTabOp::GetInfo) => {
+                c.result = ((FT_VERSION as u32) << 24)
+                    | ((self.cap_bytes >> 10) << 16)
+                    | ((self.v4_pct as u32) << 8)
+                    | ((self.flags as u32) & 0xFF);
+                c.arg0 = (self.v4_buckets << 16) | (self.v6_buckets & 0xFFFF);
+                c.arg1 = (self.v4_slots << 16) | (self.v6_slots & 0xFFFF);
+                c.arg2 = self.generation;
+                Ok(())
+            }
+            Some(FastTabOp::Insert) => match self.insert(c.arg2, c.arg0, &c.addr, c.arg1) {
+                Ok(v) => {
+                    c.result = v;
+                    Ok(())
+                }
+                Err(e) => {
+                    c.result = 0;
+                    Err(e)
+                }
+            },
+            Some(FastTabOp::Delete) => {
+                c.result = 0;
+                self.delete(c.arg2, c.arg0, &c.addr, c.arg1)
+            }
+            Some(FastTabOp::Flush) => {
+                let r = self.flush(c.arg0);
+                c.result = self.counters[FT_C_FLUSHES];
+                r
+            }
+            Some(FastTabOp::SetEnabled) => match self.set_enabled(c.arg0) {
+                Ok(old) => {
+                    c.result = old;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            Some(FastTabOp::SetLayout) => {
+                let r = self.set_layout(c.arg0, c.arg1);
+                c.result = self.cap_bytes;
+                r
+            }
+            Some(FastTabOp::SetKey) => {
+                let key = c.key;
+                self.set_key(key);
+                c.result = self.key_gen;
+                c.key = [0; 16];
+                Ok(())
+            }
+            Some(FastTabOp::SetCookieGate) => match self.set_cookie_gate(c.arg0) {
+                Ok(old) => {
+                    c.result = old;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            Some(FastTabOp::GetStats) => match self.counters.get(c.arg0 as usize) {
+                Some(&val) => {
+                    c.result = val;
+                    Ok(())
+                }
+                None => Err(FastTabError::BadArg),
+            },
+            Some(FastTabOp::Lookup) => {
+                if (c.arg2 as usize) >= FT_DOMAINS || (c.arg0 != 4 && c.arg0 != 6) {
+                    Err(FastTabError::BadArg)
+                } else {
+                    match self.lookup(c.arg2, c.arg0, &c.addr) {
+                        Some(plen) => {
+                            c.result = 1;
+                            c.arg1 = plen;
+                        }
+                        None => {
+                            c.result = 0;
+                            c.arg1 = 0;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            Some(FastTabOp::PruneLens) => {
+                c.result = 0;
+                self.prune_lens()
+            }
+            Some(FastTabOp::SetDirect) => match self.set_direct(c.arg0) {
+                Ok(old) => {
+                    c.result = old;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            None => {
+                c.result = 0;
+                Err(FastTabError::Unsup)
+            }
+        };
+        match res {
+            Ok(()) => {
+                c.status = 0;
+                Ok(())
+            }
+            Err(e) => {
+                c.status = e.to_wire_status();
+                self.counters[FT_C_CMD_ERR] = self.counters[FT_C_CMD_ERR].wrapping_add(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes the exact 256-byte ClankerNPU `ft_hdr` to `FASTTAB_BASE` (`0x441A7400`).
     pub fn sync_window_header<M: MmioOps, C: CacheOps>(&self, mmio: &M, cache: &C) {
         let base = regs::FASTTAB_BASE;
         mmio.write32(base + 0x00, FT_HDR_MAGIC);
-        mmio.write32(base + 0x04, FT_VERSION);
-        mmio.write32(base + 0x08, self.generation);
-        mmio.write32(base + 0x0C, self.active_v4);
-        mmio.write32(base + 0x10, self.active_v6);
-        mmio.write32(base + 0x14, self.hits);
-        mmio.write32(base + 0x18, self.drops);
-        mmio.write32(base + 0x1C, self.misses);
-        mmio.write32(base + 0x20, self.k0 as u32);
-        mmio.write32(base + 0x24, (self.k0 >> 32) as u32);
-        mmio.write32(base + 0x28, self.k1 as u32);
-        mmio.write32(base + 0x2C, (self.k1 >> 32) as u32);
-        mmio.write32(base + 0x30, regs::FASTTAB_PHYS);
-        mmio.write32(base + 0x34, regs::FASTTAB_SIZE);
+        mmio.write32(base + 0x04, ((self.flags as u32) << 16) | (FT_VERSION as u32));
+        mmio.write32(base + 0x08, self.cap_bytes);
+        mmio.write32(base + 0x0C, self.v4_off);
+        mmio.write32(base + 0x10, self.v4_buckets);
+        mmio.write32(base + 0x14, self.v4_slots);
+        mmio.write32(base + 0x18, self.v6_off);
+        mmio.write32(base + 0x1C, self.v6_buckets);
+        mmio.write32(base + 0x20, self.v6_slots);
+        mmio.write32(base + 0x24, self.seed);
+        mmio.write32(base + 0x28, self.generation);
+
+        // Pack 0x2C..0x58 (44 bytes: v4_lens[3][8], v4_n[3], v6_lens[3][4], v6_n[3], v4_pct, pad0)
+        let mut meta_bytes = [0u8; 44];
+        let mut p = 0usize;
+        let mut d = 0usize;
+        while d < FT_DOMAINS {
+            if let (Some(dst), Some(src)) = (
+                meta_bytes.get_mut(p..p + FT_MAX_V4_LENS),
+                self.v4_lens.get(d),
+            ) {
+                for (o, &i) in dst.iter_mut().zip(src.iter()) {
+                    *o = i;
+                }
+            }
+            p += FT_MAX_V4_LENS;
+            d += 1;
+        }
+        if let Some(dst) = meta_bytes.get_mut(p..p + FT_DOMAINS) {
+            for (o, &i) in dst.iter_mut().zip(self.v4_n.iter()) {
+                *o = i;
+            }
+        }
+        p += FT_DOMAINS;
+        d = 0;
+        while d < FT_DOMAINS {
+            if let (Some(dst), Some(src)) = (
+                meta_bytes.get_mut(p..p + FT_MAX_V6_LENS),
+                self.v6_lens.get(d),
+            ) {
+                for (o, &i) in dst.iter_mut().zip(src.iter()) {
+                    *o = i;
+                }
+            }
+            p += FT_MAX_V6_LENS;
+            d += 1;
+        }
+        if let Some(dst) = meta_bytes.get_mut(p..p + FT_DOMAINS) {
+            for (o, &i) in dst.iter_mut().zip(self.v6_n.iter()) {
+                *o = i;
+            }
+        }
+        p += FT_DOMAINS;
+        if let Some(slot) = meta_bytes.get_mut(p) {
+            *slot = self.v4_pct;
+        }
+        if let Some(slot) = meta_bytes.get_mut(p + 1) {
+            *slot = 0;
+        }
+
+        let mut wi = 0usize;
+        while wi < 44 {
+            if let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
+                meta_bytes.get(wi),
+                meta_bytes.get(wi + 1),
+                meta_bytes.get(wi + 2),
+                meta_bytes.get(wi + 3),
+            ) {
+                mmio.write32(base + 0x2C + (wi as u32), pack_u32_le(b0, b1, b2, b3));
+            }
+            wi += 4;
+        }
+
+        // 0x58..0x68: key_cur[16]
+        let mut ki = 0usize;
+        while ki < 16 {
+            if let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
+                self.key_cur.get(ki),
+                self.key_cur.get(ki + 1),
+                self.key_cur.get(ki + 2),
+                self.key_cur.get(ki + 3),
+            ) {
+                mmio.write32(base + 0x58 + (ki as u32), pack_u32_le(b0, b1, b2, b3));
+            }
+            ki += 4;
+        }
+        // 0x68..0x78: key_prev[16]
+        ki = 0;
+        while ki < 16 {
+            if let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
+                self.key_prev.get(ki),
+                self.key_prev.get(ki + 1),
+                self.key_prev.get(ki + 2),
+                self.key_prev.get(ki + 3),
+            ) {
+                mmio.write32(base + 0x68 + (ki as u32), pack_u32_le(b0, b1, b2, b3));
+            }
+            ki += 4;
+        }
+        // 0x78: key_gen
+        mmio.write32(base + 0x78, self.key_gen);
+
+        // 0x7C..0xDC: counters[24]
+        let mut ci = 0usize;
+        while ci < FT_NCOUNTERS {
+            if let Some(&val) = self.counters.get(ci) {
+                mmio.write32(base + 0x7C + (ci as u32) * 4, val);
+            }
+            ci += 1;
+        }
+        // 0xDC..0x100: reserved[9] = 0
+        let mut ri = 0u32;
+        while ri < 9 {
+            mmio.write32(base + 0xDC + ri * 4, 0);
+            ri += 1;
+        }
         cache.fence_rw();
     }
 
-    #[inline]
-    fn write_v4_slot<M: MmioOps>(&self, mmio: &M, bucket: usize, way: usize, e: V4Entry) {
-        let addr = Self::v4_slot_addr(bucket, way);
-        mmio.write32(addr, e.tag_hi);
-        mmio.write32(addr + 4, e.meta);
-    }
-
-    #[inline]
-    fn write_v6_slot<M: MmioOps>(&self, mmio: &M, bucket: usize, way: usize, e: V6Entry) {
-        let addr = Self::v6_slot_addr(bucket, way);
-        mmio.write32(addr, e.tag as u32);
-        mmio.write32(addr + 4, (e.tag >> 32) as u32);
-        mmio.write32(addr + 8, e.meta);
-        mmio.write32(addr + 12, e.hits);
-    }
-
-    #[inline]
-    fn clear_window_slots<M: MmioOps>(&self, mmio: &M) {
-        let base = regs::FASTTAB_BASE;
-        let mut off = FT_HDR_BYTES;
-        while off < regs::FASTTAB_SIZE {
-            mmio.write32(base + (off as u32), 0);
+    fn sync_window_slab<M: MmioOps>(&self, mmio: &M) {
+        let base = regs::FASTTAB_BASE + FT_HDR_BYTES;
+        let mut off = 0usize;
+        while off < FT_SLAB_BYTES {
+            mmio.write32(base + (off as u32), self.slab_read_u32(off));
             off += 4;
         }
     }
 
-    pub fn init<M: MmioOps, C: CacheOps>(&mut self, mmio: &M, cache: &C) {
-        self.flush();
-        self.clear_window_slots(mmio);
-        self.last_doorbell = mmio.read32(regs::NPU_MIB_FT_DOORBELL);
-        mmio.write32(regs::NPU_MIB_FT_CAP, FT_CAP_MAGIC);
-        mmio.write32(regs::NPU_MIB_FT_ACK, FT_ACK_OK);
-        self.sync_window_header(mmio, cache);
-        self.sync_mibs(mmio);
-        cache.fence_rw();
-    }
-
-    pub fn flush(&mut self) {
-        let mut b = 0usize;
-        while b < FT_V4_BUCKETS {
-            if let Some(bucket) = self.v4.get_mut(b) {
-                let mut w = 0usize;
-                while w < FT_WAYS {
-                    if let Some(slot) = bucket.get_mut(w) { *slot = V4Entry::empty(); }
-                    w += 1;
-                }
-            }
-            b += 1;
-        }
-        let mut b6 = 0usize;
-        while b6 < FT_V6_BUCKETS {
-            if let Some(bucket) = self.v6.get_mut(b6) {
-                let mut w = 0usize;
-                while w < FT_WAYS {
-                    if let Some(slot) = bucket.get_mut(w) { *slot = V6Entry::empty(); }
-                    w += 1;
-                }
-            }
-            b6 += 1;
-        }
-        self.active_v4 = 0;
-        self.active_v6 = 0;
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    pub fn set_key(&mut self, k0: u64, k1: u64) {
-        self.k0 = k0;
-        self.k1 = k1;
-        self.flush();
-    }
-
-    #[inline]
-    fn hash_v4(&self, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, proto: u8) -> (usize, u32) {
-        let w0 = ((src_ip as u64) << 32) | (dst_ip as u64);
-        let w1 = ((src_port as u64) << 24) | ((dst_port as u64) << 8) | (proto as u64);
-        let h = siphash24_words(self.k0, self.k1, &[w0, w1]);
-        ((h as usize) % FT_V4_BUCKETS, (h >> 32) as u32)
-    }
-
-    #[inline]
-    fn hash_v6(&self, src_ip: [u32; 4], dst_ip: [u32; 4], src_port: u16, dst_port: u16, proto: u8) -> (usize, u64) {
-        let w0 = ((src_ip[0] as u64) << 32) | (src_ip[1] as u64);
-        let w1 = ((src_ip[2] as u64) << 32) | (src_ip[3] as u64);
-        let w2 = ((dst_ip[0] as u64) << 32) | (dst_ip[1] as u64);
-        let w3 = ((dst_ip[2] as u64) << 32) | (dst_ip[3] as u64);
-        let w4 = ((src_port as u64) << 24) | ((dst_port as u64) << 8) | (proto as u64);
-        let h = siphash24_words(self.k0, self.k1, &[w0, w1, w2, w3, w4]);
-        ((h as usize) % FT_V6_BUCKETS, h)
-    }
-
-    pub fn insert_v4(
-        &mut self, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16,
-        proto: u8, action: FastTabAction, dscp: u8, rule_id: u16,
-    ) -> Result<(usize, usize), FastTabError> {
-        let (idx, tag_hi) = self.hash_v4(src_ip, dst_ip, src_port, dst_port, proto);
-        let meta = V4Entry::pack_meta(action, dscp, proto, rule_id);
-        let bucket = match self.v4.get_mut(idx) {
-            Some(b) => b,
-            None => return Err(FastTabError::BucketFull),
-        };
-        let mut free_way: Option<usize> = None;
-        let mut w = 0usize;
-        while w < FT_WAYS {
-            if let Some(e) = bucket.get_mut(w) {
-                if e.is_valid() && e.tag_hi == tag_hi && e.proto_lo() == (proto & 0x7F) {
-                    e.meta = meta;
-                    self.generation = self.generation.wrapping_add(1);
-                    return Ok((idx, w));
-                }
-                if !e.is_valid() && free_way.is_none() { free_way = Some(w); }
-            }
-            w += 1;
-        }
-        if let Some(fw) = free_way {
-            if let Some(e) = bucket.get_mut(fw) {
-                *e = V4Entry { tag_hi, meta };
-                self.active_v4 = self.active_v4.saturating_add(1);
-                self.generation = self.generation.wrapping_add(1);
-                return Ok((idx, fw));
-            }
-        }
-        Err(FastTabError::BucketFull)
-    }
-
-    pub fn remove_v4(&mut self, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, proto: u8) -> Result<(usize, usize), FastTabError> {
-        let (idx, tag_hi) = self.hash_v4(src_ip, dst_ip, src_port, dst_port, proto);
-        if let Some(bucket) = self.v4.get_mut(idx) {
-            let mut w = 0usize;
-            while w < FT_WAYS {
-                if let Some(e) = bucket.get_mut(w) {
-                    if e.is_valid() && e.tag_hi == tag_hi && e.proto_lo() == (proto & 0x7F) {
-                        *e = V4Entry::empty();
-                        self.active_v4 = self.active_v4.saturating_sub(1);
-                        self.generation = self.generation.wrapping_add(1);
-                        return Ok((idx, w));
-                    }
-                }
-                w += 1;
-            }
-        }
-        Err(FastTabError::NotFound)
-    }
-
-    pub fn insert_v6(
-        &mut self, src_ip: [u32; 4], dst_ip: [u32; 4], src_port: u16, dst_port: u16,
-        proto: u8, action: FastTabAction, dscp: u8, rule_id: u16,
-    ) -> Result<(usize, usize), FastTabError> {
-        let (idx, tag) = self.hash_v6(src_ip, dst_ip, src_port, dst_port, proto);
-        let meta = V4Entry::pack_meta(action, dscp, proto, rule_id);
-        let bucket = match self.v6.get_mut(idx) {
-            Some(b) => b,
-            None => return Err(FastTabError::BucketFull),
-        };
-        let mut free_way: Option<usize> = None;
-        let mut w = 0usize;
-        while w < FT_WAYS {
-            if let Some(e) = bucket.get_mut(w) {
-                if e.is_valid() && e.tag == tag {
-                    e.meta = meta;
-                    self.generation = self.generation.wrapping_add(1);
-                    return Ok((idx, w));
-                }
-                if !e.is_valid() && free_way.is_none() { free_way = Some(w); }
-            }
-            w += 1;
-        }
-        if let Some(fw) = free_way {
-            if let Some(e) = bucket.get_mut(fw) {
-                *e = V6Entry { tag, meta, hits: 0 };
-                self.active_v6 = self.active_v6.saturating_add(1);
-                self.generation = self.generation.wrapping_add(1);
-                return Ok((idx, fw));
-            }
-        }
-        Err(FastTabError::BucketFull)
-    }
-
-    pub fn remove_v6(&mut self, src_ip: [u32; 4], dst_ip: [u32; 4], src_port: u16, dst_port: u16, proto: u8) -> Result<(usize, usize), FastTabError> {
-        let (idx, tag) = self.hash_v6(src_ip, dst_ip, src_port, dst_port, proto);
-        if let Some(bucket) = self.v6.get_mut(idx) {
-            let mut w = 0usize;
-            while w < FT_WAYS {
-                if let Some(e) = bucket.get_mut(w) {
-                    if e.is_valid() && e.tag == tag {
-                        *e = V6Entry::empty();
-                        self.active_v6 = self.active_v6.saturating_sub(1);
-                        self.generation = self.generation.wrapping_add(1);
-                        return Ok((idx, w));
-                    }
-                }
-                w += 1;
-            }
-        }
-        Err(FastTabError::NotFound)
-    }
-
-    pub fn lookup_v4(&mut self, src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, proto: u8) -> FastTabDecision {
-        let (idx, tag_hi) = self.hash_v4(src_ip, dst_ip, src_port, dst_port, proto);
-        if let Some(bucket) = self.v4.get(idx) {
-            let mut w = 0usize;
-            while w < FT_WAYS {
-                if let Some(&e) = bucket.get(w) {
-                    if e.is_valid() && e.tag_hi == tag_hi && e.proto_lo() == (proto & 0x7F) {
-                        let act = e.action();
-                        self.hits = self.hits.wrapping_add(1);
-                        if act == FastTabAction::Drop {
-                            self.drops = self.drops.wrapping_add(1);
-                        }
-                        return FastTabDecision { matched: true, action: act, dscp_or_tag: e.dscp(), rule_id: e.rule_id() };
-                    }
-                }
-                w += 1;
-            }
-        }
-        self.misses = self.misses.wrapping_add(1);
-        FastTabDecision { matched: false, action: FastTabAction::Allow, dscp_or_tag: 0, rule_id: 0 }
-    }
-
-    pub fn lookup_v6(&mut self, src_ip: [u32; 4], dst_ip: [u32; 4], src_port: u16, dst_port: u16, proto: u8) -> FastTabDecision {
-        let (idx, tag) = self.hash_v6(src_ip, dst_ip, src_port, dst_port, proto);
-        if let Some(bucket) = self.v6.get_mut(idx) {
-            let mut w = 0usize;
-            while w < FT_WAYS {
-                if let Some(e) = bucket.get_mut(w) {
-                    if e.is_valid() && e.tag == tag {
-                        e.hits = e.hits.wrapping_add(1);
-                        let act = FastTabAction::from_u8(((e.meta >> 1) & 3) as u8);
-                        self.hits = self.hits.wrapping_add(1);
-                        if act == FastTabAction::Drop {
-                            self.drops = self.drops.wrapping_add(1);
-                        }
-                        return FastTabDecision {
-                            matched: true,
-                            action: act,
-                            dscp_or_tag: ((e.meta >> 3) & 0x3F) as u8,
-                            rule_id: (e.meta >> 16) as u16,
-                        };
-                    }
-                }
-                w += 1;
-            }
-        }
-        self.misses = self.misses.wrapping_add(1);
-        FastTabDecision { matched: false, action: FastTabAction::Allow, dscp_or_tag: 0, rule_id: 0 }
-    }
-
-    pub fn read_cmd_block<M: MmioOps, C: CacheOps>(mmio: &M, cache: &C, cmd_phys: u32) -> Result<FastTabCmd, FastTabError> {
-        if !cmd_phys_ok(cmd_phys) {
-            return Err(FastTabError::BadAlignmentOrRange);
-        }
-        cache.dcache_inv_range(cmd_phys, FT_CMD_BYTES);
-        let cmd = FastTabCmd {
-            magic: mmio.read32(cmd_phys),
-            version: mmio.read32(cmd_phys + 4),
-            op: mmio.read32(cmd_phys + 8),
-            seq: mmio.read32(cmd_phys + 12),
-            src_ip: [mmio.read32(cmd_phys + 16), mmio.read32(cmd_phys + 20), mmio.read32(cmd_phys + 24), mmio.read32(cmd_phys + 28)],
-            dst_ip: [mmio.read32(cmd_phys + 32), mmio.read32(cmd_phys + 36), mmio.read32(cmd_phys + 40), mmio.read32(cmd_phys + 44)],
-            ports: mmio.read32(cmd_phys + 48),
-            proto_act: mmio.read32(cmd_phys + 52),
-            rule_id: mmio.read32(cmd_phys + 56),
-            extra: mmio.read32(cmd_phys + 60),
-        };
-        if cmd.magic != FT_CMD_MAGIC { return Err(FastTabError::BadMagic); }
-        if cmd.version != FT_VERSION { return Err(FastTabError::BadVersion); }
-        Ok(cmd)
-    }
-
-    pub fn poll_mib<M: MmioOps, C: CacheOps>(&mut self, mmio: &M, cache: &C) -> Option<Result<FastTabOp, FastTabError>> {
-        let doorbell = mmio.read32(regs::NPU_MIB_FT_DOORBELL);
-        if doorbell == self.last_doorbell {
-            return None;
-        }
-        self.last_doorbell = doorbell;
-
-        let cmd_phys = mmio.read32(regs::NPU_MIB_FT_CMD_PHYS);
-        let cmd = match Self::read_cmd_block(mmio, cache, cmd_phys) {
-            Ok(c) => c,
-            Err(err) => {
-                self.bad_cmd_rejects = self.bad_cmd_rejects.wrapping_add(1);
-                let ack = match err {
-                    FastTabError::BadAlignmentOrRange => FT_ACK_ERR_BAD_ADDR,
-                    FastTabError::BadMagic => FT_ACK_ERR_BAD_MAGIC,
-                    FastTabError::BadVersion => FT_ACK_ERR_BAD_VER,
-                    _ => FT_ACK_ERR_BAD_OP,
-                } | (doorbell & 0xFFFF);
-                mmio.write32(regs::NPU_MIB_FT_ACK, ack);
-                self.sync_mibs(mmio);
-                cache.fence_rw();
-                return Some(Err(err));
-            }
-        };
-
-        let op = match FastTabOp::from_u32(cmd.op) {
-            Some(o) => o,
-            None => {
-                self.bad_cmd_rejects = self.bad_cmd_rejects.wrapping_add(1);
-                mmio.write32(regs::NPU_MIB_FT_ACK, FT_ACK_ERR_BAD_OP | (doorbell & 0xFFFF));
-                self.sync_mibs(mmio);
-                cache.fence_rw();
-                return Some(Err(FastTabError::BadOpcode));
-            }
-        };
-
-        let src_port = (cmd.ports >> 16) as u16;
-        let dst_port = (cmd.ports & 0xFFFF) as u16;
-        let proto = (cmd.proto_act & 0xFF) as u8;
-        let action = FastTabAction::from_u8(((cmd.proto_act >> 8) & 0xFF) as u8);
-        let dscp = ((cmd.proto_act >> 16) & 0xFF) as u8;
-        let rule_id = (cmd.rule_id & 0xFFFF) as u16;
-
-        let res = match op {
-            FastTabOp::Nop | FastTabOp::GetStats => Ok(()),
-            FastTabOp::AddV4 => match self.insert_v4(cmd.src_ip[0], cmd.dst_ip[0], src_port, dst_port, proto, action, dscp, rule_id) {
-                Ok((b, w)) => {
-                    if let Some(&e) = self.v4.get(b).and_then(|bk| bk.get(w)) {
-                        self.write_v4_slot(mmio, b, w, e);
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-            FastTabOp::DelV4 => match self.remove_v4(cmd.src_ip[0], cmd.dst_ip[0], src_port, dst_port, proto) {
-                Ok((b, w)) => {
-                    self.write_v4_slot(mmio, b, w, V4Entry::empty());
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-            FastTabOp::AddV6 => match self.insert_v6(cmd.src_ip, cmd.dst_ip, src_port, dst_port, proto, action, dscp, rule_id) {
-                Ok((b, w)) => {
-                    if let Some(&e) = self.v6.get(b).and_then(|bk| bk.get(w)) {
-                        self.write_v6_slot(mmio, b, w, e);
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-            FastTabOp::DelV6 => match self.remove_v6(cmd.src_ip, cmd.dst_ip, src_port, dst_port, proto) {
-                Ok((b, w)) => {
-                    self.write_v6_slot(mmio, b, w, V6Entry::empty());
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            },
-            FastTabOp::Flush => {
-                self.flush();
-                self.clear_window_slots(mmio);
-                Ok(())
-            }
-            FastTabOp::SetKey => {
-                let k0 = ((cmd.src_ip[0] as u64) << 32) | (cmd.src_ip[1] as u64);
-                let k1 = ((cmd.src_ip[2] as u64) << 32) | (cmd.src_ip[3] as u64);
-                self.set_key(k0, k1);
-                self.clear_window_slots(mmio);
-                Ok(())
-            }
-        };
-
-        let ack_code = match res {
-            Ok(()) => FT_ACK_OK | (doorbell & 0xFFFF),
-            Err(FastTabError::BucketFull) => FT_ACK_ERR_FULL | (doorbell & 0xFFFF),
-            Err(FastTabError::NotFound) => FT_ACK_ERR_NOT_FOUND | (doorbell & 0xFFFF),
-            Err(_) => FT_ACK_ERR_BAD_OP | (doorbell & 0xFFFF),
-        };
-        mmio.write32(regs::NPU_MIB_FT_ACK, ack_code);
-        self.sync_window_header(mmio, cache);
-        self.sync_mibs(mmio);
-        cache.fence_rw();
-
-        match res {
-            Ok(()) => Some(Ok(op)),
-            Err(e) => Some(Err(e)),
-        }
-    }
-
+    /// Publishes `MIB28` (`(generation << 8) | (flags & 0xFF)`) and
+    /// `MIB29` (`((drops & 0xFFFF) << 16) | (hits & 0xFFFF)`).
     pub fn sync_mibs<M: MmioOps>(&self, mmio: &M) {
-        let total_entries = (self.active_v4.saturating_add(self.active_v6)) & 0xFFFF;
-        let state = ((self.generation & 0xFFFF) << 16) | total_entries;
-        let counters = ((self.hits & 0xFFFF) << 16) | (self.drops & 0xFFFF);
+        let state = (self.generation << 8) | ((self.flags as u32) & 0xFF);
+        let hits = self.counters[FT_C_HITS] & 0xFFFF;
+        let drops = self.counters[FT_C_DROPS] & 0xFFFF;
+        let counters = (drops << 16) | hits;
         mmio.write32(regs::NPU_MIB_FT_STATE, state);
         mmio.write32(regs::NPU_MIB_FT_COUNTERS, counters);
     }
 
-    pub const fn stats(&self) -> FastTabStats {
-        FastTabStats {
-            generation: self.generation,
-            active_v4: self.active_v4,
-            active_v6: self.active_v6,
-            hits: self.hits,
-            drops: self.drops,
-            misses: self.misses,
-            bad_cmd_rejects: self.bad_cmd_rejects,
-            last_doorbell: self.last_doorbell,
+    /// In-place reset with zero stack temporaries (avoids 16 KiB stack frame on RV32).
+    fn reset_in_place(&mut self) {
+        let usable = regs::FASTTAB_SIZE - FT_HDR_BYTES;
+        let v4_bytes = ((usable * FT_DEFAULT_V4_PCT / 100) / FT_V4_BUCKET_BYTES) * FT_V4_BUCKET_BYTES;
+        let v6_bytes = ((usable - v4_bytes) / FT_V6_BUCKET_BYTES) * FT_V6_BUCKET_BYTES;
+        let v4_buckets = v4_bytes / FT_V4_BUCKET_BYTES;
+        let v6_buckets = v6_bytes / FT_V6_BUCKET_BYTES;
+
+        self.flags = 0;
+        self.v4_pct = FT_DEFAULT_V4_PCT as u8;
+        self._pad0 = 0;
+        self.cap_bytes = regs::FASTTAB_SIZE;
+        self.v4_off = FT_HDR_BYTES;
+        self.v4_buckets = v4_buckets;
+        self.v4_slots = v4_buckets * (FT_WAYS as u32);
+        self.v6_off = FT_HDR_BYTES + v4_bytes;
+        self.v6_buckets = v6_buckets;
+        self.v6_slots = v6_buckets * (FT_WAYS as u32);
+        self.seed = FT_DEFAULT_SEED;
+        self.generation = 1;
+        self.key_gen = 0;
+        self.last_seq = 0;
+        self.v4_lens = [[0; FT_MAX_V4_LENS]; FT_DOMAINS];
+        self.v4_n = [0; FT_DOMAINS];
+        self.v6_lens = [[0; FT_MAX_V6_LENS]; FT_DOMAINS];
+        self.v6_n = [0; FT_DOMAINS];
+        self.key_cur = [0; 16];
+        self.key_prev = [0; 16];
+        self.counters = [0; FT_NCOUNTERS];
+        self.slab.fill(0);
+    }
+
+    /// Hart 5 boot initialization (`npu_fasttab_init`).
+    pub fn init<M: MmioOps, C: CacheOps>(&mut self, mmio: &M, cache: &C) {
+        self.reset_in_place();
+        self.sync_window_header(mmio, cache);
+        self.sync_window_slab(mmio);
+        cache.fence_rw();
+        mmio.write32(regs::NPU_MIB_FT_CAP, FT_CAP_MAGIC);
+        mmio.write32(regs::NPU_MIB_FT_ACK, 0);
+        self.sync_mibs(mmio);
+        cache.fence_rw();
+    }
+
+    /// Reads 64-byte `ft_cmd` block via uncached DRAM alias (never `0xFC2`).
+    pub fn read_cmd_block<M: MmioOps, C: CacheOps>(
+        mmio: &M,
+        cache: &C,
+        cmd_phys: u32,
+    ) -> Result<FastTabCmd, FastTabError> {
+        if !cmd_phys_ok(cmd_phys) {
+            return Err(FastTabError::BadArg);
         }
+        cache.fence_rw();
+        let addr = cmd_uncached_addr(cmd_phys);
+        let magic = mmio.read32(addr + 0x00);
+        let w1 = mmio.read32(addr + 0x04);
+        let version = (w1 & 0xFFFF) as u16;
+        let opcode = (w1 >> 16) as u16;
+        let seq = mmio.read32(addr + 0x08);
+        let arg0 = mmio.read32(addr + 0x14);
+        let arg1 = mmio.read32(addr + 0x18);
+        let arg2 = mmio.read32(addr + 0x1C);
+        let ip_addr = [
+            mmio.read32(addr + 0x20),
+            mmio.read32(addr + 0x24),
+            mmio.read32(addr + 0x28),
+            mmio.read32(addr + 0x2C),
+        ];
+        let mut key = [0u8; 16];
+        let mut ki = 0usize;
+        while ki < 4 {
+            let kw = mmio.read32(addr + 0x30 + (ki as u32) * 4).to_le_bytes();
+            if let Some(dst) = key.get_mut(ki * 4..ki * 4 + 4) {
+                for (o, &i) in dst.iter_mut().zip(kw.iter()) {
+                    *o = i;
+                }
+            }
+            ki += 1;
+        }
+        Ok(FastTabCmd {
+            magic,
+            version,
+            opcode,
+            seq,
+            status: 0,
+            result: 0,
+            arg0,
+            arg1,
+            arg2,
+            addr: ip_addr,
+            key,
+        })
+    }
+
+    /// Writes ONLY result fields (`status, result, arg0, arg1, arg2`) back to the
+    /// uncached command block; `key` bytes (`+0x30..+0x3F`) are NEVER written back.
+    fn store_cmd_result<M: MmioOps>(mmio: &M, cmd_phys: u32, c: &FastTabCmd) {
+        let addr = cmd_uncached_addr(cmd_phys);
+        mmio.write32(addr + 0x0C, c.status);
+        mmio.write32(addr + 0x10, c.result);
+        mmio.write32(addr + 0x14, c.arg0);
+        mmio.write32(addr + 0x18, c.arg1);
+        mmio.write32(addr + 0x1C, c.arg2);
+    }
+
+    /// Polls `MIB19` (`NPU_MIB_FT_DOORBELL`) and executes one ClankerNPU `ft_cmd`.
+    /// - Rejects `cmd_phys` outside `FT_CMD_WIN_BASE..FT_CMD_WIN_END` without touching `MIB20` (`FT_ACK`).
+    /// - Writes `MIB20` (`FT_ACK = seq`) STRICTLY LAST after slab sync, `store_cmd_result`,
+    ///   `sync_window_header`, `sync_mibs`, and `cache.fence_rw()`.
+    pub fn poll_mib<M: MmioOps, C: CacheOps>(
+        &mut self,
+        mmio: &M,
+        cache: &C,
+    ) -> Option<Result<FastTabOp, FastTabError>> {
+        let seq = mmio.read32(regs::NPU_MIB_FT_DOORBELL);
+        if seq == 0 || seq == self.last_seq {
+            return None;
+        }
+        self.last_seq = seq;
+
+        let cmd_phys = mmio.read32(regs::NPU_MIB_FT_CMD_PHYS);
+        if !cmd_phys_ok(cmd_phys) {
+            // Match `ClankerNPU/npu_fasttab.c:1167-1171`: leave FT_ACK untouched so host times out.
+            self.counters[FT_C_CMD_ERR] = self.counters[FT_C_CMD_ERR].wrapping_add(1);
+            return Some(Err(FastTabError::BadArg));
+        }
+
+        let mut cmd = match Self::read_cmd_block(mmio, cache, cmd_phys) {
+            Ok(c) => c,
+            Err(e) => {
+                self.counters[FT_C_CMD_ERR] = self.counters[FT_C_CMD_ERR].wrapping_add(1);
+                return Some(Err(e));
+            }
+        };
+
+        let out = if cmd.magic != FT_CMD_MAGIC || cmd.version != FT_VERSION || cmd.seq != seq {
+            cmd.status = FastTabError::BadArg.to_wire_status();
+            cmd.result = 0;
+            self.counters[FT_C_CMDS] = self.counters[FT_C_CMDS].wrapping_add(1);
+            self.counters[FT_C_CMD_ERR] = self.counters[FT_C_CMD_ERR].wrapping_add(1);
+            Err(FastTabError::BadArg)
+        } else {
+            let op = FastTabOp::from_u16(cmd.opcode);
+            match self.exec_cmd(&mut cmd) {
+                Ok(()) => {
+                    if matches!(
+                        op,
+                        Some(FastTabOp::Insert | FastTabOp::Delete | FastTabOp::Flush | FastTabOp::SetLayout)
+                    ) {
+                        self.sync_window_slab(mmio);
+                    }
+                    match op {
+                        Some(o) => Ok(o),
+                        None => Err(FastTabError::Unsup),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        // Strict publish ordering: result block -> header -> MIB28/29 -> fence_rw -> MIB20 ACK LAST.
+        Self::store_cmd_result(mmio, cmd_phys, &cmd);
+        self.sync_window_header(mmio, cache);
+        self.sync_mibs(mmio);
+        cache.fence_rw();
+        mmio.write32(regs::NPU_MIB_FT_ACK, seq);
+        cache.fence_rw();
+
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use core::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    struct RecordingFtHal {
+        mem: RefCell<BTreeMap<u32, u32>>,
+        writes: RefCell<Vec<(u32, u32)>>,
+        dcache_inv_calls: RefCell<u32>,
+    }
+    impl RecordingFtHal {
+        fn new() -> Self {
+            Self {
+                mem: RefCell::new(BTreeMap::new()),
+                writes: RefCell::new(Vec::new()),
+                dcache_inv_calls: RefCell::new(0),
+            }
+        }
+        fn clear_log(&self) {
+            self.writes.borrow_mut().clear();
+        }
+    }
+    impl MmioOps for RecordingFtHal {
+        fn read32(&self, addr: u32) -> u32 {
+            *self.mem.borrow().get(&addr).unwrap_or(&0)
+        }
+        fn write32(&self, addr: u32, val: u32) {
+            self.mem.borrow_mut().insert(addr, val);
+            self.writes.borrow_mut().push((addr, val));
+        }
+    }
+    impl CacheOps for RecordingFtHal {
+        fn fence_rw(&self) {}
+        fn dcache_inv_line_0xfc2(&self, _addr: u32) {
+            *self.dcache_inv_calls.borrow_mut() += 1;
+        }
+        fn dcache_inv_range(&self, _addr: u32, _len: u32) {
+            *self.dcache_inv_calls.borrow_mut() += 1;
+        }
+    }
+
+    fn stage_cmd(
+        hal: &RecordingFtHal,
+        phys: u32,
+        op: u16,
+        seq: u32,
+        arg0: u32,
+        arg1: u32,
+        arg2: u32,
+        addr: [u32; 4],
+        key: [u8; 16],
+    ) {
+        let uaddr = cmd_uncached_addr(phys);
+        hal.write32(uaddr + 0x00, FT_CMD_MAGIC);
+        hal.write32(uaddr + 0x04, ((op as u32) << 16) | (FT_VERSION as u32));
+        hal.write32(uaddr + 0x08, seq);
+        hal.write32(uaddr + 0x0C, 0xDEAD_BEEF);
+        hal.write32(uaddr + 0x10, 0);
+        hal.write32(uaddr + 0x14, arg0);
+        hal.write32(uaddr + 0x18, arg1);
+        hal.write32(uaddr + 0x1C, arg2);
+        for i in 0..4u32 {
+            hal.write32(uaddr + 0x20 + i * 4, addr[i as usize]);
+        }
+        for i in 0..4u32 {
+            let kw = u32::from_le_bytes([
+                key[(i * 4) as usize],
+                key[(i * 4 + 1) as usize],
+                key[(i * 4 + 2) as usize],
+                key[(i * 4 + 3) as usize],
+            ]);
+            hal.write32(uaddr + 0x30 + i * 4, kw);
+        }
+        hal.write32(regs::NPU_MIB_FT_CMD_PHYS, phys);
+        hal.write32(regs::NPU_MIB_FT_DOORBELL, seq);
+    }
+
+    #[test]
+    fn fasttab_clanker_golden_abi_all_12_ops_and_strict_ack_ordering() {
+        let hal = RecordingFtHal::new();
+        let mut ft = FastTable::new();
+        ft.init(&hal, &hal);
+
+        // Verify exact ClankerNPU header & capability constants.
+        assert_eq!(hal.read32(regs::NPU_MIB_FT_CAP), 0x4654_0110);
+        assert_eq!(hal.read32(regs::NPU_MIB_FT_ACK), 0);
+        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x00), 0x4654_3100);
+        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x08), 16384);
+        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x10), 302);
+        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x1C), 80);
+        assert_eq!(hal.read32(regs::NPU_MIB_FT_STATE), 1 << 8); // gen=1, flags=0
+
+        let cmd_phys = FT_CMD_WIN_BASE + 0x40; // 0x8414_0040
+        let uaddr = cmd_uncached_addr(cmd_phys);
+
+        // 1. GetInfo (op=1) + strict ACK-last ordering check
+        stage_cmd(&hal, cmd_phys, 1, 1, 0, 0, 0, [0; 4], [0; 16]);
+        hal.clear_log();
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::GetInfo)));
+        assert_eq!(*hal.dcache_inv_calls.borrow(), 0, "must never invoke 0xFC2 cache ops");
+        let writes = hal.writes.borrow();
+        let ack_pos = writes.iter().position(|&(a, v)| a == regs::NPU_MIB_FT_ACK && v == 1).unwrap();
+        let mib28_pos = writes.iter().rposition(|&(a, _)| a == regs::NPU_MIB_FT_STATE).unwrap();
+        let mib29_pos = writes.iter().rposition(|&(a, _)| a == regs::NPU_MIB_FT_COUNTERS).unwrap();
+        let status_pos = writes.iter().rposition(|&(a, _)| a == uaddr + 0x0C).unwrap();
+        assert!(ack_pos > mib28_pos && ack_pos > mib29_pos && ack_pos > status_pos);
+        drop(writes);
+        assert_eq!(hal.read32(uaddr + 0x0C), 0);
+        assert_eq!(hal.read32(uaddr + 0x10), (1 << 24) | (16 << 16) | (60 << 8));
+        assert_eq!(hal.read32(uaddr + 0x14), (302 << 16) | 80);
+
+        // 2. Insert IPv4 ACL_SRC 192.0.2.0/24 (op=2)
+        stage_cmd(&hal, cmd_phys, 2, 2, 4, 24, FT_DOM_ACL_SRC, [0xC000_0299, 0, 0, 0], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::Insert)));
+        assert_eq!(hal.read32(uaddr + 0x0C), 0);
+        assert_eq!(hal.read32(uaddr + 0x10), 0); // new insert
+
+        // 3. Lookup (op=10) matches 192.0.2.42 with plen=24
+        stage_cmd(&hal, cmd_phys, 10, 3, 4, 0, FT_DOM_ACL_SRC, [0xC000_022A, 0, 0, 0], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::Lookup)));
+        assert_eq!(hal.read32(uaddr + 0x10), 1);
+        assert_eq!(hal.read32(uaddr + 0x18), 24);
+
+        // 4. SetEnabled (op=5) + SetDirect (op=12) + SetCookieGate (op=8)
+        stage_cmd(&hal, cmd_phys, 5, 4, 1, 0, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::SetEnabled)));
+        stage_cmd(&hal, cmd_phys, 12, 5, 1, 0, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::SetDirect)));
+        stage_cmd(&hal, cmd_phys, 8, 6, 1, 0, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::SetCookieGate)));
+
+        // Classify hit -> Drop; verify MIB29 = (drops << 16) | hits
+        assert_eq!(
+            ft.classify(4, &[0xC000_022A, 0, 0, 0], &[0x0808_0808, 0, 0, 0]),
+            FastTabAction::Drop
+        );
+        ft.sync_mibs(&hal);
+        assert_eq!(hal.read32(regs::NPU_MIB_FT_COUNTERS), (1 << 16) | 1);
+
+        // 5. SetKey (op=7) -> key_gen=1, key bytes never written back to cmd block
+        let key = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        stage_cmd(&hal, cmd_phys, 7, 7, 0, 0, 0, [0; 4], key);
+        hal.clear_log();
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::SetKey)));
+        assert_eq!(hal.read32(uaddr + 0x10), 1); // key_gen
+        for &(a, _) in hal.writes.borrow().iter() {
+            assert!(!(a >= uaddr + 0x30 && a < uaddr + 0x40), "key bytes must never be written back");
+        }
+        // Verify SYN-cookie roundtrip
+        let tuple = SynTuple {
+            family: 4,
+            src: [192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            dst: [198, 51, 100, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            sport: 12345,
+            dport: 443,
+        };
+        let cookie = syn_cookie(&key, &tuple);
+        assert!(ft.cookie_verify(&tuple, cookie.wrapping_add(1)));
+        assert!(!ft.cookie_verify(&tuple, cookie.wrapping_add(2)));
+        assert!(!ft.cookie_verify(&tuple, 0));
+
+        // 6. GetStats (op=9) for FT_C_HITS
+        stage_cmd(&hal, cmd_phys, 9, 8, FT_C_HITS as u32, 0, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::GetStats)));
+        assert_eq!(hal.read32(uaddr + 0x10), 1);
+
+        // 7. Delete (op=3) + PruneLens (op=11) + Flush (op=4)
+        stage_cmd(&hal, cmd_phys, 3, 9, 4, 24, FT_DOM_ACL_SRC, [0xC000_0200, 0, 0, 0], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::Delete)));
+        stage_cmd(&hal, cmd_phys, 11, 10, 0, 0, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::PruneLens)));
+        stage_cmd(&hal, cmd_phys, 4, 11, 0, 0, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::Flush)));
+
+        // 8. SetLayout (op=6) fails with EBUSY while enabled, succeeds after disable
+        stage_cmd(&hal, cmd_phys, 6, 12, 16, 50, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Err(FastTabError::Busy)));
+        assert_eq!(hal.read32(uaddr + 0x0C), FastTabError::Busy.to_wire_status());
+        stage_cmd(&hal, cmd_phys, 5, 13, 0, 0, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::SetEnabled)));
+        stage_cmd(&hal, cmd_phys, 6, 14, 16, 50, 0, [0; 4], [0; 16]);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Ok(FastTabOp::SetLayout)));
+        assert_eq!(hal.read32(uaddr + 0x10), 16384);
+    }
+
+    #[test]
+    fn fasttab_cmd_phys_window_security_guards() {
+        // Only 64-byte aligned addresses inside 0x8414_0000..0x8418_0000 are permitted.
+        assert!(cmd_phys_ok(0x8414_0000));
+        assert!(cmd_phys_ok(0x8417_FFC0));
+        assert!(!cmd_phys_ok(0));
+        assert!(!cmd_phys_ok(0x8414_0004)); // unaligned
+        assert!(!cmd_phys_ok(0x8400_0000)); // NPU firmware/stacks
+        assert!(!cmd_phys_ok(0x8403_FFC0)); // NPU stacks
+        assert!(!cmd_phys_ok(0x8404_0000)); // DP Arena (outside FT_CMD_WIN)
+        assert!(!cmd_phys_ok(0x8413_FFC0)); // just below FT_CMD_WIN_BASE
+        assert!(!cmd_phys_ok(0x8418_0000)); // AOT / private control pages
+        assert!(!cmd_phys_ok(0x841A_7400)); // FastTable slab itself
+        assert!(!cmd_phys_ok(0x841B_0000)); // .dram_bss
+
+        let hal = RecordingFtHal::new();
+        let mut ft = FastTable::new();
+        ft.init(&hal, &hal);
+        let prev_ack = hal.read32(regs::NPU_MIB_FT_ACK);
+
+        // Out-of-window cmd_phys must be rejected AND must NOT update FT_ACK!
+        hal.write32(regs::NPU_MIB_FT_CMD_PHYS, 0x8400_0040);
+        hal.write32(regs::NPU_MIB_FT_DOORBELL, 99);
+        assert_eq!(ft.poll_mib(&hal, &hal), Some(Err(FastTabError::BadArg)));
+        assert_eq!(hal.read32(regs::NPU_MIB_FT_ACK), prev_ack);
     }
 }

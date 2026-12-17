@@ -6,11 +6,23 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-WORK_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+WS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-mkdir -p "$REPO_ROOT/.tmp-merge"
-export TMPDIR="$REPO_ROOT/.tmp-merge"
+# Resolve main repo root (works in both zeroos-npu-rs/ and work-parallel/*/ws/)
+if [ -n "${ZEROOS_REPO_ROOT:-}" ] && [ -d "${ZEROOS_REPO_ROOT}/staging_dir" ]; then
+    REPO_ROOT="$ZEROOS_REPO_ROOT"
+else
+    REPO_ROOT="$WS_ROOT"
+    while [ "$REPO_ROOT" != "/" ]; do
+        if [ -d "$REPO_ROOT/staging_dir" ] && [ -d "$REPO_ROOT/build_dir" ]; then
+            break
+        fi
+        REPO_ROOT="$(dirname "$REPO_ROOT")"
+    done
+fi
+
+mkdir -p "$WS_ROOT/.tmp-merge"
+export TMPDIR="$WS_ROOT/.tmp-merge"
 export STAGING_DIR="$REPO_ROOT/staging_dir"
 
 TOOLCHAIN="$REPO_ROOT/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl"
@@ -18,15 +30,55 @@ CC="$TOOLCHAIN/bin/aarch64-openwrt-linux-musl-gcc"
 GCC_INC="$TOOLCHAIN/lib/gcc/aarch64-openwrt-linux-musl/15.3.0/include"
 
 TARGET_DIR="$REPO_ROOT/build_dir/target-aarch64_cortex-a53_musl/linux-airoha_an7581"
-MT76_DIR="$TARGET_DIR/mt76-2026.11.25~acb7b1c8"
 LINUX_DIR="$TARGET_DIR/linux-7.4-rc4"
+MT76_DIR=""
+for cand in "$TARGET_DIR"/mt76-*; do
+    if [ -d "$cand/mt7996" ]; then
+        MT76_DIR="$cand"
+        break
+    fi
+done
+if [ -z "$MT76_DIR" ] && [ -d "$LINUX_DIR/drivers/net/wireless/mediatek/mt76/mt7996" ]; then
+    MT76_DIR="$LINUX_DIR/drivers/net/wireless/mediatek/mt76"
+fi
 STAGING_INC="$REPO_ROOT/staging_dir/target-aarch64_cortex-a53_musl/usr/include"
-ABI_GEN_DIR="$REPO_ROOT/zeroos-npu-rs/generated"
+ABI_GEN_DIR="$WS_ROOT/generated"
+
+EXTRA_DEFS=""
+if [ -f "$MT76_DIR/mt7996/mt7996.h" ] && grep -q "struct mt7996_npu_emlsr_event" "$MT76_DIR/mt7996/mt7996.h"; then
+    EXTRA_DEFS="-DHAVE_MT7996_EMLSR_EVENT=1"
+else
+    echo "[INFO] mt7996_npu_emlsr_event absent in live mt76 headers; eMLSR event assertions skipped."
+fi
+
+# Cross-check Rust npu-abi-spec WlanSetCmd (0..33 = 34) and WlanGetCmd (0..10 = 11)
+# enum discriminants against C11 WLAN_FUNC_*_MAX_NUM expectations before invoking GCC.
+python3 - "$WS_ROOT/crates/npu-abi-spec/src/wifi.rs" <<'PY'
+import re, sys, pathlib
+p = pathlib.Path(sys.argv[1])
+if not p.is_file():
+    sys.exit(f"ERROR: missing Rust ABI spec {p}")
+text = p.read_text(encoding="utf-8")
+
+def check_enum(enum_name: str, expected_count: int) -> None:
+    m = re.search(rf"pub\s+enum\s+{enum_name}\s*\{{(.*?)\}}", text, re.S)
+    if not m:
+        sys.exit(f"ERROR: enum {enum_name} not found in {p}")
+    vals = [int(v, 0) for v in re.findall(r"=\s*(0x[0-9a-fA-F]+|\d+)\s*,", m.group(1))]
+    expected = list(range(expected_count))
+    if vals != expected:
+        sys.exit(f"ERROR: {enum_name} discriminants mismatch: got {vals}, expected {expected}")
+
+check_enum("WlanSetCmd", 34)
+check_enum("WlanGetCmd", 11)
+PY
 
 # Strict -std=c11 -Wall -Wextra -Werror -fsyntax-only verification.
+# shellcheck disable=SC2086
 exec "$CC" \
 	-std=c11 -Wall -Wextra -Werror -fsyntax-only \
 	-nostdinc -O2 \
+	$EXTRA_DEFS \
 	-D__KERNEL__ -DMODULE \
 	-DKBUILD_BASENAME='"npu_abi_check"' \
 	-DKBUILD_MODNAME='"mt7996e"' \

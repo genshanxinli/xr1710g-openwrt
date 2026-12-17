@@ -8,7 +8,7 @@ use npu_abi_spec::wifi::{
 };
 use npu_hal_iface::{regs, CacheOps, CycleCounter, HartInfo, HwMutexOps, MmioOps};
 use npu_mbox_abi::{
-    decode_ppe_v1, decode_wifi_v1, eagle_dma_addr_in_range, eagle_gate_addr_ok,
+    decode_ppe_v1, decode_wifi_v1, eagle_dma_addr_range_ok, eagle_gate_addr_ok,
     eagle_gate_ring_ok, DecodedWifiMsg, EagleGateOp, MboxCtrl3, MboxError, MboxState,
     WifiMboxHandler,
 };
@@ -223,7 +223,12 @@ impl WifiHwDispatcher {
                 if !eagle_gate_ring_ok(EagleGateOp::TxBufHw, ring) {
                     return Err(MboxError::BadRing(ring));
                 }
-                if !eagle_dma_addr_in_range(arg0) {
+                let span = match ring {
+                    0 | 5 | 10 | 11 | 12 => 512 * 256,
+                    1 | 2 | 6 | 7 => 1024 * 256,
+                    _ => 4,
+                };
+                if !eagle_dma_addr_range_ok(arg0, span) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
             }
@@ -231,7 +236,7 @@ impl WifiHwDispatcher {
                 if !eagle_gate_ring_ok(EagleGateOp::RxTxdoneHw, ring) {
                     return Err(MboxError::BadRing(ring));
                 }
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, 512 * 16) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
             }
@@ -333,49 +338,76 @@ impl MboxHw {
         base_ptr: u32,
         max_cnt: u32,
         buf: &mut [u32; MBOX_MAX_WORDS],
-    ) -> usize {
-        if base_ptr == 0 || (base_ptr & 3) != 0 || max_cnt < 4 {
-            return 0;
+    ) -> Result<usize, MboxError> {
+        if base_ptr == 0 || (base_ptr & 3) != 0 || max_cnt == 0 {
+            return Err(MboxError::BadHifAddr(base_ptr));
         }
-        let alias_base = host_dma_to_npu_alias(base_ptr);
-        let mut count = (max_cnt >> 2) as usize;
+        // Round up to cover non-4-byte-aligned mailbox payloads (e.g. 8B header + 2B data).
+        let mut count = (max_cnt.saturating_add(3) >> 2) as usize;
         if count > MBOX_MAX_WORDS {
             count = MBOX_MAX_WORDS;
         }
+        let Some(byte_len) = (count as u32).checked_mul(4) else {
+            return Err(MboxError::BadHifAddr(base_ptr));
+        };
+        if !eagle_dma_addr_range_ok(base_ptr, byte_len) {
+            return Err(MboxError::BadHifAddr(base_ptr));
+        }
+        let alias_base = host_dma_to_npu_alias(base_ptr);
         hal.rmb();
         let mut i = 0usize;
         while i < count {
             let Some(addr) = alias_base.checked_add((i as u32) << 2) else {
-                return i;
+                return Err(MboxError::BadHifAddr(base_ptr));
             };
             if let Some(slot) = buf.get_mut(i) {
                 *slot = hal.read32(addr);
             }
             i += 1;
         }
-        count
+        Ok(count)
     }
 
-    fn write_payload_words<H: MmioOps + CacheOps>(
+    fn write_modified_payload_words<H: MmioOps + CacheOps>(
         hal: &H,
         base_ptr: u32,
-        words: &[u32],
-    ) {
-        if base_ptr == 0 || (base_ptr & 3) != 0 || words.is_empty() {
-            return;
+        orig: &[u32],
+        updated: &[u32],
+    ) -> Result<(), MboxError> {
+        if updated.is_empty() {
+            return Ok(());
+        }
+        if base_ptr == 0 || (base_ptr & 3) != 0 {
+            return Err(MboxError::BadHifAddr(base_ptr));
+        }
+        let Some(words_u32) = u32::try_from(updated.len()).ok() else {
+            return Err(MboxError::BadHifAddr(base_ptr));
+        };
+        let Some(byte_len) = words_u32.checked_mul(4) else {
+            return Err(MboxError::BadHifAddr(base_ptr));
+        };
+        if !eagle_dma_addr_range_ok(base_ptr, byte_len) {
+            return Err(MboxError::BadHifAddr(base_ptr));
         }
         let alias_base = host_dma_to_npu_alias(base_ptr);
+        let mut wrote_any = false;
         let mut i = 0usize;
-        while i < words.len() {
+        while i < updated.len() {
             let Some(addr) = alias_base.checked_add((i as u32) << 2) else {
-                break;
+                return Err(MboxError::BadHifAddr(base_ptr));
             };
-            if let Some(&w) = words.get(i) {
-                hal.write32(addr, w);
+            if let (Some(&old_w), Some(&new_w)) = (orig.get(i), updated.get(i)) {
+                if new_w != old_w {
+                    hal.write32(addr, new_w);
+                    wrote_any = true;
+                }
             }
             i += 1;
         }
-        hal.wmb();
+        if wrote_any {
+            hal.wmb();
+        }
+        Ok(())
     }
     /// Hardware mailbox ISR (`ClankerNPU/npu_mbox.c:30-100`).
     ///
@@ -474,44 +506,64 @@ impl MboxHw {
         // Callback / ABI dispatch path (`npu_mbox.c:72-99`).
         let ret: u32 = if (func_idx as usize) < MBOX_CB_SLOTS {
             let mut payload = [0u32; MBOX_MAX_WORDS];
-            let nwords = Self::read_payload_words(hal, base_ptr, max_cnt, &mut payload);
-            let slice = payload.get_mut(..nwords).unwrap_or(&mut []);
-            let rc: u32 = match MboxFuncId::from_u32(func_idx) {
-                Some(MboxFuncId::Wifi) => {
-                    match self.wifi_dispatcher.dispatch(slice, wifi_handler) {
-                        Ok(v) => (v as u32) & 0x7,
-                        Err(_) => {
-                            self.error_count = self.error_count.wrapping_add(1);
-                            if let Some(dbg) = ndbg {
-                                dbg.inc_counter(hal, NdbgCounter::MboxErrs);
+            match Self::read_payload_words(hal, base_ptr, max_cnt, &mut payload) {
+                Ok(nwords) => {
+                    let orig_payload = payload;
+                    let slice = payload.get_mut(..nwords).unwrap_or(&mut []);
+                    let rc: u32 = match MboxFuncId::from_u32(func_idx) {
+                        Some(MboxFuncId::Wifi) => {
+                            match self.wifi_dispatcher.dispatch(slice, wifi_handler) {
+                                Ok(v) => (v as u32) & 0x7,
+                                Err(_) => {
+                                    self.error_count = self.error_count.wrapping_add(1);
+                                    if let Some(dbg) = ndbg {
+                                        dbg.inc_counter(hal, NdbgCounter::MboxErrs);
+                                    }
+                                    0
+                                }
                             }
-                            0
                         }
-                    }
-                }
-                Some(MboxFuncId::PpeHwnat) => match decode_ppe_v1(slice) {
-                    Ok(ppe_fn) => match aux_handler.on_ppe(ppe_fn, slice) {
-                        Ok(v) => (v as u32) & 0x7,
-                        Err(_) => {
-                            self.error_count = self.error_count.wrapping_add(1);
-                            if let Some(dbg) = ndbg {
-                                dbg.inc_counter(hal, NdbgCounter::MboxErrs);
+                        Some(MboxFuncId::PpeHwnat) => match decode_ppe_v1(slice) {
+                            Ok(ppe_fn) => match aux_handler.on_ppe(ppe_fn, slice) {
+                                Ok(v) => (v as u32) & 0x7,
+                                Err(_) => {
+                                    self.error_count = self.error_count.wrapping_add(1);
+                                    if let Some(dbg) = ndbg {
+                                        dbg.inc_counter(hal, NdbgCounter::MboxErrs);
+                                    }
+                                    0
+                                }
+                            },
+                            Err(_) => {
+                                self.error_count = self.error_count.wrapping_add(1);
+                                if let Some(dbg) = ndbg {
+                                    dbg.inc_counter(hal, NdbgCounter::MboxErrs);
+                                }
+                                0
                             }
-                            0
-                        }
-                    },
-                    Err(_) => {
+                        },
+                        _ => aux_handler.on_aux(mbox_idx, func_idx, base_ptr, max_cnt, slice) & 0x7,
+                    };
+                    let orig_slice = orig_payload.get(..nwords).unwrap_or(&[]);
+                    if Self::write_modified_payload_words(hal, base_ptr, orig_slice, slice).is_err()
+                    {
                         self.error_count = self.error_count.wrapping_add(1);
                         if let Some(dbg) = ndbg {
                             dbg.inc_counter(hal, NdbgCounter::MboxErrs);
                         }
                         0
+                    } else {
+                        rc
                     }
-                },
-                _ => aux_handler.on_aux(mbox_idx, func_idx, base_ptr, max_cnt, slice) & 0x7,
-            };
-            Self::write_payload_words(hal, base_ptr, slice);
-            rc
+                }
+                Err(_) => {
+                    self.error_count = self.error_count.wrapping_add(1);
+                    if let Some(dbg) = ndbg {
+                        dbg.inc_counter(hal, NdbgCounter::MboxErrs);
+                    }
+                    0
+                }
+            }
         } else {
             // 4-bit function IDs >= 8 exceed the 8-entry callback table (`npu_mbox.c:83-87`).
             1
@@ -667,9 +719,9 @@ mod tests {
     use npu_hal_iface::HwMutexGuard;
     use npu_mbox_abi::{encode_wifi_v1, DecodedWifiMsg};
 
-    const TEST_HOST_DMA_BASE: u32 = 0x841A_0000;
-    const TEST_HOST_DMA_LOW: u32 = 0x041A_0000;
-    const TEST_BUF_BASE: u32 = 0x441A_0000;
+    const TEST_HOST_DMA_BASE: u32 = 0x8500_0000;
+    const TEST_HOST_DMA_UNCACHED: u32 = 0x4500_0000;
+    const TEST_BUF_BASE: u32 = 0x4500_0000;
     const TEST_BUF_WORDS: usize = 64;
 
     struct MockGuard<'a> {
@@ -846,7 +898,7 @@ mod tests {
             arg1: 0,
         });
         assert_eq!(host_dma_to_npu_alias(TEST_HOST_DMA_BASE), TEST_BUF_BASE);
-        assert_eq!(host_dma_to_npu_alias(TEST_HOST_DMA_LOW), TEST_BUF_BASE);
+        assert_eq!(host_dma_to_npu_alias(TEST_HOST_DMA_UNCACHED), TEST_BUF_BASE);
         assert_eq!(host_dma_to_npu_alias(TEST_BUF_BASE), TEST_BUF_BASE);
         hal.set_buf_words(&req);
         hal.int_sts.set(1 << 0);
@@ -907,7 +959,7 @@ mod tests {
         hal.set_buf_words(&req);
         hal.int_sts.set(1 << 0);
         hal.auto_ack_q8.set(Some(5));
-        hal.write32(regs::mbq_ctrl0(0), TEST_HOST_DMA_LOW);
+        hal.write32(regs::mbq_ctrl0(0), TEST_HOST_DMA_UNCACHED);
         hal.write32(regs::mbq_ctrl1(0), 16);
         hal.write32(regs::mbq_ctrl3(0), MboxCtrl3::encode(MboxFuncId::Wifi, false, false).0);
         let out2 = hw.mbox_isr(&hal, MBOX_IRQ_BASE, &mut wifi, &mut aux, None).unwrap();
@@ -971,5 +1023,242 @@ mod tests {
             hw.mbox_isr(&hal, MBOX_IRQ_BASE + 2, &mut wifi, &mut aux, None),
             Err(MboxIsrError::IntClearFailed { status: 1 << 2, mbox_idx: 2 })
         );
+    }
+
+    #[test]
+    fn mbox_non_4b_aligned_payload_and_diff_writeback() {
+        let hal = MockMboxHal::new(0);
+        let mut hw = MboxHw::new();
+        hw.init(&hal);
+
+        // 10-byte payload (8B header + 2B data) must round up to 3 words, not truncate to 2.
+        let mut req = [0u32; 4];
+        let hdr = npu_abi_spec::wifi::WlanMboxHeader::new(
+            0,
+            npu_abi_spec::wifi::NpuOpType::Get,
+            WlanGetCmd::WaitNpuVersion as u32,
+        );
+        req[0] = hdr.if_and_type;
+        req[1] = hdr.func_id;
+        req[2] = 0x0000_1234;
+        req[3] = 0xDEAD_BEEF; // trailing word beyond 10B must remain untouched
+        hal.set_buf_words(&req);
+        hal.int_sts.set(1 << 0);
+        hal.write32(regs::mbq_ctrl0(0), TEST_HOST_DMA_UNCACHED);
+        hal.write32(regs::mbq_ctrl1(0), 10);
+        hal.write32(regs::mbq_ctrl3(0), MboxCtrl3::encode(MboxFuncId::Wifi, true, false).0);
+
+        let mut wifi = EchoWifiHandler;
+        let mut aux = NoopAuxHandler;
+        let out = hw.mbox_isr(&hal, MBOX_IRQ_BASE, &mut wifi, &mut aux, None).unwrap();
+        match out {
+            MboxIsrOutcome::RepliedBlocking { status, .. } => assert_eq!(status, 2),
+            _ => panic!("expected RepliedBlocking"),
+        }
+        assert_eq!(hal.get_buf_word(2), 0xB000_0000 | (WlanGetCmd::WaitNpuVersion as u32));
+        assert_eq!(hal.get_buf_word(3), 0xDEAD_BEEF);
+    }
+
+    struct PpeAuxStub {
+        handled: u32,
+    }
+    impl MboxAuxHandler for PpeAuxStub {
+        fn on_ppe(&mut self, func: PpeFuncId, words: &mut [u32]) -> Result<u16, MboxError> {
+            self.handled = self.handled.wrapping_add(1);
+            match func {
+                PpeFuncId::SetWait => Ok(0),
+                PpeFuncId::HwnatInit | PpeFuncId::HwnatDeinit | PpeFuncId::L4sSetup => Ok(1),
+                PpeFuncId::Api => {
+                    let sz = words.get(3).copied().unwrap_or(0);
+                    Ok(if sz == 80 || sz == 4 || sz == 0x4000 { 1 } else { 0 })
+                }
+                PpeFuncId::FlowStatsSetup => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn mbox_isr_ppe_hwnat_zero_blocking_high_pressure_stress() {
+        let hal = MockMboxHal::new(0);
+        let mut hw = MboxHw::new();
+        hw.init(&hal);
+        let mut wifi = EchoWifiHandler;
+        let mut ppe_aux = PpeAuxStub { handled: 0 };
+
+        // 64 consecutive blocking PPE mailbox requests spanning INIT, API (low/high DMA & bad args),
+        // FlowStatsSetup, L4sSetup, DEINIT, and unknown func_ids: DONE_BIT must ALWAYS be set.
+        let patterns: &[(u32, [u32; 5], u32)] = &[
+            (TEST_HOST_DMA_BASE, [1, 1, 0, 0, 2], 1),               // HWNAT_INIT (cached host DRAM)
+            (TEST_HOST_DMA_UNCACHED, [1, 3, 1, 80, 0x0410_0000], 1), // HWNAT_API (uncached host DRAM)
+            (TEST_HOST_DMA_BASE, [1, 3, 1, 76, 0x8410_0000], 0),     // HWNAT_API (bad size -> status 0, DONE=1)
+            (TEST_HOST_DMA_UNCACHED, [1, 4, 0, 0, 0], 0),            // FlowStatsSetup
+            (TEST_HOST_DMA_BASE, [1, 5, 0, 0, 0], 1),                // L4sSetup
+            (TEST_HOST_DMA_UNCACHED, [1, 99, 0, 0, 0], 0),           // Unknown func_id
+            (TEST_HOST_DMA_BASE, [1, 2, 0, 0, 0], 1),                // HWNAT_DEINIT
+        ];
+
+        let mut expected_handled = 0u32;
+        for iter in 0..64usize {
+            let (dma_ptr, words, expected_status) = patterns[iter % patterns.len()];
+            if words[1] <= 5 {
+                expected_handled += 1;
+            }
+            hal.set_buf_words(&words);
+            hal.int_sts.set(1 << 0);
+            hal.write32(regs::mbq_ctrl0(0), dma_ptr);
+            hal.write32(regs::mbq_ctrl1(0), 20);
+            hal.write32(regs::mbq_ctrl3(0), MboxCtrl3::encode(MboxFuncId::PpeHwnat, true, false).0);
+
+            let out = hw.mbox_isr(&hal, MBOX_IRQ_BASE, &mut wifi, &mut ppe_aux, None).unwrap();
+            match out {
+                MboxIsrOutcome::RepliedBlocking { mbox_idx, func_idx, status, ctrl3 } => {
+                    assert_eq!(mbox_idx, 0);
+                    assert_eq!(func_idx, MboxFuncId::PpeHwnat as u32);
+                    assert_eq!(status, expected_status);
+                    assert!(MboxCtrl3(ctrl3).is_done(), "iter {iter}: DONE_BIT must be set");
+                    assert!(
+                        MboxCtrl3(hal.read32(regs::mbq_ctrl3(0))).is_done(),
+                        "iter {iter}: hardware CTRL3 DONE_BIT must be latched"
+                    );
+                }
+                _ => panic!("iter {iter}: expected RepliedBlocking"),
+            }
+            assert_eq!(hal.read32(MBOX_INT_STS), 0, "iter {iter}: INT_STS must be cleared");
+        }
+        assert_eq!(ppe_aux.handled, expected_handled);
+    }
+
+    struct PanicIfCalledWifiHandler;
+    impl WifiMboxHandler for PanicIfCalledWifiHandler {
+        fn on_set(&mut self, _ifindex: u8, _cmd: WlanSetCmd, _words: &mut [u32]) -> Result<u16, MboxError> {
+            panic!("handler must not be invoked on rejected MBQ_CTRL0 payload address");
+        }
+        fn on_get(&mut self, _ifindex: u8, _cmd: WlanGetCmd, _words: &mut [u32]) -> Result<u16, MboxError> {
+            panic!("handler must not be invoked on rejected MBQ_CTRL0 payload address");
+        }
+    }
+
+    #[test]
+    fn mbox_payload_dma_whitelist_rejects_npu_private_dram_low_and_alias_wrap() {
+        let hal = MockMboxHal::new(0);
+        let ndbg = NdbgWindow::new();
+        ndbg.init(&hal, b"v2");
+        let mut hw = MboxHw::new();
+        hw.init(&hal);
+
+        let mut buf = [0u32; MBOX_MAX_WORDS];
+        let orig = [0u32; 4];
+        let updated = [1u32, 2, 3, 4];
+
+        let bad_addrs = [
+            0x0000_0000u32, // null
+            0x0400_0000,    // < 0x4000_0000 (low phys alias of NPU firmware)
+            0x0418_0000,    // < 0x4000_0000 (low phys alias of AOT/control)
+            0x3E80_0000,    // Buffer SRAM
+            0x3E90_0000,    // Data SRAM
+            0x4400_0000,    // Uncached NPU private firmware/stacks
+            0x4414_0000,    // Uncached FT_CMD_WIN
+            0x4418_0000,    // Uncached NPU private AOT/control/BSS
+            0x8400_0000,    // Cached NPU private firmware/stacks
+            0x8414_0000,    // Cached FT_CMD_WIN
+            0x8418_0000,    // Cached NPU private AOT/control/BSS
+            0x43FF_FFF8,    // Spills across 0x4400_0000 into NPU private DRAM
+            0x7FFF_FFF8,    // Crosses 0x8000_0000 alias boundary
+            0x83FF_FFF8,    // Spills across 0x8400_0000 into NPU private DRAM
+            0xBFFF_FFF8,    // Crosses 0xC000_0000 upper DRAM limit
+            0xC000_0000,    // Above DRAM aperture
+            0x4500_0002,    // Unaligned
+        ];
+
+        let mut wifi = PanicIfCalledWifiHandler;
+        let mut aux = NoopAuxHandler;
+        for (idx, &bad_ptr) in bad_addrs.iter().enumerate() {
+            assert_eq!(
+                MboxHw::read_payload_words(&hal, bad_ptr, 16, &mut buf),
+                Err(MboxError::BadHifAddr(bad_ptr)),
+                "read_payload_words must reject {bad_ptr:#010x}"
+            );
+            assert_eq!(
+                MboxHw::write_modified_payload_words(&hal, bad_ptr, &orig, &updated),
+                Err(MboxError::BadHifAddr(bad_ptr)),
+                "write_modified_payload_words must reject {bad_ptr:#010x}"
+            );
+
+            // End-to-end mbox_isr with malicious MBQ_CTRL0 must reject without invoking handler,
+            // increment error_count, and still latch DONE_BIT with status=0 so host never hangs.
+            hal.int_sts.set(1 << 0);
+            hal.write32(regs::mbq_ctrl0(0), bad_ptr);
+            hal.write32(regs::mbq_ctrl1(0), 16);
+            hal.write32(regs::mbq_ctrl3(0), MboxCtrl3::encode(MboxFuncId::Wifi, true, false).0);
+
+            let out = hw.mbox_isr(&hal, MBOX_IRQ_BASE, &mut wifi, &mut aux, Some(&ndbg)).unwrap();
+            match out {
+                MboxIsrOutcome::RepliedBlocking { status, ctrl3, .. } => {
+                    assert_eq!(status, 0, "malicious {bad_ptr:#010x} must reply status=0");
+                    assert!(MboxCtrl3(ctrl3).is_done(), "DONE_BIT must still be latched");
+                }
+                _ => panic!("expected RepliedBlocking"),
+            }
+            assert_eq!(hw.error_count(), (idx + 1) as u32);
+        }
+    }
+
+    #[test]
+    fn wifi_hw_dispatcher_enforces_full_span_for_txbuf_and_txdone_rings() {
+        let mut disp = WifiHwDispatcher::new();
+        let mut wifi = EchoWifiHandler;
+
+        // Ring 0 WaitTxBufSpaceHwBase requires 512 * 256 = 0x2_0000 bytes:
+        // 0x43FF_0000 starts in valid DRAM but spills into NPU reserved 0x4400_0000 -> must reject.
+        let mut spill_txbuf = encode_wifi_v1(DecodedWifiMsg::SetWait {
+            ifindex: 0,
+            cmd: WlanSetCmd::WaitTxBufSpaceHwBase,
+            arg0: 0x43FF_0000,
+            arg1: 0,
+        });
+        assert_eq!(
+            disp.dispatch(&mut spill_txbuf, &mut wifi),
+            Err(MboxError::BadHifAddr(0x43FF_0000))
+        );
+
+        // Ring 1 WaitTxBufSpaceHwBase requires 1024 * 256 = 0x4_0000 bytes:
+        // 0x43FD_0000 spills into 0x4400_0000 -> must reject; 0x43FC_0000 fits exactly -> must pass.
+        let mut spill_txbuf1 = encode_wifi_v1(DecodedWifiMsg::SetWait {
+            ifindex: 1,
+            cmd: WlanSetCmd::WaitTxBufSpaceHwBase,
+            arg0: 0x43FD_0000,
+            arg1: 0,
+        });
+        assert_eq!(
+            disp.dispatch(&mut spill_txbuf1, &mut wifi),
+            Err(MboxError::BadHifAddr(0x43FD_0000))
+        );
+        let mut ok_txbuf1 = encode_wifi_v1(DecodedWifiMsg::SetWait {
+            ifindex: 1,
+            cmd: WlanSetCmd::WaitTxBufSpaceHwBase,
+            arg0: 0x43FC_0000,
+            arg1: 0,
+        });
+        assert_eq!(disp.dispatch(&mut ok_txbuf1, &mut wifi), Ok(1));
+
+        // WaitRxRingForTxdoneHwBase requires 512 * 16 = 0x2000 bytes:
+        // 0x43FF_F000 spills into 0x4400_0000 -> must reject; 0x43FF_E000 fits -> must pass.
+        let mut spill_txdone = encode_wifi_v1(DecodedWifiMsg::SetWait {
+            ifindex: 0,
+            cmd: WlanSetCmd::WaitRxRingForTxdoneHwBase,
+            arg0: 0x43FF_F000,
+            arg1: 0,
+        });
+        assert_eq!(
+            disp.dispatch(&mut spill_txdone, &mut wifi),
+            Err(MboxError::BadHifAddr(0x43FF_F000))
+        );
+        let mut ok_txdone = encode_wifi_v1(DecodedWifiMsg::SetWait {
+            ifindex: 0,
+            cmd: WlanSetCmd::WaitRxRingForTxdoneHwBase,
+            arg0: 0x43FF_E000,
+            arg1: 0,
+        });
+        assert_eq!(disp.dispatch(&mut ok_txdone, &mut wifi), Ok(1));
     }
 }

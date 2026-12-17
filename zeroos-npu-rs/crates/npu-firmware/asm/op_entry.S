@@ -2,16 +2,22 @@
  * AN7581 Hart 6 AOT operator sandbox entry, abort return, and trap vector.
  *
  * Byte-aligned with ClankerNPU npu_op_entry.S (.option norvc, 4-byte aligned):
- *   OP_SAVE_BASE      = 0x3E904300 (256 bytes)
- *   OP_CTX_ADDR       = 0x3E904100
- *   OP_TRAP_STACK_TOP = 0x3E905000
- *   OP_SANDBOX_STACK  = 0x3E905400
+ * Isolated layout: OP_SAVE and OP_TRAP_STACK sit strictly below OP_CTX_ADDR (a0):
+ *   OP_SAVE_BASE      = 0x3E904000 (256 bytes, ends 0x3E904100)
+ *   OP_TRAP_STACK_TOP = 0x3E904800 (grows down toward 0x3E904100)
+ *   (guard gap)         0x3E904800..0x3E904900
+ *   OP_CTX_ADDR       = 0x3E904900
+ *   OP_SANDBOX_STACK  = 0x3E905C00
  */
 
-    .equ OP_SAVE_BASE,      0x3E904300
-    .equ OP_TRAP_STACK_TOP, 0x3E905000
-    .equ OP_CTX_ADDR,       0x3E904100
-    .equ OP_SANDBOX_STACK,  0x3E905400
+    .equ OP_SAVE_BASE,      0x3E904000
+    .equ OP_TRAP_STACK_TOP, 0x3E904800
+    .equ OP_CTX_ADDR,       0x3E904900
+    .equ OP_SANDBOX_STACK,  0x3E905C00
+    .equ OP_SLOT_LO,        0x84180000
+    .equ OP_SLOT_HI,        0x841A0000
+    .equ OP_PRIV_LO,        0x841D0000
+    .equ OP_PRIV_HI,        0x841F0000
 
     .equ SAVE_SP,           0x00
     .equ SAVE_RA,           0x04
@@ -48,6 +54,14 @@
     .globl op_enter
     .type  op_enter, @function
 op_enter:
+    /* Entry bounds guard: 4-byte aligned, strictly in OP_EXEC_PRIVATE */
+    andi    t0, a0, 3
+    bnez    t0, .Lop_bad_entry
+    li      t0, OP_PRIV_LO
+    bltu    a0, t0, .Lop_bad_entry
+    li      t0, OP_PRIV_HI
+    bgeu    a0, t0, .Lop_bad_entry
+.Lop_entry_ok:
     csrci   mstatus, 8
 
     li      t0, OP_SAVE_BASE
@@ -114,6 +128,9 @@ op_enter:
     lw      tp, SAVE_TP(t0)
     lw      sp, SAVE_SP(t0)
     ret
+.Lop_bad_entry:
+    li      a0, 0xF0000002
+    ret
     .size op_enter, . - op_enter
 
 /* Trap/fault/timeout recovery return. */
@@ -148,7 +165,7 @@ op_abort_leave:
     ret
     .size op_abort_leave, . - op_abort_leave
 
-/* Dedicated Hart 6 trap vector using mscratch -> OP_TRAP_STACK_TOP (0x3E905000). */
+/* Dedicated Hart 6 trap vector using mscratch -> OP_TRAP_STACK_TOP (0x3E904800). */
     .align 2
     .globl op_trap_vector
     .type  op_trap_vector, @function
@@ -202,6 +219,13 @@ op_trap_vector:
     call    op_trap_dispatch
 
     csrw    mepc, a0
+    /* Clear mstatus.MPIE (bit 7 = 0x80) on abort path so mret enters op_abort_leave
+     * with MIE=0, eliminating the 1-instruction IRQ re-entry window before csrci. */
+    la      t0, op_abort_leave
+    bne     a0, t0, .Ltrap_keep_mpie
+    li      t0, 0x80
+    csrc    mstatus, t0
+.Ltrap_keep_mpie:
     li      t0, OP_TRAP_STACK_TOP
     csrw    mscratch, t0
 

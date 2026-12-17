@@ -51,19 +51,20 @@ impl WifiInitContext {
 
         match cmd {
             WlanGetCmd::WaitNpuInfo => {
+                // Mirror `ClankerNPU/npu_wifi_eagle.c:1385-1410`:
+                // id 0 -> TX ring 0 CPU idx, id 1/2 -> TX ring 1 CPU idx,
+                // id 3 -> `__mt7996_npu_hw_stop` drain poll (0 when stopped/drained, 1 when busy).
                 let val = match ifindex {
-                    0 => self.npu_version,
-                    1 => self.arht_chip_info,
-                    2 => self.token_id_size,
-                    // `__mt7996_npu_hw_stop` polls `WaitNpuInfo` id=3 until 0 (stopped/drained).
+                    0 => self.tx_ring_cpu_idx[0],
+                    1 | 2 => self.tx_ring_cpu_idx[1],
                     3 => {
-                        if self.hw_stopped || !self.init_done {
+                        if (self.hw_stopped || !self.init_done) && self.datapath_busy_mask == 0 {
                             0
                         } else {
                             1
                         }
                     }
-                    _ => self.pcie_port_type,
+                    _ => 0,
                 };
                 write_word(words, 2, val)?;
                 Ok(1)
@@ -85,7 +86,7 @@ impl WifiInitContext {
                     1 => (self.sram.dbg_cnt_5g, 1usize),
                     _ => (self.sram.dbg_cnt_tri, 2usize),
                 };
-                write_word(words, 2, addr)?;
+                write_word(words, 2, addr & EAGLE_BUS_ADDR_MASK)?;
                 write_word_opt(words, 3, self.counters.dbg_word[band]);
                 Ok(1)
             }

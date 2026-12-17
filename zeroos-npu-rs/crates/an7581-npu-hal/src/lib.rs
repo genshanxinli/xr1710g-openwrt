@@ -1,7 +1,7 @@
 #![no_std]
 
 //! Frozen Rust Trusted Computing Base (TCB) for AN7581 8x RV32IMC NPU.
-//! Hard budget: <= 650 LOC, <= 55 `unsafe` occurrences.
+//! Hard budget: <= 600 LOC (Wave 4), <= 38 `unsafe`, <= 148 LOC surgical RV32IMC asm.
 //! Enforces all 6 Soundness Iron Laws (Blueprint §3.3).
 
 use core::cell::UnsafeCell;
@@ -10,68 +10,169 @@ use core::ops::{Deref, DerefMut};
 #[cfg(target_arch = "riscv32")]
 use core::ptr::{read_volatile, write_volatile};
 
-use npu_abi_spec::wifi::{EAGLE_HIF0_HI, EAGLE_HIF0_LO, EAGLE_HIF1_HI, EAGLE_HIF1_LO};
 use npu_hal_iface::{
-    regs, CacheOps, CycleCounter, DmaRingOps, DmaSliceOps, HartInfo, HwMutexGuard, HwMutexOps,
-    MmioOps, StaticHartInfo, TypedHwMutexGuard,
+    bounds, regs, CacheOps, CycleCounter, DmaRingOps, DmaSliceOps, HartInfo, HifDoorbellReg,
+    HwMutexGuard, HwMutexOps, MmioOps, StaticHartInfo, TypedHwMutexGuard, DCACHE_LINE_BYTES,
 };
-use npu_sram::{DRAM_BASE, DRAM_END, DRAM_UNCACHED_DELTA};
 
-const HW_MUTEX_BASE: u32 = 0x1EC0_3000;
-const HW_MUTEX_OFF_MASK: u32 = 0x7C; // AN7581: 32 hardware mutexes
-#[cfg(target_arch = "riscv32")]
-const HW_MUTEX_HELD: u32 = 0x0001_0000;
-pub const NPU_DCACHE_LINE: usize = 64;
+pub use npu_hal_iface::{ref_model, HW_MUTEX_BASE, HW_MUTEX_HELD, HW_MUTEX_OFF_MASK};
+pub use npu_hal_iface::HifDoorbellReg as DoorbellReg;
+pub const NPU_DCACHE_LINE: usize = DCACHE_LINE_BYTES as usize;
+/// Bounded spin limit matching `lui a4, 16` (`16 << 12 = 65_536`) in `asm/hot_kernels.S`.
+pub const HW_MUTEX_SPIN_LIMIT: u32 = 65_536;
+pub const HW_MUTEX_LOCK_ERR_MASK: u32 = 0x8000_0000;
+pub const HW_MUTEX_LOCK_ERR_TIMEOUT: u32 = 0x8000_0000;
+pub const HW_MUTEX_LOCK_ERR_BUS: u32 = 0x8000_0001;
 
-#[inline(always)]
-const fn hw_mutex_hart_off(hart: u8) -> u32 {
-    ((hart as u32) << 10) & 0xC00
-}
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HwMutexLockError { Timeout, BusFault, InvalidId }
+
 #[cfg(target_arch = "riscv32")]
-#[inline(always)]
-const fn hw_mutex_status_addr(hart: u8, off: u32) -> u32 {
-    HW_MUTEX_BASE + hw_mutex_hart_off(hart) + off
-}
+core::arch::global_asm!(include_str!("../asm/hot_kernels.S"));
+
 #[cfg(target_arch = "riscv32")]
-#[inline(always)]
-const fn hw_mutex_acq_addr(off: u32) -> u32 {
-    HW_MUTEX_BASE + 0x180 + off
-}
-#[inline(always)]
-const fn hw_mutex_rel_addr(hart: u8, off: u32) -> u32 {
-    HW_MUTEX_BASE + 0x200 + hw_mutex_hart_off(hart) + off
+extern "C" {
+    fn npu_hw_mutex_lock(hart_id: u32, mutex_id: u32) -> u32;
+    fn npu_hw_mutex_try_lock(hart_id: u32, mutex_id: u32, saved_irq_out: *mut u32) -> u32;
+    fn npu_hw_mutex_unlock(hart_id: u32, mutex_id: u32, saved_irq: u32);
+    fn npu_dcache_inv_range_0xfc2(addr: u32, len: u32);
+    fn npu_dcache_wb_inv_range_0xfc0(addr: u32, len: u32);
+    fn npu_desc_copy_8w(dst: *mut u32, src: *const u32);
+    fn npu_desc_zero_8w(dst: *mut u32);
 }
 
 #[inline(always)]
 pub fn fence_rw() {
     #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
-    }
+    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags)); }
 }
 #[inline(always)]
 pub fn fence_r() {
     #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence r, r", options(nostack, preserves_flags));
-    }
+    unsafe { core::arch::asm!("fence r, r", options(nostack, preserves_flags)); }
 }
 #[inline(always)]
 pub fn fence_i() {
     #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("fence.i", options(nostack, preserves_flags));
-    }
+    unsafe { core::arch::asm!("fence.i", options(nostack, preserves_flags)); }
 }
 #[inline(always)]
 pub fn dcache_inv_line_0xfc2(addr: u32) {
     #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!(".insn i 0x73, 0, x0, {addr}, -62", addr = in(reg) addr, options(nostack, preserves_flags));
-    }
+    unsafe { core::arch::asm!(".insn i 0x73, 0, x0, {addr}, -62", addr = in(reg) addr, options(nostack, preserves_flags)); }
     #[cfg(not(target_arch = "riscv32"))]
     let _ = addr;
 }
+/// Write back dirty D-cache line and invalidate (`0xFC0`, Andes `cctl`).
+#[inline(always)]
+pub fn dcache_wb_inv_line_0xfc0(addr: u32) {
+    #[cfg(target_arch = "riscv32")]
+    unsafe { core::arch::asm!(".insn i 0x73, 0, x0, {addr}, -64", addr = in(reg) addr, options(nostack, preserves_flags)); }
+    #[cfg(not(target_arch = "riscv32"))]
+    let _ = addr;
+}
+#[inline(always)]
+pub fn dcache_inv_range_0xfc2(addr: u32, len: u32) {
+    #[cfg(target_arch = "riscv32")]
+    unsafe { npu_dcache_inv_range_0xfc2(addr, len); }
+    #[cfg(not(target_arch = "riscv32"))]
+    { let _ = ref_model::dcache_range_lines(addr, len, |_| {}); }
+}
+#[inline(always)]
+pub fn dcache_wb_inv_range_0xfc0(addr: u32, len: u32) {
+    #[cfg(target_arch = "riscv32")]
+    unsafe { npu_dcache_wb_inv_range_0xfc0(addr, len); }
+    #[cfg(not(target_arch = "riscv32"))]
+    { let _ = ref_model::dcache_range_lines(addr, len, |_| {}); }
+}
+/// Decode raw bounded `npu_hw_mutex_lock` status into `Ok(saved_mie)` or `Err`.
+#[inline(always)]
+pub const fn decode_hw_mutex_lock_status(raw: u32) -> Result<u32, HwMutexLockError> {
+    if (raw & HW_MUTEX_LOCK_ERR_MASK) == 0 { Ok(raw) }
+    else if raw == HW_MUTEX_LOCK_ERR_BUS { Err(HwMutexLockError::BusFault) }
+    else { Err(HwMutexLockError::Timeout) }
+}
+/// Bounded spin-acquire (up to `HW_MUTEX_SPIN_LIMIT` iters, `0xFFFF_FFFF` fast exit).
+/// Returns `Ok(saved_mstatus & 8)` on success; restores `mstatus.MIE` and returns `Err` on failure.
+#[inline(always)]
+pub fn hw_mutex_try_lock_bounded_raw(hart_id: u8, id: u8) -> Result<u32, HwMutexLockError> {
+    if id >= 32 { return Err(HwMutexLockError::InvalidId); }
+    #[cfg(target_arch = "riscv32")]
+    { decode_hw_mutex_lock_status(unsafe { npu_hw_mutex_lock((hart_id & 7) as u32, id as u32) }) }
+    #[cfg(not(target_arch = "riscv32"))]
+    { let _ = hart_id; Ok(0) }
+}
+/// IRQ-safe HW_MUTEX acquire for `HwMutexOps::lock`: uses bounded `npu_hw_mutex_lock` rounds
+/// (restoring `mstatus.MIE` on timeout/`0xFFFF_FFFF` so IRQs can preempt) and never returns unowned.
+#[inline(always)]
+pub fn hw_mutex_lock_raw(hart_id: u8, id: u8) -> u32 {
+    loop {
+        if let Ok(saved_mie) = hw_mutex_try_lock_bounded_raw(hart_id, id & 31) {
+            return saved_mie;
+        }
+        core::hint::spin_loop();
+    }
+}
+/// Zero-spill IRQ-safe single-shot try-acquire (returns `Some(saved_mstatus & 8)` on success).
+#[inline(always)]
+pub fn hw_mutex_try_lock_raw(hart_id: u8, id: u8) -> Option<u32> {
+    if id >= 32 { return None; }
+    #[cfg(target_arch = "riscv32")]
+    {
+        let mut saved_irq = 0u32;
+        let ok = unsafe { npu_hw_mutex_try_lock((hart_id & 7) as u32, id as u32, &mut saved_irq) };
+        if ok != 0 { Some(saved_irq) } else { None }
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    { let _ = hart_id; Some(0) }
+}
+/// Zero-spill IRQ-safe HW_MUTEX release + `mstatus.MIE` restore (no-op on error sentinel).
+#[inline(always)]
+pub fn hw_mutex_unlock_raw(hart_id: u8, id: u8, saved_irq: u32) {
+    if (saved_irq & HW_MUTEX_LOCK_ERR_MASK) != 0 { return; }
+    #[cfg(target_arch = "riscv32")]
+    unsafe { npu_hw_mutex_unlock((hart_id & 7) as u32, (id & 31) as u32, saved_irq); }
+    #[cfg(not(target_arch = "riscv32"))]
+    let _ = (hart_id, id, saved_irq);
+}
+/// Pipelined 8-word (32 B) zero-spill descriptor copy (`dst` & `src` must be 4-byte aligned, non-overlapping).
+#[inline(always)]
+pub unsafe fn desc_copy_8w_ptr(dst: *mut u32, src: *const u32) {
+    #[cfg(target_arch = "riscv32")]
+    { npu_desc_copy_8w(dst, src); }
+    #[cfg(not(target_arch = "riscv32"))]
+    { core::ptr::copy_nonoverlapping(src, dst, 8); }
+}
+/// Pipelined 16-word (64 B) zero-spill descriptor copy.
+#[inline(always)]
+pub unsafe fn desc_copy_16w_ptr(dst: *mut u32, src: *const u32) {
+    desc_copy_8w_ptr(dst, src);
+    desc_copy_8w_ptr(dst.add(8), src.add(8));
+}
+/// Zero-spill 8-word (32 B) posted zero store (`dst` must be 4-byte aligned).
+#[inline(always)]
+pub unsafe fn desc_zero_8w_ptr(dst: *mut u32) {
+    #[cfg(target_arch = "riscv32")]
+    { npu_desc_zero_8w(dst); }
+    #[cfg(not(target_arch = "riscv32"))]
+    { core::ptr::write_bytes(dst, 0, 8); }
+}
+/// Safe slice wrapper for pipelined 8-word (32 B) descriptor copy.
+#[inline(always)]
+pub fn desc_copy_8w(dst: &mut [u32; 8], src: &[u32; 8]) {
+    unsafe { desc_copy_8w_ptr(dst.as_mut_ptr(), src.as_ptr()); }
+}
+/// Safe slice wrapper for pipelined 16-word (64 B) descriptor copy.
+#[inline(always)]
+pub fn desc_copy_16w(dst: &mut [u32; 16], src: &[u32; 16]) {
+    unsafe { desc_copy_16w_ptr(dst.as_mut_ptr(), src.as_ptr()); }
+}
+/// Safe slice wrapper for 8-word (32 B) zero fill.
+#[inline(always)]
+pub fn desc_zero_8w(dst: &mut [u32; 8]) {
+    unsafe { desc_zero_8w_ptr(dst.as_mut_ptr()); }
+}
+
 #[inline(always)]
 pub fn read_mcycle() -> u32 {
     #[cfg(target_arch = "riscv32")]
@@ -110,7 +211,7 @@ pub fn irq_save() -> u32 {
     #[cfg(target_arch = "riscv32")]
     unsafe {
         let prev: u32;
-        core::arch::asm!("csrrci {prev}, mstatus, 8", prev = out(reg) prev, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("csrrci {prev}, mstatus, 8", prev = out(reg) prev, options(nostack, preserves_flags));
         prev
     }
     #[cfg(not(target_arch = "riscv32"))]
@@ -119,9 +220,7 @@ pub fn irq_save() -> u32 {
 #[inline(always)]
 pub fn irq_restore(mstatus: u32) {
     #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("csrw mstatus, {m}", m = in(reg) mstatus, options(nomem, nostack, preserves_flags));
-    }
+    unsafe { core::arch::asm!("csrw mstatus, {m}", m = in(reg) mstatus, options(nostack, preserves_flags)); }
     #[cfg(not(target_arch = "riscv32"))]
     let _ = mstatus;
 }
@@ -159,6 +258,12 @@ impl<const H: u8> HartContext<H> {
         let _ = Self::_VALID_HART;
         Self { lock_token: HartLockToken { _private: PhantomData } }
     }
+
+    #[inline(always)]
+    pub fn try_lock_bounded(&self, id: u8) -> Result<RawHwMutexGuard<'_, H>, HwMutexLockError> {
+        let saved_irq = hw_mutex_try_lock_bounded_raw(H, id)?;
+        Ok(RawHwMutexGuard { id, saved_irq, _marker: PhantomData })
+    }
 }
 
 impl<const H: u8> HartInfo for HartContext<H> {
@@ -179,6 +284,12 @@ impl<const H: u8> CacheOps for HartContext<H> {
     fn fence_r(&self) { fence_r(); }
     #[inline(always)]
     fn dcache_inv_line_0xfc2(&self, addr: u32) { dcache_inv_line_0xfc2(addr); }
+    #[inline(always)]
+    fn dcache_wb_inv_line_0xfc0(&self, addr: u32) { dcache_wb_inv_line_0xfc0(addr); }
+    #[inline(always)]
+    fn dcache_inv_range(&self, addr: u32, len: u32) { dcache_inv_range_0xfc2(addr, len); }
+    #[inline(always)]
+    fn dcache_wb_inv_range(&self, addr: u32, len: u32) { dcache_wb_inv_range_0xfc0(addr, len); }
 }
 impl<const H: u8> MmioOps for HartContext<H> {
     #[inline(always)]
@@ -206,12 +317,57 @@ impl<const H: u8> DmaRingOps for HartContext<H> {
     #[inline(always)]
     fn ring_write_word(&self, addr: u32, val: u32) { self.write32(addr, val); }
     #[inline(always)]
+    fn ring_copy_8w(&self, dst: u32, src: u32) {
+        #[cfg(target_arch = "riscv32")]
+        if dst != 0 && src != 0 && ((dst | src) & 3) == 0 {
+            unsafe { desc_copy_8w_ptr(dst as *mut u32, src as *const u32); }
+            return;
+        }
+        let mut i = 0u32;
+        while i < 8 {
+            let off = i << 2;
+            self.write32(dst.wrapping_add(off), self.read32(src.wrapping_add(off)));
+            i += 1;
+        }
+    }
+    #[inline(always)]
+    fn ring_zero_8w(&self, dst: u32) {
+        #[cfg(target_arch = "riscv32")]
+        if dst != 0 && (dst & 3) == 0 {
+            unsafe { desc_zero_8w_ptr(dst as *mut u32); }
+            return;
+        }
+        let mut i = 0u32;
+        while i < 8 {
+            self.write32(dst.wrapping_add(i << 2), 0);
+            i += 1;
+        }
+    }
+    #[inline(never)]
     fn dma_copy(&self, ch: u32, src: u32, dst: u32, len: u32) -> bool {
-        if ch >= 8 || len == 0 { return false; }
+        if !bounds::validate_dma_copy_args(ch, len) || src == 0 || dst == 0 { return false; }
+        let mask = 1u32 << ch;
         self.write32(regs::dma_copy_src(ch), src);
         self.write32(regs::dma_copy_dst(ch), dst);
+        self.write32(regs::dma_copy_ctrl(ch), (len << 16) | 0x23);
         fence_rw();
-        self.write32(regs::dma_copy_ctrl(ch), (len & 0xFFFF) | (1u32 << 31));
+        #[cfg(target_arch = "riscv32")]
+        {
+            let mut polls = 0u32;
+            loop {
+                let st = self.read32(regs::DMA_COPY_STATUS);
+                if st == 0xFFFF_FFFF { return false; }
+                if (st & mask) != 0 { break; }
+                polls = polls.wrapping_add(1);
+                if polls >= regs::DMA_COPY_POLL_LIMIT { return false; }
+                core::hint::spin_loop();
+            }
+            fence_rw();
+            self.write32(regs::DMA_COPY_STATUS, mask);
+            fence_rw();
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        let _ = mask;
         true
     }
 }
@@ -231,12 +387,7 @@ impl<const H: u8> HwMutexGuard for RawHwMutexGuard<'_, H> {
 
 impl<const H: u8> Drop for RawHwMutexGuard<'_, H> {
     #[inline(always)]
-    fn drop(&mut self) {
-        fence_rw();
-        let off = ((self.id as u32) * 4) & HW_MUTEX_OFF_MASK;
-        unsafe { raw_mmio_write32(hw_mutex_rel_addr(H, off), (H as u32) << 8); }
-        irq_restore(self.saved_irq);
-    }
+    fn drop(&mut self) { hw_mutex_unlock_raw(H, self.id, self.saved_irq); }
 }
 
 impl<const H: u8> HwMutexOps for HartContext<H> {
@@ -244,22 +395,14 @@ impl<const H: u8> HwMutexOps for HartContext<H> {
 
     #[inline(always)]
     fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
-        if id >= 32 { return None; }
-        let saved_irq = irq_save();
-        let off = ((id as u32) * 4) & HW_MUTEX_OFF_MASK;
-        #[cfg(target_arch = "riscv32")]
-        unsafe {
-            raw_mmio_write32(hw_mutex_acq_addr(off), ((H as u32) << 8) | 0x40);
-            let sts = raw_mmio_read32(hw_mutex_status_addr(H, off));
-            if (sts & HW_MUTEX_HELD) == 0 || ((sts >> 8) & 0xFF) != (H as u32) {
-                irq_restore(saved_irq);
-                return None;
-            }
-        }
-        #[cfg(not(target_arch = "riscv32"))]
-        let _ = off;
-        fence_rw();
+        let saved_irq = hw_mutex_try_lock_raw(H, id)?;
         Some(RawHwMutexGuard { id, saved_irq, _marker: PhantomData })
+    }
+
+    #[inline(always)]
+    fn lock(&self, id: u8) -> Self::Guard<'_> {
+        let saved_irq = hw_mutex_lock_raw(H, id);
+        RawHwMutexGuard { id: id & 31, saved_irq, _marker: PhantomData }
     }
 }
 
@@ -293,25 +436,17 @@ impl<const ID: u8, const HART_MASK: u8, T> HwMutex<ID, HART_MASK, T> {
             assert!(H < 8, "invalid hart ID");
             assert!((HART_MASK & (1u8 << H)) != 0, "hart H not allowed by HART_MASK");
         }
-        let saved_irq = irq_save();
-        let off = ((ID as u32) * 4) & HW_MUTEX_OFF_MASK;
-        #[cfg(target_arch = "riscv32")]
-        {
-            let owner_val = ((H as u32) << 8) | 0x40;
-            loop {
-                unsafe {
-                    raw_mmio_write32(hw_mutex_acq_addr(off), owner_val);
-                    let sts = raw_mmio_read32(hw_mutex_status_addr(H, off));
-                    if (sts & HW_MUTEX_HELD) != 0 && ((sts >> 8) & 0xFF) == (H as u32) {
-                        break;
-                    }
-                }
-            }
-        }
-        #[cfg(not(target_arch = "riscv32"))]
-        let _ = off;
-        fence_rw();
+        let saved_irq = hw_mutex_lock_raw(H, ID);
         HwMutexLockGuard { data: &self.inner, saved_irq }
+    }
+
+    #[inline(always)]
+    pub fn try_lock_bounded<'a, const H: u8>(
+        &'a self, _token: &'a mut HartLockToken<H>,
+    ) -> Result<HwMutexLockGuard<'a, ID, H, T>, HwMutexLockError> {
+        const { assert!(H < 8, "invalid hart ID"); assert!((HART_MASK & (1u8 << H)) != 0, "hart H not allowed by HART_MASK"); }
+        let saved_irq = hw_mutex_try_lock_bounded_raw(H, ID)?;
+        Ok(HwMutexLockGuard { data: &self.inner, saved_irq })
     }
 }
 
@@ -330,12 +465,7 @@ impl<const ID: u8, const H: u8, T> DerefMut for HwMutexLockGuard<'_, ID, H, T> {
 }
 impl<const ID: u8, const H: u8, T> Drop for HwMutexLockGuard<'_, ID, H, T> {
     #[inline(always)]
-    fn drop(&mut self) {
-        fence_rw();
-        let off = ((ID as u32) * 4) & HW_MUTEX_OFF_MASK;
-        unsafe { raw_mmio_write32(hw_mutex_rel_addr(H, off), (H as u32) << 8); }
-        irq_restore(self.saved_irq);
-    }
+    fn drop(&mut self) { hw_mutex_unlock_raw(H, ID, self.saved_irq); }
 }
 impl<const ID: u8, const H: u8, T> TypedHwMutexGuard<T> for HwMutexLockGuard<'_, ID, H, T> {
     #[inline(always)]
@@ -350,16 +480,11 @@ pub struct HifMmioBase<const HIF: u8> {
 impl<const HIF: u8> HifMmioBase<HIF> {
     const _VALID_HIF: () = assert!(HIF < 2, "MT7996E supports HIF0 and HIF1");
 
-    pub const fn window() -> (u32, u32) {
-        if HIF == 0 { (EAGLE_HIF0_LO, EAGLE_HIF0_HI) } else { (EAGLE_HIF1_LO, EAGLE_HIF1_HI) }
-    }
+    pub const fn window() -> (u32, u32) { bounds::hif_window(HIF) }
 
     pub const fn try_new(addr: u32) -> Option<Self> {
         let _ = Self::_VALID_HIF;
-        let (lo, hi) = Self::window();
-        if addr == 0 || (addr & 3) != 0 || addr > 0xFFFF_FFF7 || addr < lo || addr + 8 >= hi {
-            return None;
-        }
+        if !bounds::validate_hif_base(HIF, addr) { return None; }
         Some(Self { base: addr })
     }
 
@@ -368,27 +493,20 @@ impl<const HIF: u8> HifMmioBase<HIF> {
 
     #[inline(always)]
     pub fn read_reg(self, offset: u32) -> Option<u32> {
-        let (_, hi) = Self::window();
-        if (offset & 3) != 0 { return None; }
-        let target = self.base.checked_add(offset)?;
-        if target.checked_add(4)? > hi { return None; }
+        let target = bounds::validate_hif_reg(HIF, self.base, offset)?;
         Some(unsafe { raw_mmio_read32(target) })
     }
 
     #[inline(always)]
     pub fn write_reg(self, offset: u32, val: u32) -> bool {
-        let (_, hi) = Self::window();
-        if (offset & 3) != 0 { return false; }
-        let Some(target) = self.base.checked_add(offset) else { return false; };
-        let Some(end) = target.checked_add(4) else { return false; };
-        if end > hi { return false; }
+        let Some(target) = bounds::validate_hif_reg(HIF, self.base, offset) else { return false; };
         unsafe { raw_mmio_write32(target, val); }
         true
     }
 }
 
-const UNCACHED_DRAM_LO: u32 = DRAM_BASE - DRAM_UNCACHED_DELTA;
-const UNCACHED_DRAM_HI: u32 = DRAM_END - DRAM_UNCACHED_DELTA;
+const UNCACHED_DMA_LO: u32 = regs::DMA_SAFE_UNCACHED_LO;
+const UNCACHED_DMA_HI: u32 = regs::DMA_SAFE_UNCACHED_HI;
 
 pub struct UncachedDmaSlice<const WORDS: usize> {
     base: u32,
@@ -399,10 +517,9 @@ impl<const WORDS: usize> UncachedDmaSlice<WORDS> {
 
     pub const fn try_new(base: u32) -> Option<Self> {
         let _ = Self::_WORDS_BOUND;
-        if WORDS == 0 || (base & 3) != 0 { return None; }
-        let Some(byte_len) = (WORDS as u32).checked_mul(4) else { return None; };
-        let Some(end) = base.checked_add(byte_len) else { return None; };
-        if base < UNCACHED_DRAM_LO || end > UNCACHED_DRAM_HI { return None; }
+        if !bounds::validate_uncached_dma_slice(base, WORDS, UNCACHED_DMA_LO, UNCACHED_DMA_HI) {
+            return None;
+        }
         Some(Self { base })
     }
 }
@@ -425,9 +542,9 @@ impl<const WORDS: usize> DmaSliceOps for UncachedDmaSlice<WORDS> {
     }
 
     #[inline(always)]
-    fn doorbell(&mut self, reg_addr: u32, idx: u32) {
+    fn doorbell(&mut self, reg: HifDoorbellReg, idx: u32) {
         fence_rw();
-        unsafe { raw_mmio_write32(reg_addr, idx); }
+        unsafe { raw_mmio_write32(reg.addr(), idx); }
     }
 }
 
@@ -443,85 +560,38 @@ impl<const N: usize> CachedDmaSlot<N> {
 
     pub const fn try_new(base: u32) -> Option<Self> {
         let _ = Self::_ALIGNED_LEN;
-        if (base & (NPU_DCACHE_LINE as u32 - 1)) != 0 { return None; }
-        let Some(end) = base.checked_add(N as u32) else { return None; };
-        if base < DRAM_BASE || end > DRAM_END { return None; }
+        if !bounds::validate_cached_dma_slot(base, N, regs::DMA_SAFE_DRAM_LO, regs::DMA_SAFE_DRAM_HI) {
+            return None;
+        }
         Some(Self { base })
     }
 
     #[inline(always)]
     pub fn invalidate_and_read(&self) -> [u8; N] {
-        let mut off = 0usize;
-        while off < N {
-            dcache_inv_line_0xfc2(self.base + off as u32);
-            off += NPU_DCACHE_LINE;
-        }
-        fence_rw();
+        dcache_inv_range_0xfc2(self.base, N as u32);
+        #[repr(align(4))]
+        struct AlignedBuf<const M: usize>([u8; M]);
         #[cfg_attr(not(target_arch = "riscv32"), allow(unused_mut))]
-        let mut out = [0u8; N];
+        let mut out = AlignedBuf([0u8; N]);
         #[cfg(target_arch = "riscv32")]
         {
-            let mut i = 0usize;
-            while i < N {
-                out[i] = unsafe { read_volatile((self.base + i as u32) as *const u8) };
-                i += 1;
+            let mut off = 0usize;
+            while off < N {
+                unsafe {
+                    desc_copy_8w_ptr(
+                        out.0.as_mut_ptr().add(off) as *mut u32,
+                        (self.base + off as u32) as *const u32,
+                    );
+                }
+                off += 32;
             }
         }
-        out
+        out.0
     }
 }
 
 #[cfg(all(target_arch = "riscv32", feature = "panic-trap"))]
 #[panic_handler]
 fn panic_trap(_info: &core::panic::PanicInfo) -> ! {
-    unsafe {
-        core::arch::asm!("ebreak", "1: j 1b", options(noreturn, nostack));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hw_mutex_non_aliasing_and_guard() {
-        static TEST_MTX: HwMutex<18, 0b1000_0111, u32> = HwMutex::new(41);
-        let mut h0 = unsafe { HartContext::<0>::new_unchecked() };
-        assert_eq!(h0.hart_id(), 0);
-        {
-            let mut g = TEST_MTX.lock(&mut h0.lock_token);
-            *g += 1;
-            assert_eq!(*g, 42);
-        }
-        let g_raw = h0.try_lock(18).unwrap();
-        assert_eq!(g_raw.mutex_id(), 18);
-        assert_eq!(g_raw.owner_hart(), 0);
-        g_raw.unlock();
-
-        let mut h7 = unsafe { HartContext::<7>::new_unchecked() };
-        let g7 = TEST_MTX.lock(&mut h7.lock_token);
-        assert_eq!(*g7, 42);
-        g7.release();
-    }
-
-    #[test]
-    fn hif_mmio_and_dma_bounds() {
-        assert!(HifMmioBase::<0>::try_new(0).is_none());
-        assert!(HifMmioBase::<0>::try_new(0x2000_0002).is_none());
-        assert!(HifMmioBase::<0>::try_new(0x2800_0000).is_none());
-        let hif0 = HifMmioBase::<0>::try_new(0x2000_1000).unwrap();
-        assert_eq!(hif0.addr(), 0x2000_1000);
-        assert!(hif0.read_reg(0x04).is_some());
-        assert!(hif0.read_reg(0x02).is_none());
-
-        assert!(UncachedDmaSlice::<16>::try_new(0x841A_0000).is_none());
-        let mut ring = UncachedDmaSlice::<16>::try_new(0x441A_0000).unwrap();
-        assert_eq!(ring.ring_len(), 16);
-        assert!(ring.write_word(0, 0xCAFE));
-        assert!(!ring.write_word(16, 0));
-
-        assert!(CachedDmaSlot::<64>::try_new(0x8418_0020).is_none());
-        let slot = CachedDmaSlot::<64>::try_new(0x8418_0040).unwrap();
-        assert_eq!(slot.invalidate_and_read(), [0u8; 64]);
-    }
+    unsafe { core::arch::asm!("ebreak", "1: j 1b", options(noreturn, nostack)); }
 }

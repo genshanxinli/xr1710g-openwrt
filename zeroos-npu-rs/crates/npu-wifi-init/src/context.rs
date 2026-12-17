@@ -14,9 +14,12 @@ use npu_qos_aqm::{AqmCtl, StaQMode};
 use crate::handlers_set::to_uncached;
 use crate::runtime_tables::{emlsr_update_slot, ApmControlState, BaWinTable};
 use crate::sram_layout::{
-    eagle_ring_desc_base, EagleSramMap, EAGLE_NPU_VERSION, EAGLE_RRO_ADDR_ELEM_SLOTS,
-    EAGLE_RRO_MAX_SESSION, EAGLE_RRO_PARTICULAR_SESSION, EAGLE_TOKEN_ID_MAX,
-    RX_BUFID_SRAM_CAPACITY,
+    eagle_ring_desc_base, EagleSramMap, EAGLE_BUS_ADDR_MASK, EAGLE_NPU_VERSION,
+    EAGLE_RRO_ADDR_ELEM_SLOTS, EAGLE_RRO_MAX_SESSION, EAGLE_RRO_PARTICULAR_SESSION,
+    EAGLE_TOKEN_ID_MAX, RX_BUFID_SRAM_CAPACITY, TDMA_FC_CFG0, TDMA_FC_CFG2, TDMA_GLB_CFG,
+    TDMA_INT_CFG0, TDMA_INT_CFG1, TDMA_RX_CFG, TDMA_RX_RINGS, TDMA_RX_RING_DESCS,
+    TDMA_TX_RING0_BASE, TDMA_TX_RING0_CFG, TDMA_TX_RING0_DESCS, TDMA_TX_RING0_IDX,
+    TDMA_WIFI_BUF_CFG,
 };
 
 pub const HIF0_MMIO_BASE: u32 = 0x2000_0000;
@@ -83,12 +86,19 @@ pub struct WifiInitContext {
     pub rro_addr_elem_count: u32,
     pub msdu_pg_pages_base: u32,
     pub tdma_rx_desc_base: [u32; 2],
+    pub tdma_rx_initialized: bool,
+    pub tdma_rx_gen: u32,
+    pub tdma_rx_init_idx: [u32; 2],
     pub tx_buf_check_addr: u32,
     pub mdc_lock_addr: u32,
 
     pub npu_version: u32,
     pub token_id_size: u32,
     pub arht_chip_info: u32,
+    pub arht_chip_info_words: [u32; 6],
+    pub arht_phy_tx_gpio: u32,
+    pub arht_valid: bool,
+    pub tx_ring_cpu_idx: [u32; 2],
     pub driver_model: u32,
     pub fast_flag: u32,
     pub band0_on_cpu: u32,
@@ -103,6 +113,14 @@ pub struct WifiInitContext {
     pub hwnat_init: u32,
     pub hw_stopped: bool,
     pub init_done: bool,
+    pub cfg_gen: u32,
+    /// Monotonic generation bumped ONLY on full init / reinit (`WaitNpuInitDone`,
+    /// `WaitDesc` while active, `sub_id=6`, `sub_id=7`). Pause/resume (`WaitInodeStopAction(0)`,
+    /// `sub_id=2`) bumps `cfg_gen` without bumping `reinit_gen`, so firmware datapath
+    /// Harts preserve ring `cidx`/`didx`/`expected_gen` across pause/resume.
+    pub reinit_gen: u32,
+    pub rro_tbl_gen: u32,
+    pub datapath_busy_mask: u8,
     pub pools_initialized: bool,
     pub del_sta_count: u32,
 
@@ -159,11 +177,18 @@ impl WifiInitContext {
             rro_addr_elem_count: 0,
             msdu_pg_pages_base: 0,
             tdma_rx_desc_base: [0; 2],
+            tdma_rx_initialized: false,
+            tdma_rx_gen: 0,
+            tdma_rx_init_idx: [0; 2],
             tx_buf_check_addr: 0,
             mdc_lock_addr: 0,
             npu_version: EAGLE_NPU_VERSION,
             token_id_size: TX_TOKEN_COUNT,
             arht_chip_info: 0,
+            arht_chip_info_words: [0; 6],
+            arht_phy_tx_gpio: 0,
+            arht_valid: false,
+            tx_ring_cpu_idx: [0; 2],
             driver_model: 0,
             fast_flag: 0,
             band0_on_cpu: 0,
@@ -178,12 +203,16 @@ impl WifiInitContext {
             hwnat_init: 0,
             hw_stopped: false,
             init_done: false,
+            cfg_gen: 0,
+            reinit_gen: 0,
+            rro_tbl_gen: 0,
+            datapath_busy_mask: 0,
             pools_initialized: false,
             del_sta_count: 0,
             rx_bufid_pool: RxBufIdPool::new(sram.rx_bufid_pool_base, RX_BUFID_SRAM_CAPACITY),
             tx_token_pool: TxTokenPool::new(
                 sram.tx_token_pool_base,
-                TX_JUMBO_FIRST as u32,
+                (TX_JUMBO_FIRST as u32) + 1,
                 sram.tx_jumbo_stack_base,
             ),
             msdu_pg_pool: MsduPgPool::new(sram.msdu_pg_bitmap_base, 0, MSDU_PG_BITMAP_WORDS),
@@ -198,6 +227,52 @@ impl WifiInitContext {
         self.counters = counters;
     }
 
+    #[inline]
+    pub(crate) fn tx_pkt_buf_phys(&self) -> u32 {
+        if self.tx_pkt_buf_base >= 0x4000_0000 {
+            (self.tx_pkt_buf_base & 0x3FFF_FFFF) | 0x8000_0000
+        } else {
+            self.tx_pkt_buf_base
+        }
+    }
+
+    pub fn rebuild_tx_token_pool_excluding_tdma_rx<H: MmioOps>(
+        &self,
+        hal: &H,
+        normal_tokens: u32,
+    ) -> u32 {
+        let mut in_rx = [0u32; 416];
+        let tx_base = self.tx_pkt_buf_phys();
+        if tx_base != 0 {
+            let mut ring = 0usize;
+            while ring < TDMA_RX_RINGS {
+                let base = self.tdma_rx_desc_base[ring];
+                if base != 0 {
+                    let mut i = 0u32;
+                    while i < TDMA_RX_RING_DESCS {
+                        let ptr = hal.read32(base.wrapping_add(i << 5).wrapping_add(8));
+                        if ptr != 0 && ptr != 0xFFFF_FFFF && ptr >= tx_base {
+                            let delta = ptr - tx_base;
+                            if (delta & 0x7FF) == 0 {
+                                let tok = delta >> 11;
+                                if tok < (TX_JUMBO_FIRST as u32) {
+                                    let word = (tok >> 5) as usize;
+                                    if let Some(slot) = in_rx.get_mut(word) {
+                                        *slot |= 1u32 << (tok & 31);
+                                    }
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                ring += 1;
+            }
+        }
+        self.tx_token_pool
+            .init_excluding_bitset(hal, normal_tokens, &in_rx)
+    }
+
     pub fn init_hardware_pools<H: MmioOps>(&mut self, hal: &H) {
         let normal_tokens = if self.token_id_size > (TX_JUMBO_FIRST as u32) || self.token_id_size == 0
         {
@@ -206,11 +281,119 @@ impl WifiInitContext {
             self.token_id_size
         };
         self.rx_bufid_pool.init(hal, RX_BUFID_SRAM_CAPACITY);
-        self.tx_token_pool.init(hal, normal_tokens);
+        if self.tdma_rx_initialized && self.tx_pkt_buf_base != 0 {
+            let _ = self.rebuild_tx_token_pool_excluding_tdma_rx(hal, normal_tokens);
+        } else {
+            self.tx_token_pool.init(hal, normal_tokens);
+        }
         self.tx_token_pool.init_jumbo(hal);
         self.msdu_pg_pool.pages_base = self.msdu_pg_pages_base;
         self.msdu_pg_pool.init(hal);
+        if self.sram.sta_q41_base != 0 {
+            npu_qos_aqm::StaQEngine::init_all(hal, self.sram.sta_q41_base);
+        }
         self.pools_initialized = true;
+    }
+
+    /// Initialize AN7581 TDMA TX/RX rings, flow control, and 2 × 1024 TDMA RX descriptors
+    /// (`ClankerNPU/npu_tdma.c:385-563`).
+    pub fn init_tdma_hw<H: MmioOps>(&mut self, hal: &H) {
+        if self.tx_pkt_buf_base == 0
+            || self.sram.tdma_tx_ring_base == 0
+            || self.sram.tdma_rx_ring_base == 0
+        {
+            return;
+        }
+
+        // Safely pause TX/RX DMA if already enabled across hot-reload.
+        let glb = hal.read32(TDMA_GLB_CFG);
+        if (glb & 0x5) != 0 {
+            hal.write32(TDMA_GLB_CFG, glb & !0x5);
+            let mut spins = 0u32;
+            while (hal.read32(TDMA_GLB_CFG) & 0xA) != 0 && spins < 4_096 {
+                core::hint::spin_loop();
+                spins += 1;
+            }
+        }
+
+        // TDMA TX ring 0 & shared TDMA/CDM4 flow-control setup (`tdma_tx_init`).
+        let tx_ring = self.sram.tdma_tx_ring_base;
+        hal.write32(TDMA_TX_RING0_BASE, tx_ring & EAGLE_BUS_ADDR_MASK);
+        hal.write32(TDMA_TX_RING0_CFG, 0x800);
+        let mut i = 0u32;
+        while i < TDMA_TX_RING0_DESCS {
+            let d = tx_ring.wrapping_add(i << 5);
+            hal.write32(d.wrapping_add(20), 0x7F40_87FF);
+            let b7 = hal.read8(d.wrapping_add(7));
+            hal.write8(d.wrapping_add(7), (b7 & 0x3F) | 0x80);
+            i += 1;
+        }
+        hal.write32(TDMA_TX_RING0_IDX, 0);
+        hal.write32(TDMA_INT_CFG1, 0x0101_0101);
+        hal.write32(TDMA_INT_CFG0, 1);
+        hal.write32(TDMA_GLB_CFG, hal.read32(TDMA_GLB_CFG) | 0x1);
+        hal.write32(TDMA_GLB_CFG, hal.read32(TDMA_GLB_CFG) | 0x40);
+        hal.write32(TDMA_GLB_CFG, hal.read32(TDMA_GLB_CFG) | 0x30);
+        hal.write32(TDMA_FC_CFG2, 3);
+        hal.write32(TDMA_FC_CFG0, 0xC004_C004);
+        hal.write32(
+            TDMA_WIFI_BUF_CFG,
+            (hal.read32(TDMA_WIFI_BUF_CFG) & 0xFFF3_00FF) | 0x0019_0100,
+        );
+
+        // TDMA RX rings 0 & 1 (`tdma_rx_init`).
+        hal.write32(TDMA_RX_CFG, hal.read32(TDMA_RX_CFG) | 0x8000_0000);
+        let rx_base = self.sram.tdma_rx_ring_base;
+        let tx_pkt_base_phys = self.tx_pkt_buf_phys();
+        let mut ring = 0usize;
+        while ring < TDMA_RX_RINGS {
+            let ring_base = rx_base.wrapping_add((ring as u32) << 15);
+            let reg_base = if ring == 0 {
+                TDMA_RX_BASE_PTR0
+            } else {
+                TDMA_RX_BASE_PTR1
+            };
+            hal.write32(reg_base, ring_base & EAGLE_BUS_ADDR_MASK);
+            hal.write32(
+                reg_base.wrapping_add(4),
+                (hal.read32(reg_base.wrapping_add(4)) & 0xFFFF_E000) | TDMA_RX_RING_DESCS,
+            );
+            self.tdma_rx_desc_base[ring] = ring_base;
+            let mut j = 0u32;
+            while j < TDMA_RX_RING_DESCS {
+                let buf_id = match self.tx_token_pool.alloc_one_unlocked(hal) {
+                    Some(id) => id as u32,
+                    None => break,
+                };
+                let desc = ring_base.wrapping_add(j << 5);
+                let buf_phys =
+                    ((buf_id << 11).wrapping_add(tx_pkt_base_phys) & 0x3FFF_FFFF) | 0x8000_0000;
+                hal.write32(desc, 0);
+                hal.write32(desc.wrapping_add(8), buf_phys);
+                hal.write32(desc.wrapping_add(12), 0);
+                hal.write32(desc.wrapping_add(16), 0);
+                hal.write32(desc.wrapping_add(24), 0);
+                hal.write32(
+                    desc.wrapping_add(4),
+                    (hal.read32(desc.wrapping_add(4)) & 0x7FFF_0000) | 0x0800,
+                );
+                j += 1;
+            }
+            hal.write32(reg_base.wrapping_add(8), TDMA_RX_RING_DESCS - 1);
+            hal.write32(reg_base.wrapping_add(12), 0);
+            let hw_drx = hal.read32(reg_base.wrapping_add(12)) & (TDMA_RX_RING_DESCS - 1);
+            if hw_drx != 0 {
+                hal.write32(
+                    reg_base.wrapping_add(8),
+                    hw_drx.wrapping_sub(1) & (TDMA_RX_RING_DESCS - 1),
+                );
+            }
+            self.tdma_rx_init_idx[ring] = hw_drx;
+            ring += 1;
+        }
+        self.tdma_rx_initialized = true;
+        self.tdma_rx_gen = self.tdma_rx_gen.wrapping_add(1);
+        hal.write32(TDMA_GLB_CFG, hal.read32(TDMA_GLB_CFG) | 0x4);
     }
 
     pub fn update_emlsr_slot<H: MmioOps>(
@@ -256,6 +439,22 @@ impl WifiInitContext {
         }
     }
 
+    #[inline]
+    fn encode_hif_off(hif_base: HifMmioBase, reg: u32) -> u32 {
+        if reg == 0 {
+            return u32::MAX;
+        }
+        if let Some(off) = reg.checked_sub(hif_base.addr()) {
+            if hif_base.offset(off).is_some() {
+                return off;
+            }
+        }
+        if HifMmioBase::new(0, reg).is_some() || HifMmioBase::new(1, reg).is_some() {
+            return reg;
+        }
+        u32::MAX
+    }
+
     pub fn build_erxd_config(&self) -> Option<ErxdConfig> {
         let ind_reg = self.pcie_ind_cmd_reg[0];
         if ind_reg == 0 || self.rro_session_tbl_base == 0 {
@@ -274,12 +473,31 @@ impl WifiInitContext {
             hif_base,
             // Hart1 kicks `ind_cmd` CIDX doorbell at `ind_base + 8`.
             ind_cmd_kick_off: ind_off.wrapping_add(8),
-            ack_sn_off: ack_reg.wrapping_sub(hif_base.addr()),
+            ack_sn_off: Self::encode_hif_off(hif_base, ack_reg),
             ind_cmd_ring_base: eagle_ring_desc_base(self.sram.pcie_desc_base, 6),
             session_tbl_base: to_uncached(self.rro_session_tbl_base),
             txq_base: self.sram.txq_base,
             mseg_base: self.sram.mseg_base,
+            rx_pkt_buf_base: self.rx_pkt_buf_base,
         })
+    }
+
+    /// Resolve validated per-band `(HifMmioBase, offset)` targets for Dual-HIF TX rings
+    /// (Band 0 = `pcie_tx_ring_reg[0]`, Band 1/2 = `pcie_tx_ring_reg[2]` or `[1]`),
+    /// supporting single-HIF, HIF0+HIF1, and reversed HIF1+HIF0 (`pcie_port_type == 3`).
+    pub fn etxf_band_hif_targets(&self) -> Option<[(HifMmioBase, u32); 2]> {
+        let tx0_reg = self.pcie_tx_ring_reg[0];
+        let tx1_reg = if self.pcie_tx_ring_reg[2] != 0 {
+            self.pcie_tx_ring_reg[2]
+        } else {
+            self.pcie_tx_ring_reg[1]
+        };
+        if tx0_reg == 0 || tx1_reg == 0 {
+            return None;
+        }
+        let b0 = Self::hif_base_for(tx0_reg)?;
+        let b1 = Self::hif_base_for(tx1_reg)?;
+        Some([b0, b1])
     }
 
     pub fn build_etxf_config(&self) -> Option<EtxfConfig> {
@@ -293,29 +511,40 @@ impl WifiInitContext {
             return None;
         }
         let (hif_base, tx0_off) = Self::hif_base_for(tx0_reg)?;
-        // `eagle_txd_space` originates from `WaitTxBufSpaceHwBase` ring 0 (or ring 2),
-        // NOT `WaitTxPktBufAddr` (which is the packet buffer pool).
-        let txd_pool = if self.tx_buf_space_hw_base[0] != 0 {
-            to_uncached(self.tx_buf_space_hw_base[0])
-        } else {
-            to_uncached(self.tx_buf_space_hw_base[2])
-        };
-        if txd_pool == 0 {
+        let tx1_off = Self::encode_hif_off(hif_base, tx1_reg);
+        if tx1_off == u32::MAX {
             return None;
         }
-        let buf_pg0 = if self.tx_buf_space_hw_base[5] != 0 {
-            to_uncached(self.tx_buf_space_hw_base[5])
-        } else {
-            txd_pool
-        };
-        let buf_pg1 = if self.tx_buf_space_hw_base[7] != 0 {
-            to_uncached(self.tx_buf_space_hw_base[7])
+        let txd0 = if self.tx_buf_space_hw_base[0] != 0 {
+            to_uncached(self.tx_buf_space_hw_base[0])
         } else if self.tx_buf_space_hw_base[2] != 0 {
             to_uncached(self.tx_buf_space_hw_base[2])
         } else {
-            txd_pool
+            to_uncached(self.tx_buf_space_hw_base[1])
         };
-        let tx1_off = tx1_reg.checked_sub(hif_base.addr()).unwrap_or(u32::MAX);
+        if txd0 == 0 {
+            return None;
+        }
+        let txd1 = if self.tx_buf_space_hw_base[2] != 0 {
+            to_uncached(self.tx_buf_space_hw_base[2])
+        } else if self.tx_buf_space_hw_base[1] != 0 {
+            to_uncached(self.tx_buf_space_hw_base[1])
+        } else {
+            txd0
+        };
+        let buf_pg0 = if self.tx_buf_space_hw_base[5] != 0 {
+            to_uncached(self.tx_buf_space_hw_base[5])
+        } else {
+            txd0
+        };
+        let buf_pg1 = if self.tx_buf_space_hw_base[7] != 0 {
+            to_uncached(self.tx_buf_space_hw_base[7])
+        } else if self.tx_buf_space_hw_base[6] != 0 {
+            to_uncached(self.tx_buf_space_hw_base[6])
+        } else {
+            txd1
+        };
+        let tx_pkt_buf_base = self.tx_pkt_buf_phys();
         Some(EtxfConfig {
             mode: self.tx_mode,
             hif_base,
@@ -325,10 +554,11 @@ impl WifiInitContext {
                 eagle_ring_desc_base(self.sram.pcie_desc_base, 4),
             ],
             tx_buf_space_pg: [buf_pg0, buf_pg1],
-            txd_pool_base: txd_pool,
+            txd_space: [txd0, txd1],
             tdma_rx_desc_base: self.tdma_rx_desc_base,
             tdma_rx_reg_base: [TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1],
-            host_staged_base: self.sram.tx_stage_base[0],
+            tx_stage_base: self.sram.tx_stage_base,
+            tx_pkt_buf_base,
             sta_q41_base: self.sram.sta_q41_base,
             buf_state_base: self.sram.tx_buf_state_base,
             aqm_mode: self.apm.aqm_mode,
@@ -352,27 +582,22 @@ impl WifiInitContext {
         } else {
             self.token_id_size as u16
         };
-        let txd_pool = if self.tx_buf_space_hw_base[0] != 0 {
-            to_uncached(self.tx_buf_space_hw_base[0])
-        } else {
-            to_uncached(self.tx_buf_space_hw_base[2])
-        };
         Some(Ec3lConfig {
             hif_base,
             txdone_reg_off: txdone_off,
             txdone_desc_base: to_uncached(txdone_desc),
-            txdone_ids_base: 0,
+            txdone_ids_base: self.sram.txdone_ids_base,
             npu_token_limit: limit,
-            txd_pool_base: txd_pool,
+            rx_pkt_buf_base: self.rx_pkt_buf_base,
+            tx_pkt_buf_base: self.tx_pkt_buf_base,
             sta_q41_base: self.sram.sta_q41_base,
             buf_state_base: self.sram.tx_buf_state_base,
             emlsr: self.emlsr,
             token_pool: self.tx_token_pool,
+            rx_bufid_pool: self.rx_bufid_pool,
             txq_base: self.sram.txq_base,
             mseg_base: self.sram.mseg_base,
-            host_in_base: 0,
-            host_out_base: 0,
-            host_staged_base: self.sram.tx_stage_base[0],
+            tx_stage_base: self.sram.tx_stage_base,
         })
     }
 
@@ -387,17 +612,10 @@ impl WifiInitContext {
             return None;
         }
         let (hif_base, rx0_off) = Self::hif_base_for(rx0_reg)?;
-        let rx1_off = rx1_reg.checked_sub(hif_base.addr()).unwrap_or(u32::MAX);
-        let pg_off = |reg: u32| -> u32 {
-            if reg >= hif_base.addr() {
-                reg - hif_base.addr()
-            } else {
-                u32::MAX
-            }
-        };
-        let pg0_off = pg_off(self.pcie_msdu_pg_reg[0]);
-        let pg1_off = pg_off(self.pcie_msdu_pg_reg[1]);
-        let pg2_off = pg_off(self.pcie_msdu_pg_reg[2]);
+        let rx1_off = Self::encode_hif_off(hif_base, rx1_reg);
+        let pg0_off = Self::encode_hif_off(hif_base, self.pcie_msdu_pg_reg[0]);
+        let pg1_off = Self::encode_hif_off(hif_base, self.pcie_msdu_pg_reg[1]);
+        let pg2_off = Self::encode_hif_off(hif_base, self.pcie_msdu_pg_reg[2]);
         let rx1_cnt = if self.rx_desc_cnt[2] != 0 {
             self.rx_desc_cnt[2]
         } else {
@@ -409,8 +627,8 @@ impl WifiInitContext {
             1023
         };
         let rx1_mask = if rx1_cnt >= 2 { rx1_cnt - 1 } else { 1023 };
-        let rx_buf_base = if self.rx_pkt_buf_base >= 0x8000_0000 {
-            self.rx_pkt_buf_base.wrapping_add(192)
+        let rx_buf_base = if self.rx_pkt_buf_base >= 0x4000_0000 {
+            ((self.rx_pkt_buf_base & 0x3FFF_FFFF) | 0x8000_0000).wrapping_add(192)
         } else {
             self.rx_pkt_buf_base
         };

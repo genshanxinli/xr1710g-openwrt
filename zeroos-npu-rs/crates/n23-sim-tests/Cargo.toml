@@ -5,8 +5,11 @@ edition = "2021"
 publish = false
 
 [dependencies]
+npu-abi-spec = { path = "../npu-abi-spec" }
 npu-hal-iface = { path = "../npu-hal-iface" }
+npu-mbox-abi = { path = "../npu-mbox-abi" }
 npu-ppe-bridge = { path = "../npu-ppe-bridge" }
 npu-tunnel-acl = { path = "../npu-tunnel-acl" }
 npu-supervisor = { path = "../npu-supervisor" }
 npu-runtime = { path = "../npu-runtime" }
+npu-wifi-init = { path = "../npu-wifi-init" }

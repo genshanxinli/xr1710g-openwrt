@@ -31,7 +31,7 @@ impl MboxFuncId {
     }
 }
 
-/// PPE mailbox sub-commands (`PPE_FUNC_SET_WAIT_*` in `airoha_npu.c`).
+/// PPE mailbox sub-commands (`PPE_FUNC_SET_WAIT_*` in `airoha_npu.c` & `ClankerNPU/npu_ppe.c`).
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PpeFuncId {
@@ -40,6 +40,7 @@ pub enum PpeFuncId {
     HwnatDeinit = 2,
     Api = 3,
     FlowStatsSetup = 4,
+    L4sSetup = 5,
 }
 
 impl PpeFuncId {
@@ -50,6 +51,7 @@ impl PpeFuncId {
             2 => Some(Self::HwnatDeinit),
             3 => Some(Self::Api),
             4 => Some(Self::FlowStatsSetup),
+            5 => Some(Self::L4sSetup),
             _ => None,
         }
     }

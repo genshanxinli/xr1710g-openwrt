@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 use npu_abi_spec::wifi::{NpuOpType, WlanGetCmd, WlanMboxHeader, WlanSetCmd};
 use npu_eagle_wifi::{
-    emlsr::WCID_SLOT_INVALID, NpuTxMode, TxTokenPool, TX_JUMBO_COUNT, TX_JUMBO_FIRST,
+    emlsr::WCID_SLOT_INVALID, NpuTxMode, TxTokenPool, TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
+    TX_JUMBO_FIRST, TX_JUMBO_PAIRS,
 };
 use npu_hal_iface::{HwMutexGuard, HwMutexOps, MmioOps};
 use npu_mbox_abi::{encode_wifi_v1, DecodedWifiMsg, MboxError, MboxState};
@@ -23,7 +24,8 @@ use npu_wifi_init::{
     EAGLE_RING_MSDU_PG0, EAGLE_RING_MSDU_PG1, EAGLE_RING_MSDU_PG2, EAGLE_RING_RX0,
     EAGLE_RING_RX2, EAGLE_RING_TXDONE0, EAGLE_RX0_WIN, EAGLE_RX1_WIN, EAGLE_TX_BUF_CLEAR_BYTES,
     EAGLE_TX_BUF_SLOT, PCIE0_WIN_BASE, PCIE0_WIN_END, PCIE1_WIN_BASE, PCIE1_WIN_END,
-    PCIE2_WIN_BASE, PCIE2_WIN_END, RX_BUFID_SRAM_CAPACITY,
+    PCIE2_WIN_BASE, PCIE2_WIN_END, RX_BUFID_SRAM_CAPACITY, TDMA_FC_CFG0, TDMA_FC_CFG2,
+    TDMA_GLB_CFG, TDMA_RX_CFG, TDMA_RX_RING_DESCS, TDMA_TX_RING0_BASE, TDMA_TX_RING0_CFG,
 };
 
 struct MockHal {
@@ -98,6 +100,12 @@ impl HwMutexOps for MockHal {
     type Guard<'a> = MockGuard;
     fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
         Some(MockGuard(id))
+    }
+}
+
+impl npu_hal_iface::CycleCounter for MockHal {
+    fn mcycle(&self) -> u32 {
+        0
     }
 }
 
@@ -221,14 +229,13 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     }
 
     // WaitTxBufSpaceHwBase: ring 0/2 = TXD space (not cleared), ring 5/7 = band buf (512/1024x144B cleared),
-    // ring 10/12 = staging ring (512x16B cleared).
+    // ring 10/12 = staging ring (SRAM tx_stage_base[0/1] initialized with 512x16B DRAM phys ptrs).
     let txd_space0 = 0x4500_0000u32;
     let band0_buf = 0x4520_0000u32;
     let stage0_buf = 0x4540_0000u32;
     hal.write32(txd_space0, 0x1111_2222);
     hal.write32(band0_buf, 0xDEAD_BEEF);
     hal.write32(band0_buf + 511 * EAGLE_TX_BUF_SLOT + EAGLE_TX_BUF_CLEAR_BYTES - 4, 0xCAFE_BABE);
-    hal.write32(stage0_buf + 511 * 16 + 12, 0xBEEF_CAFE);
 
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufSpaceHwBase, txd_space0), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 5, WlanSetCmd::WaitTxBufSpaceHwBase, band0_buf), Ok(1));
@@ -237,11 +244,13 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4580_0000), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 12, WlanSetCmd::WaitTxBufSpaceHwBase, 0x45A0_0000), Ok(1));
 
-    // Verify ring 0 untouched, ring 5 first+last slot cleared, ring 10 staging ring cleared.
+    // Verify ring 0 untouched, ring 5 first+last slot cleared, ring 10 SRAM stage ring populated.
     assert_eq!(hal.read32(txd_space0), 0x1111_2222);
     assert_eq!(hal.read32(band0_buf), 0);
     assert_eq!(hal.read32(band0_buf + 511 * EAGLE_TX_BUF_SLOT + EAGLE_TX_BUF_CLEAR_BYTES - 4), 0);
-    assert_eq!(hal.read32(stage0_buf + 511 * 16 + 12), 0);
+    assert_eq!(hal.read32(ctrl.ctx.sram.tx_stage_base[0]), 0x8540_0000);
+    assert_eq!(hal.read32(ctrl.ctx.sram.tx_stage_base[0] + 16), 0x8540_0100);
+    assert_eq!(hal.read32(ctrl.ctx.sram.tx_stage_base[1]), 0x85A0_0000);
 
     // 6. mt7996_npu_rx_event_init
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitRxRingForTxdoneHwBase, 0x4600_0000), Ok(1));
@@ -251,6 +260,10 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     // Packet buffers + exact Linux `WaitInodeTxrxRegAddr` words[3] ABI
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPktBufAddr, 0x4700_0000), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxPktBufAddr, 0x4800_0000), Ok(1));
+    // Re-run TXDONE desc init with pkt_buf_base set to verify u16[512] shadow table population
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_TXDONE0, WlanSetCmd::WaitDesc, 512), Ok(1));
+    assert_eq!(hal.read16(ctrl.ctx.sram.txdone_ids_base), 0);
+    assert_eq!(hal.read16(ctrl.ctx.sram.txdone_ids_base + 2), 1);
     // id=0: words[2]=index(0), words[3]=addr_elem_phys
     assert_eq!(send_set2(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x4900_0000), Ok(1));
     // id=1: words[2]=0, words[3]=session_tbl_phys
@@ -275,7 +288,16 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     assert_eq!(hal.read32(0x200D_4708), 0x05FF);
     assert_eq!(hal.read32(0x200D_4808), 0x01FF);
 
+    // Verify TX token pool tail (last 6 normal entries) and ICV word 0 are untouched BEFORE sub_id=2!
+    assert_eq!(hal.read32(ctrl.ctx.sram.icv_err_table), 0xA5A5_5A5A);
+    let entries_base = ctrl.ctx.sram.tx_token_pool_base + TxTokenPool::ENTRIES_OFF;
+    for i in (TX_JUMBO_FIRST as u32 - 6)..(TX_JUMBO_FIRST as u32) {
+        assert_eq!(hal.read16(entries_base + (i << 1)), i as u16);
+    }
+
     assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    // ClankerNPU/npu_wifi_eagle.c:348-349: sub_id=2 zeroes icv_err_table (4104 B = 1026 words).
+    assert_eq!(hal.read32(ctrl.ctx.sram.icv_err_table), 0);
     assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
     assert!(ctrl.ctx.pools_initialized);
     assert!(ctrl.ctx.init_done);
@@ -285,38 +307,50 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     assert_eq!(cfgs.erxd.ind_cmd_kick_off, 0x000D_4708); // ind_base + 8!
     assert_eq!(cfgs.erxd.ack_sn_off, 0x000D_4710); // from WaitTxRingPcieAddr ring 3!
     assert_eq!(cfgs.erxd.session_tbl_base, 0x4910_0000); // from INODE_TXRX id 1 words[3]!
-    assert_eq!(cfgs.etxf.txd_pool_base, txd_space0); // from WaitTxBufSpaceHwBase ring 0!
-    assert_eq!(cfgs.ec3l.txd_pool_base, txd_space0);
+    assert_eq!(cfgs.etxf.txd_space, [txd_space0, 0x4560_0000]); // from WaitTxBufSpaceHwBase ring 0/2!
+    assert_eq!(cfgs.ec3l.txdone_ids_base, ctrl.ctx.sram.txdone_ids_base);
     assert_eq!(cfgs.ec3l.txdone_desc_base, 0x4600_0000);
-    assert_eq!(cfgs.erfl.rx_buf_base, 0x4700_0000);
+    assert_eq!(cfgs.erfl.rx_buf_base, 0x8700_00C0);
     assert_eq!(cfgs.erfl.rx_ring_mask, [1023, 1023]);
-
-    // Verify TX token pool tail (last 6 normal entries) and ICV word 0 are completely untouched!
-    assert_eq!(hal.read32(ctrl.ctx.sram.icv_err_table), 0xA5A5_5A5A);
-    let entries_base = ctrl.ctx.sram.tx_token_pool_base + TxTokenPool::ENTRIES_OFF;
-    for i in (TX_JUMBO_FIRST as u32 - 6)..(TX_JUMBO_FIRST as u32) {
-        assert_eq!(hal.read16(entries_base + (i << 1)), i as u16);
-    }
+    // Verify sub_id == 7 did NOT clobber tx_stage_base[0]
+    assert_eq!(hal.read32(ctrl.ctx.sram.tx_stage_base[0]), 0x8540_0000);
 
     // Verify IND_CMD0 sentinel (gen=7) and TX ring 5 armed word1=0x8000_0000
     assert_eq!(hal.read32(eagle_ring_desc_base(base, 6) + 4), 0xE000_0000);
     assert_eq!(hal.read32(eagle_ring_desc_base(base, 3) + 4), 0x8000_0000);
 
-    // Verify hardware pools are live
-    assert_eq!(cfgs.erfl.rx_bufid_pool.available(&hal), RX_BUFID_SRAM_CAPACITY);
+    // Verify hardware pools are live (lock-free ring usable capacity = capacity - 1)
+    assert_eq!(cfgs.erfl.rx_bufid_pool.available(&hal), RX_BUFID_SRAM_CAPACITY - 1 - 512);
     assert_eq!(cfgs.etxf.token_pool.available(&hal), TX_JUMBO_FIRST as u32);
-    assert_eq!(cfgs.etxf.token_pool.jumbo_available(&hal), TX_JUMBO_COUNT);
+    assert_eq!(cfgs.etxf.token_pool.jumbo_available(&hal), TX_JUMBO_PAIRS);
+    // Verify WaitTokenIdSize(8192) is REJECTED while active (init_done && !hw_stopped),
+    // and succeeds cleanly once datapath is stopped (`WaitInodeStopAction(1)`).
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192),
+        Err(MboxError::BadHifAddr(8192))
+    );
+    assert_eq!(cfgs.etxf.token_pool.available(&hal), TX_JUMBO_FIRST as u32);
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 1), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
+    assert_eq!(cfgs.etxf.token_pool.available(&hal), 8192);
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 0), Ok(1));
     let mut cursor = 0u32;
     assert_eq!(cfgs.erfl.msdu_pg_pool.alloc_one(&hal, &mut cursor), Some(0));
 
-    // Verify WaitDramBaNodeAddr populates msdu_pg_pages_base and WaitDesc populates real descriptors
+    // Verify WaitDramBaNodeAddr populates msdu_pg_pages_base (DMA phys) and WaitDesc populates real descriptors
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitDramBaNodeAddr, 0x90C0_7000), Ok(1));
     assert_eq!(ctrl.ctx.msdu_pg_pages_base, 0x90C0_7000);
     assert_eq!(ctrl.ctx.msdu_pg_pool.pages_base, 0x90C0_7000);
+    assert_eq!(
+        send_set(&mut ctrl, &hal, EAGLE_RING_MSDU_PG0, WlanSetCmd::WaitDesc, 4),
+        Err(MboxError::BadRing(EAGLE_RING_MSDU_PG0 as u32))
+    );
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 1), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_MSDU_PG0, WlanSetCmd::WaitDesc, 4), Ok(1));
     assert_eq!(hal.read32(eagle_ring_desc_base(base, 7) + 4), 0x0080_0100);
     assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX0, WlanSetCmd::WaitDesc, 4), Ok(1));
     assert_eq!(hal.read32(eagle_ring_desc_base(base, 1) + 4), 0x0700_0100);
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 0), Ok(1));
 }
 
 #[test]
@@ -354,7 +388,7 @@ fn test_exhaustive_all_34_set_and_11_get_commands() {
         (0, WlanSetCmd::WaitNpuBand0Oncpu, 0, 0),
         (0, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4310, 0),
         (0, WlanSetCmd::WaitTxDescHwBase, 0x4300_0000, 0),
-        (0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4400_0000, 0),
+        (0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000, 0),
         (0, WlanSetCmd::WaitRxRingForTxdoneHwBase, 0x4500_0000, 0),
         (0, WlanSetCmd::WaitTxPktBufAddr, 0x4600_0000, 0),
         (0, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x4700_0000),
@@ -509,13 +543,44 @@ fn test_runtime_controls_stop_del_sta_ba_emlsr_apm_and_pcie_port_types() {
     assert_eq!(hal.read32(NPU_MIB_AQM), 0x0000_000F);
     assert_eq!(ctrl.ctx.apm.aqm_mode, StaQMode::DelayLimit);
 
-    // Stop / Resume handshake (`__mt7996_npu_hw_stop` with 3-word GET WaitNpuInfo id=3)
+    // Stop / L1 SER handshake (`mt7996_npu_hw_stop`: sub_id=4 -> poll WaitNpuInfo(3)==0 -> sub_id=6)
+    // followed by `__mt7996_npu_hw_init` reactivation (`sub_id=2` + `sub_id=7`).
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(hal.read32(TDMA_FC_CFG2), 3);
     assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
     assert_eq!(send_get3(&mut ctrl, &hal, 3, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 1);
+    // While datapath_busy_mask != 0, WaitNpuInfo(3) must still report 1 even after sub_id=4.
+    ctrl.ctx.datapath_busy_mask = 0x03;
     assert_eq!(send_set(&mut ctrl, &hal, 4, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
-    assert_eq!(send_get3(&mut ctrl, &hal, 3, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 0);
-    assert_eq!(send_set(&mut ctrl, &hal, 6, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(hal.read32(TDMA_FC_CFG2), 0, "sub_id=4 must disable TDMA flow control");
     assert_eq!(send_get3(&mut ctrl, &hal, 3, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 1);
+    ctrl.ctx.datapath_busy_mask = 0;
+    assert_eq!(send_get3(&mut ctrl, &hal, 3, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 0);
+    // sub_id=6 is called at the end of mt7996_npu_hw_stop BEFORE MT7996 chip reset:
+    // it must reset pools & counters while KEEPING hw_stopped=true and init_done=false!
+    ctrl.ctx.counters.rx_pkts[0] = 999;
+    assert_eq!(send_set(&mut ctrl, &hal, 6, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert!(ctrl.ctx.hw_stopped, "sub_id=6 must keep hw_stopped=true during L1 SER");
+    assert!(!ctrl.ctx.init_done, "sub_id=6 must keep init_done=false during L1 SER");
+    assert_eq!(ctrl.ctx.counters.rx_pkts[0], 0, "sub_id=6 must reset counters");
+    assert_eq!(send_get3(&mut ctrl, &hal, 3, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 0);
+    // Reactivate via sub_id=2 + sub_id=7 (matches __mt7996_npu_hw_init)
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(hal.read32(TDMA_FC_CFG2), 3);
+    assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(send_get3(&mut ctrl, &hal, 3, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 1);
+
+    // Dynamic RRO table updates increment rro_tbl_gen
+    let gen_before = ctrl.ctx.rro_tbl_gen;
+    assert_eq!(send_set2(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x8420_0000), Ok(1));
+    assert_eq!(send_set2(&mut ctrl, &hal, 1, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x8422_0000), Ok(1));
+    assert_eq!(ctrl.ctx.rro_tbl_gen, gen_before + 2);
+
+    // WaitDelSta resets StaQEngine inflight counter for the removed WCID
+    npu_qos_aqm::StaQEngine::record_sent(&hal, ctrl.ctx.sram.sta_q41_base, ctrl.ctx.sram.tx_buf_state_base, 17, 5);
+    assert_eq!(npu_qos_aqm::StaQEngine::inflight(&hal, ctrl.ctx.sram.sta_q41_base, 17), 1);
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitDelSta, 17), Ok(1));
+    assert_eq!(npu_qos_aqm::StaQEngine::inflight(&hal, ctrl.ctx.sram.sta_q41_base, 17), 0);
 
     // Verify all 4 AN7581 PCIe port types publish exact 29-bit masked window registers!
     let rx0 = ctrl.ctx.sram.pcie_desc_base & EAGLE_BUS_ADDR_MASK;
@@ -543,4 +608,430 @@ fn test_runtime_controls_stop_del_sta_ba_emlsr_apm_and_pcie_port_types() {
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4310), Ok(1));
     assert_eq!((hal.read32(PCIE1_WIN_BASE), hal.read32(PCIE1_WIN_END)), (rx0, rx1));
     assert_eq!((hal.read32(PCIE0_WIN_BASE), hal.read32(PCIE0_WIN_END)), (rx1, rx1_end));
+}
+
+#[test]
+fn test_linux74_tdma_rx_auto_init_and_l1_ser_token_preservation() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+
+    // Realistic Linux 7.4 handshake WITHOUT synthetic sub_id=9/10.
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPciePortType, 0), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX0, WlanSetCmd::WaitDesc, 1024), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX2, WlanSetCmd::WaitDesc, 1024), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_IND_CMD0, WlanSetCmd::WaitPcieAddr, 0x200D_4700), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_IND_CMD0, WlanSetCmd::WaitDesc, 1536), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 3, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4710), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4310), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4320), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4560_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitRxRingForTxdoneHwBase, 0x4600_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_TXDONE0, WlanSetCmd::WaitDesc, 512), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_TXDONE0, WlanSetCmd::WaitPcieAddr, 0x200D_4800), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPktBufAddr, 0x4700_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxPktBufAddr, 0x8CC0_0000), Ok(1));
+    assert_eq!(send_set2(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x4900_0000), Ok(1));
+    assert_eq!(send_set2(&mut ctrl, &hal, 1, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x4910_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX0, WlanSetCmd::WaitPcieAddr, 0x200D_4500), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX2, WlanSetCmd::WaitPcieAddr, 0x200D_4520), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_ALL, WlanSetCmd::WaitPcieAddr, 0), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+
+    let sram = ctrl.ctx.sram;
+    assert!(ctrl.ctx.tdma_rx_initialized);
+    assert_eq!(ctrl.ctx.tdma_rx_gen, 1);
+    assert_eq!(hal.read32(TDMA_TX_RING0_BASE), sram.tdma_tx_ring_base & EAGLE_BUS_ADDR_MASK);
+    assert_eq!(hal.read32(TDMA_TX_RING0_CFG), 0x800);
+    assert_eq!(hal.read32(TDMA_FC_CFG2), 3);
+    assert_eq!(hal.read32(TDMA_FC_CFG0), 0xC004_C004);
+    assert_eq!(hal.read32(TDMA_GLB_CFG) & 0x75, 0x75);
+    assert_ne!(hal.read32(TDMA_RX_CFG) & 0x8000_0000, 0);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR0), sram.tdma_rx_ring_base & EAGLE_BUS_ADDR_MASK);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR1), (sram.tdma_rx_ring_base + 0x8000) & EAGLE_BUS_ADDR_MASK);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR0 + 4) & 0x1FFF, TDMA_RX_RING_DESCS);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR0 + 8), TDMA_RX_RING_DESCS - 1);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR1 + 4) & 0x1FFF, TDMA_RX_RING_DESCS);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR1 + 8), TDMA_RX_RING_DESCS - 1);
+
+    let cfgs = ctrl.ctx.build_all_hart_configs().expect("configs must build");
+    assert_eq!(cfgs.etxf.tdma_rx_desc_base, [sram.tdma_rx_ring_base, sram.tdma_rx_ring_base + 0x8000]);
+    assert_eq!(cfgs.etxf.token_pool.available(&hal), 8192 - 2048);
+
+    // Check first and last parked descriptors in ring 0/1.
+    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 8), 0x8CC0_0000);
+    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 4), 0x800);
+    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 0x8000 + 8), 0x8CC0_0000 + (1024 << 11));
+    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 0x8000 + 4), 0x800);
+
+    // Simulate runtime swap: token 0 leaves TDMA RX slot 0, replaced by token 5000.
+    hal.write32(sram.tdma_rx_ring_base + 8, 0x8CC0_0000 + (5000 << 11));
+
+    // Simulate L1 SER: stop(4) -> resume(6) -> WaitTokenIdSize(8192) -> start(7).
+    assert_eq!(send_set(&mut ctrl, &hal, 4, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 6, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+
+    assert_eq!(ctrl.ctx.tdma_rx_gen, 1, "L1 SER must not re-init TDMA HW");
+    assert_eq!(cfgs.etxf.token_pool.available(&hal), 6144);
+
+    // Drain all 6144 free tokens: token 0 must be free, token 5000 must be excluded!
+    let mut seen_0 = false;
+    let mut seen_5000 = false;
+    let mut batch = [0u16; 64];
+    loop {
+        let n = cfgs.etxf.token_pool.alloc_batch(&hal, &mut batch);
+        if n == 0 {
+            break;
+        }
+        for &tok in &batch[..n] {
+            if tok == 0 {
+                seen_0 = true;
+            }
+            if tok == 5000 {
+                seen_5000 = true;
+            }
+        }
+    }
+    assert!(seen_0, "token 0 left TDMA RX and must be back in free pool");
+    assert!(!seen_5000, "token 5000 is parked in TDMA RX and must NOT be in free pool");
+}
+
+#[test]
+fn test_wave3_dual_hif_and_abi_hardening() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+
+    // Dual-HIF MT7996E: RX0 & IND_CMD0 on HIF0 (0x200D_xxxx), RX2 & MSDU_PG2 on HIF1 (0x280D_xxxx).
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPciePortType, 2), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX0, WlanSetCmd::WaitPcieAddr, 0x200D_4500), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX2, WlanSetCmd::WaitPcieAddr, 0x280D_4520), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_MSDU_PG0, WlanSetCmd::WaitPcieAddr, 0x200D_4600), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_MSDU_PG2, WlanSetCmd::WaitPcieAddr, 0x280D_4620), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_IND_CMD0, WlanSetCmd::WaitPcieAddr, 0x200D_4700), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4310), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitTxRingPcieAddr, 0x280D_4320), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4560_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 3, WlanSetCmd::WaitTxRingPcieAddr, 0x280D_4710), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPktBufAddr, 0x8700_0000), Ok(1));
+    assert_eq!(send_set2(&mut ctrl, &hal, 1, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x4910_0000), Ok(1));
+
+    let erfl_cfg = ctrl.ctx.build_erfl_config().expect("dual-HIF erfl config must build");
+    assert_eq!(erfl_cfg.rx_ring_reg_off[0], 0x000D_4500);
+    assert_eq!(erfl_cfg.rx_ring_reg_off[1], 0x280D_4520, "HIF1 rx1 reg must preserve absolute HIF1 addr");
+    assert_eq!(erfl_cfg.pg_ring_reg_off[0], 0x000D_4600);
+    assert_eq!(erfl_cfg.pg_ring_reg_off[2], 0x280D_4620, "HIF1 pg2 reg must preserve absolute HIF1 addr");
+
+    let erxd_cfg = ctrl.ctx.build_erxd_config().expect("dual-HIF erxd config must build");
+    assert_eq!(erxd_cfg.ack_sn_off, 0x280D_4710, "HIF1 ack_sn reg must preserve absolute HIF1 addr");
+
+    let etxf_cfg = ctrl.ctx.build_etxf_config().expect("dual-HIF etxf config must build");
+    assert_eq!(etxf_cfg.tx_ring_reg_off[0], 0x000D_4310);
+    assert_eq!(etxf_cfg.tx_ring_reg_off[1], 0x280D_4320, "HIF1 tx1 reg must preserve absolute HIF1 addr");
+
+    // Live WaitDesc must be rejected while active; once stopped (`WaitInodeStopAction(1)`), WaitDesc bumps cfg_gen.
+    assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(
+        send_set(&mut ctrl, &hal, EAGLE_RING_RX0, WlanSetCmd::WaitDesc, 1024),
+        Err(MboxError::BadRing(EAGLE_RING_RX0 as u32))
+    );
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 1), Ok(1));
+    let gen_before = ctrl.ctx.cfg_gen;
+    assert_eq!(send_set(&mut ctrl, &hal, EAGLE_RING_RX0, WlanSetCmd::WaitDesc, 1024), Ok(1));
+    assert_eq!(ctrl.ctx.cfg_gen, gen_before.wrapping_add(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 0), Ok(1));
+
+    // WaitTxBufCheckAddr & WaitInodeTxrxRegAddr(2, 0, arg1) must map to uncached DRAM alias.
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufCheckAddr, 0x8800_1000), Ok(1));
+    assert_eq!(ctrl.ctx.tx_buf_check_addr, 0x4800_1000);
+    assert_eq!(send_set2(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x8920_0000), Ok(1));
+    assert_eq!(ctrl.ctx.rro_particular_addr, 0x4920_0000);
+
+    // WaitDbgCounter must return 29-bit bus-masked SRAM address (`& 0x1FFF_FFFF`).
+    let (_, w) = send_get3(&mut ctrl, &hal, 0, WlanGetCmd::WaitDbgCounter, 0).unwrap();
+    assert_eq!(w[2], ctrl.ctx.sram.dbg_cnt_2g & EAGLE_BUS_ADDR_MASK);
+}
+
+#[test]
+fn test_wave4_dual_hif_etxf_and_l1_ser_repeated_idempotency() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+
+    // 1. Reversed Dual-HIF (pcie_port_type == 3: Band 0 on HIF1, Band 1/2 on HIF0) + 2-band [1]/[6] fallback.
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPciePortType, 3), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxRingPcieAddr, 0x280D_4310), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 1, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4320), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 1, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4510_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 5, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4520_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 6, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4530_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 10, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4540_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 12, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4550_0000), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxPktBufAddr, 0x8600_0000), Ok(1));
+
+    let targets = ctrl.ctx.etxf_band_hif_targets().expect("dual-HIF band targets must resolve");
+    assert_eq!(targets[0].0.hif(), 1);
+    assert_eq!(targets[0].1, 0x000D_4310);
+    assert_eq!(targets[1].0.hif(), 0);
+    assert_eq!(targets[1].1, 0x000D_4320);
+
+    let etxf_cfg = ctrl.ctx.build_etxf_config().expect("reversed dual-HIF etxf config must build");
+    assert_eq!(etxf_cfg.hif_base.hif(), 1);
+    assert_eq!(etxf_cfg.tx_ring_reg_off, [0x000D_4310, 0x200D_4320]);
+    assert_eq!(etxf_cfg.txd_space, [0x4500_0000, 0x4510_0000]);
+    assert_eq!(etxf_cfg.tx_buf_space_pg, [0x4520_0000, 0x4530_0000]);
+
+    // 2. Activate datapath (sub_id = 7) and initialize TDMA RX.
+    assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert!(ctrl.ctx.init_done);
+    assert!(!ctrl.ctx.hw_stopped);
+    assert!(ctrl.ctx.tdma_rx_initialized);
+
+    // Dirty shared SRAM queues (bands 0 & 1, txq & mseg), TX staging metadata (bands 0 & 1),
+    // tx_buf_state (head & tail), and inject invalid (0) + misaligned TDMA RX ptrs.
+    let txq0 = ctrl.ctx.sram.txq_base[0];
+    let txq1 = ctrl.ctx.sram.txq_base[1];
+    let mseg1 = ctrl.ctx.sram.mseg_base[1];
+    let stage0 = ctrl.ctx.sram.tx_stage_base[0];
+    let stage1 = ctrl.ctx.sram.tx_stage_base[1];
+    let stage0_txd_ptr = hal.read32(stage0);
+    let stage1_txd_ptr = hal.read32(stage1);
+    assert_eq!(stage0_txd_ptr, 0x8540_0000);
+    assert_eq!(stage1_txd_ptr, 0x8550_0000);
+    hal.write32(txq0, 42);
+    hal.write32(txq0 + 8, 0x0003_0040);
+    hal.write32(txq1, 43);
+    hal.write32(txq1 + 8, 0x0003_0040);
+    hal.write32(mseg1, 44);
+    hal.write32(mseg1 + 8, 1);
+    hal.write32(stage0 + 4, 0x8600_0800);
+    hal.write32(stage0 + 8, (128 << 16) | 7);
+    hal.write32(stage0 + 12, 1);
+    hal.write32(stage1 + 4, 0x8600_1000);
+    hal.write32(stage1 + 8, (128 << 16) | 8);
+    hal.write32(stage1 + 12, 1);
+    hal.write32(ctrl.ctx.sram.tx_buf_state_base, 0x1234_5678);
+    let buf_state_tail = ctrl.ctx.sram.tx_buf_state_base + (npu_eagle_wifi::TX_TOKEN_COUNT * 2 - 4);
+    hal.write32(buf_state_tail, 0xDEAD_BEEF);
+    // Corrupt TDMA RX desc 0 ptr to 0 and desc 1 ptr to misaligned +0x100 (neither should exclude a token!).
+    hal.write32(ctrl.ctx.tdma_rx_desc_base[0] + 8, 0);
+    let misaligned_ptr = hal.read32(ctrl.ctx.tdma_rx_desc_base[0] + 32 + 8).wrapping_add(0x100);
+    hal.write32(ctrl.ctx.tdma_rx_desc_base[0] + 32 + 8, misaligned_ptr);
+
+    // 3. Repeated L1 SER cycle (sub_id = 4 -> 6 -> 2 -> 7) x 2 rounds: idempotent state zeroing!
+    for _round in 0..2 {
+        assert_eq!(send_set(&mut ctrl, &hal, 4, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+        assert!(ctrl.ctx.hw_stopped);
+        assert_eq!(send_set(&mut ctrl, &hal, 6, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+        assert!(ctrl.ctx.hw_stopped);
+        assert!(!ctrl.ctx.init_done);
+        // Verify SRAM queues (bands 0/1), staging metadata (+4/+8/+12, preserving +0), and tx_buf_state cleared!
+        assert_eq!(hal.read32(txq0), 0xFFFF_FFFF);
+        assert_eq!(hal.read32(txq0 + 8), 0);
+        assert_eq!(hal.read32(txq1), 0xFFFF_FFFF);
+        assert_eq!(hal.read32(txq1 + 8), 0);
+        assert_eq!(hal.read32(mseg1), 0xFFFF_FFFF);
+        assert_eq!(hal.read32(mseg1 + 8), 0);
+        assert_eq!(hal.read32(stage0), stage0_txd_ptr);
+        assert_eq!(hal.read32(stage0 + 4), 0);
+        assert_eq!(hal.read32(stage0 + 8), 0);
+        assert_eq!(hal.read32(stage0 + 12), 0);
+        assert_eq!(hal.read32(stage1), stage1_txd_ptr);
+        assert_eq!(hal.read32(stage1 + 4), 0);
+        assert_eq!(hal.read32(stage1 + 8), 0);
+        assert_eq!(hal.read32(stage1 + 12), 0);
+        assert_eq!(hal.read32(ctrl.ctx.sram.tx_buf_state_base), 0);
+        assert_eq!(hal.read32(buf_state_tail), 0);
+        // 128-pair jumbo pool fully restored, normal pool excludes only 2046 valid aligned TDMA RX tokens.
+        assert_eq!(ctrl.ctx.tx_token_pool.jumbo_available(&hal), TX_JUMBO_PAIRS);
+        assert_eq!(
+            ctrl.ctx.tx_token_pool.available(&hal),
+            (TX_JUMBO_FIRST as u32) - (TDMA_RX_RING_DESCS * 2 - 2)
+        );
+
+        let gen_before_resume = ctrl.ctx.cfg_gen;
+        assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+        assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+        assert!(ctrl.ctx.init_done);
+        assert!(!ctrl.ctx.hw_stopped);
+        assert_eq!(ctrl.ctx.cfg_gen, gen_before_resume.wrapping_add(1));
+    }
+
+    // 4. WaitInodeStopAction(1 -> 0) while init_done == true must bump cfg_gen on resume
+    //    WITHOUT bumping reinit_gen (pause/resume preserves ring cidx/didx/expected_gen).
+    let gen_stop = ctrl.ctx.cfg_gen;
+    let reinit_stop = ctrl.ctx.reinit_gen;
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 1), Ok(1));
+    assert!(ctrl.ctx.hw_stopped);
+    assert_eq!(ctrl.ctx.cfg_gen, gen_stop);
+    assert_eq!(ctrl.ctx.reinit_gen, reinit_stop);
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 0), Ok(1));
+    assert!(!ctrl.ctx.hw_stopped);
+    assert_eq!(ctrl.ctx.cfg_gen, gen_stop.wrapping_add(1));
+    assert_eq!(ctrl.ctx.reinit_gen, reinit_stop);
+}
+
+#[test]
+fn test_wave5_p0_dma_whitelist_ring11_sta_q41_reinit_gen_and_abi_alignment() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+    let w_before = hal.write_count();
+
+    // 1. [P0] Adversarial DMA addresses (NPU private DRAM, SRAM, MMIO, cross-window spillover)
+    for bad in [0x8400_0000u32, 0x4400_0000, 0x3E90_0000, 0x3E80_0000, 0x1FA0_0000] {
+        assert!(matches!(
+            send_set(&mut ctrl, &hal, 5, WlanSetCmd::WaitTxBufSpaceHwBase, bad),
+            Err(MboxError::BadHifAddr(_))
+        ));
+        assert!(matches!(
+            send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitRxRingForTxdoneHwBase, bad),
+            Err(MboxError::BadHifAddr(_))
+        ));
+        assert!(matches!(
+            send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPktBufAddr, bad),
+            Err(MboxError::BadHifAddr(_))
+        ));
+        assert!(matches!(
+            send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxPktBufAddr, bad),
+            Err(MboxError::BadHifAddr(_))
+        ));
+        assert!(matches!(
+            send_set2(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeTxrxRegAddr, 0, bad),
+            Err(MboxError::BadHifAddr(_))
+        ));
+        assert!(matches!(
+            send_set(&mut ctrl, &hal, 9, WlanSetCmd::WaitInodeTxrxRegAddr, bad),
+            Err(MboxError::BadHifAddr(_))
+        ));
+    }
+    // Boundary spillovers into NPU private DRAM [0x4400_0000, 0x4420_0000) / [0x8400_0000, 0x8420_0000)
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 5, WlanSetCmd::WaitTxBufSpaceHwBase, 0x43FF_0000),
+        Err(MboxError::BadHifAddr(0x43FF_0000))
+    ));
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitRxRingForTxdoneHwBase, 0x43FF_F000),
+        Err(MboxError::BadHifAddr(0x43FF_F000))
+    ));
+    assert!(matches!(
+        send_set2(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeTxrxRegAddr, 0, 0x83FF_8000),
+        Err(MboxError::BadHifAddr(0x83FF_8000))
+    ));
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 9, WlanSetCmd::WaitInodeTxrxRegAddr, 0x43FF_C000),
+        Err(MboxError::BadHifAddr(0x43FF_C000))
+    ));
+    // Full-pool DMA spillover tests (valid base but full pool crosses into NPU private DRAM 0x8400_0000 / 0x4400_0000)
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPktBufAddr, 0x83FF_F800),
+        Err(MboxError::BadHifAddr(0x83FF_F800))
+    ));
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxPktBufAddr, 0x83FF_F800),
+        Err(MboxError::BadHifAddr(0x83FF_F800))
+    ));
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitDramBaNodeAddr, 0x83FF_FF80),
+        Err(MboxError::BadHifAddr(0x83FF_FF80))
+    ));
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 8, WlanSetCmd::WaitInodeTxrxRegAddr, 0x83FF_FF80),
+        Err(MboxError::BadHifAddr(0x83FF_FF80))
+    ));
+    assert!(matches!(
+        send_set(&mut ctrl, &hal, 1, WlanSetCmd::WaitTxDescHwBase, 0x43FF_E000),
+        Err(MboxError::BadHifAddr(0x43FF_E000))
+    ));
+    assert_eq!(hal.write_count(), w_before, "rejected DMA addrs must not write MMIO");
+
+    // 2. [P1] sub_id 9/10 tdma_rx_desc_base uncached normalization (0x8xxx -> 0x4xxx)
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 9, WlanSetCmd::WaitInodeTxrxRegAddr, 0x8520_0000),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 10, WlanSetCmd::WaitInodeTxrxRegAddr, 0x4530_0000),
+        Ok(1)
+    );
+    assert_eq!(ctrl.ctx.tdma_rx_desc_base, [0x4520_0000, 0x4530_0000]);
+
+    // 3. [P1] Ring 11 (EAGLE_RING_TXDONE1, MT7992 Band 1) initializes tx_stage_base[1]
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 11, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4560_0000),
+        Ok(1)
+    );
+    let stage1 = ctrl.ctx.sram.tx_stage_base[1];
+    assert_eq!(hal.read32(stage1), 0x8560_0000);
+    assert_eq!(hal.read32(stage1 + 16), 0x8560_0100);
+    assert_eq!(hal.read32(stage1 + 511 * 16), 0x8560_0000 + 511 * 256);
+
+    // 4. [P1] sta_q41 (24 KiB Buffer SRAM type 41) full init on cold boot & sub_id=6 reset
+    let q41 = ctrl.ctx.sram.sta_q41_base;
+    hal.write32(q41, 0x1122_3344);
+    hal.write32(q41 + npu_qos_aqm::STA_Q41_PROBE_OFF, 0x0001_0002);
+    hal.write32(q41 + npu_qos_aqm::STA_Q41_TOTAL_SIZE - 8, 0x5555_6666);
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitNpuInitDone, 1), Ok(1));
+    assert_eq!(hal.read32(q41), 0);
+    assert_eq!(
+        hal.read32(q41 + npu_qos_aqm::STA_Q41_PROBE_OFF),
+        npu_qos_aqm::STA_Q_NONE as u32
+    );
+    assert_eq!(
+        hal.read32(q41 + npu_qos_aqm::STA_Q41_TOTAL_SIZE - 8),
+        npu_qos_aqm::STA_Q_NONE as u32
+    );
+
+    // 5. [P1] Pause/resume (sub_id=4 -> sub_id=2 without sub_id=6) bumps cfg_gen ONLY, not reinit_gen
+    let cfg_before = ctrl.ctx.cfg_gen;
+    let reinit_before = ctrl.ctx.reinit_gen;
+    assert_eq!(send_set(&mut ctrl, &hal, 4, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(ctrl.ctx.cfg_gen, cfg_before.wrapping_add(1));
+    assert_eq!(ctrl.ctx.reinit_gen, reinit_before);
+
+    // Full L1 SER reset (sub_id=6) re-initializes sta_q41 and bumps reinit_gen
+    hal.write32(q41 + npu_qos_aqm::STA_Q41_PROBE_OFF + 8, 0x9999_8888);
+    assert_eq!(send_set(&mut ctrl, &hal, 6, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert_eq!(ctrl.ctx.reinit_gen, reinit_before.wrapping_add(1));
+    assert_eq!(
+        hal.read32(q41 + npu_qos_aqm::STA_Q41_PROBE_OFF + 8),
+        npu_qos_aqm::STA_Q_NONE as u32
+    );
+
+    // 6. [P2] WaitNpuInfo(0/1/2/3) & WaitArhtChipInfo 10-word ABI alignment
+    ctrl.ctx.tx_ring_cpu_idx = [0x123, 0x456];
+    assert_eq!(send_get3(&mut ctrl, &hal, 0, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 0x123);
+    assert_eq!(send_get3(&mut ctrl, &hal, 1, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 0x456);
+    assert_eq!(send_get3(&mut ctrl, &hal, 2, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 0x456);
+    assert_eq!(send_get3(&mut ctrl, &hal, 9, WlanGetCmd::WaitNpuInfo, 0).unwrap().1[2], 0);
+
+    let h_arht = WlanMboxHeader::new(0, NpuOpType::Set, WlanSetCmd::WaitArhtChipInfo as u32);
+    let mut bad_arht = [h_arht.if_and_type, h_arht.func_id, 1, 2, 3, 4, 5, 6, 0, 0xFFFF_FFFF];
+    assert_eq!(
+        ctrl.dispatch(&hal, &mut bad_arht),
+        Err(MboxError::BadHifAddr(0xFFFF_FFFF))
+    );
+    assert!(!ctrl.ctx.arht_valid);
+
+    let mut good_arht = [
+        h_arht.if_and_type,
+        h_arht.func_id,
+        0x7996,
+        0x1111,
+        0x2222,
+        0x3333,
+        0x4444,
+        0x5555,
+        0,
+        0x0000_002A,
+    ];
+    assert_eq!(ctrl.dispatch(&hal, &mut good_arht), Ok(1));
+    assert!(ctrl.ctx.arht_valid);
+    assert_eq!(ctrl.ctx.arht_chip_info, 0x7996);
+    assert_eq!(ctrl.ctx.arht_chip_info_words, [0x7996, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555]);
+    assert_eq!(ctrl.ctx.arht_phy_tx_gpio, 0x2A);
 }

@@ -4,9 +4,10 @@
 //! *before* mutating any field or issuing any MMIO write.
 
 use npu_abi_spec::wifi::WlanSetCmd;
-use npu_hal_iface::MmioOps;
+use npu_hal_iface::{CacheOps, MmioOps};
 use npu_mbox_abi::{
-    eagle_dma_addr_in_range, eagle_gate_addr_ok, eagle_gate_ring_ok, EagleGateOp, MboxError,
+    eagle_dma_addr_in_range, eagle_dma_addr_range_ok, eagle_gate_addr_ok, eagle_gate_ring_ok,
+    EagleGateOp, MboxError,
 };
 
 use crate::context::WifiInitContext;
@@ -19,7 +20,8 @@ use crate::sram_layout::{
     EAGLE_RRO_PARTICULAR_SESSION, EAGLE_RX0_MAX_ENTRIES, EAGLE_RX0_WIN, EAGLE_RX1_MAX_ENTRIES,
     EAGLE_RX1_WIN, EAGLE_TOKEN_ID_MAX, EAGLE_TOKEN_ID_MIN, EAGLE_TXDONE_MAX_ENTRIES,
     EAGLE_TX_BUF_CLEAR_BYTES, EAGLE_TX_BUF_SLOT, EAGLE_TX_RING_ENTRIES, PCIE0_WIN_BASE,
-    PCIE0_WIN_END, PCIE1_WIN_BASE, PCIE1_WIN_END, PCIE2_WIN_BASE, PCIE2_WIN_END,
+    PCIE0_WIN_END, PCIE1_WIN_BASE, PCIE1_WIN_END, PCIE2_WIN_BASE, PCIE2_WIN_END, TDMA_FC_CFG2,
+    TDMA_RX_RING_DESCS,
 };
 
 #[inline]
@@ -43,12 +45,42 @@ fn hif_addr_valid(addr: u32) -> bool {
 
 impl WifiInitContext {
     /// Dispatch a single `WlanSetCmd` (`0..=33`) with atomic validation.
+    ///
+    /// Preserves the `H: MmioOps` signature for existing callers (`WifiInitMboxAdapter`),
+    /// while issuing a full `SeqCst` hardware memory fence (RV32I `fence rw, rw`, zero RV32A)
+    /// after zeroing RRO tables before bumping `rro_tbl_gen`. Callers holding `CacheOps`
+    /// can invoke [`Self::handle_set_with_cache`] to route the fence through `hal.fence_rw()`.
     pub fn handle_set<H: MmioOps>(
         &mut self,
         hal: &H,
         ifindex: u8,
         cmd: WlanSetCmd,
         words: &mut [u32],
+    ) -> Result<u16, MboxError> {
+        self.handle_set_inner(hal, ifindex, cmd, words, || {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        })
+    }
+
+    /// Dispatch a single `WlanSetCmd` (`0..=33`) with explicit `CacheOps::fence_rw()` ordering
+    /// after RRO address-element / session table initialization.
+    pub fn handle_set_with_cache<H: MmioOps + CacheOps>(
+        &mut self,
+        hal: &H,
+        ifindex: u8,
+        cmd: WlanSetCmd,
+        words: &mut [u32],
+    ) -> Result<u16, MboxError> {
+        self.handle_set_inner(hal, ifindex, cmd, words, || hal.fence_rw())
+    }
+
+    fn handle_set_inner<H: MmioOps, F: FnOnce()>(
+        &mut self,
+        hal: &H,
+        ifindex: u8,
+        cmd: WlanSetCmd,
+        words: &mut [u32],
+        fence_rw: F,
     ) -> Result<u16, MboxError> {
         let arg0 = match words.get(2) {
             Some(&v) => v,
@@ -63,8 +95,17 @@ impl WifiInitContext {
                 if !self.pools_initialized {
                     self.init_hardware_pools(hal);
                 }
+                if self.tx_mode == npu_eagle_wifi::NpuTxMode::FullOffload
+                    && self.tx_pkt_buf_base != 0
+                    && !self.tdma_rx_initialized
+                    && self.tdma_rx_desc_base[0] == 0
+                {
+                    self.init_tdma_hw(hal);
+                }
                 self.hw_stopped = false;
                 self.init_done = true;
+                self.cfg_gen = self.cfg_gen.wrapping_add(1);
+                self.reinit_gen = self.reinit_gen.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitTranToCpu => {
@@ -81,16 +122,21 @@ impl WifiInitContext {
             }
             WlanSetCmd::WaitDelSta => self.handle_del_sta(hal, arg0),
             WlanSetCmd::WaitDramBaNodeAddr => {
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, npu_eagle_wifi::MSDU_PG_COUNT * 128) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
-                self.dram_ba_node_addr = arg0;
-                self.msdu_pg_pages_base = arg0;
-                self.msdu_pg_pool.pages_base = arg0;
+                let phys = if arg0 >= 0x4000_0000 {
+                    to_dma_phys(arg0)
+                } else {
+                    arg0
+                };
+                self.dram_ba_node_addr = phys;
+                self.msdu_pg_pages_base = phys;
+                self.msdu_pg_pool.pages_base = phys;
                 Ok(1)
             }
             WlanSetCmd::WaitPktBufAddr => {
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, npu_eagle_wifi::RX_BUFID_COUNT * 2048) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 self.rx_pkt_buf_base = arg0;
@@ -152,7 +198,8 @@ impl WifiInitContext {
                 if idx >= self.tx_desc_hw_base.len() {
                     return Err(MboxError::BadRing(ifindex as u32));
                 }
-                if !eagle_dma_addr_in_range(arg0) {
+                let span = EAGLE_TX_RING_ENTRIES[if idx == 0 { 0 } else { 1 }] * 16;
+                if !eagle_dma_addr_range_ok(arg0, span) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 let masked = (arg0 & 0x3FFF_FFFF) | 0x4000_0000;
@@ -168,14 +215,14 @@ impl WifiInitContext {
                 self.handle_set_rx_ring_for_txdone_hw_base(ifindex, arg0)
             }
             WlanSetCmd::WaitTxPktBufAddr => {
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, npu_eagle_wifi::TX_TOKEN_COUNT * 2048) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 self.tx_pkt_buf_base = arg0;
                 Ok(1)
             }
             WlanSetCmd::WaitInodeTxrxRegAddr => {
-                self.handle_inode_txrx_reg(hal, ifindex, arg0, arg1)
+                self.handle_inode_txrx_reg(hal, ifindex, arg0, arg1, fence_rw)
             }
             WlanSetCmd::WaitInodeDebugFlag => {
                 self.inode_debug_flag = arg0;
@@ -191,8 +238,12 @@ impl WifiInitContext {
                 Ok(1)
             }
             WlanSetCmd::WaitInodeStopAction => {
+                let was_stopped = self.hw_stopped;
                 self.inode_stop_action = arg0;
                 self.hw_stopped = arg0 != 0;
+                if was_stopped && !self.hw_stopped && self.init_done {
+                    self.cfg_gen = self.cfg_gen.wrapping_add(1);
+                }
                 Ok(1)
             }
             WlanSetCmd::WaitInodePcieSwap => {
@@ -215,24 +266,65 @@ impl WifiInitContext {
                 Ok(1)
             }
             WlanSetCmd::WaitArhtChipInfo => {
-                if arg0 == 0 {
-                    return Err(MboxError::BadHifAddr(0));
+                // Mirror `ClankerNPU/npu_wifi_eagle.c:1334-1347`:
+                // Full 10-word payload carries `phy_tx_gpio` in `words[9]` (0xFFFF_FFFF rejected)
+                // and 6 chip-info words in `words[2..8]`. Short legacy messages (< 10 words)
+                // validate `arg0 != 0` and populate available words.
+                if words.len() >= 10 {
+                    let gpio = words[9];
+                    if gpio == 0xFFFF_FFFF {
+                        return Err(MboxError::BadHifAddr(gpio));
+                    }
+                    self.arht_phy_tx_gpio = gpio;
+                    let mut i = 0usize;
+                    while i < 6 {
+                        self.arht_chip_info_words[i] = words[2 + i];
+                        i += 1;
+                    }
+                    self.arht_chip_info = words[2];
+                    self.arht_valid = true;
+                } else {
+                    if arg0 == 0 {
+                        return Err(MboxError::BadHifAddr(0));
+                    }
+                    self.arht_chip_info = arg0;
+                    self.arht_chip_info_words = [0; 6];
+                    let mut i = 0usize;
+                    while i < 6 && (2 + i) < words.len() {
+                        self.arht_chip_info_words[i] = words[2 + i];
+                        i += 1;
+                    }
+                    self.arht_valid = true;
                 }
-                self.arht_chip_info = arg0;
                 Ok(1)
             }
             WlanSetCmd::WaitTxBufCheckAddr => {
                 if !eagle_dma_addr_in_range(arg0) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
-                self.tx_buf_check_addr = arg0;
+                self.tx_buf_check_addr = to_uncached(arg0);
                 Ok(1)
             }
             WlanSetCmd::WaitTokenIdSize => {
+                // Reject live re-sizing while datapath is active (prevents rebuilding
+                // `tx_token_pool` underneath Hart 2 / Hart 3 in-flight TX tokens).
+                if !self.hw_stopped && self.init_done {
+                    return Err(MboxError::BadHifAddr(arg0));
+                }
                 if arg0 < EAGLE_TOKEN_ID_MIN || arg0 > EAGLE_TOKEN_ID_MAX {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 self.token_id_size = arg0;
+                let normal_tokens = if arg0 > npu_eagle_wifi::TX_JUMBO_FIRST as u32 {
+                    npu_eagle_wifi::TX_JUMBO_FIRST as u32
+                } else {
+                    arg0
+                };
+                if self.tdma_rx_initialized && self.tx_pkt_buf_base != 0 {
+                    let _ = self.rebuild_tx_token_pool_excluding_tdma_rx(hal, normal_tokens);
+                } else {
+                    self.tx_token_pool.init(hal, normal_tokens);
+                }
                 Ok(1)
             }
         }
@@ -360,6 +452,11 @@ impl WifiInitContext {
         if !eagle_gate_ring_ok(EagleGateOp::SetDesc, ring as u32) {
             return Err(MboxError::BadRing(ring as u32));
         }
+        // Reject live ring descriptor reconfiguration while datapath is active
+        // (prevents zeroing txq/mseg/RX/TXDONE descriptors underneath active Harts).
+        if !self.hw_stopped && self.init_done {
+            return Err(MboxError::BadRing(ring as u32));
+        }
         if count == 0 {
             return Err(MboxError::BadHifAddr(0));
         }
@@ -369,6 +466,7 @@ impl WifiInitContext {
                     return Err(MboxError::BadHifAddr(count));
                 }
                 self.rx_desc_cnt[0] = count;
+                self.init_eagle_queues(hal, 0);
                 self.init_rx_ring_descs(hal, 1, count);
             }
             EAGLE_RING_RX1 => {
@@ -376,6 +474,7 @@ impl WifiInitContext {
                     return Err(MboxError::BadHifAddr(count));
                 }
                 self.rx_desc_cnt[1] = count;
+                self.init_eagle_queues(hal, 1);
                 self.init_rx_ring_descs(hal, 2, count);
             }
             EAGLE_RING_RX2 => {
@@ -383,6 +482,7 @@ impl WifiInitContext {
                     return Err(MboxError::BadHifAddr(count));
                 }
                 self.rx_desc_cnt[2] = count;
+                self.init_eagle_queues(hal, 1);
                 self.init_rx_ring_descs(hal, 2, count);
             }
             EAGLE_RING_MSDU_PG0 => {
@@ -446,7 +546,37 @@ impl WifiInitContext {
             }
             _ => return Err(MboxError::BadRing(ring as u32)),
         }
+        if self.init_done {
+            self.cfg_gen = self.cfg_gen.wrapping_add(1);
+            self.reinit_gen = self.reinit_gen.wrapping_add(1);
+        }
         Ok(1)
+    }
+
+    fn init_eagle_queues<H: MmioOps>(&self, hal: &H, band: usize) {
+        let b = band & 1;
+        let txq = self.sram.txq_base[b];
+        if txq != 0 {
+            let mut i = 0u32;
+            while i < npu_eagle_wifi::TXQ_RING_SIZE {
+                let e = txq.wrapping_add((i << 3).wrapping_add(i << 2));
+                hal.write32(e, 0xFFFF_FFFF);
+                hal.write32(e.wrapping_add(4), 0);
+                hal.write32(e.wrapping_add(8), 0);
+                i += 1;
+            }
+        }
+        let mseg = self.sram.mseg_base[b];
+        if mseg != 0 {
+            let mut i = 0u32;
+            while i < npu_eagle_wifi::hart1_erxd::MSEG_RING_SIZE {
+                let e = mseg.wrapping_add((i << 3).wrapping_add(i << 2));
+                hal.write32(e, 0xFFFF_FFFF);
+                hal.write32(e.wrapping_add(4), 0);
+                hal.write32(e.wrapping_add(8), 0);
+                i += 1;
+            }
+        }
     }
 
     fn init_rx_ring_descs<H: MmioOps>(&mut self, hal: &H, desc_id: u32, count: u32) {
@@ -465,6 +595,7 @@ impl WifiInitContext {
             };
             let d = desc_base.wrapping_add(i << 4);
             let pkt = to_dma_phys(self.rx_pkt_buf_base.wrapping_add(bid << 11)).wrapping_add(192);
+            hal.write32(d.wrapping_add(4), 0);
             hal.write32(d, pkt);
             hal.write32(d.wrapping_add(8), bid << 16);
             hal.write32(d.wrapping_add(12), 0);
@@ -525,6 +656,9 @@ impl WifiInitContext {
             hal.write32(d.wrapping_add(8), 0);
             hal.write32(d.wrapping_add(12), 0);
             hal.write32(d.wrapping_add(4), 0x0700_0100);
+            if self.sram.txdone_ids_base != 0 {
+                hal.write16(self.sram.txdone_ids_base.wrapping_add(i << 1), bid as u16);
+            }
             i += 1;
         }
     }
@@ -559,7 +693,12 @@ impl WifiInitContext {
         if !eagle_gate_ring_ok(EagleGateOp::TxBufHw, ring as u32) {
             return Err(MboxError::BadRing(ring as u32));
         }
-        if !eagle_dma_addr_in_range(addr) {
+        let span = match ring {
+            0 | 5 | 10 | 11 | 12 => 512 * EAGLE_TX_BUF_SLOT,
+            1 | 2 | 6 | 7 => 1024 * EAGLE_TX_BUF_SLOT,
+            _ => 4,
+        };
+        if !eagle_dma_addr_range_ok(addr, span) {
             return Err(MboxError::BadHifAddr(addr));
         }
         if let Some(slot) = self.tx_buf_space_hw_base.get_mut(ring as usize) {
@@ -588,14 +727,28 @@ impl WifiInitContext {
                     s += 1;
                 }
             }
-            // Ring 10 / 12: initialize 512 x 16 B (0x2000 B) TX staging descriptor ring.
-            10 | 12 => {
-                let alias = (addr & 0x3FFF_FFFF) | 0x4000_0000;
-                let total_words = 512u32 * 4;
-                let mut w = 0u32;
-                while w < total_words {
-                    hal.write32(alias.wrapping_add(w << 2), 0);
-                    w += 1;
+            // Ring 10 / 11 / 12: initialize SRAM 512 x 16 B TX staging descriptor ring
+            // (`ClankerNPU/npu_wifi_eagle.c:494-506`: Ring 10 = band 0, Ring 11/12 = band 1,
+            // supporting both MT7992 Band 1 Ring 11 and MT7996 Band 2 Ring 12).
+            10 | 11 | 12 => {
+                let band = if ring == 10 { 0usize } else { 1usize };
+                let desc = self.sram.tx_stage_base[band];
+                if desc != 0 {
+                    let mut buf = if addr >= 0x4000_0000 {
+                        to_dma_phys(addr)
+                    } else {
+                        addr
+                    };
+                    let mut i = 0u32;
+                    while i < 512 {
+                        let e = desc.wrapping_add(i << 4);
+                        hal.write32(e, buf);
+                        hal.write32(e.wrapping_add(4), 0);
+                        hal.write32(e.wrapping_add(8), 0);
+                        hal.write32(e.wrapping_add(12), 0);
+                        buf = buf.wrapping_add(EAGLE_TX_BUF_SLOT);
+                        i += 1;
+                    }
                 }
             }
             _ => {}
@@ -611,7 +764,7 @@ impl WifiInitContext {
         if !eagle_gate_ring_ok(EagleGateOp::RxTxdoneHw, ring as u32) {
             return Err(MboxError::BadRing(ring as u32));
         }
-        if !eagle_dma_addr_in_range(addr) {
+        if !eagle_dma_addr_range_ok(addr, EAGLE_TXDONE_MAX_ENTRIES * 16) {
             return Err(MboxError::BadHifAddr(addr));
         }
         if let Some(slot) = self.rx_ring_for_txdone_hw_base.get_mut(ring as usize) {
@@ -632,21 +785,25 @@ impl WifiInitContext {
         hal.write32(icv_addr, 0);
         let _ = emlsr_disarm_wcid(hal, &self.emlsr, wcid);
         self.ba_table.clear_wcid(wcid);
+        if self.sram.sta_q41_base != 0 {
+            npu_qos_aqm::StaQEngine::reset_sta(hal, self.sram.sta_q41_base, wcid);
+        }
         self.del_sta_count = self.del_sta_count.wrapping_add(1);
         Ok(1)
     }
 
-    fn handle_inode_txrx_reg<H: MmioOps>(
+    fn handle_inode_txrx_reg<H: MmioOps, F: FnOnce()>(
         &mut self,
         hal: &H,
         sub_id: u8,
         arg0: u32,
         arg1: u32,
+        fence_rw: F,
     ) -> Result<u16, MboxError> {
         match sub_id {
             // id 0: direction/index in words[2], addr_elem_phys in words[3].
             0 => {
-                if !eagle_dma_addr_in_range(arg1) {
+                if !eagle_dma_addr_range_ok(arg1, 0x2000 * 8) {
                     return Err(MboxError::BadHifAddr(arg1));
                 }
                 let idx = arg0 as usize;
@@ -667,11 +824,13 @@ impl WifiInitContext {
                     hal.write32(p.wrapping_add(4), 0xFF00_0000);
                     i += 1;
                 }
+                fence_rw();
+                self.rro_tbl_gen = self.rro_tbl_gen.wrapping_add(1);
                 Ok(1)
             }
             // id 1: RRO session table phys in words[3].
             1 => {
-                if !eagle_dma_addr_in_range(arg1) {
+                if !eagle_dma_addr_range_ok(arg1, 0x400 * 8) {
                     return Err(MboxError::BadHifAddr(arg1));
                 }
                 let base = to_uncached(arg1);
@@ -683,9 +842,12 @@ impl WifiInitContext {
                     hal.write32(p.wrapping_add(4), 0xFF00_0000);
                     i += 1;
                 }
+                fence_rw();
+                self.rro_tbl_gen = self.rro_tbl_gen.wrapping_add(1);
                 Ok(1)
             }
             // id 2: Linux `mt7996_npu_tx_done_init` sends arg0=0 (optionally HIF ack_sn or arg1).
+            // ClankerNPU `npu_wifi_eagle.c:342-350`: enable TDMA flow control & clear icv_err_table.
             2 => {
                 if arg0 != 0 {
                     if !hif_addr_valid(arg0) {
@@ -694,10 +856,23 @@ impl WifiInitContext {
                     self.pcie_ack_sn_reg = arg0;
                 }
                 if arg1 != 0 {
-                    if !eagle_dma_addr_in_range(arg1) {
+                    if !eagle_dma_addr_range_ok(arg1, 0x400 * 8) {
                         return Err(MboxError::BadHifAddr(arg1));
                     }
-                    self.rro_particular_addr = arg1;
+                    self.rro_particular_addr = to_uncached(arg1);
+                }
+                let was_stopped = self.hw_stopped;
+                hal.write32(TDMA_FC_CFG2, 3);
+                self.hw_stopped = false;
+                if was_stopped && self.init_done {
+                    self.cfg_gen = self.cfg_gen.wrapping_add(1);
+                }
+                if self.sram.icv_err_table != 0 {
+                    let mut i = 0u32;
+                    while i < EAGLE_ICV_ERR_WORDS {
+                        hal.write32(self.sram.icv_err_table.wrapping_add(i << 2), 0);
+                        i += 1;
+                    }
                 }
                 Ok(1)
             }
@@ -707,7 +882,7 @@ impl WifiInitContext {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 if arg1 != 0 {
-                    if !eagle_dma_addr_in_range(arg1) {
+                    if !eagle_dma_addr_range_ok(arg1, 0x400 * 8) {
                         return Err(MboxError::BadHifAddr(arg1));
                     }
                     self.rro_particular_addr = to_uncached(arg1);
@@ -730,66 +905,224 @@ impl WifiInitContext {
                 }
                 Ok(1)
             }
-            // id 4: `__mt7996_npu_hw_stop` stop hardware path.
+            // id 4: `mt7996_npu_hw_stop` stop hardware path (`npu_wifi_eagle.c:368-376`).
             4 => {
                 self.hw_stopped = true;
+                hal.write32(TDMA_FC_CFG2, 0);
                 Ok(1)
             }
             // id 5: RRO 3.1 explicitly unsupported on Eagle NPU (atomic reject).
             5 => Err(MboxError::BadRing(5)),
-            // id 6: `__mt7996_npu_hw_stop` resume / reset stop state & reinit pools.
+            // id 6: `mt7996_npu_hw_stop` post-drain pool & counter reset (`npu_wifi_eagle.c:385-399`).
+            // MUST keep `hw_stopped = true` and `init_done = false` so datapath Harts stay quiet
+            // while MT7996 performs L1 SER chip reset; subsequent `__mt7996_npu_hw_init` (id 2/7)
+            // reactivates the datapath. Idempotently clears shared SRAM queues (`txq`/`mseg`),
+            // TX staging metadata (preserving `+0` DRAM TXD ptrs), and `tx_buf_state` (type 28).
             6 => {
-                self.hw_stopped = false;
-                self.pools_initialized = false;
-                self.init_hardware_pools(hal);
-                Ok(1)
-            }
-            // id 7: finalize TX stage & bridge queue headers in SRAM and bootstrap pools.
-            7 => {
-                for qbase in [
-                    self.sram.tx_stage_base[0],
-                    self.sram.tx_stage_base[1],
-                    self.sram.txq_base,
-                    self.sram.mseg_base,
-                    self.sram.host_in_base,
-                    self.sram.host_out_base,
-                ] {
-                    if qbase != 0 {
-                        hal.write32(qbase, 0);
-                        hal.write32(qbase.wrapping_add(4), 0);
+                self.hw_stopped = true;
+                self.init_done = false;
+                self.counters = crate::context::RuntimeCounters::default();
+                self.init_eagle_queues(hal, 0);
+                self.init_eagle_queues(hal, 1);
+                let mut band = 0usize;
+                while band < 2 {
+                    let stage = self.sram.tx_stage_base[band];
+                    if stage != 0 {
+                        let mut i = 0u32;
+                        while i < 512 {
+                            let e = stage.wrapping_add(i << 4);
+                            hal.write32(e.wrapping_add(4), 0);
+                            hal.write32(e.wrapping_add(8), 0);
+                            hal.write32(e.wrapping_add(12), 0);
+                            i += 1;
+                        }
+                    }
+                    band += 1;
+                }
+                if self.sram.tx_buf_state_base != 0 {
+                    let words = npu_eagle_wifi::TX_TOKEN_COUNT >> 1;
+                    let mut i = 0u32;
+                    while i < words {
+                        hal.write32(self.sram.tx_buf_state_base.wrapping_add(i << 2), 0);
+                        i += 1;
                     }
                 }
+                self.pools_initialized = false;
+                self.init_hardware_pools(hal);
+                self.reinit_gen = self.reinit_gen.wrapping_add(1);
+                Ok(1)
+            }
+            // id 7: finalize TX/RX datapath active state (preserve initialized SRAM staging/txq rings).
+            7 => {
                 if !self.pools_initialized {
                     self.init_hardware_pools(hal);
                 }
+                if self.tx_mode == npu_eagle_wifi::NpuTxMode::FullOffload
+                    && self.tx_pkt_buf_base != 0
+                    && !self.tdma_rx_initialized
+                    && self.tdma_rx_desc_base[0] == 0
+                {
+                    self.init_tdma_hw(hal);
+                }
                 self.hw_stopped = false;
                 self.init_done = true;
+                self.cfg_gen = self.cfg_gen.wrapping_add(1);
+                self.reinit_gen = self.reinit_gen.wrapping_add(1);
                 Ok(1)
             }
             // Extended host-config hooks (8=MSDU PG pages, 9/10=TDMA RX desc bases).
             8 => {
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, npu_eagle_wifi::MSDU_PG_COUNT * 128) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
-                self.msdu_pg_pages_base = arg0;
-                self.msdu_pg_pool.pages_base = arg0;
+                let phys = to_dma_phys(arg0);
+                self.msdu_pg_pages_base = phys;
+                self.msdu_pg_pool.pages_base = phys;
                 Ok(1)
             }
             9 => {
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, TDMA_RX_RING_DESCS * 32) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
-                self.tdma_rx_desc_base[0] = arg0;
+                self.tdma_rx_desc_base[0] = (arg0 & 0x3FFF_FFFF) | 0x4000_0000;
                 Ok(1)
             }
             10 => {
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, TDMA_RX_RING_DESCS * 32) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
-                self.tdma_rx_desc_base[1] = arg0;
+                self.tdma_rx_desc_base[1] = (arg0 & 0x3FFF_FFFF) | 0x4000_0000;
                 Ok(1)
             }
             _ => Err(MboxError::BadRing(sub_id as u32)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    struct CountingCacheHal {
+        writes: Cell<u32>,
+        fences: Cell<u32>,
+        writes_at_last_fence: Cell<u32>,
+    }
+
+    impl CountingCacheHal {
+        const fn new() -> Self {
+            Self {
+                writes: Cell::new(0),
+                fences: Cell::new(0),
+                writes_at_last_fence: Cell::new(0),
+            }
+        }
+    }
+
+    impl MmioOps for CountingCacheHal {
+        fn read32(&self, _addr: u32) -> u32 {
+            0
+        }
+        fn write32(&self, _addr: u32, _val: u32) {
+            self.writes.set(self.writes.get().wrapping_add(1));
+        }
+    }
+
+    impl CacheOps for CountingCacheHal {
+        fn fence_rw(&self) {
+            self.fences.set(self.fences.get().wrapping_add(1));
+            self.writes_at_last_fence.set(self.writes.get());
+        }
+        fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+    }
+
+    #[test]
+    fn handle_set_desc_rejects_when_active_and_allows_when_stopped() {
+        let hal = CountingCacheHal::new();
+        let mut ctx = WifiInitContext::new();
+        let mut w_desc = [0, 0, 512, 0];
+
+        // Allowed before init_done.
+        assert_eq!(ctx.handle_set(&hal, EAGLE_RING_RX0, WlanSetCmd::WaitDesc, &mut w_desc), Ok(1));
+        assert_eq!(ctx.rx_desc_cnt[0], 512);
+
+        // Activate datapath (init_done = true, hw_stopped = false).
+        let mut w_init = [0, 0, 0, 0];
+        assert_eq!(ctx.handle_set(&hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, &mut w_init), Ok(1));
+        assert!(ctx.init_done && !ctx.hw_stopped);
+
+        // Live WaitDesc while active must be rejected without mutating rx_desc_cnt or cfg_gen.
+        let gen_before = ctx.cfg_gen;
+        let reinit_before = ctx.reinit_gen;
+        let mut w_desc_new = [0, 0, 1024, 0];
+        assert_eq!(
+            ctx.handle_set(&hal, EAGLE_RING_RX0, WlanSetCmd::WaitDesc, &mut w_desc_new),
+            Err(MboxError::BadRing(EAGLE_RING_RX0 as u32))
+        );
+        assert_eq!(ctx.rx_desc_cnt[0], 512);
+        assert_eq!(ctx.cfg_gen, gen_before);
+        assert_eq!(ctx.reinit_gen, reinit_before);
+
+        // Stop datapath (sub_id = 4) -> WaitDesc is now allowed and bumps cfg_gen/reinit_gen.
+        assert_eq!(ctx.handle_set(&hal, 4, WlanSetCmd::WaitInodeTxrxRegAddr, &mut w_init), Ok(1));
+        assert!(ctx.hw_stopped);
+        assert_eq!(
+            ctx.handle_set(&hal, EAGLE_RING_RX0, WlanSetCmd::WaitDesc, &mut w_desc_new),
+            Ok(1)
+        );
+        assert_eq!(ctx.rx_desc_cnt[0], 1024);
+        assert_eq!(ctx.cfg_gen, gen_before.wrapping_add(1));
+        assert_eq!(ctx.reinit_gen, reinit_before.wrapping_add(1));
+    }
+
+    #[test]
+    fn sub_id_8_normalizes_msdu_pg_pages_base_to_dma_phys() {
+        let hal = CountingCacheHal::new();
+        let mut ctx = WifiInitContext::new();
+
+        // Uncached host DRAM alias (0x4500_0000) -> normalized to 0x8500_0000.
+        let mut w_uncached = [0, 0, 0x4500_0000, 0];
+        assert_eq!(
+            ctx.handle_set(&hal, 8, WlanSetCmd::WaitInodeTxrxRegAddr, &mut w_uncached),
+            Ok(1)
+        );
+        assert_eq!(ctx.msdu_pg_pages_base, 0x8500_0000);
+        assert_eq!(ctx.msdu_pg_pool.pages_base, 0x8500_0000);
+
+        // Cached host DRAM phys (0x8600_0000) -> stays 0x8600_0000.
+        let mut w_cached = [0, 0, 0x8600_0000, 0];
+        assert_eq!(
+            ctx.handle_set(&hal, 8, WlanSetCmd::WaitInodeTxrxRegAddr, &mut w_cached),
+            Ok(1)
+        );
+        assert_eq!(ctx.msdu_pg_pages_base, 0x8600_0000);
+        assert_eq!(ctx.msdu_pg_pool.pages_base, 0x8600_0000);
+    }
+
+    #[test]
+    fn rro_addr_elem_and_session_tbl_clear_issues_fence_rw_after_all_writes() {
+        let hal = CountingCacheHal::new();
+        let mut ctx = WifiInitContext::new();
+
+        let mut w_elem = [0, 0, 0, 0x8500_0000];
+        assert_eq!(
+            ctx.handle_set_with_cache(&hal, 0, WlanSetCmd::WaitInodeTxrxRegAddr, &mut w_elem),
+            Ok(1)
+        );
+        assert_eq!(hal.fences.get(), 1);
+        assert_eq!(hal.writes.get(), 0x2000 * 2);
+        assert_eq!(hal.writes_at_last_fence.get(), 0x2000 * 2);
+        assert_eq!(ctx.rro_tbl_gen, 1);
+
+        let mut w_sess = [0, 0, 0, 0x8510_0000];
+        assert_eq!(
+            ctx.handle_set_with_cache(&hal, 1, WlanSetCmd::WaitInodeTxrxRegAddr, &mut w_sess),
+            Ok(1)
+        );
+        assert_eq!(hal.fences.get(), 2);
+        assert_eq!(hal.writes.get(), (0x2000 + 0x400) * 2);
+        assert_eq!(hal.writes_at_last_fence.get(), (0x2000 + 0x400) * 2);
+        assert_eq!(ctx.rro_tbl_gen, 2);
     }
 }

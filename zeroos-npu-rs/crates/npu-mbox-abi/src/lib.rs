@@ -104,16 +104,41 @@ pub const fn eagle_gate_addr_ok(hif: u8, addr: u32) -> bool {
         1 => (EAGLE_HIF1_LO, EAGLE_HIF1_HI),
         _ => return false,
     };
-    if addr == 0 || (addr & 3) != 0 || addr > 0xFFFF_FFF7 {
+    if addr == 0 || (addr & 3) != 0 {
         return false;
     }
-    addr >= lo && (addr + 8) < hi
+    match addr.checked_add(0x10) {
+        Some(end) => addr >= lo && end <= hi,
+        None => false,
+    }
 }
 
-/// Mirror of `eagle_addr_in_range` in `ClankerNPU/npu_wifi_eagle.c` for DMA base addresses
-/// passed by `WaitTxBufSpaceHwBase` and `WaitRxRingForTxdoneHwBase` (host DMA, not HIF MMIO).
+/// Strict host DRAM DMA window validator (excludes `< 0x4000_0000` MMIO/Buffer SRAM/Data SRAM,
+/// NPU private DRAM `0x8400_0000..0x8420_0000` & uncached alias `0x4400_0000..0x4420_0000`,
+/// and `>= 0xC000_0000`, and rejects window-crossing or overflowing spans).
+#[inline]
+pub const fn eagle_dma_addr_range_ok(addr: u32, len: u32) -> bool {
+    if addr == 0 || (addr & 3) != 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    // Uncached host DRAM below NPU reserved window [0x4000_0000, 0x4400_0000)
+    (addr >= 0x4000_0000 && end <= 0x4400_0000)
+        // Uncached host DRAM above NPU reserved window [0x4420_0000, 0x8000_0000)
+        || (addr >= 0x4420_0000 && end <= 0x8000_0000)
+        // Cached host DRAM below NPU reserved window [0x8000_0000, 0x8400_0000)
+        || (addr >= 0x8000_0000 && end <= 0x8400_0000)
+        // Cached host DRAM above NPU reserved window [0x8420_0000, 0xC000_0000)
+        || (addr >= 0x8420_0000 && end <= 0xC000_0000)
+}
+
+/// Single-word (4-byte) convenience wrapper around [`eagle_dma_addr_range_ok`] for
+/// callers that validate a single DMA base address without a ring span.
+#[inline]
 pub const fn eagle_dma_addr_in_range(addr: u32) -> bool {
-    addr != 0 && (addr & 3) == 0 && addr < 0xC000_0000
+    eagle_dma_addr_range_ok(addr, 4)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -318,7 +343,12 @@ impl WifiMboxDispatcher {
                 if !eagle_gate_ring_ok(EagleGateOp::TxBufHw, ring) {
                     return Err(MboxError::BadRing(ring));
                 }
-                if !eagle_dma_addr_in_range(arg0) {
+                let span = match ring {
+                    0 | 5 | 10 | 11 | 12 => 512 * 256,
+                    1 | 2 | 6 | 7 => 1024 * 256,
+                    _ => 4,
+                };
+                if !eagle_dma_addr_range_ok(arg0, span) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
             }
@@ -326,7 +356,7 @@ impl WifiMboxDispatcher {
                 if !eagle_gate_ring_ok(EagleGateOp::RxTxdoneHw, ring) {
                     return Err(MboxError::BadRing(ring));
                 }
-                if !eagle_dma_addr_in_range(arg0) {
+                if !eagle_dma_addr_range_ok(arg0, 512 * 16) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
             }
@@ -388,7 +418,7 @@ mod tests {
             let arg0 = match cmd {
                 WlanSetCmd::WaitPcieAddr | WlanSetCmd::WaitTxRingPcieAddr => 0x2000_0100,
                 WlanSetCmd::WaitTxBufSpaceHwBase | WlanSetCmd::WaitRxRingForTxdoneHwBase => {
-                    0x441A_0000
+                    0x4500_0000
                 }
                 _ => 0,
             };
@@ -449,9 +479,78 @@ mod tests {
 
     #[test]
     fn ppe_v1_decode() {
+        assert_eq!(decode_ppe_v1(&[1, 0]), Ok(PpeFuncId::SetWait));
         assert_eq!(decode_ppe_v1(&[1, 1]), Ok(PpeFuncId::HwnatInit));
+        assert_eq!(decode_ppe_v1(&[1, 2]), Ok(PpeFuncId::HwnatDeinit));
         assert_eq!(decode_ppe_v1(&[1, 3]), Ok(PpeFuncId::Api));
+        assert_eq!(decode_ppe_v1(&[1, 4]), Ok(PpeFuncId::FlowStatsSetup));
+        assert_eq!(decode_ppe_v1(&[1, 5]), Ok(PpeFuncId::L4sSetup));
         assert_eq!(decode_ppe_v1(&[2, 1]), Err(MboxError::UnknownOpType(2)));
+        assert_eq!(decode_ppe_v1(&[1, 6]), Err(MboxError::InvalidPpeFunc(6)));
         assert_eq!(decode_ppe_v1(&[1, 9]), Err(MboxError::InvalidPpeFunc(9)));
+        assert_eq!(decode_ppe_v1(&[1]), Err(MboxError::TooShort));
+    }
+
+    #[test]
+    fn eagle_dma_addr_range_whitelist_and_boundary_checks() {
+        // Valid uncached & cached host DRAM windows
+        assert!(eagle_dma_addr_range_ok(0x4000_0000, 0x2_0000));
+        assert!(eagle_dma_addr_range_ok(0x43FE_0000, 0x2_0000));
+        assert!(eagle_dma_addr_range_ok(0x4420_0000, 0x4_0000));
+        assert!(eagle_dma_addr_range_ok(0x7FFC_0000, 0x4_0000));
+        assert!(eagle_dma_addr_range_ok(0x8000_0000, 0x2_0000));
+        assert!(eagle_dma_addr_range_ok(0x83FE_0000, 0x2_0000));
+        assert!(eagle_dma_addr_range_ok(0x8420_0000, 0x4_0000));
+        assert!(eagle_dma_addr_range_ok(0xBFFC_0000, 0x4_0000));
+        assert!(eagle_dma_addr_in_range(0x4500_0000));
+        assert!(eagle_dma_addr_in_range(0x8CC0_0000));
+
+        // Reject MMIO, Buffer SRAM (0x3E80_0000), Data SRAM (0x3E90_0000), and NPU private DRAM
+        for bad in [
+            0x0000_0000,
+            0x1FA0_0000,
+            0x2000_0000,
+            0x3E80_0000,
+            0x3E90_0000,
+            0x3FFF_FFFC,
+            0x4400_0000,
+            0x441A_0000,
+            0x441F_FFFC,
+            0x8400_0000,
+            0x8410_0000,
+            0x841F_FFFC,
+            0xC000_0000,
+            0xFFFF_FFFC,
+            0x4500_0002,
+        ] {
+            assert!(!eagle_dma_addr_in_range(bad), "must reject {bad:#x}");
+            assert!(!eagle_dma_addr_range_ok(bad, 4), "must reject {bad:#x}");
+        }
+
+        // Reject zero len, arithmetic overflow, and cross-boundary spillovers into NPU reserved DRAM
+        assert!(!eagle_dma_addr_range_ok(0x4500_0000, 0));
+        assert!(!eagle_dma_addr_range_ok(0x43FF_0000, 0x2_0000));
+        assert!(!eagle_dma_addr_range_ok(0x7FFF_F000, 0x2000));
+        assert!(!eagle_dma_addr_range_ok(0x83FF_0000, 0x2_0000));
+        assert!(!eagle_dma_addr_range_ok(0xBFFF_F000, 0x2000));
+        assert!(!eagle_dma_addr_range_ok(0xBFFF_FFFC, 8));
+    }
+
+    #[test]
+    fn eagle_gate_addr_ok_covers_full_16b_ring_regs_including_didx() {
+        // Last valid base whose DIDX (+0xC..+0x10) stays inside [LO, HI).
+        assert!(eagle_gate_addr_ok(0, EAGLE_HIF0_LO));
+        assert!(eagle_gate_addr_ok(0, EAGLE_HIF0_HI - 0x10));
+        assert!(eagle_gate_addr_ok(1, EAGLE_HIF1_LO));
+        assert!(eagle_gate_addr_ok(1, EAGLE_HIF1_HI - 0x10));
+
+        // Base at HI - 0x0C would place DIDX (+0xC) at HI (out of bounds) -> must reject.
+        assert!(!eagle_gate_addr_ok(0, EAGLE_HIF0_HI - 0x0C));
+        assert!(!eagle_gate_addr_ok(0, EAGLE_HIF0_HI - 0x08));
+        assert!(!eagle_gate_addr_ok(1, EAGLE_HIF1_HI - 0x0C));
+        assert!(!eagle_gate_addr_ok(1, EAGLE_HIF1_HI - 0x08));
+        // Overflow near u32::MAX and invalid HIF index.
+        assert!(!eagle_gate_addr_ok(0, 0xFFFF_FFF4));
+        assert!(!eagle_gate_addr_ok(2, EAGLE_HIF0_LO));
     }
 }

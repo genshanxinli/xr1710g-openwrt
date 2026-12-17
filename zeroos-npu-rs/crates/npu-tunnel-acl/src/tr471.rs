@@ -28,6 +28,66 @@ pub const TR471_WINDOW_MASK: usize = TR471_WINDOW - 1;
 pub const TR471_ETHERTYPE: u16 = 0x88B5;
 pub const TR471_HDR_MAGIC: u16 = 0x5452; // "TR"
 
+pub const TR471_SEG_FIRST: u32 = 0x8000_0000;
+pub const TR471_SEG_LAST: u32 = 0x4000_0000;
+
+/// Encodes a Bridge egress 16-bit big-endian patch word matching `ClankerNPU/npu_tr471.c:276`.
+#[inline]
+pub const fn tr471_patch_word(off: u32, val: u16) -> u32 {
+    0xC000_0000 | ((off & 0x3FFF) << 16) | (val.swap_bytes() as u32)
+}
+
+/// NPU private DRAM low slice (firmware + 8x16 KiB stacks): offset `[0x0400_0000, 0x0404_0000)`.
+pub const TR471_NPU_PRIV_DRAM_LO_START: u32 = 0x0400_0000;
+pub const TR471_NPU_PRIV_DRAM_LO_END: u32 = 0x0404_0000;
+/// NPU private DRAM high slice (`FT_CMD_WIN` `0x0414_0000..0x0418_0000` + AOT/control/BSS `0x0418_0000..0x0420_0000`).
+pub const TR471_NPU_PRIV_DRAM_HI_START: u32 = crate::fasttab::FT_CMD_WIN_BASE & 0x3FFF_FFFF;
+pub const TR471_NPU_PRIV_DRAM_HI_END: u32 = 0x0420_0000;
+
+/// Validates TR-471 template DMA address and length:
+/// - 4-byte aligned, non-zero, within DRAM cached (`0x8000_0000..0xC000_0000`) or
+///   uncached (`0x4000_0000..0x8000_0000`) aperture without crossing the `0x8000_0000` boundary.
+/// - Rejects overlap with NPU private DRAM slices:
+///   - Firmware + 8x16 KiB stacks (`off 0x0400_0000..0x0404_0000`)
+///   - `FT_CMD_WIN` + AOT slots + control pages + `.dram_bss` (`off 0x0414_0000..0x0420_0000`).
+#[inline]
+pub const fn tr471_tmpl_addr_ok(addr: u32, len: u32) -> bool {
+    if addr == 0 || (addr & 3) != 0 || len == 0 {
+        return false;
+    }
+    if addr < 0x4000_0000 || addr >= 0xC000_0000 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    if addr < 0x8000_0000 {
+        if end > 0x8000_0000 {
+            return false;
+        }
+    } else if end > 0xC000_0000 {
+        return false;
+    }
+    let off = addr & 0x3FFF_FFFF;
+    let off_end = off + len;
+    // Reject NPU private firmware/stacks [0x0400_0000, 0x0404_0000)
+    if off < TR471_NPU_PRIV_DRAM_LO_END && off_end > TR471_NPU_PRIV_DRAM_LO_START {
+        return false;
+    }
+    // Reject NPU private FT_CMD_WIN/AOT/control/BSS [0x0414_0000, 0x0420_0000)
+    if off < TR471_NPU_PRIV_DRAM_HI_END && off_end > TR471_NPU_PRIV_DRAM_HI_START {
+        return false;
+    }
+    true
+}
+
+/// 7-word Bridge egress descriptor produced by `Tr471Engine::build_tx_frame`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Tr471TxFrame {
+    pub channel: u32,
+    pub words: [u32; 7],
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(u32)]
 pub enum Tr471State {
@@ -241,12 +301,14 @@ impl Tr471Engine {
             return false;
         }
         let base = regs::TR471_BASE - regs::NPU_ADDR_MASK; // uncached alias 0x441A4000
+        let mut off = 0u32;
+        while off < TR471_PAGE_SIZE {
+            hal.write32(base + off, 0);
+            off += 4;
+        }
         hal.write32(base + 0x004, TR471_VERSION);
         hal.write32(base + 0x008, TR471_PAGE_SIZE);
         hal.write32(base + 0x00C, Tr471State::Idle as u32);
-        hal.write32(base + 0x010, 0);
-        hal.write32(base + 0x018, 0);
-        hal.write32(base + 0x01C, 0);
         hal.fence_rw();
         hal.write32(base + 0x000, TR471_MAGIC);
         hal.fence_rw();
@@ -273,10 +335,9 @@ impl Tr471Engine {
         if cfg.test_id == 0 {
             return Err(Tr471Err::BadId);
         }
-        if cfg.tmpl_addr == 0
-            || (cfg.tmpl_addr & 3) != 0
-            || cfg.tmpl_len < cfg.frame_len
+        if cfg.tmpl_len < cfg.frame_len
             || cfg.tmpl_len > TR471_MAX_TMPL_LEN
+            || !tr471_tmpl_addr_ok(cfg.tmpl_addr, cfg.tmpl_len)
         {
             return Err(Tr471Err::BadTemplate);
         }
@@ -364,19 +425,106 @@ impl Tr471Engine {
             Tr471Cmd::Clear => self.do_clear(hal),
             Tr471Cmd::None => Tr471Err::BadCmd,
         };
+        self.pub_begin(hal);
         self.cmd_error = err;
-        hal.fence_rw();
+        self.pub_end(hal);
         self.ack_gen = gen;
-        self.sync_status_to_page(hal);
+        hal.fence_rw();
+        let base = regs::TR471_BASE - regs::NPU_ADDR_MASK;
+        hal.write32(base + 0x018, self.ack_gen);
         err
     }
 
-    /// Hart 7 periodic poll (`npu_tr471_poll()`): paced TX submission + drain timeout check.
-    /// Returns number of frames submitted in this poll pass.
-    pub fn poll<H: MmioOps + CacheOps + CycleCounter + HartInfo>(&mut self, hal: &H) -> u32 {
+    /// Reads host-written `Tr471Config` from the shared TR-471 page (`0x040..=0x080`).
+    fn read_cfg_from_page<H: MmioOps>(hal: &H, base: u32) -> Tr471Config {
+        Tr471Config {
+            mode: hal.read32(base + 0x040),
+            frame_len: hal.read32(base + 0x044),
+            count: hal.read32(base + 0x048),
+            rate_pps: hal.read32(base + 0x04C),
+            rate_bps: hal.read32(base + 0x050),
+            burst: hal.read32(base + 0x054),
+            test_id: hal.read32(base + 0x058),
+            channel: hal.read32(base + 0x05C),
+            tmpl_addr: hal.read32(base + 0x060),
+            tmpl_len: hal.read32(base + 0x064),
+            seq_off: hal.read32(base + 0x068),
+            patch_cnt: hal.read32(base + 0x06C),
+            patch_off0: hal.read32(base + 0x070),
+            patch_val0: hal.read32(base + 0x074),
+            patch_off1: hal.read32(base + 0x078),
+            patch_val1: hal.read32(base + 0x07C),
+            timeout_ms: hal.read32(base + 0x080),
+        }
+    }
+
+    /// Polls the shared TR-471 control page for a new host command (`cmd_gen != ack_gen`),
+    /// matching `ClankerNPU/npu_tr471.c:1011-1028`.
+    pub fn poll_host_command<H: MmioOps + CacheOps + CycleCounter + HartInfo>(
+        &mut self,
+        hal: &H,
+    ) -> bool {
+        if hal.hart_id() != 7 {
+            return false;
+        }
+        let base = regs::TR471_BASE - regs::NPU_ADDR_MASK;
+        if hal.read32(base + 0x000) != TR471_MAGIC {
+            return false;
+        }
+        let gen = hal.read32(base + 0x014);
+        if gen == self.ack_gen {
+            return false;
+        }
+        hal.rmb();
+        let raw_cmd = hal.read32(base + 0x020);
+        let cmd = Tr471Cmd::from_u32(raw_cmd).unwrap_or(Tr471Cmd::None);
+        let cfg = if cmd == Tr471Cmd::Start {
+            Some(Self::read_cfg_from_page(hal, base))
+        } else {
+            None
+        };
+        let _ = self.handle_command(hal, gen, cmd, cfg);
+        true
+    }
+
+    /// Builds the 7-word Bridge egress descriptor for one TR-471 test frame,
+    /// matching `ClankerNPU/npu_tr471.c:695-712` (`tr471_tx_one`).
+    #[inline]
+    pub const fn build_tx_frame(&self, seq: u32) -> Tr471TxFrame {
+        let ch = self.cfg.channel & 7;
+        let w0 = self.cfg.tmpl_addr & 0x1FFF_FFFF;
+        let w1 = (self.cfg.frame_len & 0xFFFF) << 16;
+        let w2 = TR471_SEG_FIRST | TR471_SEG_LAST | ch;
+        let w3 = tr471_patch_word(self.cfg.seq_off, (seq >> 16) as u16);
+        let w4 = tr471_patch_word(self.cfg.seq_off + 2, (seq & 0xFFFF) as u16);
+        let w5 = if self.cfg.patch_cnt >= 1 {
+            tr471_patch_word(self.cfg.patch_off0, self.cfg.patch_val0 as u16)
+        } else {
+            0
+        };
+        let w6 = if self.cfg.patch_cnt >= 2 {
+            tr471_patch_word(self.cfg.patch_off1, self.cfg.patch_val1 as u16)
+        } else {
+            0
+        };
+        Tr471TxFrame {
+            channel: ch,
+            words: [w0, w1, w2, w3, w4, w5, w6],
+        }
+    }
+
+    /// Hart 7 periodic poll with explicit egress submission callback (`tr471_tx_one`).
+    /// First services any pending host command (`cmd_gen != ack_gen`), then paces TX bursts.
+    /// If `egress` returns `false` (backpressure), increments `tx_backpressure` and stops the burst.
+    pub fn poll_with_egress<H, F>(&mut self, hal: &H, mut egress: F) -> u32
+    where
+        H: MmioOps + CacheOps + CycleCounter + HartInfo,
+        F: FnMut(Tr471TxFrame) -> bool,
+    {
         if hal.hart_id() != 7 {
             return 0;
         }
+        let _ = self.poll_host_command(hal);
         let now = hal.mcycle();
         match self.state {
             Tr471State::Running => {
@@ -405,6 +553,7 @@ impl Tr471Engine {
                 }
 
                 let mut sent = 0u32;
+                let mut bp_hit = false;
                 let mut i = 0u32;
                 while i < self.cfg.burst && self.results.tx_submitted < self.cfg.count as u64 {
                     if self.rt_outstanding >= TR471_WINDOW as u32 {
@@ -415,6 +564,12 @@ impl Tr471Engine {
                     let idx = (seq as usize) & TR471_WINDOW_MASK;
                     if self.outstanding[idx].seq != 0 {
                         self.results.window_stall = self.results.window_stall.wrapping_add(1);
+                        break;
+                    }
+                    let frame = self.build_tx_frame(seq);
+                    if !egress(frame) {
+                        self.results.tx_backpressure = self.results.tx_backpressure.wrapping_add(1);
+                        bp_hit = true;
                         break;
                     }
                     self.outstanding[idx] = OutEntry { seq, ts_cycle: now };
@@ -429,8 +584,9 @@ impl Tr471Engine {
                     i += 1;
                 }
                 self.rt_next_batch = now.wrapping_add(self.rt_burst_cycles);
-                if sent > 0 {
-                    self.sync_status_to_page(hal);
+                if sent > 0 || bp_hit {
+                    self.pub_begin(hal);
+                    self.pub_end(hal);
                 }
                 sent
             }
@@ -453,6 +609,37 @@ impl Tr471Engine {
             }
             _ => 0,
         }
+    }
+
+    /// Hart 7 periodic poll submitting frames directly to the AN7581 Bridge egress MMIO
+    /// (`BRIDGE_CH_CREDIT_BASE` / `BRIDGE_CH_EGRESS_BASE`).
+    pub fn poll_bridge_egress<H: MmioOps + CacheOps + CycleCounter + HartInfo>(
+        &mut self,
+        hal: &H,
+    ) -> u32 {
+        self.poll_with_egress(hal, |frame| {
+            let credit_reg = regs::BRIDGE_CH_CREDIT_BASE + frame.channel * 4;
+            let raw_credit = hal.read32(credit_reg);
+            if raw_credit == u32::MAX || (raw_credit & 0xFF00) == 0 {
+                return false;
+            }
+            let base = regs::BRIDGE_CH_EGRESS_BASE + frame.channel * 32;
+            hal.write32(base + 0x04, frame.words[1]);
+            hal.write32(base + 0x08, frame.words[2]);
+            hal.write32(base + 0x0C, frame.words[3]);
+            hal.write32(base + 0x10, frame.words[4]);
+            hal.write32(base + 0x14, frame.words[5]);
+            hal.write32(base + 0x18, frame.words[6]);
+            hal.fence_rw();
+            hal.write32(base + 0x00, frame.words[0]);
+            true
+        })
+    }
+
+    /// Hart 7 periodic poll (`npu_tr471_poll()`): services host `cmd_gen != ack_gen` commands
+    /// and advances paced TX / drain state (unconditional TX acceptance for simulation/unit tests).
+    pub fn poll<H: MmioOps + CacheOps + CycleCounter + HartInfo>(&mut self, hal: &H) -> u32 {
+        self.poll_with_egress(hal, |_| true)
     }
 
     /// Hart 7 RX hook (`npu_tr471_rx_hook()`):
@@ -483,7 +670,9 @@ impl Tr471Engine {
             return false;
         }
         if test_id != self.cfg.test_id || seq == 0 {
+            self.pub_begin(hal);
             self.results.rx_errors = self.results.rx_errors.wrapping_add(1);
+            self.pub_end(hal);
             return true;
         }
 
@@ -655,24 +844,91 @@ impl Tr471Engine {
     }
 
     fn pub_begin<H: MmioOps + CacheOps>(&mut self, hal: &H) {
-        self.result_epoch = self.result_epoch.wrapping_add(1);
+        // Seqlock begin: publish odd epoch to shared TR-471 page before writing payload.
+        let base = regs::TR471_BASE - regs::NPU_ADDR_MASK;
+        self.result_epoch = self.result_epoch.wrapping_add(1) | 1;
+        hal.write32(base + 0x01C, self.result_epoch);
         hal.fence_rw();
     }
 
     fn pub_end<H: MmioOps + CacheOps>(&mut self, hal: &H) {
+        // Publish full config, 64-bit results, and RTT histogram before committing even epoch.
+        self.sync_payload_to_page(hal);
         hal.fence_rw();
-        self.result_epoch = self.result_epoch.wrapping_add(1);
+        self.result_epoch = self.result_epoch.wrapping_add(1) & !1;
         self.sync_status_to_page(hal);
+        hal.fence_rw();
     }
 
-    fn sync_status_to_page<H: MmioOps>(&self, hal: &H) {
+    #[inline]
+    fn write64<H: MmioOps>(hal: &H, addr: u32, val: u64) {
+        hal.write32(addr, val as u32);
+        hal.write32(addr + 4, (val >> 32) as u32);
+    }
+
+    fn sync_payload_to_page<H: MmioOps>(&self, hal: &H) {
+        let base = regs::TR471_BASE - regs::NPU_ADDR_MASK;
+        // Config block (0x040..0x084)
+        hal.write32(base + 0x040, self.cfg.mode);
+        hal.write32(base + 0x044, self.cfg.frame_len);
+        hal.write32(base + 0x048, self.cfg.count);
+        hal.write32(base + 0x04C, self.cfg.rate_pps);
+        hal.write32(base + 0x050, self.cfg.rate_bps);
+        hal.write32(base + 0x054, self.cfg.burst);
+        hal.write32(base + 0x058, self.cfg.test_id);
+        hal.write32(base + 0x05C, self.cfg.channel);
+        hal.write32(base + 0x060, self.cfg.tmpl_addr);
+        hal.write32(base + 0x064, self.cfg.tmpl_len);
+        hal.write32(base + 0x068, self.cfg.seq_off);
+        hal.write32(base + 0x06C, self.cfg.patch_cnt);
+        hal.write32(base + 0x070, self.cfg.patch_off0);
+        hal.write32(base + 0x074, self.cfg.patch_val0);
+        hal.write32(base + 0x078, self.cfg.patch_off1);
+        hal.write32(base + 0x07C, self.cfg.patch_val1);
+        hal.write32(base + 0x080, self.cfg.timeout_ms);
+
+        // 64-bit result counters (0x0C0..0x108, exact `ClankerNPU/npu_tr471.c` / kernel 992-50 layout)
+        Self::write64(hal, base + 0x0C0, self.results.tx_submitted);
+        Self::write64(hal, base + 0x0C8, self.results.tx_backpressure);
+        Self::write64(hal, base + 0x0D0, self.results.window_stall);
+        Self::write64(hal, base + 0x0D8, self.results.rx_matched);
+        Self::write64(hal, base + 0x0E0, self.results.rx_gap);
+        Self::write64(hal, base + 0x0E8, self.results.rx_dup);
+        Self::write64(hal, base + 0x0F0, self.results.rx_late);
+        Self::write64(hal, base + 0x0F8, self.results.rx_ooo);
+        Self::write64(hal, base + 0x100, self.results.rx_errors);
+
+        // Scalar RTT / loss / capability fields (0x108..0x120)
+        hal.write32(base + 0x108, self.results.min_rtt_us);
+        hal.write32(base + 0x10C, self.results.avg_rtt_us);
+        hal.write32(base + 0x110, self.results.max_rtt_us);
+        hal.write32(base + 0x114, self.results.jitter_max_us);
+        hal.write32(base + 0x118, self.results.frame_loss_ppm);
+        hal.write32(base + 0x11C, 0); // cap_hw_ts = 0 (software cycle counter)
+
+        // Extension byte counters (0x120..0x130)
+        Self::write64(hal, base + 0x120, self.results.tx_bytes);
+        Self::write64(hal, base + 0x128, self.results.rx_bytes);
+
+        // 16-bucket 64-bit RTT histogram (0x1C0..0x240)
+        let mut b = 0usize;
+        while b < 16 {
+            Self::write64(hal, base + 0x1C0 + (b as u32) * 8, self.results.hist_rtt[b]);
+            b += 1;
+        }
+    }
+
+    fn sync_status_to_page<H: MmioOps + CacheOps>(&self, hal: &H) {
         let base = regs::TR471_BASE - regs::NPU_ADDR_MASK;
         hal.write32(base + 0x00C, self.state as u32);
         hal.write32(base + 0x010, self.error as u32);
-        hal.write32(base + 0x018, self.ack_gen);
-        hal.write32(base + 0x01C, self.result_epoch);
         hal.write32(base + 0x024, self.cmd_error as u32);
         hal.write32(base + 0x118, self.results.frame_loss_ppm);
+        // Seqlock release ordering: commit even `result_epoch` after payload/status, then `ack_gen`.
+        hal.fence_rw();
+        hal.write32(base + 0x01C, self.result_epoch);
+        hal.fence_rw();
+        hal.write32(base + 0x018, self.ack_gen);
     }
 }
 
@@ -688,4 +944,33 @@ const fn bucket_us(us: u32) -> usize {
         b += 1;
     }
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tr471_tmpl_addr_ok_excludes_ft_cmd_win_and_npu_private_dram() {
+        // Valid DRAM outside NPU private slices (DP_Arena 0x8410_0000, host DRAM 0x8420_0000 / 0x4500_0000).
+        assert!(tr471_tmpl_addr_ok(0x8410_0000, 256));
+        assert!(tr471_tmpl_addr_ok(0x8420_0000, 256));
+        assert!(tr471_tmpl_addr_ok(0x4500_0000, 256));
+        assert!(tr471_tmpl_addr_ok(0x8413_FF00, 256)); // ends exactly at 0x8414_0000
+
+        // Reject firmware/stacks [0x0400_0000, 0x0404_0000) and FT_CMD_WIN..BSS [0x0414_0000, 0x0420_0000).
+        for bad in [
+            0x4400_0000u32,
+            0x8400_0000,
+            0x4413_FF80, // spills into FT_CMD_WIN (0x4414_0000)
+            0x8413_FF80, // spills into FT_CMD_WIN (0x8414_0000)
+            0x4414_0000, // FT_CMD_WIN uncached
+            0x8414_0000, // FT_CMD_WIN cached
+            0x8417_FF00, // FT_CMD_WIN upper end
+            0x8418_0000, // AOT slots
+            0x841F_FF00, // .dram_bss upper end
+        ] {
+            assert!(!tr471_tmpl_addr_ok(bad, 256), "must reject {bad:#010x}");
+        }
+    }
 }

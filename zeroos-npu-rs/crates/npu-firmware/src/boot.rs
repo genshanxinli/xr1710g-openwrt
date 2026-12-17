@@ -122,24 +122,87 @@ pub fn write_mscratch(val: u32) {
     let _ = val;
 }
 
-/// Write `mie` CSR.
+/// Write `mie` CSR (acts as a compiler barrier).
 #[inline(always)]
 pub fn write_mie(val: u32) {
     #[cfg(target_arch = "riscv32")]
     unsafe {
-        core::arch::asm!("csrw mie, {v}", v = in(reg) val, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("csrw mie, {v}", v = in(reg) val, options(nostack, preserves_flags));
     }
     #[cfg(not(target_arch = "riscv32"))]
     let _ = val;
 }
 
-/// Enable machine external interrupts (`mie = 0x800`, `mstatus.MIE = 1`).
+/// Clear specific interrupt enable bits in `mie` CSR (`csrc mie, bits`).
+#[inline(always)]
+pub fn clear_mie_bits(bits: u32) {
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        core::arch::asm!("csrc mie, {v}", v = in(reg) bits, options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    let _ = bits;
+}
+
+/// Pure host-testable trap routing decision for `npu_trap_dispatch`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct NpuTrapDecision {
+    pub resume_pc: u32,
+    pub is_ext_irq: bool,
+    pub clear_mie_bit: Option<u32>,
+    pub record_sync_trap: bool,
+}
+
+/// Deterministic machine-mode trap classification for `npu_trap_dispatch`.
+///
+/// Checks the asynchronous interrupt bit (`mcause & 0x8000_0000`) FIRST so non-MEI
+/// async interrupts (e.g. MTI=7, MSI=3) never fall through into synchronous
+/// instruction stepping; instead they return `mepc` unchanged and mask their `mie` bit.
+#[inline(always)]
+pub const fn decide_npu_trap(mcause: u32, mepc: u32, insn_hw: u16) -> NpuTrapDecision {
+    if (mcause & 0x8000_0000) != 0 {
+        if mcause == regs::MCAUSE_MACHINE_EXT_IRQ {
+            return NpuTrapDecision {
+                resume_pc: mepc,
+                is_ext_irq: true,
+                clear_mie_bit: None,
+                record_sync_trap: false,
+            };
+        }
+        let code = mcause & 0x7FFF_FFFF;
+        let clear_mie_bit = if code < 32 {
+            Some(1u32 << code)
+        } else {
+            Some(!MIE_MEIE_BIT)
+        };
+        return NpuTrapDecision {
+            resume_pc: mepc,
+            is_ext_irq: false,
+            clear_mie_bit,
+            record_sync_trap: false,
+        };
+    }
+
+    let step = if mepc >= regs::DRAM_WINDOW_BASE && mepc < regs::DRAM_WINDOW_END && (mepc & 1) == 0 {
+        trap_insn_step(insn_hw)
+    } else {
+        4
+    };
+    NpuTrapDecision {
+        resume_pc: mepc.wrapping_add(step),
+        is_ext_irq: false,
+        clear_mie_bit: None,
+        record_sync_trap: true,
+    }
+}
+
+/// Enable machine external interrupts (`mie = 0x800`, `mstatus.MIE = 1`; compiler barrier).
 #[inline(always)]
 pub fn enable_machine_external_irq() {
     write_mie(MIE_MEIE_BIT);
     #[cfg(target_arch = "riscv32")]
     unsafe {
-        core::arch::asm!("csrsi mstatus, 8", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("csrsi mstatus, 8", options(nostack, preserves_flags));
     }
 }
 
@@ -168,22 +231,6 @@ pub fn dispatch_unified_ext_irq<M: MmioOps, F: FnOnce(u32)>(
     })
 }
 
-/// Optional platform ISR hook invoked by `npu_trap_dispatch` after device-level ack.
-#[cfg(target_arch = "riscv32")]
-static mut EXT_IRQ_HOOK: Option<fn(u32)> = None;
-
-/// Register an optional external-IRQ handler for the unified machine trap vector.
-#[cfg(target_arch = "riscv32")]
-#[allow(dead_code)]
-pub fn register_ext_irq_hook(hook: Option<fn(u32)>) {
-    let saved = an7581_npu_hal::irq_save();
-    unsafe {
-        EXT_IRQ_HOOK = hook;
-    }
-    an7581_npu_hal::fence_rw();
-    an7581_npu_hal::irq_restore(saved);
-}
-
 #[cfg(target_arch = "riscv32")]
 struct RawTrapMmio;
 
@@ -203,25 +250,33 @@ impl MmioOps for RawTrapMmio {
 #[cfg(target_arch = "riscv32")]
 #[no_mangle]
 pub extern "C" fn npu_trap_dispatch(mcause: u32, mepc: u32, _sp: u32, _ra: u32) -> u32 {
-    if mcause == regs::MCAUSE_MACHINE_EXT_IRQ {
-        let hook = unsafe { EXT_IRQ_HOOK };
-        let _ = dispatch_unified_ext_irq(&RawTrapMmio, hook);
-        return mepc;
-    }
-    let mut mtval: u32 = 0;
-    unsafe {
-        core::arch::asm!("csrr {v}, mtval", v = out(reg) mtval, options(nomem, nostack, preserves_flags));
-    }
-    let hart = an7581_npu_hal::read_mhartid() as u8;
-    let _ = npu_mbox_sram::ndbg::NdbgWindow::new()
-        .record_trap(&RawTrapMmio, hart, mcause, mepc, mtval, _ra, _sp);
-    let step = if (regs::DRAM_WINDOW_BASE..regs::DRAM_WINDOW_END).contains(&mepc) && (mepc & 1) == 0 {
-        let hw = unsafe { core::ptr::read_volatile(mepc as *const u16) };
-        trap_insn_step(hw)
+    let insn_hw = if (mcause & 0x8000_0000) == 0
+        && (regs::DRAM_WINDOW_BASE..regs::DRAM_WINDOW_END).contains(&mepc)
+        && (mepc & 1) == 0
+    {
+        unsafe { core::ptr::read_volatile(mepc as *const u16) }
     } else {
-        4
+        0x0013
     };
-    mepc.wrapping_add(step)
+    let dec = decide_npu_trap(mcause, mepc, insn_hw);
+    if dec.is_ext_irq {
+        let _ = dispatch_unified_ext_irq(&RawTrapMmio, None::<fn(u32)>);
+        return dec.resume_pc;
+    }
+    if let Some(bit) = dec.clear_mie_bit {
+        clear_mie_bits(bit);
+        return dec.resume_pc;
+    }
+    if dec.record_sync_trap {
+        let mut mtval: u32 = 0;
+        unsafe {
+            core::arch::asm!("csrr {v}, mtval", v = out(reg) mtval, options(nomem, nostack, preserves_flags));
+        }
+        let hart = an7581_npu_hal::read_mhartid() as u8;
+        let _ = npu_mbox_sram::ndbg::NdbgWindow::new()
+            .record_trap(&RawTrapMmio, hart, mcause, mepc, mtval, _ra, _sp);
+    }
+    dec.resume_pc
 }
 
 #[cfg(test)]
@@ -304,5 +359,48 @@ mod tests {
         assert_eq!(writes[0], (NPU_TIMER0_BASE, (0x1 & NPU_TIMER_CTRL_KEEP) | (1u32 << 16)));
         // 2nd write: complete PLIC claim 19
         assert_eq!(writes[1], (PLIC_CLAIM_REG, 19));
+    }
+
+    #[test]
+    fn decide_npu_trap_handles_non_mei_async_irqs_without_stepping_mepc() {
+        // MEI (0x8000_000B)
+        let mei = decide_npu_trap(regs::MCAUSE_MACHINE_EXT_IRQ, 0x8400_0400, 0x0013);
+        assert!(mei.is_ext_irq);
+        assert_eq!(mei.resume_pc, 0x8400_0400);
+        assert_eq!(mei.clear_mie_bit, None);
+        assert!(!mei.record_sync_trap);
+
+        // MTI (0x8000_0007): must NOT step mepc, must mask mie bit 7
+        let mti = decide_npu_trap(0x8000_0007, 0x8400_0400, 0x0013);
+        assert!(!mti.is_ext_irq);
+        assert_eq!(mti.resume_pc, 0x8400_0400);
+        assert_eq!(mti.clear_mie_bit, Some(1u32 << 7));
+        assert!(!mti.record_sync_trap);
+
+        // MSI (0x8000_0003): must NOT step mepc, must mask mie bit 3
+        let msi = decide_npu_trap(0x8000_0003, 0x8400_0402, 0x0001);
+        assert!(!msi.is_ext_irq);
+        assert_eq!(msi.resume_pc, 0x8400_0402);
+        assert_eq!(msi.clear_mie_bit, Some(1u32 << 3));
+        assert!(!msi.record_sync_trap);
+
+        // Custom async interrupt code >= 32: must NOT step mepc, masks all non-MEI mie bits
+        let custom = decide_npu_trap(0x8000_0025, 0x8400_0404, 0x0013);
+        assert!(!custom.is_ext_irq);
+        assert_eq!(custom.resume_pc, 0x8400_0404);
+        assert_eq!(custom.clear_mie_bit, Some(!MIE_MEIE_BIT));
+        assert!(!custom.record_sync_trap);
+
+        // Synchronous illegal instruction (mcause=2) on 16-bit RVC insn -> steps +2
+        let sync_c = decide_npu_trap(2, 0x8400_0402, 0x0001);
+        assert!(!sync_c.is_ext_irq);
+        assert_eq!(sync_c.resume_pc, 0x8400_0404);
+        assert_eq!(sync_c.clear_mie_bit, None);
+        assert!(sync_c.record_sync_trap);
+
+        // Synchronous load access fault (mcause=5) on 32-bit insn -> steps +4
+        let sync_32 = decide_npu_trap(5, 0x8400_0400, 0x0013);
+        assert_eq!(sync_32.resume_pc, 0x8400_0404);
+        assert!(sync_32.record_sync_trap);
     }
 }

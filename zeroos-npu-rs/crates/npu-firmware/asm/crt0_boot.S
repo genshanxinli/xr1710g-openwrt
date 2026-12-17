@@ -113,14 +113,16 @@ _start:
 
 /*
  * Unified machine-mode trap vector (.option norvc, 4-byte aligned).
- * Matches ClankerNPU npu_main.c:trap_vector (128-byte frame).
+ * Lean 64-byte caller-saved frame (ra, t0..t6, a0..a7) matching ClankerNPU
+ * npu_main.c:trap_vector: `npu_trap_dispatch` is `extern "C"`, so callee-saved
+ * s0..s11 are preserved by the RV32I ABI without redundant trap-entry spills.
  */
     .section .text.trap, "ax", @progbits
     .align 2
     .globl npu_trap_vector
     .type  npu_trap_vector, @function
 npu_trap_vector:
-    addi    sp, sp, -128
+    addi    sp, sp, -64
     sw      ra,   0(sp)
     sw      t0,   4(sp)
     sw      t1,   8(sp)
@@ -137,22 +139,10 @@ npu_trap_vector:
     sw      t4,  52(sp)
     sw      t5,  56(sp)
     sw      t6,  60(sp)
-    sw      s0,  64(sp)
-    sw      s1,  68(sp)
-    sw      s2,  72(sp)
-    sw      s3,  76(sp)
-    sw      s4,  80(sp)
-    sw      s5,  84(sp)
-    sw      s6,  88(sp)
-    sw      s7,  92(sp)
-    sw      s8,  96(sp)
-    sw      s9, 100(sp)
-    sw      s10, 104(sp)
-    sw      s11, 108(sp)
 
     csrr    a0, mcause
     csrr    a1, mepc
-    mv      a2, sp
+    addi    a2, sp, 64
     mv      a3, ra
     call    npu_trap_dispatch
 
@@ -176,19 +166,7 @@ npu_trap_vector:
     lw      t4,  52(sp)
     lw      t5,  56(sp)
     lw      t6,  60(sp)
-    lw      s0,  64(sp)
-    lw      s1,  68(sp)
-    lw      s2,  72(sp)
-    lw      s3,  76(sp)
-    lw      s4,  80(sp)
-    lw      s5,  84(sp)
-    lw      s6,  88(sp)
-    lw      s7,  92(sp)
-    lw      s8,  96(sp)
-    lw      s9, 100(sp)
-    lw      s10, 104(sp)
-    lw      s11, 108(sp)
-    addi    sp, sp, 128
+    addi    sp, sp, 64
     mret
     .size npu_trap_vector, . - npu_trap_vector
 

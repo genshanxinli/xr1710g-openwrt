@@ -13,6 +13,9 @@ pub const BUFFER_SRAM_SIZE: u32 = 0x0007_8000; // 491,520 B (480 KiB)
 pub const BUFFER_SRAM_GUARD: u32 = 0x0000_1000; // 4,096 B (4 KiB)
 pub const BUFFER_SRAM_ALIGN: u32 = 32;
 
+/// Static envelope ceiling matching `ClankerNPU/npu_sram.c` (`SRAM_ENVELOPE_MAX`).
+pub const BUFFER_SRAM_ENVELOPE_MAX: u32 = 0x0007_6EA0; // 487,072 B
+
 pub const BUFFER_SRAM_TAIL_BASE_OFF: u32 = 0x0006_F060;
 pub const BUFFER_SRAM_TAIL_41_OFF: u32 = 0x0006_F060;
 pub const BUFFER_SRAM_TAIL_140_OFF: u32 = 0x0007_5060;
@@ -42,6 +45,7 @@ pub const fn align_up_32(size: u32) -> u32 {
 }
 
 /// Exact 25 active Eagle Buffer SRAM blocks grouped into 5 regions.
+/// Zero new large tables may be added here; new buffers must live in DRAM or ABI v2 `DP_Arena`.
 pub const EAGLE_BUFFER_SRAM_BLOCKS: [SramBlockSpec; 25] = [
     // Region 1: Wi-Fi RRO & Ring Metadata (8 blocks)
     SramBlockSpec { addr_type: 1, raw_size: 0x1D040, region: BufferSramRegion::WifiRroMeta },
@@ -95,6 +99,23 @@ pub const fn buffer_sram_region_bytes(region: BufferSramRegion) -> u32 {
         i += 1;
     }
     sum
+}
+
+/// Returns `true` iff `addr_type` is one of the 25 frozen Eagle Buffer SRAM blocks.
+pub const fn is_approved_buffer_sram_type(addr_type: u16) -> bool {
+    buffer_sram_block_size(addr_type).is_some()
+}
+
+/// Returns the 32-byte-aligned byte size of an approved Buffer SRAM block, or `None` if unapproved.
+pub const fn buffer_sram_block_size(addr_type: u16) -> Option<u32> {
+    let mut i = 0usize;
+    while i < EAGLE_BUFFER_SRAM_BLOCKS.len() {
+        if EAGLE_BUFFER_SRAM_BLOCKS[i].addr_type == addr_type {
+            return Some(align_up_32(EAGLE_BUFFER_SRAM_BLOCKS[i].raw_size));
+        }
+        i += 1;
+    }
+    None
 }
 
 // ============================================================================
@@ -180,6 +201,11 @@ pub const L4S_STATE_PHYS: u32 = 0x841A_C800;
 pub const L4S_STATE_SIZE: u32 = 0x0000_0200;
 pub const SHARED_END: u32 = 0x841A_CA00;
 
+/// Private firmware `.dram_bss` tail: 0x841B_0000..0x8420_0000 (320 KiB)
+pub const DRAM_BSS_BASE: u32 = 0x841B_0000;
+pub const DRAM_BSS_END: u32 = 0x8420_0000;
+pub const DRAM_BSS_MAX_SIZE: u32 = DRAM_BSS_END - DRAM_BSS_BASE;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Window {
     pub name: &'static str,
@@ -187,7 +213,7 @@ pub struct Window {
     pub end: u32,
 }
 
-pub const DRAM_WINDOWS: [Window; 7] = [
+pub const DRAM_WINDOWS: [Window; 8] = [
     Window { name: "fw_and_stacks", start: DRAM_BASE, end: DRAM_FW_AND_STACKS_MAX },
     Window { name: "dp_arena", start: DP_ARENA_BASE, end: DP_ARENA_END },
     Window { name: "ft_cmd_win", start: FT_CMD_WIN_BASE, end: FT_CMD_WIN_END },
@@ -195,6 +221,16 @@ pub const DRAM_WINDOWS: [Window; 7] = [
     Window { name: "tlm_ring", start: TLM_RING_BASE, end: TLM_RING_END },
     Window { name: "tr471", start: TR471_BASE, end: TR471_END },
     Window { name: "shared", start: SHARED_BASE, end: SHARED_END },
+    Window { name: "dram_bss", start: DRAM_BSS_BASE, end: DRAM_BSS_END },
+];
+
+pub const SHARED_SUBWINDOWS: [Window; 6] = [
+    Window { name: "emlsr_table", start: EMLSR_TABLE_PHYS, end: EMLSR_TABLE_PHYS + EMLSR_TABLE_SIZE },
+    Window { name: "wcid_slot", start: WCID_SLOT_PHYS, end: WCID_SLOT_PHYS + WCID_SLOT_SIZE },
+    Window { name: "fasttab", start: FASTTAB_PHYS, end: FASTTAB_PHYS + FASTTAB_SIZE },
+    Window { name: "tlm_ctl", start: TLM_CTL_PHYS, end: TLM_CTL_PHYS + TLM_CTL_SIZE },
+    Window { name: "tlm_lane", start: TLM_LANE_PHYS, end: TLM_LANE_PHYS + TLM_LANE_SIZE },
+    Window { name: "l4s_state", start: L4S_STATE_PHYS, end: L4S_STATE_PHYS + L4S_STATE_SIZE },
 ];
 
 pub const DATA_SRAM_WINDOWS: [Window; 5] = [
@@ -226,6 +262,15 @@ pub const fn verify_non_overlapping(windows: &[Window], min_addr: u32, max_addr:
     true
 }
 
+/// Convert a DRAM physical address strictly within `[DRAM_BASE, DRAM_END)` to its NPU uncached alias.
+pub const fn dram_phys_to_uncached(phys: u32) -> Option<u32> {
+    if phys >= DRAM_BASE && phys < DRAM_END {
+        Some(phys - DRAM_UNCACHED_DELTA)
+    } else {
+        None
+    }
+}
+
 // ============================================================================
 // Compile-time Proofs (const assert!)
 // ============================================================================
@@ -245,11 +290,24 @@ const _: () = {
     let total_used = buffer_sram_total_aligned(&EAGLE_BUFFER_SRAM_BLOCKS);
     assert!(total_used == r1 + r2 + r3 + r4 + r5);
     assert!(total_used == BUFFER_SRAM_EXPECTED_USED); // 487,008 B
+    assert!(total_used <= BUFFER_SRAM_ENVELOPE_MAX); // <= 0x76EA0
+    assert!(BUFFER_SRAM_ENVELOPE_MAX + BUFFER_SRAM_GUARD <= BUFFER_SRAM_SIZE);
     assert!(BUFFER_SRAM_SIZE == 491_520);
     assert!(BUFFER_SRAM_SIZE - total_used == BUFFER_SRAM_EXPECTED_FREE_BEFORE_GUARD); // 4,512 B
     assert!(
         BUFFER_SRAM_SIZE - total_used - BUFFER_SRAM_GUARD == BUFFER_SRAM_EXPECTED_FREE_AFTER_GUARD
     ); // 416 B
+
+    // Ensure no duplicate addr_type in Buffer SRAM block table
+    let mut i = 0usize;
+    while i < EAGLE_BUFFER_SRAM_BLOCKS.len() {
+        let mut j = i + 1;
+        while j < EAGLE_BUFFER_SRAM_BLOCKS.len() {
+            assert!(EAGLE_BUFFER_SRAM_BLOCKS[i].addr_type != EAGLE_BUFFER_SRAM_BLOCKS[j].addr_type);
+            j += 1;
+        }
+        i += 1;
+    }
 
     // Data SRAM proof
     assert!(DATA_SRAM_BASE + DATA_SRAM_SIZE == DATA_SRAM_ALIAS_BASE);
@@ -258,7 +316,7 @@ const _: () = {
     assert!(verify_bss_end(0x3E90_3FFC));
     assert!(!verify_bss_end(0x3E90_4000));
 
-    // DRAM windows proof (zero overlap + tightened 0x8404_0000 ceiling)
+    // DRAM windows proof (zero overlap + tightened 0x8404_0000 ceiling + .dram_bss tail)
     assert!(DRAM_BASE + HART_COUNT * STACK_SIZE_PER_HART < DRAM_FW_AND_STACKS_MAX);
     assert!(DRAM_FW_AND_STACKS_MAX == DP_ARENA_BASE);
     assert!(DP_ARENA_END == FT_CMD_WIN_BASE);
@@ -272,8 +330,10 @@ const _: () = {
     assert!(TLM_CTL_PHYS + TLM_CTL_SIZE == TLM_LANE_PHYS);
     assert!(TLM_LANE_PHYS + TLM_LANE_SIZE == L4S_STATE_PHYS);
     assert!(L4S_STATE_PHYS + L4S_STATE_SIZE == SHARED_END);
-    assert!(SHARED_END <= DRAM_END);
+    assert!(SHARED_END <= DRAM_BSS_BASE);
+    assert!(DRAM_BSS_END == DRAM_END);
     assert!(verify_non_overlapping(&DRAM_WINDOWS, DRAM_BASE, DRAM_END));
+    assert!(verify_non_overlapping(&SHARED_SUBWINDOWS, SHARED_BASE, SHARED_END));
 };
 
 #[cfg(test)]
@@ -281,11 +341,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn buffer_sram_exact_accounting() {
+    fn buffer_sram_exact_accounting_and_allowlist() {
         let used = buffer_sram_total_aligned(&EAGLE_BUFFER_SRAM_BLOCKS);
         assert_eq!(used, 487_008);
+        assert!(used <= BUFFER_SRAM_ENVELOPE_MAX);
         assert_eq!(BUFFER_SRAM_SIZE - used, 4_512);
         assert_eq!(BUFFER_SRAM_SIZE - used - BUFFER_SRAM_GUARD, 416);
+
+        for blk in EAGLE_BUFFER_SRAM_BLOCKS.iter() {
+            assert!(is_approved_buffer_sram_type(blk.addr_type));
+            assert_eq!(
+                buffer_sram_block_size(blk.addr_type),
+                Some(align_up_32(blk.raw_size))
+            );
+        }
+        // Unapproved types must be rejected (zero new Buffer SRAM tables allowed)
+        for bad in [0u16, 4, 42, 139, 141, 255, 65535] {
+            assert!(!is_approved_buffer_sram_type(bad));
+            assert_eq!(buffer_sram_block_size(bad), None);
+        }
     }
 
     #[test]
@@ -296,5 +370,9 @@ mod tests {
             DATA_SRAM_ALIAS_BASE
         ));
         assert!(verify_non_overlapping(&DRAM_WINDOWS, DRAM_BASE, DRAM_END));
+        assert!(verify_non_overlapping(&SHARED_SUBWINDOWS, SHARED_BASE, SHARED_END));
+        assert_eq!(dram_phys_to_uncached(DP_ARENA_BASE), Some(0x4404_0000));
+        assert_eq!(dram_phys_to_uncached(0x83FF_FFFF), None);
+        assert_eq!(dram_phys_to_uncached(DRAM_END), None);
     }
 }

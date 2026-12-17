@@ -10,6 +10,10 @@
 //! 7. Hart 6 `tlm_sample(lane, bytes)` non-zero producer counts & DRAM ring, AOT 4x32 KiB full-body checksum verifier (slot 0 & slot 1 with `entry_offset > 64`), BYPASS switch & recovery, `DP_Arena`
 //! 8. 8-Hart deterministic scheduling, safe-point tracking, & PLIC dispatch (valid, spurious 0, out-of-range)
 
+#![forbid(unsafe_code)]
+
+pub mod chaos_wave3;
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -34,8 +38,9 @@ mod tests {
         W3_Q8_COALESCE_COUNT,
     };
     use npu_tunnel_acl::fasttab::{
-        cmd_phys_ok, FastTabAction, FastTabError, FastTabOp, FastTable, FT_ACK_ERR_BAD_ADDR,
-        FT_CAP_MAGIC, FT_CMD_MAGIC, FT_HDR_MAGIC, FT_VERSION,
+        cmd_phys_ok, cmd_uncached_addr, FastTabError, FastTabOp, FastTable, FT_CAP_MAGIC,
+        FT_CMD_MAGIC, FT_CMD_WIN_BASE, FT_C_CMD_ERR, FT_DOM_ACL_SRC, FT_DOM_DIRECT, FT_HDR_MAGIC,
+        FT_VERSION,
     };
     use npu_tunnel_acl::tr471::{
         Tr471Cmd, Tr471Config, Tr471Engine, Tr471Err, Tr471State, TR471_MAGIC,
@@ -45,6 +50,8 @@ mod tests {
         TUN_EXT_FLOW_MAGIC, TUN_EXT_TPL_MAGIC, TUN_MIB_CMD_MAGIC, TUN_MIB_FEAT_EXT_EN,
     };
 
+    const HW_MUTEX_PORTS: u8 = 4;
+
     struct SimBusHal {
         mem: RefCell<BTreeMap<u32, u32>>,
         cycles: Cell<u32>,
@@ -52,6 +59,10 @@ mod tests {
         hart_id: Cell<u8>,
         fences: Cell<u32>,
         dcache_invs: Cell<u32>,
+        /// Tracks `(owner_hart_id, owner_hw_port)` per hardware mutex (0..32).
+        /// AN7581 exposes 4 HW lock ports (`hart_id % 4`), so `hart` and `hart ^ 4` alias.
+        mutex_owners: RefCell<[Option<(u8, u8)>; 32]>,
+        mutex_port_collisions: Cell<u32>,
     }
 
     impl SimBusHal {
@@ -63,12 +74,20 @@ mod tests {
                 hart_id: Cell::new(hart_id),
                 fences: Cell::new(0),
                 dcache_invs: Cell::new(0),
+                mutex_owners: RefCell::new([None; 32]),
+                mutex_port_collisions: Cell::new(0),
             }
         }
         fn set_hart(&self, hart: u8) { self.hart_id.set(hart); }
         fn advance_cycles(&self, delta: u32) { self.cycles.set(self.cycles.get().wrapping_add(delta)); }
         fn advance_ms(&self, ms: u32) {
             self.advance_cycles(ms.saturating_mul(self.clock_mhz).saturating_mul(1_000));
+        }
+        fn any_mutex_held(&self) -> bool {
+            self.mutex_owners.borrow().iter().any(|o| o.is_some())
+        }
+        fn mutex_port_collisions(&self) -> u32 {
+            self.mutex_port_collisions.get()
         }
     }
 
@@ -86,6 +105,41 @@ mod tests {
     }
     impl HartInfo for SimBusHal {
         fn hart_id(&self) -> u8 { self.hart_id.get() }
+    }
+    struct SimMutexGuard<'g> {
+        hal: &'g SimBusHal,
+        id: u8,
+    }
+    impl npu_hal_iface::HwMutexGuard for SimMutexGuard<'_> {
+        fn mutex_id(&self) -> u8 { self.id }
+    }
+    impl Drop for SimMutexGuard<'_> {
+        fn drop(&mut self) {
+            self.hal.mutex_owners.borrow_mut()[self.id as usize] = None;
+        }
+    }
+    impl npu_hal_iface::HwMutexOps for SimBusHal {
+        type Guard<'g>
+            = SimMutexGuard<'g>
+        where
+            Self: 'g;
+        fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
+            if id >= 32 {
+                return None;
+            }
+            let req_hart = self.hart_id.get();
+            let req_port = req_hart % HW_MUTEX_PORTS;
+            let mut owners = self.mutex_owners.borrow_mut();
+            if let Some((owner_hart, owner_port)) = owners[id as usize] {
+                if owner_port == req_port && owner_hart != req_hart {
+                    self.mutex_port_collisions
+                        .set(self.mutex_port_collisions.get() + 1);
+                }
+                return None;
+            }
+            owners[id as usize] = Some((req_hart, req_port));
+            Some(SimMutexGuard { hal: self, id })
+        }
     }
     impl DmaRingOps for SimBusHal {
         fn ring_read_word(&self, addr: u32) -> u32 { self.read32(addr) }
@@ -149,6 +203,8 @@ mod tests {
         hal.write32(regs::HOSTADPT_RX_DMA_PTR, 0x8407_1000);
         let mut ha = HostAdaptor::new();
         assert!(ha.try_init(&hal));
+        // Pre-populate a valid DRAM dst_buf in the OUT ring descriptor (+12) at uncached alias
+        hal.ring_write_word(0x4407_0000 + 12, 0x4600_0000);
         let meta = HostFrameMeta {
             buf_addr: 0x8404_0200, pkt_len: 128, orig_len: 128, wcid: 1,
             amsdu: 0, fwd_type: 1, is_last: true, info: 0,
@@ -171,53 +227,48 @@ mod tests {
 
         hal.write32(regs::NPU_MIB_FT_CMD_PHYS, 0x8404_0004);
         hal.write32(regs::NPU_MIB_FT_DOORBELL, 1);
-        assert!(ft.poll_mib(&hal, &hal) == Some(Err(FastTabError::BadAlignmentOrRange)));
-        assert_eq!(hal.read32(regs::NPU_MIB_FT_ACK), FT_ACK_ERR_BAD_ADDR | 1);
-        assert_eq!(ft.stats().bad_cmd_rejects, 1);
+        assert!(ft.poll_mib(&hal, &hal) == Some(Err(FastTabError::BadArg)));
+        assert_eq!(hal.read32(regs::NPU_MIB_FT_ACK), 0);
+        assert!(ft.counter(FT_C_CMD_ERR) >= 1);
 
-        // AddV4 Drop rule via 64B aligned MIB command -> syncs into FASTTAB_BASE window
-        let cmd_addr = 0x8404_0040;
-        hal.write32(cmd_addr, FT_CMD_MAGIC);
-        hal.write32(cmd_addr + 4, FT_VERSION);
-        hal.write32(cmd_addr + 8, FastTabOp::AddV4 as u32);
-        hal.write32(cmd_addr + 12, 1);
-        hal.write32(cmd_addr + 16, 0x0A00_0001);
-        hal.write32(cmd_addr + 32, 0x0A00_0002);
-        hal.write32(cmd_addr + 48, (12345u32 << 16) | 80u32);
-        hal.write32(cmd_addr + 52, 6u32 | ((FastTabAction::Drop as u32) << 8));
-        hal.write32(cmd_addr + 56, 42);
+        // Insert Drop rule via 64B aligned MIB command in FT_CMD_WIN -> syncs into FASTTAB_BASE window
+        let cmd_addr = FT_CMD_WIN_BASE + 0x40;
+        let cmd_unc = cmd_uncached_addr(cmd_addr);
+        hal.write32(cmd_unc, FT_CMD_MAGIC);
+        hal.write32(cmd_unc + 0x04, ((FastTabOp::Insert as u32) << 16) | (FT_VERSION as u32));
+        hal.write32(cmd_unc + 0x08, 2);
+        hal.write32(cmd_unc + 0x14, 4); // family = IPv4
+        hal.write32(cmd_unc + 0x18, 32); // plen = 32
+        hal.write32(cmd_unc + 0x1C, FT_DOM_ACL_SRC); // dom
+        hal.write32(cmd_unc + 0x20, 0x0A00_0001); // addr0
         hal.write32(regs::NPU_MIB_FT_CMD_PHYS, cmd_addr);
         hal.write32(regs::NPU_MIB_FT_DOORBELL, 2);
-        assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::AddV4)));
-        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x0C), 1); // active_v4 in 16KiB window header
+        assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::Insert)));
+        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x28), ft.generation()); // generation in 16KiB window header
 
-        let d_drop = ft.lookup_v4(0x0A00_0001, 0x0A00_0002, 12345, 80, 6);
-        assert!(d_drop.matched && d_drop.action == FastTabAction::Drop && d_drop.rule_id == 42);
+        assert!(ft.lookup(FT_DOM_ACL_SRC, 4, &[0x0A00_0001, 0, 0, 0]).is_some());
 
-        // AddV6 Allow rule via 64B command block
+        // Insert IPv6 Direct rule via 64B command block
         let v6_src = [0x2001_0db8, 0, 0, 1];
-        let v6_dst = [0x2001_0db8, 0, 0, 2];
-        hal.write32(cmd_addr + 8, FastTabOp::AddV6 as u32);
+        hal.write32(cmd_unc + 0x04, ((FastTabOp::Insert as u32) << 16) | (FT_VERSION as u32));
+        hal.write32(cmd_unc + 0x08, 3);
+        hal.write32(cmd_unc + 0x14, 6); // family = IPv6
+        hal.write32(cmd_unc + 0x18, 128); // plen = 128
+        hal.write32(cmd_unc + 0x1C, FT_DOM_DIRECT);
         for i in 0..4 {
-            hal.write32(cmd_addr + 16 + i * 4, v6_src[i as usize]);
-            hal.write32(cmd_addr + 32 + i * 4, v6_dst[i as usize]);
+            hal.write32(cmd_unc + 0x20 + i * 4, v6_src[i as usize]);
         }
-        hal.write32(cmd_addr + 48, (4000u32 << 16) | 443u32);
-        hal.write32(cmd_addr + 52, 6u32 | ((FastTabAction::Allow as u32) << 8));
-        hal.write32(cmd_addr + 56, 99);
         hal.write32(regs::NPU_MIB_FT_DOORBELL, 3);
-        assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::AddV6)));
-        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x10), 1); // active_v6 in 16KiB window header
+        assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::Insert)));
+        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x28), ft.generation()); // generation in 16KiB window header
 
-        let d_v6 = ft.lookup_v6(v6_src, v6_dst, 4000, 443, 6);
-        assert!(d_v6.matched && d_v6.action == FastTabAction::Allow && d_v6.rule_id == 99);
+        assert!(ft.lookup(FT_DOM_DIRECT, 6, &v6_src).is_some());
 
         ft.sync_mibs(&hal);
         let state = hal.read32(regs::NPU_MIB_FT_STATE);
-        assert_eq!(state & 0xFFFF, 2); // 1 v4 + 1 v6
+        assert_eq!(state, (ft.generation() << 8) | (ft.flags() as u32 & 0xFF));
         let counters = hal.read32(regs::NPU_MIB_FT_COUNTERS);
-        assert_eq!(counters >> 16, 2);
-        assert_eq!(counters & 0xFFFF, 1);
+        assert_eq!(counters, 0);
 
         // Verify non-zero slot words exist in 16 KiB window before Flush
         let window_has_nonzero = |h: &SimBusHal| -> bool {
@@ -233,31 +284,36 @@ mod tests {
         assert!(window_has_nonzero(&hal));
 
         // Flush via MIB command must zero all 0x100..0x4000 window words (no ghost rules)
-        hal.write32(cmd_addr + 8, FastTabOp::Flush as u32);
+        hal.write32(cmd_unc + 0x04, ((FastTabOp::Flush as u32) << 16) | (FT_VERSION as u32));
+        hal.write32(cmd_unc + 0x08, 4);
+        hal.write32(cmd_unc + 0x14, 0);
         hal.write32(regs::NPU_MIB_FT_DOORBELL, 4);
         assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::Flush)));
-        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x0C), 0);
-        assert_eq!(hal.read32(regs::FASTTAB_BASE + 0x10), 0);
+        assert!(ft.lookup(FT_DOM_ACL_SRC, 4, &[0x0A00_0001, 0, 0, 0]).is_none());
+        assert!(ft.lookup(FT_DOM_DIRECT, 6, &v6_src).is_none());
         assert!(!window_has_nonzero(&hal));
 
-        // Re-insert v4, then SetKey must also zero all 0x100..0x4000 window words
-        hal.write32(cmd_addr + 8, FastTabOp::AddV4 as u32);
-        hal.write32(cmd_addr + 16, 0x0A00_0001);
-        hal.write32(cmd_addr + 32, 0x0A00_0002);
-        hal.write32(cmd_addr + 48, (12345u32 << 16) | 80u32);
-        hal.write32(cmd_addr + 52, 6u32 | ((FastTabAction::Drop as u32) << 8));
+        // Re-insert v4, then SetKey rotates cookie key without flushing existing rules, and scrubs c.key
+        hal.write32(cmd_unc + 0x04, ((FastTabOp::Insert as u32) << 16) | (FT_VERSION as u32));
+        hal.write32(cmd_unc + 0x08, 5);
+        hal.write32(cmd_unc + 0x14, 4);
+        hal.write32(cmd_unc + 0x18, 32);
+        hal.write32(cmd_unc + 0x1C, FT_DOM_ACL_SRC);
+        hal.write32(cmd_unc + 0x20, 0x0A00_0001);
         hal.write32(regs::NPU_MIB_FT_DOORBELL, 5);
-        assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::AddV4)));
+        assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::Insert)));
         assert!(window_has_nonzero(&hal));
 
-        hal.write32(cmd_addr + 8, FastTabOp::SetKey as u32);
-        hal.write32(cmd_addr + 16, 0x1122_3344);
-        hal.write32(cmd_addr + 20, 0x5566_7788);
-        hal.write32(cmd_addr + 24, 0x99AA_BBCC);
-        hal.write32(cmd_addr + 28, 0xDDEE_FF00);
+        hal.write32(cmd_unc + 0x04, ((FastTabOp::SetKey as u32) << 16) | (FT_VERSION as u32));
+        hal.write32(cmd_unc + 0x08, 6);
+        hal.write32(cmd_unc + 0x20, 0x1122_3344);
+        hal.write32(cmd_unc + 0x24, 0x5566_7788);
+        hal.write32(cmd_unc + 0x28, 0x99AA_BBCC);
+        hal.write32(cmd_unc + 0x2C, 0xDDEE_FF00);
         hal.write32(regs::NPU_MIB_FT_DOORBELL, 6);
         assert!(ft.poll_mib(&hal, &hal) == Some(Ok(FastTabOp::SetKey)));
-        assert!(!window_has_nonzero(&hal));
+        assert!(window_has_nonzero(&hal));
+        assert!(ft.lookup(FT_DOM_ACL_SRC, 4, &[0x0A00_0001, 0, 0, 0]).is_some());
 
         // Dirty window slot (including 0x3AC0..0x4000 tail) + re-init must zero full 16 KiB window
         hal.write32(regs::FASTTAB_BASE + 0x100, 0xDEAD_BEEF);
@@ -273,7 +329,7 @@ mod tests {
         let mut tun = TunnelEngine::new(50);
 
         // Non-5/7 hart must be rejected by poll_mib_cmd
-        hal.write32(regs::NPU_MIB_TUN_CMD, (TUN_MIB_CMD_MAGIC << 24) | (1u32 << 16) | TUN_MIB_FEAT_EXT_EN);
+        hal.write32(regs::NPU_MIB_TUN_CMD, (TUN_MIB_CMD_MAGIC << 24) | (1u32 << 12) | TUN_MIB_FEAT_EXT_EN);
         assert!(!tun.poll_mib_cmd(&hal, 3));
         assert!(tun.poll_mib_cmd(&hal, 5));
 
@@ -430,19 +486,19 @@ mod tests {
         let hal = SimBusHal::new(6, 950);
         let mut tlm = TlmRing::new();
         tlm.init(&hal, &hal);
-        assert_eq!(hal.read32(regs::TLM_CTL_PHYS), TLM_MAGIC);
+        assert_eq!(hal.read32(regs::TLM_CTL_BASE), TLM_MAGIC);
 
         assert!(tlm.tlm_sample(&hal, &hal, &hal, LANE_RX_ENET, 1500));
         assert!(tlm.tlm_sample(&hal, &hal, &hal, LANE_RX_ENET, 64));
         let snap = tlm.lane_snapshot(LANE_RX_ENET).expect("lane 0");
         assert_eq!(snap.total_pkts, 2);
         assert_eq!(snap.total_bytes, 1564);
-        assert_eq!(hal.read32(regs::TLM_RING_BASE + 4), 1500);
+        assert_eq!(hal.read32((regs::TLM_RING_BASE - regs::NPU_ADDR_MASK) + 8), 1500);
 
         // AOT slot 0 + slot 1 (with entry_offset > 64) + full code-body tamper rejection
         let mut gov = OperatorGovernance::new(2);
         gov.init(&hal, &hal);
-        let code = [0x0000_0013u32, 0x0000_0013, 0x0000_8067, 0x0000_0013];
+        let code = [0x0000_0013u32, 0x0000_0013, 0x0000_0013, 0x0000_8067];
         write_valid_aot_slot(&hal, 0, &code, 64);
         write_valid_aot_slot(&hal, 1, &code, 72); // entry_offset > 64
         assert!(gov.load_and_verify_slot(&hal, &hal, 0).is_ok());
@@ -608,5 +664,109 @@ mod tests {
 
         gov.unload_slot(0);
         assert_eq!(gov.loaded_mask(), 0);
+    }
+
+    #[test]
+    fn test_wave5_clanker_v1_abi_migration_readiness() {
+        use core::mem::{offset_of, size_of};
+        use npu_abi_spec::w3::{
+            FtHdr, TlmCtl, TlmLane, TlmRec, W3Sh, FT_CMD_MAGIC as SPEC_FT_CMD_MAGIC,
+            FT_MAGIC as SPEC_FT_MAGIC, TLM_CTL_MAGIC, W3_SIZE,
+        };
+        use npu_tunnel_acl::tunnel::TUN_MIB_VERSION;
+
+        // 1. Verify ClankerNPU v1 ABI spec invariants (FastTable / TLM Layout 1 / W3Sh)
+        assert_eq!(SPEC_FT_MAGIC, 0x4654_3100);
+        assert_eq!(SPEC_FT_CMD_MAGIC, 0x4654_4331);
+        assert_eq!(TLM_CTL_MAGIC, 0x4E54_454C);
+        assert_eq!(size_of::<TlmRec>(), 16);
+        assert_eq!(size_of::<W3Sh>(), W3_SIZE);
+        assert_eq!(offset_of!(FtHdr, magic), 0);
+        assert_eq!(offset_of!(TlmCtl, magic), 0);
+        assert_eq!(offset_of!(TlmCtl, layout), 4);
+        assert!(size_of::<TlmCtl>() <= 0x1000);
+        assert!(size_of::<TlmLane>() <= 0x200);
+
+        // 2. Verify ClankerNPU v1 Tunnel MIB command/ACK state machine on Hart 5 & Hart 7
+        let hal = SimBusHal::new(5, 950);
+        let mut tun5 = TunnelEngine::new(50);
+        let mut tun7 = TunnelEngine::new(50);
+        let supported = 0x0Fu32;
+        let req_feats = 0x05u32;
+
+        // Non-5/7 hart rejected
+        hal.write32(
+            regs::NPU_MIB_TUN_CMD,
+            (TUN_MIB_CMD_MAGIC << 24) | (1u32 << 16) | (TUN_MIB_VERSION << 12) | req_feats,
+        );
+        assert!(!tun5.poll_mib_cmd_clanker_v1(&hal, 3, supported));
+
+        // Hart 5 & Hart 7 accept valid ClankerNPU v1 command and publish structured ACK
+        assert!(tun5.poll_mib_cmd_clanker_v1(&hal, 5, supported));
+        assert!(tun7.poll_mib_cmd_clanker_v1(&hal, 7, supported));
+        let ack5 = hal.read32(regs::NPU_MIB_TUN_ACK5);
+        let ack7 = hal.read32(regs::NPU_MIB_TUN_ACK7);
+        assert_eq!(ack5 >> 24, 0xAC);
+        assert_eq!((ack5 >> 16) & 0xFF, 1);
+        assert_eq!(ack5 & 0xFF, req_feats);
+        assert_eq!(ack7, ack5);
+    }
+
+    #[test]
+    fn test_wave5_strict_fasttab_clanker_v1_header_magic() {
+        let hal = SimBusHal::new(5, 950);
+        let mut ft = Box::new(FastTable::new());
+        ft.init(&hal, &hal);
+        assert_eq!(
+            hal.read32(regs::FASTTAB_BASE),
+            npu_abi_spec::w3::FT_MAGIC,
+            "Post-Agent2 merge: FASTTAB_BASE header magic must match ClankerNPU FT_MAGIC (0x46543100)"
+        );
+    }
+
+    #[test]
+    fn test_wave5_strict_tlm_layout1_runtime() {
+        let hal = SimBusHal::new(6, 950);
+        let mut tlm = TlmRing::new();
+        tlm.init(&hal, &hal);
+        assert_eq!(hal.read32(regs::TLM_CTL_BASE), npu_abi_spec::w3::TLM_CTL_MAGIC);
+        assert_eq!(hal.read32(regs::TLM_CTL_BASE + 4), 1, "ClankerNPU TLM Layout 1 must set layout == 1");
+    }
+
+    #[test]
+    fn test_wave6_sim_hw_mutex_contention_and_port_alias() {
+        use npu_hal_iface::{HwMutexGuard, HwMutexOps};
+
+        let hal = SimBusHal::new(1, 950);
+        // OOB mutex ID (>= 32) rejected
+        assert!(hal.try_lock(32).is_none());
+        assert!(!hal.any_mutex_held());
+
+        // Hart 1 acquires mutex 5 (port = 1 % 4 = 1)
+        let g = hal.try_lock(5).expect("Hart 1 must acquire free mutex 5");
+        assert_eq!(g.mutex_id(), 5);
+        assert!(hal.any_mutex_held());
+
+        // Same hart re-entry is blocked (non-reentrant HW mutex) without port-alias collision
+        assert!(hal.try_lock(5).is_none());
+        assert_eq!(hal.mutex_port_collisions(), 0);
+
+        // Hart 2 (port 2 != 1) sees contention without port-alias collision
+        hal.set_hart(2);
+        assert!(hal.try_lock(5).is_none());
+        assert_eq!(hal.mutex_port_collisions(), 0);
+
+        // Hart 5 (port 5 % 4 == 1 == Hart 1's port!) triggers HW port-alias collision detection
+        hal.set_hart(5);
+        assert!(hal.try_lock(5).is_none());
+        assert_eq!(hal.mutex_port_collisions(), 1);
+
+        // Dropping guard releases mutex 5 cleanly so Hart 5 can acquire it
+        drop(g);
+        assert!(!hal.any_mutex_held());
+        let g2 = hal.try_lock(5).expect("Hart 5 must acquire mutex 5 after release");
+        assert_eq!(g2.mutex_id(), 5);
+        drop(g2);
+        assert!(!hal.any_mutex_held());
     }
 }

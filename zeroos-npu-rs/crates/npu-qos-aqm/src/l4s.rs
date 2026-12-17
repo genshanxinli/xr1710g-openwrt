@@ -9,7 +9,7 @@
 
 use npu_hal_iface::{CacheOps, MmioOps};
 
-use crate::ecn::{classify_ecn, try_mark_ce, EcnCodepoint, EcnResult};
+use crate::ecn::{EcnCodepoint, EcnResult};
 use crate::mib::{aqm_pi2_step, aqm_rand16, AqmCtl};
 
 /// L4S 512 B shared state window addresses and sizes.
@@ -240,8 +240,9 @@ impl L4sEngine {
 
         let qlen = hal.read32(pb.wrapping_add(port_off::QLEN));
         let prob = hal.read32(pb.wrapping_add(port_off::PROB)) as u16;
-        let cp = match classify_ecn(hal, pkt_addr, pkt_len) {
-            Some(c) => c,
+        let pkt_addr = crate::ecn::to_uncached_addr(pkt_addr);
+        let (cp, loc) = match crate::ecn::classify_ecn_loc(hal, pkt_addr, pkt_len) {
+            Some(v) => v,
             None => return L4sAction::Pass,
         };
         let qb = self.qsample_base(q);
@@ -255,7 +256,7 @@ impl L4sEngine {
                 if !should_mark {
                     return L4sAction::Pass;
                 }
-                if try_mark_ce(hal, pkt_addr, pkt_len, false) == EcnResult::MarkedL4s {
+                if crate::ecn::try_mark_ce_at(hal, pkt_addr, loc, false) == EcnResult::MarkedL4s {
                     let m = hal.read32(pb.wrapping_add(port_off::MARKS));
                     hal.write32(pb.wrapping_add(port_off::MARKS), m.wrapping_add(1));
                     let lm = hal.read32(pb.wrapping_add(port_off::L4S_MARKS));
@@ -292,7 +293,8 @@ impl L4sEngine {
                 if !hit {
                     return L4sAction::Pass;
                 }
-                if try_mark_ce(hal, pkt_addr, pkt_len, true) == EcnResult::MarkedClassic {
+                if crate::ecn::try_mark_ce_at(hal, pkt_addr, loc, true) == EcnResult::MarkedClassic
+                {
                     let m = hal.read32(pb.wrapping_add(port_off::MARKS));
                     hal.write32(pb.wrapping_add(port_off::MARKS), m.wrapping_add(1));
                     let cm = hal.read32(pb.wrapping_add(port_off::CLASSIC_MARKS));

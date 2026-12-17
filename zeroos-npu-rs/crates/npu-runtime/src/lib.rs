@@ -15,19 +15,22 @@
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, 0 external dependencies, 0 runtime AI.
 
-use npu_hal_iface::{regs, CacheOps, CycleCounter, HartInfo, MmioOps};
+use npu_hal_iface::{regs, CacheOps, CycleCounter, HartInfo, HwMutexOps, MmioOps};
 use npu_ppe_bridge::bridge::Bridge8Ch;
 use npu_ppe_bridge::hostadpt::HostAdaptor;
 use npu_ppe_bridge::tdma::TdmaScheduler;
 use npu_supervisor::dp_arena::DpArena;
-use npu_supervisor::operator::{OperatorGovernance, OperatorSandboxHook};
+use npu_supervisor::emlsr::EmlsrMonitor;
+use npu_supervisor::operator::{OperatorFault, OperatorGovernance, OperatorSandboxHook};
 use npu_supervisor::tlm::{
     TlmRing, LANE_RX_ENET, LANE_TR471, LANE_TUNNEL_H5, LANE_TUNNEL_H7, LANE_W3_SELFHEAL,
 };
-use npu_supervisor::w3::W3Supervisor;
+use npu_supervisor::w3::{
+    W3Supervisor, T6_TRIGGER_OPERATOR_FAULT, W3_EVT_HART,
+};
 use npu_tunnel_acl::fasttab::FastTable;
 use npu_tunnel_acl::tr471::Tr471Engine;
-use npu_tunnel_acl::tunnel::TunnelEngine;
+use npu_tunnel_acl::tunnel::{TunnelEngine, TUN_CLANKER_FEAT_ALL};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(u8)]
@@ -100,6 +103,7 @@ pub struct HartStepReport {
 
 pub struct NpuRuntime {
     pub w3: W3Supervisor,
+    pub emlsr: EmlsrMonitor,
     pub bridge: Bridge8Ch,
     pub tdma: TdmaScheduler,
     pub hostadpt: HostAdaptor,
@@ -127,6 +131,7 @@ impl NpuRuntime {
     ) -> Self {
         Self {
             w3: W3Supervisor::new(abi_v2_q8_coalesce),
+            emlsr: EmlsrMonitor::new(),
             bridge: Bridge8Ch::new(),
             tdma: TdmaScheduler::new(tdma_ring0_base, tdma_ring1_base),
             hostadpt: HostAdaptor::new(),
@@ -146,12 +151,13 @@ impl NpuRuntime {
 
     /// Initializes shared control-plane subsystems (Hart 0 + Hart 5 + Hart 6).
     /// Note: `tr471.init_page(hal)` is strictly invoked when `hal.hart_id() == 7`.
-    pub fn init_control_plane<H: MmioOps + CacheOps + CycleCounter + HartInfo>(
+    pub fn init_control_plane<H: MmioOps + CacheOps + CycleCounter + HartInfo + HwMutexOps>(
         &mut self,
         hal: &H,
         bridge_pkt_buf: u32,
     ) {
         self.w3.init(hal);
+        self.emlsr.init(hal);
         let _ = self.bridge.init_core0(hal, bridge_pkt_buf);
         self.tdma.init_all(hal);
         let _ = self.hostadpt.try_init(hal);
@@ -159,6 +165,7 @@ impl NpuRuntime {
         self.fasttab.init(hal, hal);
         self.tlm.init(hal, hal);
         self.operator.init(hal, hal);
+        let _ = self.w3.sync_mib30_v2(hal);
         let _ = self.dp_arena.poll_mib30(hal);
     }
 
@@ -204,7 +211,7 @@ impl NpuRuntime {
 
     /// Executes exactly one deterministic main-loop iteration for `hal.hart_id()`.
     pub fn step_current_hart<
-        H: MmioOps + CacheOps + CycleCounter + HartInfo,
+        H: MmioOps + CacheOps + CycleCounter + HartInfo + HwMutexOps,
         W: Neon4WifiHooks,
         S: OperatorSandboxHook,
     >(
@@ -229,9 +236,17 @@ impl NpuRuntime {
 
         let work_units = match role {
             HartRole::SupervisorW3 => {
-                let ticked = self.w3.hart0_poll(hal, &self.heartbeats, &self.safe_points);
+                let _ = self.w3.sync_mib30_v2(hal);
+                let tlm_summary = TlmRing::read_summary_from_uncached_ctl(hal).as_tuple();
+                let ticked = self.w3.hart0_poll_with_tlm(
+                    hal,
+                    &self.heartbeats,
+                    &self.safe_points,
+                    tlm_summary,
+                );
                 let _ = self.dp_arena.poll_mib30(hal);
                 if ticked {
+                    let _ = self.emlsr.scan_tick(hal, &mut self.w3);
                     let _ = self.tlm.tlm_sample(hal, hal, hal, LANE_W3_SELFHEAL, 1);
                     1
                 } else {
@@ -250,7 +265,7 @@ impl NpuRuntime {
             HartRole::Erfl => wifi.poll_hart4_erfl(hal),
             HartRole::TunnelAcl => {
                 let mut work = 0u32;
-                if self.tunnel_h5.poll_mib_cmd(hal, 5) {
+                if self.tunnel_h5.poll_mib_cmd_clanker_v1(hal, 5, TUN_CLANKER_FEAT_ALL) {
                     work = work.saturating_add(1);
                     let _ = self.tlm.tlm_sample(hal, hal, hal, LANE_TUNNEL_H5, 64);
                 }
@@ -265,16 +280,31 @@ impl NpuRuntime {
                 match self.operator.poll_tick(hal, hal, hal, &mut self.tlm, sandbox) {
                     Ok(Some((_slot, cycles))) => cycles.max(1),
                     Ok(None) => 0,
-                    Err(_) => 0,
+                    Err(fault) => {
+                        if matches!(
+                            fault,
+                            OperatorFault::CanaryCorrupted
+                                | OperatorFault::FaultInjected
+                                | OperatorFault::SandboxTrapped
+                        ) {
+                            let _ = self.w3.enqueue_urgent_event(hal, W3_EVT_HART, 6, 0x01);
+                            self.w3.capture_blackbox(
+                                hal,
+                                T6_TRIGGER_OPERATOR_FAULT,
+                                self.tlm.summary_totals(),
+                            );
+                        }
+                        0
+                    }
                 }
             }
             HartRole::TunnelTr471 => {
                 let mut work = 0u32;
-                if self.tunnel_h7.poll_mib_cmd(hal, 7) {
+                if self.tunnel_h7.poll_mib_cmd_clanker_v1(hal, 7, TUN_CLANKER_FEAT_ALL) {
                     work = work.saturating_add(1);
                     let _ = self.tlm.tlm_sample(hal, hal, hal, LANE_TUNNEL_H7, 64);
                 }
-                let tr_tx = self.tr471.poll(hal);
+                let tr_tx = self.tr471.poll_bridge_egress(hal);
                 if tr_tx > 0 {
                     work = work.saturating_add(tr_tx);
                     let _ = self.tlm.tlm_sample(hal, hal, hal, LANE_TR471, tr_tx);
@@ -317,5 +347,226 @@ impl NpuRuntime {
     #[inline]
     pub const fn total_ticks(&self) -> u64 {
         self.total_ticks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use core::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    use npu_hal_iface::{regs, CacheOps, CycleCounter, HartInfo, HwMutexGuard, HwMutexOps, MmioOps};
+    use npu_supervisor::dp_arena::{
+        MIB30_FLAG_DP_ARENA_EN, MIB30_FLAG_Q8_COALESCE_EN, MIB30_V2_MAGIC,
+    };
+    use npu_supervisor::operator::{NullSandboxHook, MIB14_FAULT_HART6_BYPASS};
+    use npu_supervisor::w3::T6_TRIGGER_OPERATOR_FAULT;
+    use npu_tunnel_acl::tunnel::{
+        TUN_CLANKER_FEAT_CH3_FRAG, TUN_CLANKER_FEAT_EXT_EN, TUN_CLANKER_OP_APPLY,
+        TUN_CLANKER_OP_FLUSH, TUN_MIB_ACK_MAGIC, TUN_MIB_CMD_MAGIC, TUN_MIB_VERSION,
+    };
+
+    use crate::{NpuRuntime, NullNeon4Hooks};
+
+    struct SimHal {
+        mem: RefCell<BTreeMap<u32, u32>>,
+        hart: Cell<u8>,
+        cycles: Cell<u32>,
+    }
+    impl SimHal {
+        fn new() -> Self {
+            Self {
+                mem: RefCell::new(BTreeMap::new()),
+                hart: Cell::new(0),
+                cycles: Cell::new(0),
+            }
+        }
+    }
+    impl MmioOps for SimHal {
+        fn read32(&self, addr: u32) -> u32 {
+            *self.mem.borrow().get(&addr).unwrap_or(&0)
+        }
+        fn write32(&self, addr: u32, val: u32) {
+            self.mem.borrow_mut().insert(addr, val);
+        }
+    }
+    impl CacheOps for SimHal {
+        fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        fn dcache_inv_range(&self, _addr: u32, _len: u32) {}
+        fn fence_rw(&self) {}
+    }
+    impl CycleCounter for SimHal {
+        fn mcycle(&self) -> u32 {
+            self.cycles.get()
+        }
+        fn cpu_clock_mhz(&self) -> u32 {
+            1
+        }
+    }
+    impl HartInfo for SimHal {
+        fn hart_id(&self) -> u8 {
+            self.hart.get()
+        }
+    }
+    struct SimMutexGuard(u8);
+    impl HwMutexGuard for SimMutexGuard {
+        fn mutex_id(&self) -> u8 {
+            self.0
+        }
+    }
+    impl HwMutexOps for SimHal {
+        type Guard<'a> = SimMutexGuard;
+        fn try_lock(&self, mutex_id: u8) -> Option<Self::Guard<'_>> {
+            Some(SimMutexGuard(mutex_id))
+        }
+    }
+
+    #[test]
+    fn test_runtime_hart0_v2_sync_and_hart6_urgent_bypass_blackbox() {
+        let hal = SimHal::new();
+        let mib30_v2 = (MIB30_V2_MAGIC << 16)
+            | MIB30_FLAG_DP_ARENA_EN
+            | MIB30_FLAG_Q8_COALESCE_EN;
+        hal.write32(regs::NPU_MIB_V2_EXT, mib30_v2);
+        hal.write32(regs::npu_csr_pc(6), 0x8400_6660);
+
+        let mut rt = NpuRuntime::new(false, false, 0x8404_0000, 0x8404_1000, 100, 2);
+        rt.init_control_plane(&hal, 0x8404_2000);
+        assert!(rt.w3.abi_v2_q8_coalesce);
+        assert!(rt.dp_arena.v2_enabled);
+
+        // Inject Hart 6 BYPASS fault and step Hart 6 -> urgent Q8 bypass + T6 Blackbox capture.
+        hal.write32(regs::NPU_MIB_FAULT_INJECT, MIB14_FAULT_HART6_BYPASS);
+        hal.hart.set(6);
+        let mut wifi = NullNeon4Hooks;
+        let mut sb = NullSandboxHook;
+        let _ = rt.step_current_hart(&hal, &mut wifi, &mut sb);
+
+        assert!(rt.operator.is_bypass());
+        assert_eq!(rt.w3.q8_urgent_flushes, 1);
+        assert_eq!(rt.w3.q8_posts, 1);
+        assert!(rt.w3.blackbox.valid);
+        assert_eq!(rt.w3.blackbox.trigger_reason, T6_TRIGGER_OPERATOR_FAULT);
+        assert_eq!(rt.w3.blackbox.harts[6].live_pc, 0x8400_6660);
+    }
+
+    #[test]
+    fn test_runtime_hart5_and_hart7_use_clanker_v1_tunnel_protocol() {
+        let hal = SimHal::new();
+        let mut rt = NpuRuntime::new(false, false, 0x8404_0000, 0x8404_1000, 100, 2);
+        rt.init_control_plane(&hal, 0x8404_2000);
+        let mut wifi = NullNeon4Hooks;
+        let mut sb = NullSandboxHook;
+
+        // ClankerNPU v1 APPLY command: magic=0xA5, gen=1, ver=1, op=0 (APPLY), req=EXT_EN|CH3_FRAG
+        let req = TUN_CLANKER_FEAT_EXT_EN | TUN_CLANKER_FEAT_CH3_FRAG;
+        let cmd_apply = (TUN_MIB_CMD_MAGIC << 24)
+            | (1u32 << 16)
+            | (TUN_MIB_VERSION << 12)
+            | (TUN_CLANKER_OP_APPLY << 8)
+            | req;
+        hal.write32(regs::NPU_MIB_TUN_CMD, cmd_apply);
+
+        hal.hart.set(5);
+        let rep5 = rt.step_current_hart(&hal, &mut wifi, &mut sb).unwrap();
+        assert_eq!(rep5.work_units, 1);
+        let ack5 = hal.read32(regs::NPU_MIB_TUN_ACK5);
+        assert_eq!(ack5 >> 24, TUN_MIB_ACK_MAGIC);
+        assert_eq!((ack5 >> 16) & 0xFF, 1);
+        assert_eq!((ack5 >> 12) & 0x0F, 1); // state = ON
+        assert_eq!((ack5 >> 8) & 0x0F, 0);  // err = OK
+        assert_eq!(ack5 & 0xFF, req);
+
+        hal.hart.set(7);
+        let rep7 = rt.step_current_hart(&hal, &mut wifi, &mut sb).unwrap();
+        assert_eq!(rep7.work_units, 1);
+        let ack7 = hal.read32(regs::NPU_MIB_TUN_ACK7);
+        assert_eq!(ack7, ack5);
+
+        // ClankerNPU v1 FLUSH preserves features (unlike legacy v0 which zeroed features).
+        let cmd_flush = (TUN_MIB_CMD_MAGIC << 24)
+            | (2u32 << 16)
+            | (TUN_MIB_VERSION << 12)
+            | (TUN_CLANKER_OP_FLUSH << 8);
+        hal.write32(regs::NPU_MIB_TUN_CMD, cmd_flush);
+        hal.hart.set(5);
+        let _ = rt.step_current_hart(&hal, &mut wifi, &mut sb).unwrap();
+        let ack5_flush = hal.read32(regs::NPU_MIB_TUN_ACK5);
+        assert_eq!((ack5_flush >> 16) & 0xFF, 2);
+        assert_eq!((ack5_flush >> 12) & 0x0F, 1); // still ON
+        assert_eq!((ack5_flush >> 8) & 0x0F, 0);
+        assert_eq!(ack5_flush & 0xFF, req);
+
+        // Invalid op=3 returns state=2 (err), err=1 (badop) under ClankerNPU v1.
+        let cmd_badop = (TUN_MIB_CMD_MAGIC << 24)
+            | (3u32 << 16)
+            | (TUN_MIB_VERSION << 12)
+            | (3u32 << 8);
+        hal.write32(regs::NPU_MIB_TUN_CMD, cmd_badop);
+        hal.hart.set(7);
+        let _ = rt.step_current_hart(&hal, &mut wifi, &mut sb).unwrap();
+        let ack7_bad = hal.read32(regs::NPU_MIB_TUN_ACK7);
+        assert_eq!((ack7_bad >> 12) & 0x0F, 2); // state = ERR
+        assert_eq!((ack7_bad >> 8) & 0x0F, 1);  // err = BADOP
+    }
+
+    #[test]
+    fn test_runtime_hart7_tr471_uses_bridge_egress_and_healthy_harts_never_suspect() {
+        use npu_supervisor::w3::W3HartState;
+        use npu_tunnel_acl::tr471::{Tr471Cmd, Tr471Config, Tr471Err, Tr471State};
+
+        let hal = SimHal::new();
+        let mut rt = NpuRuntime::new(false, false, 0x8404_0000, 0x8404_1000, 100, 2);
+        rt.init_control_plane(&hal, 0x8404_2000);
+        hal.hart.set(7);
+        assert!(rt.init_hart7_tr471(&hal));
+
+        // Arm a TR-471 RFC2544 test on Hart 7 with zero Bridge credit -> poll_bridge_egress must NOT transmit!
+        let mut cfg = Tr471Config::DEFAULT_RFC2544;
+        cfg.channel = 0;
+        cfg.count = 8;
+        cfg.burst = 2;
+        cfg.rate_pps = 1_000_000;
+        let err = rt.tr471.handle_command(&hal, 1, Tr471Cmd::Start, Some(cfg));
+        assert_eq!(err, Tr471Err::None);
+        assert_eq!(rt.tr471.state, Tr471State::Running);
+
+        let mut wifi = NullNeon4Hooks;
+        let mut sb = NullSandboxHook;
+        hal.cycles.set(100_000);
+        hal.hart.set(7);
+        let rep_no_credit = rt.step_current_hart(&hal, &mut wifi, &mut sb).unwrap();
+        assert_eq!(rep_no_credit.work_units, 0, "zero bridge credit must block TR-471 TX");
+        assert_eq!(rt.tr471.results.tx_submitted, 0);
+        assert!(rt.tr471.results.tx_backpressure > 0);
+        assert_eq!(hal.read32(regs::BRIDGE_CH_EGRESS_BASE), 0);
+
+        // Grant Bridge Ch0 credit -> poll_bridge_egress must transmit and write BRIDGE_CH_EGRESS_BASE!
+        hal.write32(regs::BRIDGE_CH_CREDIT_BASE, 0x0000_0400);
+        hal.cycles.set(200_000);
+        hal.hart.set(7);
+        let rep_with_credit = rt.step_current_hart(&hal, &mut wifi, &mut sb).unwrap();
+        assert!(rep_with_credit.work_units > 0, "bridge credit must enable TR-471 egress TX");
+        assert!(rt.tr471.results.tx_submitted > 0);
+        assert_ne!(hal.read32(regs::BRIDGE_CH_EGRESS_BASE), 0);
+
+        // Healthy Harts 1..7 stepping before 50ms Hart 0 tick must stay Alive (miss == 0, never Suspect).
+        let mut cyc = 1_000_000u32;
+        for _tick in 1..=3u32 {
+            for h in 1..=7u8 {
+                hal.hart.set(h);
+                let _ = rt.step_current_hart(&hal, &mut wifi, &mut sb);
+            }
+            cyc = cyc.wrapping_add(50 * 800 * 1000);
+            hal.cycles.set(cyc);
+            hal.hart.set(0);
+            let _ = rt.step_current_hart(&hal, &mut wifi, &mut sb);
+            for h in 1..=7usize {
+                assert_eq!(rt.w3.harts[h].state, W3HartState::Alive);
+                assert_eq!(rt.w3.harts[h].miss, 0);
+            }
+            assert_eq!(rt.w3.stall_mask, 0);
+        }
     }
 }

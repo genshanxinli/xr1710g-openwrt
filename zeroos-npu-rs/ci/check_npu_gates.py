@@ -18,17 +18,34 @@ RV32IMC ELF + `.bin` firmware artifacts:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import os
 import pathlib
 import re
 import shutil
 import struct
 import subprocess
 import sys
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
+
+
+def resolve_repo_root(pkg_root: pathlib.Path) -> pathlib.Path:
+    """Locate the main xr1710g-npu-moonshot repo root (works in both main repo and work-parallel/*/ws)."""
+    env_override = os.environ.get("ZEROOS_REPO_ROOT")
+    if env_override:
+        p = pathlib.Path(env_override).resolve()
+        if p.exists():
+            return p
+    for cand in [pkg_root.parent, *pkg_root.parents]:
+        if (cand / "staging_dir").is_dir() and (cand / ".npu-moonshot-tmp").is_dir():
+            return cand
+    return pkg_root.parent
+
 
 PKG_ROOT = pathlib.Path(__file__).resolve().parent.parent
-REPO_ROOT = PKG_ROOT.parent
+REPO_ROOT = resolve_repo_root(PKG_ROOT)
 UPSTREAM_WS = PKG_ROOT
 DIST_DIR = PKG_ROOT / "dist"
 AARCH64_GCC = REPO_ROOT / "staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin/aarch64-openwrt-linux-musl-gcc"
@@ -65,19 +82,77 @@ DIVREM_RE = re.compile(
     re.MULTILINE,
 )
 SOFT_DIVREM_CALL_RE = re.compile(
-    r"^\s*([0-9a-f]+):.*\b__(?:u?div|u?mod)[sd]i3\b",
+    r"^\s*([0-9a-f]+):.*\b__(?:u?divmod[sdt]i4|u?(?:div|mod)[sdt]i3)\b",
     re.MULTILINE,
 )
+SOFT_DIVREM_SYM_RE = re.compile(r"\b__(?:u?divmod[sdt]i4|u?(?:div|mod)[sdt]i3)\b")
+CG_FLOW_INSN_RE = re.compile(
+    r"^(?:c\.)?(?:jalr?|jr?|call|tail|b(?:eq|ne|lt|ge|ltu|geu|eqz|nez))\b"
+)
+CG_INDIRECT_INSN_RE = re.compile(r"^(?:c\.)?(?:jalr|jr)\b")
+CG_RET_INSN_RE = re.compile(r"^(?:ret\b|(?:c\.)?jr\s+ra\b|jalr\s+(?:zero,\s*)?0?\(ra\))")
+CG_OUTLINED_RET_RE = re.compile(r"^(?:c\.)?jr\s+t0\b")
+CG_TARGET_OFFSET_RE = re.compile(r"[+-]0x[0-9a-fA-F]+$")
 PANIC_FMT_RE = re.compile(
     r"core::(?:panicking|fmt)|_ZN4core9panicking|_ZN4core3fmt|4core9panicking|4core3fmt"
 )
 SUB_SP_RE = re.compile(r"^\s*([0-9a-f]+):\s+[0-9a-f ]+\s+sub\s+sp,\s*sp,\s*\w+", re.MULTILINE)
+DYN_SP_INSN_RE = re.compile(
+    r"^("
+    r"sub\s+sp,\s*sp,\s*\w+"
+    r"|(?:c\.)?add\s+sp,\s*(?:sp,\s*)?\w+"
+    r"|(?:c\.)?mv\s+sp,\s*\w+"
+    r"|(?:c\.)?l[whb]u?(?:sp)?\s+sp\b[^#\n]*"
+    r"|csrr[wsc]\s+sp\b[^#\n]*"
+    r"|(?:auipc|lui)\s+sp\b[^#\n]*"
+    r"|(?:c\.)?jalr?\s+sp\b[^#\n]*"
+    r"|addi\s+sp,\s*(?!sp\b)\w+,\s*[^#\n]+"
+    r"|(?:c\.)?andi\s+sp,\s*(?:sp,\s*)?[^#\n]+"
+    r")"
+)
+DYN_SP_ALLOWLIST: dict[str, set[str]] = {
+    # crt0_boot.S: la sp, __stack0 (auipc+addi) + add sp, sp, (mhartid << 14)
+    "_start": {"auipc", "add", "c.add"},
+    # op_entry.S: sandbox stack pivot & saved sp restore
+    "op_enter": {"mv", "c.mv", "lw", "c.lw", "c.lwsp"},
+    "op_abort_leave": {"lw", "c.lw", "c.lwsp"},
+    # op_entry.S: mscratch trap stack swap & saved sp restore
+    "op_trap_vector": {"csrrw", "lw", "c.lw", "c.lwsp"},
+}
+HI_SP_INSN_RE = re.compile(r"^(?:auipc|lui)\s+sp\b")
+HOT_TRAP_INSN_RE = re.compile(r"^((?:c\.)?ebreak|unimp)\b")
+SYM_VISIBILITY_PREFIX_RE = re.compile(r"^(?:\.(?:hidden|protected|internal|local|weak|global)\s+)+")
 ADDI_SP_NEG_RE = re.compile(
     r"^\s*([0-9a-f]+):\s+[0-9a-f ]+\s+(?:c\.)?addi(?:16sp)?\s+sp,\s*(?:sp,\s*)?-([0-9]+|0x[0-9a-fA-F]+)\b",
     re.MULTILINE,
 )
+DP_ARENA_BASE = 0x84040000
+DP_ARENA_MIN_HEADROOM_BYTES = 16384
+PER_HART_STACK_BYTES = 16384
+TRAP_FRAME_BYTES = 128
 MAX_FUNC_STACK_FRAME_BYTES = 2048
+MAX_HOT_STACK_FRAME_BYTES = 256
+WARN_HOT_STACK_FRAME_BYTES = 128
+TEXT_HOT_HARD_LIMIT_BYTES = 8192
+TEXT_HOT_WAVE3_TARGET_BYTES = 6144
+TEXT_HOT_CG_WAVE5_TARGET_BYTES = 6144
+HAL_ASM_MICROKERNEL_MAX_LOC = 148
+FW_UNSAFE_MAX = 70
+FW_ASM_MAX_LOC = 360
 UNSAFE_TOKEN_RE = re.compile(r"\bunsafe\b")
+SP_MEM_OP_RE = re.compile(r"\b(?:c\.)?(?:sw|lw)(?:sp)?\b.*\(sp\)|\bc\.(?:sw|lw)sp\b")
+ASM_MACRO_RE = re.compile(r"\b(?:core::arch::|std::arch::)?(?:global_)?asm!\s*\(")
+
+
+@dataclass
+class HotFuncAudit:
+    name: str
+    addr: int
+    size_bytes: int
+    insns: int
+    stack_frame_bytes: int
+    sp_mem_ops: int
+    in_text_hot: bool = True
 
 
 @dataclass
@@ -100,6 +175,20 @@ class ModeReport:
     panic_fmt_count: int
     hot_divrem_count: int
     all_divrem_count: int
+    hot_hw_divrem_count: int = 0
+    hot_soft_divrem_count: int = 0
+    all_hw_divrem_count: int = 0
+    all_soft_divrem_count: int = 0
+    dp_arena_headroom: int = 0
+    max_global_stack_frame: int = 0
+    max_callgraph_stack_depth: int = 0
+    max_hot_stack_frame: int = 0
+    max_hot_cg_stack_frame: int = 0
+    hot_cg_funcs_visited: int = 0
+    hot_cg_total_bytes: int = 0
+    hot_cg_outside_hot_bytes: int = 0
+    hot_cg_divrem_count: int = 0
+    hot_funcs: list[HotFuncAudit] = field(default_factory=list)
 
 
 def run(cmd: list[str]) -> str:
@@ -130,17 +219,55 @@ def find_objcopy() -> str:
 
 
 def strip_rust_comments_and_strings(src: str) -> str:
+    """Strip Rust line comments, nested block comments, raw strings (r#*"..."#*),
+    normal/byte/c strings, and char literals so static token scans cannot be bypassed."""
     out: list[str] = []
     i = 0
     n = len(src)
     while i < n:
+        ch = src[i]
+        # Line comment
         if src[i : i + 2] == "//":
             nl = src.find("\n", i)
             i = n if nl == -1 else nl
-        elif src[i : i + 2] == "/*":
-            end = src.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-        elif src[i] == '"':
+            continue
+        # Nested block comment: /* ... /* ... */ ... */
+        if src[i : i + 2] == "/*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif src[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        raw_start: int | None = None
+        if ch == "r" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            raw_start = i + 1
+        elif (
+            src[i : i + 2] in ("br", "cr")
+            and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        ):
+            raw_start = i + 2
+        if raw_start is not None:
+            j = raw_start
+            while j < n and src[j] == "#":
+                j += 1
+            if j < n and src[j] == '"':
+                hashes = j - raw_start
+                closer = '"' + ("#" * hashes)
+                end = src.find(closer, j + 1)
+                i = n if end == -1 else end + len(closer)
+                out.append(" ")
+                continue
+        # Normal string literal
+        if ch == '"':
             i += 1
             while i < n:
                 if src[i] == "\\":
@@ -150,14 +277,806 @@ def strip_rust_comments_and_strings(src: str) -> str:
                     break
                 else:
                     i += 1
-        else:
-            out.append(src[i])
-            i += 1
+            out.append(" ")
+            continue
+        # Char literal ('x', '\'', '\"', '\xNN', '\u{...}') without eating Rust lifetimes ('a, 'static)
+        if ch == "'" and i + 2 < n:
+            if src[i + 1] == "\\":
+                j = i + 2
+                if j < n:
+                    j += 1
+                while j < n and src[j] != "'" and src[j] != "\n" and j - i <= 12:
+                    j += 1
+                if j < n and src[j] == "'":
+                    i = j + 1
+                    out.append(" ")
+                    continue
+            elif src[i + 1] != "'" and src[i + 1] != "\n" and src[i + 2] == "'":
+                i += 3
+                out.append(" ")
+                continue
+        out.append(ch)
+        i += 1
     return "".join(out)
 
 
-def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | None, list[str]]:
+def count_asm_string_lines(raw_text: str) -> int:
+    """Count non-empty, non-comment assembly lines inside asm!/global_asm! blocks."""
+    total = 0
+    pos = 0
+    n = len(raw_text)
+    while True:
+        m = ASM_MACRO_RE.search(raw_text, pos)
+        if not m:
+            break
+        idx = m.end()
+        depth = 1
+        in_str = False
+        esc = False
+        block_chars: list[str] = []
+        while idx < n and depth > 0:
+            ch = raw_text[idx]
+            if in_str:
+                block_chars.append(ch)
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                    block_chars.append(ch)
+                elif ch == "(":
+                    depth += 1
+                    block_chars.append(ch)
+                elif ch == ")":
+                    depth -= 1
+                    if depth > 0:
+                        block_chars.append(ch)
+                else:
+                    block_chars.append(ch)
+            idx += 1
+        block = "".join(block_chars)
+        for lit_m in re.finditer(r'"((?:[^"\\]|\\.)*)"', block):
+            lit = lit_m.group(1)
+            for subline in lit.replace("\\n", "\n").splitlines():
+                stripped = subline.strip()
+                if not stripped or stripped.startswith("#") or stripped.startswith("//") or stripped.startswith("/*"):
+                    continue
+                for stmt in stripped.split(";"):
+                    s = stmt.strip()
+                    if s and not s.startswith("#") and not s.startswith("//"):
+                        total += 1
+        pos = idx
+    return total
+
+
+def count_s_file_loc(path: pathlib.Path) -> int:
+    """Count non-empty, non-comment lines in a .S/.s assembly file."""
+    count = 0
+    in_block_comment = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if in_block_comment:
+            if "*/" in s:
+                s = s.split("*/", 1)[1].strip()
+                in_block_comment = False
+            else:
+                continue
+        if "/*" in s:
+            before, after = s.split("/*", 1)
+            if "*/" in after:
+                s = (before + " " + after.split("*/", 1)[1]).strip()
+            else:
+                s = before.strip()
+                in_block_comment = True
+        for prefix in ("//", "#", ";"):
+            if prefix in s:
+                s = s.split(prefix, 1)[0].strip()
+        if s:
+            count += 1
+    return count
+
+
+def audit_global_stack_frames(
+    disasm: str,
+) -> tuple[int, str, str, list[str]]:
+    """Audit all functions for dynamic SP adjustments (`sub`/`add`/`mv`/`lw`/`csrrw`/`addi sp, reg`/`andi sp`)
+    and per-function accumulated negative `addi sp, sp, -X` prologue frames.
+
+    Boot/sandbox assembly symbols (`DYN_SP_ALLOWLIST`) are explicitly allowlisted for their
+    known SP setup/restore instructions. `auipc sp` / `lui sp` immediately followed by
+    `addi sp, sp, imm` (e.g. `la sp, __stack0` in `_start`) is excluded from stack frame totals.
+    Local `.L*` assembler labels do not split the enclosing function.
+    """
+    cur_func = ""
+    cur_start_addr = ""
+    func_frames: dict[str, tuple[int, str]] = {}
+    dyn_sp_hits: list[str] = []
+    prev_was_hi_sp = False
+
+    for line in disasm.splitlines():
+        fm = re.match(r"^([0-9a-f]{8,16})\s+<(.+)>:$", line)
+        if fm:
+            label = fm.group(2).strip()
+            if not label.startswith(".L"):
+                cur_func = label
+                cur_start_addr = fm.group(1)
+                func_frames.setdefault(cur_func, (0, cur_start_addr))
+                prev_was_hi_sp = False
+            continue
+
+        im = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{2,8}(?:\s[0-9a-f]{2,4})*\s+(.*)$", line)
+        if not im:
+            continue
+        iaddr = im.group(1)
+        insn = im.group(2).strip()
+
+        dyn_m = DYN_SP_INSN_RE.match(insn)
+        if dyn_m:
+            op_text = dyn_m.group(1)
+            mnem = op_text.split()[0]
+            if mnem not in DYN_SP_ALLOWLIST.get(cur_func, set()):
+                dyn_sp_hits.append(f"0x{iaddr}({cur_func or '?'}: {op_text})")
+
+        is_la_sp_lo = (
+            cur_func == "_start"
+            and prev_was_hi_sp
+            and re.match(r"^addi\s+sp,\s*sp,", insn) is not None
+        )
+        if not is_la_sp_lo:
+            sp_m = re.search(
+                r"\b(?:c\.)?addi(?:16sp)?\s+sp,\s*(?:sp,\s*)?-([0-9]+|0x[0-9a-fA-F]+)\b",
+                insn,
+            )
+            if sp_m:
+                raw = sp_m.group(1)
+                val = int(raw, 16) if raw.startswith("0x") else int(raw, 10)
+                key = cur_func or f"0x{iaddr}"
+                prev_val, prev_addr = func_frames.get(key, (0, iaddr))
+                func_frames[key] = (prev_val + val, prev_addr)
+
+        prev_was_hi_sp = cur_func == "_start" and HI_SP_INSN_RE.match(insn) is not None
+
+    max_frame = 0
+    max_func = ""
+    max_addr = ""
+    for fn, (total, addr_s) in func_frames.items():
+        if total > max_frame:
+            max_frame = total
+            max_func = fn
+            max_addr = addr_s
+
+    return max_frame, max_func, max_addr, dyn_sp_hits
+
+
+def audit_callgraph_stack_depth(
+    disasm_demangled: str,
+    roots: list[str] | None = None,
+    trap_frame_bytes: int = TRAP_FRAME_BYTES,
+) -> tuple[int, list[str], list[list[str]]]:
+    """Compute worst-case transitive call-chain total stack depth (plus `trap_frame_bytes`)
+    from the ELF disassembly call graph, detecting self-recursion and mutual-recursion cycles."""
+    func_frames: dict[str, int] = {}
+    callees: dict[str, set[str]] = {}
+    cur_func: str | None = None
+    prev_was_hi_sp = False
+
+    for line in disasm_demangled.splitlines():
+        fm = re.match(r"^([0-9a-f]{8,16})\s+<(.+)>:$", line)
+        if fm:
+            label = fm.group(2).strip()
+            if label.startswith(".L"):
+                continue
+            cur_func = label
+            func_frames.setdefault(cur_func, 0)
+            callees.setdefault(cur_func, set())
+            prev_was_hi_sp = False
+            continue
+        if cur_func is None:
+            continue
+
+        im = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{2,8}(?:\s[0-9a-f]{2,4})*\s+(.*)$", line)
+        if not im:
+            continue
+        insn = im.group(2).strip()
+
+        is_la_sp_lo = (
+            cur_func == "_start"
+            and prev_was_hi_sp
+            and re.match(r"^addi\s+sp,\s*sp,", insn) is not None
+        )
+        if not is_la_sp_lo:
+            sp_m = re.search(
+                r"\b(?:c\.)?addi(?:16sp)?\s+sp,\s*(?:sp,\s*)?-([0-9]+|0x[0-9a-fA-F]+)\b",
+                insn,
+            )
+            if sp_m:
+                raw = sp_m.group(1)
+                val = int(raw, 16) if raw.startswith("0x") else int(raw, 10)
+                func_frames[cur_func] = func_frames.get(cur_func, 0) + val
+        prev_was_hi_sp = cur_func == "_start" and HI_SP_INSN_RE.match(insn) is not None
+
+        if CG_FLOW_INSN_RE.match(insn):
+            target = extract_target_symbol(insn)
+            if target and not target.startswith(".L"):
+                if target != cur_func:
+                    callees[cur_func].add(target)
+                elif re.match(r"^(?:c\.jal|call|jal\s+(?!zero\b))", insn):
+                    # Only real self-calls (not intra-function `j`/`c.j` loops) are self-recursion
+                    callees[cur_func].add(target)
+
+    if roots is None:
+        start_nodes = sorted(func_frames.keys())
+    else:
+        start_nodes = sorted(
+            fn for fn in func_frames if any(matches_hot_root(fn, r) or fn == r for r in roots)
+        )
+
+    memo: dict[str, tuple[int, list[str]]] = {}
+    cycles: list[list[str]] = []
+    seen_cycles: set[tuple[str, ...]] = set()
+
+    def dfs(node: str, active: list[str], active_set: set[str]) -> tuple[int, list[str], bool]:
+        if node in memo:
+            d, ch = memo[node]
+            return d, ch, False
+        own = func_frames.get(node, 0)
+        best_child_depth = 0
+        best_child_chain: list[str] = []
+        sub_hit_cycle = False
+        active.append(node)
+        active_set.add(node)
+        for nxt in sorted(callees.get(node, ())):
+            if nxt not in func_frames:
+                continue
+            if nxt in active_set:
+                sub_hit_cycle = True
+                idx = active.index(nxt)
+                cyc = active[idx:] + [nxt]
+                cyc_key = tuple(cyc)
+                if cyc_key not in seen_cycles and len(cycles) < 16:
+                    seen_cycles.add(cyc_key)
+                    cycles.append(cyc)
+                continue
+            c_depth, c_chain, c_hit_cycle = dfs(nxt, active, active_set)
+            if c_hit_cycle:
+                sub_hit_cycle = True
+            if c_depth > best_child_depth:
+                best_child_depth = c_depth
+                best_child_chain = c_chain
+        active.pop()
+        active_set.remove(node)
+        res = (own + best_child_depth, [node] + best_child_chain)
+        # Only cache when the entire reachable subgraph from `node` is cycle-free
+        # (and thus independent of `active_set`).
+        if not sub_hit_cycle:
+            memo[node] = res
+        return res[0], res[1], sub_hit_cycle
+
+    worst_depth = 0
+    worst_chain: list[str] = []
+    for root in start_nodes:
+        d, ch, _ = dfs(root, [], set())
+        if d > worst_depth or (not worst_chain and ch):
+            worst_depth = d
+            worst_chain = ch
+
+    total_with_trap = (worst_depth + trap_frame_bytes) if worst_chain else 0
+    return total_with_trap, worst_chain, cycles
+
+
+def evaluate_dp_arena_headroom(
+    mode: str,
+    stack7: int,
+    allow_low_headroom: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Enforce DP_Arena (0x8404_0000) - __stack7 >= 16,384 B safety headroom."""
     failures: list[str] = []
+    warnings: list[str] = []
+    if stack7 == 0 or stack7 > DP_ARENA_BASE:
+        return failures, warnings
+    headroom = DP_ARENA_BASE - stack7
+    if headroom < DP_ARENA_MIN_HEADROOM_BYTES:
+        msg = (
+            f"[{mode}] DP_Arena headroom {headroom} B (0x{DP_ARENA_BASE:08x} - 0x{stack7:08x}) "
+            f"< {DP_ARENA_MIN_HEADROOM_BYTES} B minimum hard gate"
+        )
+        if allow_low_headroom:
+            warnings.append(msg)
+        else:
+            failures.append(msg)
+    return failures, warnings
+
+
+def count_hw_and_soft_divrem(disasm: str) -> tuple[list[tuple[int, str]], list[int]]:
+    """Return independent (hardware div/divu/rem/remu, software __*div*/*mod* call) lists."""
+    hw_divrem = [(int(a, 16), op) for a, op in DIVREM_RE.findall(disasm)]
+    soft_divrem = [int(a, 16) for a in SOFT_DIVREM_CALL_RE.findall(disasm)]
+    return hw_divrem, soft_divrem
+
+
+def verify_sha256sums_file(
+    vdir: pathlib.Path,
+    expected_hashes: dict[str, str],
+) -> list[str]:
+    """Verify `vdir/SHA256SUMS` exists and matches every expected artifact's SHA256 digest."""
+    failures: list[str] = []
+    sums_path = vdir / "SHA256SUMS"
+    if not sums_path.is_file():
+        return [f"Missing SHA256SUMS file: {sums_path}"]
+    parsed: dict[str, str] = {}
+    for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not m:
+            failures.append(f"Malformed SHA256SUMS line in {sums_path}: {line}")
+            continue
+        parsed[m.group(2).strip()] = m.group(1).lower()
+    for fname, exp_sha in expected_hashes.items():
+        got = parsed.get(fname)
+        if got is None:
+            failures.append(f"SHA256SUMS missing entry for {fname} in {sums_path}")
+        elif got != exp_sha.lower():
+            failures.append(
+                f"SHA256SUMS mismatch for {fname} in {sums_path}: recorded={got}, actual={exp_sha.lower()}"
+            )
+    return failures
+
+
+def verify_openwrt_sync(
+    dist_dir: pathlib.Path,
+    openwrt_pkg_dir: pathlib.Path,
+    modes: tuple[str, ...] = ("nputx1", "nputx0"),
+) -> list[str]:
+    """Verify OpenWrt firmware package files/nputx{0,1} match dist/nputx{0,1} byte-for-byte."""
+    failures: list[str] = []
+    if not openwrt_pkg_dir.is_dir():
+        return [f"OpenWrt package directory does not exist: {openwrt_pkg_dir}"]
+    for mode in modes:
+        for fname in (
+            "en7581_MT7996_npu_rv32.bin",
+            "en7581_MT7996_npu_data.bin",
+            "SHA256SUMS",
+        ):
+            src = dist_dir / mode / fname
+            dst = openwrt_pkg_dir / "files" / mode / fname
+            if not src.is_file():
+                failures.append(f"[{mode}] OpenWrt sync source missing: {src}")
+                continue
+            if not dst.is_file():
+                failures.append(f"[{mode}] OpenWrt synced artifact missing: {dst}")
+                continue
+            src_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+            dst_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+            if src_sha != dst_sha:
+                failures.append(
+                    f"[{mode}] OpenWrt drift on {fname}: dist={src_sha[:16]} != openwrt={dst_sha[:16]}"
+                )
+    return failures
+
+
+def check_elf_freshness(
+    elf_path: pathlib.Path,
+    crates_dir: pathlib.Path,
+) -> list[str]:
+    """Verify `elf_path` mtime is not older than any source under `crates/`, root build configs
+    (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `scripts/build_dual_mode.sh`), or `tools/abi-codegen/`."""
+    if not elf_path.exists():
+        return [f"Missing ELF for freshness check: {elf_path}"]
+    if not crates_dir.is_dir():
+        return []
+    elf_mtime = elf_path.stat().st_mtime
+    stale_sources: list[tuple[float, pathlib.Path]] = []
+    watched_suffixes = {".rs", ".S", ".s", ".ld"}
+    watched_names = {"Cargo.toml", "link.ld", "build.rs"}
+    host_only_crates = {"n1-sim-tests", "n23-sim-tests"}
+
+    def _check_file(p: pathlib.Path) -> None:
+        if not p.is_file():
+            return
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            return
+        if mt > elf_mtime + 1e-6:
+            stale_sources.append((mt, p))
+
+    for p in crates_dir.rglob("*"):
+        if p.is_file() and (p.suffix in watched_suffixes or p.name in watched_names):
+            rel_parts = p.relative_to(crates_dir).parts
+            if rel_parts and rel_parts[0] in host_only_crates:
+                continue
+            _check_file(p)
+
+    ws_root = crates_dir.parent
+    for top_file in (
+        ws_root / "Cargo.toml",
+        ws_root / "Cargo.lock",
+        ws_root / ".cargo" / "config.toml",
+        ws_root / "scripts" / "build_dual_mode.sh",
+    ):
+        _check_file(top_file)
+
+    abi_codegen_dir = ws_root / "tools" / "abi-codegen"
+    if abi_codegen_dir.is_dir():
+        for p in abi_codegen_dir.rglob("*"):
+            if p.is_file() and (p.suffix in watched_suffixes or p.name in watched_names):
+                _check_file(p)
+
+    if not stale_sources:
+        return []
+    stale_sources.sort(key=lambda item: item[0], reverse=True)
+    newest_list = ", ".join(str(p.relative_to(ws_root)) for _, p in stale_sources[:5])
+    return [
+        f"Stale ELF {elf_path.name} (older than {len(stale_sources)} source file(s), newest: {newest_list})"
+    ]
+
+
+def audit_hot_path_frames(
+    disasm_demangled: str,
+    syms_demangled: str,
+    hot_start: int,
+    hot_end: int,
+    cg_visited: set[str] | None = None,
+) -> list[HotFuncAudit]:
+    """Audit every function in [hot_start, hot_end) AND (when provided) every function
+    in the transitive hot call graph `cg_visited` (including `.text.hart3` and `.text` callees)."""
+    func_by_addr: dict[int, tuple[str, int]] = {}
+    func_size_by_name: dict[str, int] = {}
+    for line in syms_demangled.splitlines():
+        m = re.match(r"^([0-9a-f]{8,16})\s+\S+\s+F\s+\S+\s+([0-9a-f]{8,16})\s+(.+)$", line.strip())
+        if m:
+            addr = int(m.group(1), 16)
+            size = int(m.group(2), 16)
+            name = SYM_VISIBILITY_PREFIX_RE.sub("", m.group(3).strip()).strip()
+            func_size_by_name[name] = size
+            if (hot_start <= addr < hot_end) or (cg_visited is not None and name in cg_visited):
+                func_by_addr[addr] = (name, size)
+
+    results: dict[int, HotFuncAudit] = {}
+    cur_addr: int | None = None
+    cur_in_hot = False
+
+    for line in disasm_demangled.splitlines():
+        fm = re.match(r"^([0-9a-f]{8,16})\s+<(.+)>:$", line)
+        if fm:
+            addr = int(fm.group(1), 16)
+            label = fm.group(2).strip()
+            if label.startswith(".L"):
+                # Keep attributing local labels to enclosing function
+                continue
+            in_hot = hot_start <= addr < hot_end
+            in_cg = cg_visited is not None and label in cg_visited
+            if in_hot or in_cg:
+                name, size = func_by_addr.get(addr, (label, func_size_by_name.get(label, 0)))
+                cur_addr = addr
+                cur_in_hot = in_hot
+                if addr not in results:
+                    results[addr] = HotFuncAudit(name, addr, size, 0, 0, 0, in_text_hot=in_hot)
+            else:
+                cur_addr = None
+                cur_in_hot = False
+            continue
+
+        if cur_addr is None:
+            continue
+
+        im = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{2,8}(?:\s[0-9a-f]{2,4})*\s+(.*)$", line)
+        if not im:
+            continue
+        iaddr = int(im.group(1), 16)
+        if cur_in_hot and not (hot_start <= iaddr < hot_end):
+            cur_addr = None
+            cur_in_hot = False
+            continue
+
+        if iaddr != cur_addr and iaddr in func_by_addr:
+            name, size = func_by_addr[iaddr]
+            in_hot = hot_start <= iaddr < hot_end
+            cur_addr = iaddr
+            cur_in_hot = in_hot
+            if iaddr not in results:
+                results[iaddr] = HotFuncAudit(name, iaddr, size, 0, 0, 0, in_text_hot=in_hot)
+
+        entry = results[cur_addr]
+        insn = im.group(2).strip()
+        entry.insns += 1
+        sp_m = re.search(r"\b(?:c\.)?addi(?:16sp)?\s+sp,\s*(?:sp,\s*)?-([0-9]+|0x[0-9a-fA-F]+)\b", insn)
+        if sp_m:
+            raw = sp_m.group(1)
+            v = int(raw, 16) if raw.startswith("0x") else int(raw, 10)
+            entry.stack_frame_bytes += v
+        elif DYN_SP_INSN_RE.match(insn):
+            entry.stack_frame_bytes = max(entry.stack_frame_bytes, MAX_HOT_STACK_FRAME_BYTES + 1)
+        if SP_MEM_OP_RE.search(insn):
+            entry.sp_mem_ops += 1
+
+    return [results[k] for k in sorted(results)]
+
+
+def extract_target_symbol(insn: str) -> str | None:
+    """Extract the trailing balanced `<symbol>` annotation from an llvm-objdump instruction line."""
+    gt = insn.rfind(">")
+    if gt == -1:
+        return None
+    depth = 0
+    lt = -1
+    for i in range(gt, -1, -1):
+        ch = insn[i]
+        if ch == ">":
+            if i > 0 and insn[i - 1] == "-":
+                continue
+            depth += 1
+        elif ch == "<":
+            depth -= 1
+            if depth == 0:
+                lt = i
+                break
+    if lt == -1 or gt <= lt + 1:
+        return None
+    sym = insn[lt + 1 : gt].strip()
+    sym = CG_TARGET_OFFSET_RE.sub("", sym)
+    return sym or None
+
+
+def matches_hot_root(fn_name: str, req_sym: str) -> bool:
+    """Match hot-path root symbol on identifier or Rust `::` boundary."""
+    return re.search(rf"(?:^|::){re.escape(req_sym)}(?:$|::|<|_)", fn_name) is not None
+
+
+def audit_transitive_hot_divrem(
+    disasm_demangled: str,
+    root_substrings: list[str],
+    syms_demangled: str | None = None,
+) -> tuple[list[dict[str, object]], set[str]]:
+    """Build RV32IMC call graph from llvm-objdump -d -C and check transitive div-rem / trap reachability.
+
+    When `syms_demangled` is provided, inter-function alignment padding bytes outside a
+    function's ELF `[addr, addr + size)` range (e.g. 2-byte `0000 unimp` zero padding
+    between 2-byte-aligned `c.ret` and the next 4-byte-aligned symbol) are ignored.
+    """
+    func_bounds: dict[str, tuple[int, int]] = {}
+    if syms_demangled:
+        for line in syms_demangled.splitlines():
+            m = re.match(
+                r"^([0-9a-f]{8,16})\s+\S+\s+F\s+\S+\s+([0-9a-f]{8,16})\s+(.+)$",
+                line.strip(),
+            )
+            if m:
+                faddr = int(m.group(1), 16)
+                fsize = int(m.group(2), 16)
+                fname = SYM_VISIBILITY_PREFIX_RE.sub("", m.group(3).strip()).strip()
+                if fsize > 0:
+                    func_bounds[fname] = (faddr, faddr + fsize)
+
+    callees: dict[str, set[str]] = {}
+    func_divrem: dict[str, list[tuple[int, str]]] = {}
+    cur_func: str | None = None
+
+    for line in disasm_demangled.splitlines():
+        fm = re.match(r"^([0-9a-f]{8,16})\s+<(.+)>:$", line)
+        if fm:
+            label = fm.group(2).strip()
+            if label.startswith(".L"):
+                # Keep attributing local labels to enclosing function (F-01)
+                continue
+            cur_func = label
+            callees.setdefault(cur_func, set())
+            func_divrem.setdefault(cur_func, [])
+            continue
+        if cur_func is None:
+            continue
+        im = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{2,8}(?:\s[0-9a-f]{2,4})*\s+(.*)$", line)
+        if not im:
+            continue
+        iaddr = int(im.group(1), 16)
+        bounds = func_bounds.get(cur_func)
+        if bounds is not None and not (bounds[0] <= iaddr < bounds[1]):
+            continue
+        insn = im.group(2).strip()
+
+        hw_m = re.match(r"^(divu?|remu?)\b", insn)
+        if hw_m:
+            func_divrem[cur_func].append((iaddr, hw_m.group(1)))
+
+        soft_m = SOFT_DIVREM_SYM_RE.search(insn)
+        if soft_m:
+            func_divrem[cur_func].append((iaddr, f"soft_divrem({soft_m.group(0)})"))
+
+        trap_m = HOT_TRAP_INSN_RE.match(insn)
+        if trap_m:
+            func_divrem[cur_func].append((iaddr, f"hot_trap({trap_m.group(1)})"))
+
+        if CG_FLOW_INSN_RE.match(insn):
+            target = extract_target_symbol(insn)
+            if target and not target.startswith(".L") and target != cur_func:
+                callees[cur_func].add(target)
+            elif target is None:
+                if CG_INDIRECT_INSN_RE.match(insn):
+                    is_ret = CG_RET_INSN_RE.match(insn) is not None
+                    is_outlined_ret = (
+                        cur_func.startswith("OUTLINED_FUNCTION_")
+                        and CG_OUTLINED_RET_RE.match(insn) is not None
+                    )
+                    if not is_ret and not is_outlined_ret:
+                        func_divrem[cur_func].append(
+                            (iaddr, f"unresolved_indirect({insn.split()[0]})")
+                        )
+                elif re.match(r"^(?:c\.)?(?:jal|call|tail)\b", insn):
+                    func_divrem[cur_func].append(
+                        (iaddr, f"unresolved_call({insn.split()[0]})")
+                    )
+
+    roots = sorted(
+        fn for fn in callees if any(matches_hot_root(fn, sub) for sub in root_substrings)
+    )
+    visited: set[str] = set()
+    parent: dict[str, str | None] = {}
+    q: deque[str] = deque()
+    for r in roots:
+        if r not in visited:
+            visited.add(r)
+            parent[r] = None
+            q.append(r)
+
+    def build_path(node: str) -> list[str]:
+        chain: list[str] = []
+        cur: str | None = node
+        while cur is not None:
+            chain.append(cur)
+            cur = parent.get(cur)
+        chain.reverse()
+        return chain
+
+    violations: list[dict[str, object]] = []
+    while q:
+        fn = q.popleft()
+        path = build_path(fn)
+        if SOFT_DIVREM_SYM_RE.search(fn):
+            violations.append(
+                {"func": fn, "addr": 0, "op": f"soft_divrem_fn({fn})", "path": path}
+            )
+        for iaddr, op in func_divrem.get(fn, []):
+            violations.append(
+                {"func": fn, "addr": iaddr, "op": op, "path": path}
+            )
+        for nxt in sorted(callees.get(fn, ())):
+            if nxt not in visited:
+                visited.add(nxt)
+                parent[nxt] = fn
+                q.append(nxt)
+
+    return violations, visited
+
+
+def evaluate_wave3_hot_targets(
+    mode: str,
+    text_hot_size: int,
+    hot_funcs: list[HotFuncAudit],
+    strict_wave3_hot: bool,
+) -> tuple[list[str], list[str]]:
+    """Evaluate Wave 3 and Wave 4 hot-path targets (.text.hot <= 6144 B, .text.hot frame <= 128 B)."""
+    failures: list[str] = []
+    warnings: list[str] = []
+
+    if text_hot_size > TEXT_HOT_HARD_LIMIT_BYTES:
+        failures.append(f"[{mode}] .text.hot size {text_hot_size} B > {TEXT_HOT_HARD_LIMIT_BYTES} B")
+    elif text_hot_size > TEXT_HOT_WAVE3_TARGET_BYTES:
+        msg = (
+            f"[{mode}] .text.hot size {text_hot_size} B exceeds Wave 3 target "
+            f"<= {TEXT_HOT_WAVE3_TARGET_BYTES} B (+{text_hot_size - TEXT_HOT_WAVE3_TARGET_BYTES} B)"
+        )
+        if strict_wave3_hot:
+            failures.append(msg)
+        else:
+            warnings.append(msg)
+
+    for hf in hot_funcs:
+        if not hf.in_text_hot:
+            continue
+        if hf.stack_frame_bytes > MAX_HOT_STACK_FRAME_BYTES:
+            failures.append(
+                f"[{mode}] Hot function `{hf.name}` stack frame {hf.stack_frame_bytes} B > "
+                f"{MAX_HOT_STACK_FRAME_BYTES} B hard cap"
+            )
+        elif hf.stack_frame_bytes > WARN_HOT_STACK_FRAME_BYTES:
+            msg = (
+                f"[{mode}] Hot function `{hf.name}` stack frame {hf.stack_frame_bytes} B > "
+                f"{WARN_HOT_STACK_FRAME_BYTES} B Wave 3 target (sp_mem_ops={hf.sp_mem_ops})"
+            )
+            if strict_wave3_hot:
+                failures.append(msg)
+            else:
+                warnings.append(msg)
+
+    return failures, warnings
+
+
+def evaluate_wave5_transitive_hot_targets(
+    mode: str,
+    hot_funcs: list[HotFuncAudit],
+    cg_visited: set[str],
+    strict_wave5_cg: bool,
+) -> tuple[list[str], list[str], int, int, int]:
+    """Evaluate Wave 5 transitive hot call-graph frames and total reachable code size.
+
+    Closes Auditor 6 P0-1 / Auditor 4 P2-4: audits every function reachable from the hot
+    roots (including `.text.hart3` and outlined `.text` callees). Under `--strict-wave5-cg`,
+    any reachable callee frame > 128 B or transitive code size > 6,144 B is a hard failure;
+    otherwise they are emitted as visible warnings so pre-merge workspaces still report them.
+    """
+    failures: list[str] = []
+    warnings: list[str] = []
+
+    cg_funcs = [hf for hf in hot_funcs if hf.name in cg_visited]
+    for hf in cg_funcs:
+        if hf.size_bytes <= 0:
+            failures.append(
+                f"[{mode}] Transitive hot symbol `{hf.name}` resolved to 0 B in symbol table "
+                f"(possible visibility prefix / missing ELF F-symbol entry)"
+            )
+    cg_total_bytes = sum(hf.size_bytes for hf in cg_funcs)
+    cg_outside_hot_bytes = sum(hf.size_bytes for hf in cg_funcs if not hf.in_text_hot)
+    max_cg_frame = max((hf.stack_frame_bytes for hf in cg_funcs), default=0)
+
+    if cg_total_bytes > TEXT_HOT_CG_WAVE5_TARGET_BYTES:
+        msg = (
+            f"[{mode}] Transitive hot call-graph size {cg_total_bytes} B "
+            f"(outside .text.hot: {cg_outside_hot_bytes} B, {len(cg_funcs)} fn) "
+            f"exceeds Wave 5 I-Cache target <= {TEXT_HOT_CG_WAVE5_TARGET_BYTES} B"
+        )
+        if strict_wave5_cg:
+            failures.append(msg)
+        else:
+            warnings.append(msg)
+
+    for hf in cg_funcs:
+        if hf.in_text_hot:
+            continue
+        if hf.stack_frame_bytes > MAX_HOT_STACK_FRAME_BYTES:
+            failures.append(
+                f"[{mode}] Transitive hot callee `{hf.name}` stack frame {hf.stack_frame_bytes} B > "
+                f"{MAX_HOT_STACK_FRAME_BYTES} B hard cap"
+            )
+        elif hf.stack_frame_bytes > WARN_HOT_STACK_FRAME_BYTES:
+            msg = (
+                f"[{mode}] Transitive hot callee `{hf.name}` (outside .text.hot, 0x{hf.addr:08x}) "
+                f"stack frame {hf.stack_frame_bytes} B > {WARN_HOT_STACK_FRAME_BYTES} B target "
+                f"(size={hf.size_bytes} B, sp_mem_ops={hf.sp_mem_ops})"
+            )
+            if strict_wave5_cg:
+                failures.append(msg)
+            else:
+                warnings.append(msg)
+
+    return failures, warnings, cg_total_bytes, cg_outside_hot_bytes, max_cg_frame
+
+
+def evaluate_firmware_tcb(fw_unsafe: int, fw_s_loc: int) -> list[str]:
+    """Enforce Wave 5 hard TCB ceilings on `npu-firmware` unsafe count and `.S` LOC."""
+    failures: list[str] = []
+    if fw_unsafe > FW_UNSAFE_MAX:
+        failures.append(f"npu-firmware unsafe {fw_unsafe} > {FW_UNSAFE_MAX} hard cap")
+    if fw_s_loc > FW_ASM_MAX_LOC:
+        failures.append(f"npu-firmware boot/trap .S LOC {fw_s_loc} > {FW_ASM_MAX_LOC} hard cap")
+    return failures
+
+
+def check_variant(
+    mode: str,
+    expected_build_mode: int,
+    strict_wave3_hot: bool = False,
+    strict_wave5_cg: bool = False,
+    skip_freshness: bool = False,
+    allow_low_dp_headroom: bool = False,
+) -> tuple[ModeReport | None, list[str], list[str]]:
+    failures: list[str] = []
+    warnings: list[str] = []
     vdir = DIST_DIR / mode
     elf = vdir / "npu-firmware.elf"
     rv32_bin = vdir / "en7581_MT7996_npu_rv32.bin"
@@ -167,14 +1086,21 @@ def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | Non
         if not p.exists():
             failures.append(f"[{mode}] Missing artifact: {p}")
     if failures:
-        return None, failures
+        return None, failures, warnings
+
+    # Gate 0: Stale ELF freshness check vs crates/ sources & link.ld (Auditor 6 P1-2)
+    if not skip_freshness:
+        for msg in check_elf_freshness(elf, UPSTREAM_WS / "crates"):
+            failures.append(f"[{mode}] {msg}")
 
     objdump = find_rv32_objdump()
     objcopy = find_objcopy()
 
     disasm = run([str(objdump), "-d", str(elf)])
+    disasm_demangled = run([str(objdump), "-d", "-C", str(elf)])
     headers = run([str(objdump), "-h", str(elf)])
     syms = run([str(objdump), "-t", str(elf)])
+    syms_demangled = run([str(objdump), "-t", "-C", str(elf)])
 
     # Parse section sizes
     sec_sizes: dict[str, int] = {}
@@ -207,7 +1133,7 @@ def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | Non
     if rv32a_hits:
         failures.append(f"[{mode}] RV32A instructions found ({len(rv32a_hits)}): {rv32a_hits[:10]}")
 
-    # Gate 2: .text.hot <= 8,192 B and > 0
+    # Gate 2: .text.hot <= 8,192 B (hard) and Wave 3 target <= 6,144 B (warn or --strict-wave3-hot gate)
     hot_start = sym_map.get("__text_hot_start")
     hot_end = sym_map.get("__text_hot_end")
     if hot_start is None or hot_end is None or hot_end <= hot_start:
@@ -215,8 +1141,6 @@ def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | Non
         failures.append(f"[{mode}] Missing or empty .text.hot symbols")
     else:
         text_hot_size = hot_end - hot_start
-        if text_hot_size > 8192:
-            failures.append(f"[{mode}] .text.hot size {text_hot_size} B > 8192 B")
 
     # Verify required S0 hot shims live inside [__text_hot_start, __text_hot_end)
     required_hot = ["poll_hart1_erxd", "poll_hart3_ec3l", "poll_hart4_erfl"]
@@ -234,21 +1158,53 @@ def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | Non
             if not matched_in_hot:
                 failures.append(f"[{mode}] Hot shim {req_sym} not inside [0x{hot_start:08x}, 0x{hot_end:08x})")
 
-    # Gate 3: div/rem = 0 in hot path
-    all_divrem = [(int(a, 16), op) for a, op in DIVREM_RE.findall(disasm)]
-    soft_divrem = [int(a, 16) for a in SOFT_DIVREM_CALL_RE.findall(disasm)]
-    hot_divrem: list[tuple[int, str]] = []
+    # Gate 3: div/rem = 0 in hot path (split hardware divu/remu vs software __*div*/*mod*)
+    all_hw_divrem, all_soft_divrem = count_hw_and_soft_divrem(disasm)
+    hot_hw_divrem: list[tuple[int, str]] = []
+    hot_soft_divrem: list[tuple[int, str]] = []
+    hot_trap_insns: list[tuple[int, str]] = []
     if hot_start is not None and hot_end is not None:
-        for a, op in all_divrem:
+        for a, op in all_hw_divrem:
             if hot_start <= a < hot_end:
-                hot_divrem.append((a, op))
-        for a in soft_divrem:
+                hot_hw_divrem.append((a, op))
+        for a in all_soft_divrem:
             if hot_start <= a < hot_end:
-                hot_divrem.append((a, "soft_divrem_call"))
+                hot_soft_divrem.append((a, "soft_divrem_call"))
+        for line in disasm.splitlines():
+            im = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{2,8}(?:\s[0-9a-f]{2,4})*\s+(.*)$", line)
+            if not im:
+                continue
+            ia = int(im.group(1), 16)
+            if hot_start <= ia < hot_end:
+                tm = HOT_TRAP_INSN_RE.match(im.group(2).strip())
+                if tm:
+                    hot_trap_insns.append((ia, tm.group(1)))
+    hot_divrem = hot_hw_divrem + hot_soft_divrem
     if hot_divrem:
         failures.append(
-            f"[{mode}] div/rem found in .text.hot ({len(hot_divrem)}): "
+            f"[{mode}] div/rem found in .text.hot (hw={len(hot_hw_divrem)}, soft={len(hot_soft_divrem)}): "
             f"{[(hex(a), op) for a, op in hot_divrem[:8]]}"
+        )
+    if hot_trap_insns:
+        failures.append(
+            f"[{mode}] trap instructions (ebreak/unimp) found in .text.hot ({len(hot_trap_insns)}): "
+            f"{[(hex(a), op) for a, op in hot_trap_insns[:8]]}"
+        )
+
+    # Gate 3b: Automated Transitive Call-Graph hot_div/rem & hot_trap gate
+    cg_violations, cg_visited = audit_transitive_hot_divrem(
+        disasm_demangled, required_hot, syms_demangled=syms_demangled
+    )
+    for req_sym in required_hot:
+        if not any(matches_hot_root(fn, req_sym) for fn in cg_visited):
+            failures.append(f"[{mode}] Transitive call-graph root missing from disassembly: {req_sym}")
+    if cg_violations:
+        sample = [
+            f"{v['op']}@{hex(int(v['addr']))} via {' -> '.join(v['path'])}"
+            for v in cg_violations[:4]
+        ]
+        failures.append(
+            f"[{mode}] Transitive call-graph hot_div/rem violation ({len(cg_violations)}): {sample}"
         )
 
     # Gate 4: panic/fmt = 0 (legacy + Rust v0 mangling + demangled llvm-nm -C)
@@ -266,35 +1222,70 @@ def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | Non
     if panic_hits > 0:
         failures.append(f"[{mode}] Found {panic_hits} core::panicking/core::fmt references")
 
-    # Gate 4b: Stack-frame safety gate (no dynamic `sub sp, sp, reg`; max single frame <= 2048 B)
-    sub_sp_hits = SUB_SP_RE.findall(disasm)
-    if sub_sp_hits:
+    # Gate 4b: Global stack-frame safety gate + cross-call-chain worst-case stack depth audit
+    max_frame, max_frame_func, max_frame_addr, dyn_sp_hits = audit_global_stack_frames(disasm_demangled)
+    if dyn_sp_hits:
         failures.append(
-            f"[{mode}] Dynamic stack allocation `sub sp, sp, reg` found at: "
-            f"{['0x' + a for a in sub_sp_hits[:8]]}"
+            f"[{mode}] Dynamic stack allocation / unauthorized SP mutation found at: "
+            f"{dyn_sp_hits[:8]}"
         )
-    max_frame = 0
-    max_frame_addr = ""
-    for addr_s, imm_s in ADDI_SP_NEG_RE.findall(disasm):
-        val = int(imm_s, 16) if imm_s.startswith("0x") else int(imm_s, 10)
-        if val > max_frame:
-            max_frame = val
-            max_frame_addr = addr_s
     if max_frame > MAX_FUNC_STACK_FRAME_BYTES:
         failures.append(
-            f"[{mode}] Max stack frame {max_frame} B at 0x{max_frame_addr} exceeds "
-            f"{MAX_FUNC_STACK_FRAME_BYTES} B limit (per-hart stack is 16,384 B)"
+            f"[{mode}] Max accumulated stack frame {max_frame} B in `{max_frame_func}` at 0x{max_frame_addr} exceeds "
+            f"{MAX_FUNC_STACK_FRAME_BYTES} B limit (per-hart stack is {PER_HART_STACK_BYTES} B)"
         )
+    max_cg_stack_depth, cg_stack_chain, cg_stack_cycles = audit_callgraph_stack_depth(
+        disasm_demangled, roots=None, trap_frame_bytes=TRAP_FRAME_BYTES
+    )
+    if cg_stack_cycles:
+        cyc_preview = "; ".join(" -> ".join(c) for c in cg_stack_cycles[:4])
+        failures.append(
+            f"[{mode}] Recursive call-graph cycle(s) detected (unbounded worst-case stack depth): {cyc_preview}"
+        )
+    if max_cg_stack_depth > PER_HART_STACK_BYTES:
+        failures.append(
+            f"[{mode}] Worst-case call-chain stack depth {max_cg_stack_depth} B (incl. {TRAP_FRAME_BYTES} B trap frame) "
+            f"exceeds per-hart stack {PER_HART_STACK_BYTES} B via {' -> '.join(cg_stack_chain[:6])}"
+        )
+
+    # Gate 4c: Wave 3/4/5 Hot-path + Transitive Call-Graph stack frame & spill audit
+    hot_funcs: list[HotFuncAudit] = []
+    max_hot_frame = 0
+    max_hot_cg_frame = 0
+    hot_cg_total_bytes = 0
+    hot_cg_outside_hot_bytes = 0
+    if hot_start is not None and hot_end is not None and hot_end > hot_start:
+        hot_funcs = audit_hot_path_frames(
+            disasm_demangled, syms_demangled, hot_start, hot_end, cg_visited=cg_visited
+        )
+        for hf in hot_funcs:
+            if hf.in_text_hot and hf.stack_frame_bytes > max_hot_frame:
+                max_hot_frame = hf.stack_frame_bytes
+        w3_f, w3_w = evaluate_wave3_hot_targets(mode, text_hot_size, hot_funcs, strict_wave3_hot)
+        failures.extend(w3_f)
+        warnings.extend(w3_w)
+
+        w5_f, w5_w, hot_cg_total_bytes, hot_cg_outside_hot_bytes, max_hot_cg_frame = (
+            evaluate_wave5_transitive_hot_targets(mode, hot_funcs, cg_visited, strict_wave5_cg)
+        )
+        failures.extend(w5_f)
+        warnings.extend(w5_w)
 
     # Gate 5: DRAM & stack bounds
     image_end = sym_map.get("__image_end", 0)
     stack7 = sym_map.get("__stack7", 0)
     dram_bss_start = sym_map.get("__dram_bss_start", 0)
     dram_bss_end = sym_map.get("__dram_bss_end", 0)
-    if image_end == 0 or image_end > 0x84040000:
-        failures.append(f"[{mode}] __image_end=0x{image_end:08x} exceeds 0x84040000")
-    if stack7 == 0 or stack7 > 0x84040000:
-        failures.append(f"[{mode}] __stack7=0x{stack7:08x} exceeds 0x84040000")
+    if image_end == 0 or image_end > DP_ARENA_BASE:
+        failures.append(f"[{mode}] __image_end=0x{image_end:08x} exceeds 0x{DP_ARENA_BASE:08x}")
+    if stack7 == 0 or stack7 > DP_ARENA_BASE:
+        failures.append(f"[{mode}] __stack7=0x{stack7:08x} exceeds 0x{DP_ARENA_BASE:08x}")
+    dp_arena_headroom = (DP_ARENA_BASE - stack7) if (0 < stack7 <= DP_ARENA_BASE) else 0
+    dp_f, dp_w = evaluate_dp_arena_headroom(
+        mode, stack7, allow_low_headroom=allow_low_dp_headroom
+    )
+    failures.extend(dp_f)
+    warnings.extend(dp_w)
     # Reject any overlap with host-writable FT_CMD_WIN [0x84140000, 0x84180000)
     # or any fixed ABI window [0x84040000, 0x841ACA00).
     if dram_bss_start < 0x84180000 and dram_bss_end > 0x84140000:
@@ -344,17 +1335,32 @@ def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | Non
     if data_bytes != fresh_data.read_bytes():
         failures.append(f"[{mode}] en7581_MT7996_npu_data.bin is stale vs fresh llvm-objcopy")
 
-    if len(data_bytes) >= 16:
-        max_frame, fw_magic, build_mode, abi_ver = struct.unpack_from("<IIII", data_bytes, 0)
-        if max_frame != 1500 or fw_magic != 0x5A4F5334 or abi_ver != 2:
+    if len(data_bytes) < 16:
+        failures.append(
+            f"[{mode}] en7581_MT7996_npu_data.bin size {len(data_bytes)} < 16 bytes (missing NPU_BOOT_DATA header)"
+        )
+    else:
+        boot_max_frame, fw_magic, build_mode, abi_ver = struct.unpack_from("<IIII", data_bytes, 0)
+        if boot_max_frame != 1500 or fw_magic != 0x5A4F5334 or abi_ver != 2:
             failures.append(
-                f"[{mode}] Unexpected NPU_BOOT_DATA header: max_frame={max_frame}, "
+                f"[{mode}] Unexpected NPU_BOOT_DATA header: max_frame={boot_max_frame}, "
                 f"magic=0x{fw_magic:08x}, abi={abi_ver}"
             )
         if build_mode != expected_build_mode:
             failures.append(
                 f"[{mode}] NPU_BOOT_DATA.build_mode={build_mode}, expected {expected_build_mode}"
             )
+
+    rv32_sha256 = hashlib.sha256(rv32_bytes).hexdigest()
+    data_sha256 = hashlib.sha256(data_bytes).hexdigest()
+    for msg in verify_sha256sums_file(
+        vdir,
+        {
+            "en7581_MT7996_npu_rv32.bin": rv32_sha256,
+            "en7581_MT7996_npu_data.bin": data_sha256,
+        },
+    ):
+        failures.append(f"[{mode}] {msg}")
 
     report = ModeReport(
         mode=mode,
@@ -369,55 +1375,107 @@ def check_variant(mode: str, expected_build_mode: int) -> tuple[ModeReport | Non
         bss_end=bss_end,
         rv32_bin_size=len(rv32_bytes),
         data_bin_size=len(data_bytes),
-        rv32_sha256=hashlib.sha256(rv32_bytes).hexdigest(),
-        data_sha256=hashlib.sha256(data_bytes).hexdigest(),
+        rv32_sha256=rv32_sha256,
+        data_sha256=data_sha256,
         rv32a_count=len(rv32a_hits),
         panic_fmt_count=panic_hits,
         hot_divrem_count=len(hot_divrem),
-        all_divrem_count=len(all_divrem) + len(soft_divrem),
+        all_divrem_count=len(all_hw_divrem) + len(all_soft_divrem),
+        hot_hw_divrem_count=len(hot_hw_divrem),
+        hot_soft_divrem_count=len(hot_soft_divrem),
+        all_hw_divrem_count=len(all_hw_divrem),
+        all_soft_divrem_count=len(all_soft_divrem),
+        dp_arena_headroom=dp_arena_headroom,
+        max_global_stack_frame=max_frame,
+        max_callgraph_stack_depth=max_cg_stack_depth,
+        max_hot_stack_frame=max_hot_frame,
+        max_hot_cg_stack_frame=max_hot_cg_frame,
+        hot_cg_funcs_visited=len(cg_visited),
+        hot_cg_total_bytes=hot_cg_total_bytes,
+        hot_cg_outside_hot_bytes=hot_cg_outside_hot_bytes,
+        hot_cg_divrem_count=len(cg_violations),
+        hot_funcs=hot_funcs,
     )
     print(
         f"[{mode.upper()}] RV32A={report.rv32a_count} | panic/fmt={report.panic_fmt_count} | "
-        f"hot_div/rem={report.hot_divrem_count} (all={report.all_divrem_count}) | "
-        f".text.hot={report.text_hot_size} B (<=8192) | "
-        f"__image_end=0x{report.image_end:08x} | __stack7=0x{report.stack7:08x} | "
+        f"hot_div/rem={report.hot_divrem_count} (hw={report.hot_hw_divrem_count}, soft={report.hot_soft_divrem_count}, "
+        f"cg={report.hot_cg_divrem_count}/{report.hot_cg_funcs_visited}fn, "
+        f"all_hw={report.all_hw_divrem_count}, all_soft={report.all_soft_divrem_count}) | "
+        f".text.hot={report.text_hot_size} B (cg={report.hot_cg_total_bytes} B, out={report.hot_cg_outside_hot_bytes} B) | "
+        f"max_hot_frame={report.max_hot_stack_frame} B (cg_max={report.max_hot_cg_stack_frame} B, <=256) | "
+        f"cg_stack_depth={report.max_callgraph_stack_depth} B | "
+        f"__image_end=0x{report.image_end:08x} | __stack7=0x{report.stack7:08x} (headroom={report.dp_arena_headroom} B) | "
         f"__bss_end=0x{report.bss_end:08x} | rv32.bin={report.rv32_bin_size} B | "
         f"data.bin={report.data_bin_size} B"
     )
-    return report, failures
+    return report, failures, warnings
 
 
 def check_tcb_and_safety() -> list[str]:
     failures: list[str] = []
 
     # Check our new npu-wifi-hooks crate
+    forbid_re = re.compile(r"^\s*#!\[forbid\(unsafe_code\)\]", re.MULTILINE)
     hooks_lib = PKG_ROOT / "crates" / "npu-wifi-hooks" / "src" / "lib.rs"
-    if not hooks_lib.exists() or "#![forbid(unsafe_code)]" not in hooks_lib.read_text(encoding="utf-8"):
+    if not hooks_lib.exists() or not forbid_re.search(hooks_lib.read_text(encoding="utf-8")):
         failures.append("npu-wifi-hooks missing #![forbid(unsafe_code)]")
 
     # Check upstream forbid(unsafe_code) crates
     checked = 0
     for crate in UPSTREAM_FORBID_UNSAFE:
         lib_rs = UPSTREAM_WS / "crates" / crate / "src" / "lib.rs"
-        if lib_rs.exists() and "#![forbid(unsafe_code)]" in lib_rs.read_text(encoding="utf-8"):
+        if lib_rs.exists() and forbid_re.search(lib_rs.read_text(encoding="utf-8")):
             checked += 1
         else:
             failures.append(f"Upstream crate {crate} missing #![forbid(unsafe_code)]")
     print(f"[GATE SAFETY] #![forbid(unsafe_code)] verified on {checked}/{len(UPSTREAM_FORBID_UNSAFE)} crates")
 
-    # Check upstream an7581-npu-hal TCB budget
-    hal_dir = UPSTREAM_WS / "crates" / "an7581-npu-hal" / "src"
+    # Check upstream an7581-npu-hal TCB budget + Wave 3 assembly microkernel LOC budget
+    hal_root = UPSTREAM_WS / "crates" / "an7581-npu-hal"
+    hal_dir = hal_root / "src"
     total_lines = 0
     unsafe_count = 0
+    hal_inline_asm_loc = 0
     for rs in sorted(hal_dir.rglob("*.rs")):
         text = rs.read_text(encoding="utf-8")
         total_lines += len(text.splitlines())
         unsafe_count += len(UNSAFE_TOKEN_RE.findall(strip_rust_comments_and_strings(text)))
-    print(f"[GATE TCB] an7581-npu-hal: LOC={total_lines} (<=650), unsafe={unsafe_count} (<=55)")
-    if total_lines > 650:
-        failures.append(f"an7581-npu-hal LOC {total_lines} > 650")
-    if unsafe_count > 55:
-        failures.append(f"an7581-npu-hal unsafe {unsafe_count} > 55")
+        hal_inline_asm_loc += count_asm_string_lines(text)
+
+    hal_s_asm_loc = 0
+    for sfile in sorted(list(hal_root.rglob("*.S")) + list(hal_root.rglob("*.s"))):
+        hal_s_asm_loc += count_s_file_loc(sfile)
+
+    hal_total_asm_loc = hal_inline_asm_loc + hal_s_asm_loc
+
+    fw_asm_dir = UPSTREAM_WS / "crates" / "npu-firmware" / "asm"
+    fw_s_loc = 0
+    if fw_asm_dir.is_dir():
+        for sfile in sorted(list(fw_asm_dir.rglob("*.S")) + list(fw_asm_dir.rglob("*.s"))):
+            fw_s_loc += count_s_file_loc(sfile)
+
+    fw_src_dir = UPSTREAM_WS / "crates" / "npu-firmware" / "src"
+    fw_unsafe_count = 0
+    if fw_src_dir.is_dir():
+        for rs in sorted(fw_src_dir.rglob("*.rs")):
+            fw_unsafe_count += len(
+                UNSAFE_TOKEN_RE.findall(strip_rust_comments_and_strings(rs.read_text(encoding="utf-8")))
+            )
+
+    print(
+        f"[GATE TCB] an7581-npu-hal: LOC={total_lines} (<=600), unsafe={unsafe_count} (<=38), "
+        f"asm_microkernel_loc={hal_total_asm_loc} (inline={hal_inline_asm_loc}, .S={hal_s_asm_loc}, <={HAL_ASM_MICROKERNEL_MAX_LOC}) | "
+        f"npu-firmware: unsafe={fw_unsafe_count} (<={FW_UNSAFE_MAX}), boot_asm_loc={fw_s_loc} (<={FW_ASM_MAX_LOC})"
+    )
+    if total_lines > 600:
+        failures.append(f"an7581-npu-hal LOC {total_lines} > 600")
+    if unsafe_count > 38:
+        failures.append(f"an7581-npu-hal unsafe {unsafe_count} > 38")
+    if hal_total_asm_loc > HAL_ASM_MICROKERNEL_MAX_LOC:
+        failures.append(
+            f"an7581-npu-hal assembly microkernel LOC {hal_total_asm_loc} > {HAL_ASM_MICROKERNEL_MAX_LOC} hard cap"
+        )
+    failures.extend(evaluate_firmware_tcb(fw_unsafe_count, fw_s_loc))
 
     return failures
 
@@ -435,15 +1493,35 @@ def print_size_table(r1: ModeReport, r0: ModeReport) -> None:
         (".dram_bss (B)", f"{r1.dram_bss_size:,}", f"{r0.dram_bss_size:,}", "<= 327,680 B"),
         ("__image_end", f"0x{r1.image_end:08x}", f"0x{r0.image_end:08x}", "<= 0x84040000"),
         ("__stack7", f"0x{r1.stack7:08x}", f"0x{r0.stack7:08x}", "<= 0x84040000"),
+        ("DP_Arena headroom (B)", f"{r1.dp_arena_headroom:,}", f"{r0.dp_arena_headroom:,}", f">= {DP_ARENA_MIN_HEADROOM_BYTES:,} B"),
         ("__bss_end", f"0x{r1.bss_end:08x}", f"0x{r0.bss_end:08x}", "+0x1000 <= 0x3E907800"),
         ("npu_rv32.bin (B)", f"{r1.rv32_bin_size:,}", f"{r0.rv32_bin_size:,}", "objcopy .text+.rodata"),
         ("npu_data.bin (B)", f"{r1.data_bin_size:,}", f"{r0.data_bin_size:,}", "objcopy .data"),
         ("RV32A insns", str(r1.rv32a_count), str(r0.rv32a_count), "== 0"),
         ("panic/fmt refs", str(r1.panic_fmt_count), str(r0.panic_fmt_count), "== 0"),
-        ("hot div/rem insns", str(r1.hot_divrem_count), str(r0.hot_divrem_count), "== 0"),
+        ("hot div/rem (hw/soft)", f"{r1.hot_hw_divrem_count}/{r1.hot_soft_divrem_count}", f"{r0.hot_hw_divrem_count}/{r0.hot_soft_divrem_count}", "== 0/0"),
+        ("all div/rem (hw/soft)", f"{r1.all_hw_divrem_count}/{r1.all_soft_divrem_count}", f"{r0.all_hw_divrem_count}/{r0.all_soft_divrem_count}", "cold-only"),
+        ("hot cg div/rem (fn)", f"{r1.hot_cg_divrem_count} ({r1.hot_cg_funcs_visited}fn)", f"{r0.hot_cg_divrem_count} ({r0.hot_cg_funcs_visited}fn)", "== 0"),
+        ("max global stack (B)", str(r1.max_global_stack_frame), str(r0.max_global_stack_frame), "<= 2,048 B (accum)"),
+        ("max cg stack depth (B)", str(r1.max_callgraph_stack_depth), str(r0.max_callgraph_stack_depth), f"<= {PER_HART_STACK_BYTES:,} B"),
+        ("max hot stack (B)", str(r1.max_hot_stack_frame), str(r0.max_hot_stack_frame), "<= 256 B (W3<=128)"),
+        ("max hot cg stack (B)", str(r1.max_hot_cg_stack_frame), str(r0.max_hot_cg_stack_frame), "<= 256 B (W5<=128)"),
+        ("hot cg total (B)", f"{r1.hot_cg_total_bytes:,}", f"{r0.hot_cg_total_bytes:,}", "W5<=6,144 B"),
+        ("hot cg outside .hot (B)", f"{r1.hot_cg_outside_hot_bytes:,}", f"{r0.hot_cg_outside_hot_bytes:,}", "I-Cache spill"),
     ]
     for label, v1, v0, gate in rows:
         print(f"{label:<28} {v1:>22} {v0:>22} {gate:>22}")
+
+    print("\n=== Hot-Path Per-Function Stack Frame & Spill Audit (nputx1, .text.hot + Transitive >128B) ===")
+    print(f"{'Function':<56} {'Zone':<5} {'Size (B)':>9} {'Insns':>7} {'Frame (B)':>10} {'SP Ops':>8}")
+    print("-" * 102)
+    for hf in r1.hot_funcs:
+        if not hf.in_text_hot and hf.stack_frame_bytes <= WARN_HOT_STACK_FRAME_BYTES:
+            continue
+        short = hf.name if len(hf.name) <= 55 else hf.name[:52] + "..."
+        zone = "hot" if hf.in_text_hot else "cg"
+        print(f"{short:<56} {zone:<5} {hf.size_bytes:>9} {hf.insns:>7} {hf.stack_frame_bytes:>10} {hf.sp_mem_ops:>8}")
+
     print("\n=== SHA256 Manifest ===")
     print(f"  nputx1 en7581_MT7996_npu_rv32.bin : {r1.rv32_sha256}")
     print(f"  nputx1 en7581_MT7996_npu_data.bin : {r1.data_sha256}")
@@ -452,11 +1530,75 @@ def print_size_table(r1: ModeReport, r0: ModeReport) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="XR1710G Wave 3 CI Gate Fortress")
+    parser.add_argument(
+        "--strict-wave3-hot",
+        action="store_true",
+        help="Fail if .text.hot > 6,144 B or any .text.hot function frame > 128 B instead of warning",
+    )
+    parser.add_argument(
+        "--strict-wave5-cg",
+        action="store_true",
+        help="Fail if any transitive hot call-graph callee frame > 128 B or transitive hot size > 6,144 B",
+    )
+    parser.add_argument(
+        "--skip-freshness",
+        action="store_true",
+        help="Skip ELF vs crates/ source mtime freshness check (for offline ELF-only inspection)",
+    )
+    parser.add_argument(
+        "--skip-m5-abi",
+        action="store_true",
+        help="Skip mt7996_npu_abi_check.c (M5 kernel header cross-check)",
+    )
+    parser.add_argument(
+        "--allow-low-dp-headroom",
+        action="store_true",
+        help="Downgrade DP_Arena headroom < 16,384 B from hard failure to warning (pre-Agent-5 isolated testing only)",
+    )
+    parser.add_argument(
+        "--verify-openwrt-sync",
+        action="store_true",
+        help="Verify OpenWrt firmware package files/nputx{0,1} match dist/nputx{0,1} SHA256 digests",
+    )
+    parser.add_argument(
+        "--openwrt-pkg-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Override OpenWrt firmware package directory for --verify-openwrt-sync",
+    )
+    args = parser.parse_args()
+    effective_strict_w3 = args.strict_wave3_hot or args.strict_wave5_cg
+
     failures: list[str] = []
-    r1, f1 = check_variant("nputx1", expected_build_mode=1)
-    r0, f0 = check_variant("nputx0", expected_build_mode=0)
+    warnings: list[str] = []
+    r1, f1, w1 = check_variant(
+        "nputx1",
+        expected_build_mode=1,
+        strict_wave3_hot=effective_strict_w3,
+        strict_wave5_cg=args.strict_wave5_cg,
+        skip_freshness=args.skip_freshness,
+        allow_low_dp_headroom=args.allow_low_dp_headroom,
+    )
+    r0, f0, w0 = check_variant(
+        "nputx0",
+        expected_build_mode=0,
+        strict_wave3_hot=effective_strict_w3,
+        strict_wave5_cg=args.strict_wave5_cg,
+        skip_freshness=args.skip_freshness,
+        allow_low_dp_headroom=args.allow_low_dp_headroom,
+    )
     failures.extend(f1)
     failures.extend(f0)
+    warnings.extend(w1)
+    warnings.extend(w0)
+
+    if args.verify_openwrt_sync:
+        owrt_dir = args.openwrt_pkg_dir or (REPO_ROOT / "package" / "firmware" / "zeroos-npu-firmware")
+        sync_errs = verify_openwrt_sync(DIST_DIR, owrt_dir)
+        failures.extend(sync_errs)
+        if not sync_errs:
+            print(f"[GATE OPENWRT-SYNC] dist/nputx{{0,1}} byte-identical to {owrt_dir}/files/nputx{{0,1}} PASS")
 
     if r1 and r0:
         if r1.rv32_sha256 == r0.rv32_sha256:
@@ -482,6 +1624,8 @@ def main() -> int:
         run(["cargo", "run", "--manifest-path", str(UPSTREAM_WS / "Cargo.toml"), "-q", "-p", "abi-codegen", "-j2", "--", str(fresh_h)])
         if fresh_h.read_bytes() != gen_h.read_bytes():
             failures.append(f"Stale generated header: {gen_h}")
+        elif not AARCH64_GCC.exists():
+            failures.append(f"Missing aarch64 cross-compiler: {AARCH64_GCC} (REPO_ROOT={REPO_ROOT})")
         else:
             run([str(AARCH64_GCC), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", str(gen_h)])
             run([
@@ -492,14 +1636,26 @@ def main() -> int:
                 str(crosscheck_c),
             ])
             print("[GATE C11] abi-codegen freshness + C11 ClankerNPU + live Linux airoha_offload.h cross-check PASS")
+            if not args.skip_m5_abi:
+                m5_script = UPSTREAM_WS / "ci" / "m5-abi-check" / "run_m5_abi_check.sh"
+                if m5_script.exists():
+                    run(["sh", str(m5_script)])
+                    print("[GATE C11-M5] mt7996_npu_abi_check.c (_Static_assert vs live mt76/Linux headers) PASS")
+                else:
+                    failures.append(f"Missing M5 ABI check script: {m5_script}")
+
+    if warnings:
+        print("\n[WARN] Wave 3 optimization targets not yet met:")
+        for w in warnings:
+            print(f"  - {w}")
 
     if failures:
-        print("\n[FAIL] Wave 2 Neon 5 CI gates failed:")
+        print("\n[FAIL] Wave 3 CI Gate Fortress failed:")
         for f in failures:
             print(f"  - {f}")
         return 1
 
-    print("\n[PASS] All Wave 2 Neon 5 dual-mode (nputx0 & nputx1) CI gates passed.")
+    print("\n[PASS] All Wave 3 CI Gate Fortress checks passed.")
     return 0
 
 

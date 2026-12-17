@@ -14,7 +14,7 @@
 
 use npu_hal_iface::{CacheOps, CycleCounter, MmioOps};
 
-use crate::ecn::{try_mark_ce, EcnResult};
+use crate::ecn::EcnResult;
 use crate::mib::{aqm_pi2_step, aqm_rand16, read_aqm_ctl, AqmCtl};
 
 /// Number of STA WCID slots (`1024`, validated strictly `< STA_Q_STAS`).
@@ -105,8 +105,11 @@ pub struct StaQCfg {
     pub ctl: AqmCtl,
     pub mode: StaQMode,
     pub frame_limit: u16,
+    /// L4S step marking threshold (~1 ms = 11 ticks; `ClankerNPU`: `l4s_step`).
     pub delay_target_ticks: u16,
+    /// Standing-queue delay threshold & PI2 target (~10 ms = 110 ticks; `ClankerNPU`: `delay` / `pi2_target`).
     pub delay_max_ticks: u16,
+    pub pi2_target_ticks: u16,
     pub interval_ticks: u16,
     pub min_q: u16,
     pub small_len: u32,
@@ -128,6 +131,7 @@ impl StaQCfg {
             frame_limit: STA_Q_DEFAULT_LIMIT,
             delay_target_ticks: STA_Q_DEFAULT_L4S_STEP_TICKS,
             delay_max_ticks: STA_Q_DEFAULT_DELAY_TICKS,
+            pi2_target_ticks: STA_Q_DEFAULT_DELAY_TICKS,
             interval_ticks: STA_Q_DEFAULT_INTERVAL_TICKS,
             min_q: STA_Q_DEFAULT_MIN_Q,
             small_len: STA_Q_DEFAULT_SMALL,
@@ -178,7 +182,7 @@ impl StaQEngine {
     }
 
     /// Snapshot `MIB13` once at batch entry (zero per-frame MMIO).
-    #[inline(always)]
+    #[inline(never)]
     pub fn snapshot_cfg<H: MmioOps + CacheOps>(
         hal: &H,
         sta_q41_base: u32,
@@ -187,6 +191,13 @@ impl StaQEngine {
     ) -> StaQCfg {
         let ctl = read_aqm_ctl(hal);
         StaQCfg::new(sta_q41_base, buf_state_base, ctl, mode)
+    }
+
+    /// Lightweight `MIB13` control snapshot (4 B register return, zero stack frame)
+    /// for tight S0 hot loops that construct `StaQCfg` only on the active cold path.
+    #[inline(never)]
+    pub fn snapshot_ctl<H: MmioOps + CacheOps>(hal: &H) -> AqmCtl {
+        read_aqm_ctl(hal)
     }
 
     #[inline(always)]
@@ -248,6 +259,9 @@ impl StaQEngine {
         let sent_tick = (tokts >> 16) as u16;
         let age = now_tick.wrapping_sub(sent_tick);
         if age >= STA_Q_PROBE_LOST {
+            // Clear stale lost probe so subsequent packets do not keep reading mcycle
+            // (`ClankerNPU/npu_sta_q.c:338`).
+            hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
             last_delay
         } else if age > last_delay {
             age
@@ -258,11 +272,13 @@ impl StaQEngine {
 
     /// Evaluate per-frame STA-QLimit / AQM decision (`npu_sta_q.c`: `sta_q_decide`).
     ///
+    /// - Fast-path guard stays inline (3 instructions when disabled); active PI2/CoDel/ECN
+    ///   logic is `#[inline(never)]` so `.text.hot` remains lean.
     /// - Rejects out-of-range `wcid >= 1024` safely (Pass).
     /// - Protects small control/ACK frames (`pkt_len <= small_len`) from standing-queue drops.
     /// - Tracks `above` / `next` / `count` standing-queue CoDel pacing + PI2 probability.
     /// - `EcnResult::AlreadyCe` returns `Pass` without double-counting `marks_ecn`.
-    #[inline]
+    #[inline(always)]
     pub fn check_enqueue<H: MmioOps + CycleCounter>(
         &mut self,
         hal: &H,
@@ -274,7 +290,63 @@ impl StaQEngine {
         if !cfg.ctl.enabled() || cfg.sta_q41_base == 0 || (wcid as u32) >= STA_Q_STAS {
             return StaQDecision::Pass;
         }
+        self.check_enqueue_active(hal, cfg, wcid, pkt_addr, pkt_len)
+    }
 
+    /// Register-only fast-path wrapper that avoids materializing `StaQCfg` on the caller's stack.
+    #[inline(always)]
+    pub fn check_enqueue_with_ctl<H: MmioOps + CycleCounter>(
+        &mut self,
+        hal: &H,
+        sta_q41_base: u32,
+        buf_state_base: u32,
+        ctl: AqmCtl,
+        mode: StaQMode,
+        wcid: u16,
+        pkt_addr: u32,
+        pkt_len: u32,
+    ) -> StaQDecision {
+        if !ctl.enabled() || sta_q41_base == 0 || (wcid as u32) >= STA_Q_STAS {
+            return StaQDecision::Pass;
+        }
+        self.check_enqueue_active_with_ctl(
+            hal,
+            sta_q41_base,
+            buf_state_base,
+            ctl,
+            mode,
+            wcid,
+            pkt_addr,
+            pkt_len,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_enqueue_active_with_ctl<H: MmioOps + CycleCounter>(
+        &mut self,
+        hal: &H,
+        sta_q41_base: u32,
+        buf_state_base: u32,
+        ctl: AqmCtl,
+        mode: StaQMode,
+        wcid: u16,
+        pkt_addr: u32,
+        pkt_len: u32,
+    ) -> StaQDecision {
+        let cfg = StaQCfg::new(sta_q41_base, buf_state_base, ctl, mode);
+        self.check_enqueue_active(hal, &cfg, wcid, pkt_addr, pkt_len)
+    }
+
+    #[inline(never)]
+    fn check_enqueue_active<H: MmioOps + CycleCounter>(
+        &mut self,
+        hal: &H,
+        cfg: &StaQCfg,
+        wcid: u16,
+        pkt_addr: u32,
+        pkt_len: u32,
+    ) -> StaQDecision {
         let inflight = Self::inflight(hal, cfg.sta_q41_base, wcid);
 
         // 1. Hard frame-count ceiling (`FrameLimit` or `Hybrid`).
@@ -286,91 +358,184 @@ impl StaQEngine {
             return StaQDecision::DropFrameLimit;
         }
 
-        // 2. Delay limit & CoDel/PI2 ECN/drop (`DelayLimit` or `Hybrid`).
-        if matches!(cfg.mode, StaQMode::DelayLimit | StaQMode::Hybrid) && inflight >= cfg.min_q {
-            let delay = Self::delay_ticks(hal, cfg.sta_q41_base, wcid);
-            let now_tick = (hal.mcycle() >> STA_Q_TICK_SHIFT) as u16;
-            let aqm_base = Self::aqm_addr(cfg.sta_q41_base, wcid);
+        // 2. Delay limit & DualPI2 / CoDel ECN + drop (`DelayLimit` or `Hybrid`),
+        //    mirroring `ClankerNPU/npu_sta_q.c:372-463` with zero division.
+        let delay_mode = matches!(cfg.mode, StaQMode::DelayLimit | StaQMode::Hybrid);
+        if !delay_mode {
+            return StaQDecision::Pass;
+        }
 
-            // Update per-STA PI2 state (clamped i16 error, shift-only).
-            let old_prob = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF));
-            let prev_err = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF)) as i16;
-            let err = (delay as i32).wrapping_sub(cfg.delay_target_ticks as i32);
-            let (new_prob, clamped_err) = aqm_pi2_step(old_prob, err, prev_err);
-            hal.write16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF), new_prob);
-            hal.write16(
-                aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF),
-                clamped_err as u16,
-            );
+        let need_delay = cfg.ctl.sta_ecn() || (cfg.delay_max_ticks != 0 && inflight >= cfg.min_q);
+        let delay = if need_delay {
+            Self::delay_ticks(hal, cfg.sta_q41_base, wcid)
+        } else {
+            0
+        };
+        let aqm_base = Self::aqm_addr(cfg.sta_q41_base, wcid);
+        let above = cfg.delay_max_ticks != 0 && inflight >= cfg.min_q && delay >= cfg.delay_max_ticks;
+        let l4s_step_hit = inflight >= 1 && delay >= cfg.delay_target_ticks;
 
-            // Standing-queue tracking (`above`, `next`, `count`, `flags`).
-            let mut flags = hal.read8(aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF));
-            if delay >= cfg.delay_max_ticks {
-                if (flags & STA_Q_FLAG_ABOVE) == 0 {
-                    flags |= STA_Q_FLAG_ABOVE;
-                    hal.write16(
-                        aqm_base.wrapping_add(STA_Q_AQM_ABOVE_OFF),
-                        now_tick.wrapping_add(cfg.interval_ticks),
-                    );
-                    hal.write8(aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF), flags);
-                }
-                // L4S / ECN marking applies immediately once delay >= delay_max_ticks.
-                if cfg.ctl.sta_ecn() {
-                    match try_mark_ce(hal, pkt_addr, pkt_len, cfg.ctl.classic_ecn()) {
-                        EcnResult::MarkedL4s | EcnResult::MarkedClassic => {
-                            self.marks_ecn = self.marks_ecn.wrapping_add(1);
-                            return StaQDecision::MarkedEcn;
-                        }
-                        EcnResult::AlreadyCe => return StaQDecision::Pass,
-                        EcnResult::NotEligible => {}
-                    }
-                }
-                // Protect small control/ACK frames (`pkt_len <= small_len`) from delay drop.
-                if cfg.ctl.sta_drop() && pkt_len > cfg.small_len {
-                    let above_ts = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_ABOVE_OFF));
-                    let standing = (now_tick.wrapping_sub(above_ts) as i16) >= 0
-                        || cfg.interval_ticks == 0;
-                    if standing {
-                        let cnt = hal
-                            .read16(aqm_base.wrapping_add(STA_Q_AQM_COUNT_OFF))
-                            .saturating_add(1);
-                        hal.write16(aqm_base.wrapping_add(STA_Q_AQM_COUNT_OFF), cnt);
-                        hal.write8(
-                            aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF),
-                            flags | STA_Q_FLAG_DROPPING,
-                        );
-                        self.drops_delay = self.drops_delay.wrapping_add(1);
-                        return StaQDecision::DropDelayLimit;
-                    }
-                }
-            } else if (flags & (STA_Q_FLAG_ABOVE | STA_Q_FLAG_DROPPING)) != 0 {
-                hal.write8(aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF), 0);
-                hal.write16(aqm_base.wrapping_add(STA_Q_AQM_COUNT_OFF), 0);
+        if cfg.ctl.sta_ecn() {
+            let mut cur_prob = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF));
+            if above || l4s_step_hit {
+                let prev_err = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF)) as i16;
+                let err = (delay as i32).wrapping_sub(cfg.pi2_target_ticks as i32);
+                let (new_prob, clamped_err) = aqm_pi2_step(cur_prob, err, prev_err);
+                cur_prob = new_prob;
+                hal.write16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF), cur_prob);
+                hal.write16(
+                    aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF),
+                    clamped_err as u16,
+                );
             }
-
-            // Probabilistic PI2 ECN / drop (respecting small-frame protection for drops).
-            if new_prob > 0 {
-                let r = aqm_rand16(&mut self.rng_state);
-                if r < new_prob {
-                    if cfg.ctl.sta_ecn() {
-                        match try_mark_ce(hal, pkt_addr, pkt_len, cfg.ctl.classic_ecn()) {
-                            EcnResult::MarkedL4s | EcnResult::MarkedClassic => {
+            // Fast-path skip: only parse Ethernet/VLAN/PPPoE/IP header when either
+            // ECN marking is possible (`l4s_step_hit || cur_prob != 0`) or standing-queue
+            // drop is active (`above && cfg.ctl.sta_drop()`, where ECN-capable frames
+            // must be exempted from Not-ECT drop).
+            if l4s_step_hit || cur_prob != 0 || (above && cfg.ctl.sta_drop()) {
+                let u_pkt_addr = crate::ecn::to_uncached_addr(pkt_addr);
+                if let Some((ecn, loc)) = crate::ecn::classify_ecn_loc(hal, u_pkt_addr, pkt_len) {
+                    match ecn {
+                        crate::ecn::EcnCodepoint::Ect1 => {
+                            let p2 = ((cur_prob as u32) << 1).min(65_535);
+                            if (l4s_step_hit
+                                || (p2 != 0 && (aqm_rand16(&mut self.rng_state) as u32) < p2))
+                                && crate::ecn::try_mark_ce_at(hal, u_pkt_addr, loc, false)
+                                    == EcnResult::MarkedL4s
+                            {
                                 self.marks_ecn = self.marks_ecn.wrapping_add(1);
                                 return StaQDecision::MarkedEcn;
                             }
-                            EcnResult::AlreadyCe => return StaQDecision::Pass,
-                            EcnResult::NotEligible => {}
+                            return StaQDecision::Pass;
                         }
-                    }
-                    if cfg.ctl.sta_drop() && pkt_len > cfg.small_len {
-                        self.drops_aqm = self.drops_aqm.wrapping_add(1);
-                        return StaQDecision::DropAqmProb;
+                        crate::ecn::EcnCodepoint::Ect0 => {
+                            if cfg.ctl.classic_ecn() {
+                                let p = cur_prob as u32;
+                                let sq = (p * p) >> 16;
+                                if sq != 0
+                                    && (aqm_rand16(&mut self.rng_state) as u32) < sq
+                                    && crate::ecn::try_mark_ce_at(hal, u_pkt_addr, loc, true)
+                                        == EcnResult::MarkedClassic
+                                {
+                                    self.marks_ecn = self.marks_ecn.wrapping_add(1);
+                                    return StaQDecision::MarkedEcn;
+                                }
+                                return StaQDecision::Pass;
+                            }
+                            // Classic ECN off: fall through to drop/CoDel path like Not-ECT.
+                        }
+                        crate::ecn::EcnCodepoint::Ce => return StaQDecision::Pass,
+                        crate::ecn::EcnCodepoint::NotEct => {}
                     }
                 }
             }
         }
 
-        StaQDecision::Pass
+        if !cfg.ctl.sta_drop() {
+            return StaQDecision::Pass;
+        }
+        let flags = hal.read8(aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF));
+        if !above {
+            if (flags & (STA_Q_FLAG_ABOVE | STA_Q_FLAG_DROPPING)) != 0 {
+                hal.write8(aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF), 0);
+            }
+            return StaQDecision::Pass;
+        }
+        let now_tick = (hal.mcycle() >> STA_Q_TICK_SHIFT) as u16;
+        if (flags & STA_Q_FLAG_ABOVE) == 0 {
+            hal.write8(aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF), STA_Q_FLAG_ABOVE);
+            hal.write16(
+                aqm_base.wrapping_add(STA_Q_AQM_ABOVE_OFF),
+                now_tick.wrapping_add(cfg.interval_ticks),
+            );
+            return StaQDecision::Pass;
+        }
+        let above_ts = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_ABOVE_OFF));
+        if cfg.interval_ticks != 0 && (now_tick.wrapping_sub(above_ts) as i16) < 0 {
+            return StaQDecision::Pass;
+        }
+        // Protect small control/ACK frames (`pkt_len <= small_len`) from standing-queue drop.
+        if pkt_len <= cfg.small_len {
+            return StaQDecision::Pass;
+        }
+
+        // CoDel `next` / `last` / `count` pacing (`ClankerNPU/npu_sta_q.c:445-463`, zero division).
+        let mut cnt = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_COUNT_OFF));
+        let mut next_ts = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_NEXT_OFF));
+        if (flags & STA_Q_FLAG_DROPPING) != 0 {
+            if (now_tick.wrapping_sub(next_ts) as i16) < 0 {
+                return StaQDecision::Pass;
+            }
+            cnt = cnt.saturating_add(1);
+            if (now_tick.wrapping_sub(next_ts) as i16) as i32 > (cfg.interval_ticks as i32) {
+                next_ts = now_tick;
+            }
+        } else {
+            let last = hal.read8(aqm_base.wrapping_add(STA_Q_AQM_LAST_OFF)) as u16;
+            let n = cnt.saturating_sub(last);
+            let recent = ((now_tick.wrapping_sub(next_ts) as i16) as i32)
+                < ((cfg.interval_ticks as i32) << 4);
+            cnt = if n > 1 && recent { n } else { 1 };
+            let last_u8 = if cnt > 255 { 255u8 } else { cnt as u8 };
+            hal.write8(aqm_base.wrapping_add(STA_Q_AQM_LAST_OFF), last_u8);
+            hal.write8(
+                aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF),
+                flags | STA_Q_FLAG_DROPPING,
+            );
+            next_ts = now_tick;
+        }
+        let delta = Self::codel_control_law(cfg.interval_ticks, cnt);
+        hal.write16(aqm_base.wrapping_add(STA_Q_AQM_COUNT_OFF), cnt);
+        hal.write16(
+            aqm_base.wrapping_add(STA_Q_AQM_NEXT_OFF),
+            next_ts.wrapping_add(delta),
+        );
+        self.drops_delay = self.drops_delay.wrapping_add(1);
+        StaQDecision::DropDelayLimit
+    }
+
+    /// Zero-division CoDel control-law step `interval / isqrt(count)` (`ClankerNPU:461`).
+    /// Computes exact integer `isqrt(count)` via 8-step bit-by-bit root extraction (no `div`/`rem`),
+    /// then multiplies by a Q15 reciprocal table.
+    #[inline(always)]
+    pub(crate) fn codel_control_law(interval: u16, count: u16) -> u16 {
+        // RECIP_Q15[s] = round(32768 / s) for s in 1..=16 (index 0 unused).
+        const RECIP_Q15: [u16; 17] = [
+            32_768, 32_768, 16_384, 10_923, 8_192, 6_554, 5_461, 4_681, 4_096, 3_641, 3_277,
+            2_979, 2_731, 2_521, 2_341, 2_185, 2_048,
+        ];
+        if interval == 0 {
+            return 0;
+        }
+        if count <= 1 {
+            return interval;
+        }
+        // Exact integer square root of u16 `count` (result in 1..=255), zero division.
+        let mut rem = count as u32;
+        let mut root = 0u32;
+        let mut bit = 1u32 << 14;
+        while bit != 0 {
+            let trial = root + bit;
+            if rem >= trial {
+                rem -= trial;
+                root = (root >> 1) + bit;
+            } else {
+                root >>= 1;
+            }
+            bit >>= 2;
+        }
+        let s = root as usize;
+        let step = if s <= 16 {
+            ((interval as u32) * (RECIP_Q15[s] as u32)) >> 15
+        } else {
+            let hi = (s >> 4).min(16);
+            ((interval as u32) * (RECIP_Q15[hi] as u32)) >> 19
+        };
+        if step == 0 {
+            1
+        } else {
+            step as u16
+        }
     }
 
     /// Record a transmitted NPU token for `wcid`, bind `tok -> wcid` in type 28 overlay,
@@ -393,6 +558,17 @@ impl StaQEngine {
         {
             return;
         }
+        Self::record_sent_inner(hal, sta_q41_base, buf_state_base, wcid, tok);
+    }
+
+    #[inline(never)]
+    fn record_sent_inner<H: MmioOps + CycleCounter>(
+        hal: &H,
+        sta_q41_base: u32,
+        buf_state_base: u32,
+        wcid: u16,
+        tok: u16,
+    ) {
         let s_addr = Self::sent_addr(sta_q41_base, wcid);
         let sent = hal.read16(s_addr);
         hal.write16(s_addr, sent.wrapping_add(1));
@@ -430,6 +606,16 @@ impl StaQEngine {
         if sta_q41_base == 0 || buf_state_base == 0 || (tok as u32) >= STA_Q_TOKENS {
             return None;
         }
+        Self::record_done_tok_inner(hal, sta_q41_base, buf_state_base, tok)
+    }
+
+    #[inline(never)]
+    fn record_done_tok_inner<H: MmioOps + CycleCounter>(
+        hal: &H,
+        sta_q41_base: u32,
+        buf_state_base: u32,
+        tok: u16,
+    ) -> Option<u16> {
         let b_addr = buf_state_base.wrapping_add((tok as u32) << 1);
         let entry = hal.read16(b_addr);
         let wcid = (entry >> TX_BUF_WCID_SHIFT) & TX_BUF_WCID_MASK;
@@ -458,6 +644,32 @@ impl StaQEngine {
         Some(wcid)
     }
 
+    /// Initialize the entire 24 KiB (`0x6000` B) `sta_q41` Buffer SRAM table:
+    /// zeroes `sent[1024]`, `done[1024]`, and `aqm[1024]` (`0x0000..0x4000`), and
+    /// initializes all 1,024 `probe` entries (`0x4000..0x6000`) with
+    /// `tokts = STA_Q_NONE (0xFFFF)` and `delay = 0` (`pad = 0`), matching
+    /// `ClankerNPU/npu_sta_q.c:40-76`.
+    pub fn init_all<H: MmioOps>(hal: &H, sta_q41_base: u32) {
+        if sta_q41_base == 0 {
+            return;
+        }
+        let zero_words = STA_Q41_PROBE_OFF >> 2;
+        let mut i = 0u32;
+        while i < zero_words {
+            hal.write32(sta_q41_base.wrapping_add(i << 2), 0);
+            i += 1;
+        }
+        let mut wcid = 0u32;
+        while wcid < STA_Q_STAS {
+            let p_addr = sta_q41_base
+                .wrapping_add(STA_Q41_PROBE_OFF)
+                .wrapping_add(wcid.wrapping_mul(STA_Q_PROBE_STRIDE));
+            hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
+            hal.write32(p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF), 0);
+            wcid += 1;
+        }
+    }
+
     /// Initialize a STA's probe entry to `STA_Q_NONE` (`0xFFFF`) and zero counters.
     pub fn reset_sta<H: MmioOps>(hal: &H, sta_q41_base: u32, wcid: u16) {
         if sta_q41_base == 0 || (wcid as u32) >= STA_Q_STAS {
@@ -472,5 +684,78 @@ impl StaQEngine {
         let p_addr = Self::probe_addr(sta_q41_base, wcid);
         hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
         hal.write32(p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    struct CountingHal {
+        mem: RefCell<BTreeMap<u32, u8>>,
+        pkt_reads: Cell<u32>,
+    }
+    impl MmioOps for CountingHal {
+        fn read8(&self, addr: u32) -> u8 {
+            if addr >= 0x4420_0000 && addr < 0x4420_1000 {
+                self.pkt_reads.set(self.pkt_reads.get() + 1);
+            }
+            *self.mem.borrow().get(&addr).unwrap_or(&0)
+        }
+        fn write8(&self, addr: u32, val: u8) {
+            self.mem.borrow_mut().insert(addr, val);
+        }
+        fn read32(&self, addr: u32) -> u32 {
+            let b0 = self.read8(addr) as u32;
+            let b1 = self.read8(addr + 1) as u32;
+            let b2 = self.read8(addr + 2) as u32;
+            let b3 = self.read8(addr + 3) as u32;
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        }
+        fn write32(&self, addr: u32, val: u32) {
+            self.write8(addr, val as u8);
+            self.write8(addr + 1, (val >> 8) as u8);
+            self.write8(addr + 2, (val >> 16) as u8);
+            self.write8(addr + 3, (val >> 24) as u8);
+        }
+    }
+    impl CycleCounter for CountingHal {
+        fn mcycle(&self) -> u32 {
+            1000
+        }
+    }
+
+    #[test]
+    fn test_sta_q_ecn_fast_path_skips_header_parse_when_healthy() {
+        let hal = CountingHal {
+            mem: RefCell::new(BTreeMap::new()),
+            pkt_reads: Cell::new(0),
+        };
+        let sta_q41_base = 0x4410_0000u32;
+        StaQEngine::init_all(&hal, sta_q41_base);
+        let mut eng = StaQEngine::new(1);
+        let ctl = AqmCtl {
+            valid: true,
+            epoch: 1,
+            flags: crate::mib::aqm_flags::EN
+                | crate::mib::aqm_flags::STA_ECN
+                | crate::mib::aqm_flags::STA_DROP,
+        };
+        // Healthy queue (inflight=0, delay=0, prob=0): must NOT read packet header at all.
+        let dec = eng.check_enqueue_with_ctl(
+            &hal,
+            sta_q41_base,
+            0,
+            ctl,
+            StaQMode::Hybrid,
+            1,
+            0x8420_0000,
+            128,
+        );
+        assert_eq!(dec, StaQDecision::Pass);
+        assert_eq!(hal.pkt_reads.get(), 0);
     }
 }

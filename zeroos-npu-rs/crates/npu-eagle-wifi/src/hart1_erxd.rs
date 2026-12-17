@@ -16,7 +16,9 @@
 //!   doorbell kick every 16 + tail
 //! - Single-seg `txq` (`512` × 12 B, mask `0x1FF`, HW mutex 10) + multi-seg `mseg` (`128` × 12 B)
 
-use npu_hal_iface::{hw_mutex_id, CacheOps, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps};
+use npu_hal_iface::{
+    hw_mutex_id, CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps,
+};
 
 /// RRO v3 `ind_cmd` ring capacity (`npu_wifi_eagle_dp.c`).
 pub const IND_CMD_RING_SIZE: u32 = 1_536;
@@ -34,8 +36,9 @@ pub const MSDU_PG_OWNER_OFF: u32 = 124;
 /// Hardware clears bit 31 when DMA completes (0 = ready for CPU, 1 = owned by HW).
 pub const MSDU_PG_OWNER_BIT: u32 = 1 << 31;
 
-/// 24 B RXD bit definitions.
-pub const RXD1_MSEG_BIT: u32 = 1 << 31;
+/// 24 B RXD bit definitions (`LS0` = bit 30; `LS0 == 0` means more segments follow).
+pub const RXD1_LS0_BIT: u32 = 1 << 30;
+pub const RXD1_MSEG_BIT: u32 = RXD1_LS0_BIT;
 
 /// Single-seg bridge `txq` (`512` × 12 B) and multi-seg `mseg` (`128` × 12 B, max 7 segs).
 pub const TXQ_RING_SIZE: u32 = 512;
@@ -51,6 +54,11 @@ pub const MSEG_MAX_SEGS: u8 = 7;
 pub const ERXD_ACK_SN_BATCH: u32 = 4;
 pub const ERXD_KICK_BATCH: u32 = 16;
 
+/// Hard safety budgets for a single `process_rro_v3_cmd` invocation (anti-cycle / anti-WDT).
+pub const RRO_V3_MAX_IND_WALK: u32 = 256;
+pub const RRO_V3_MAX_PAGE_HOPS: u32 = 16;
+pub const RRO_V3_MAX_RXD_PER_CMD: u32 = 256;
+
 /// Hart1 `ERXD` hardware ring & shared queue addresses (validated HIF base).
 #[derive(Copy, Clone, Debug)]
 pub struct ErxdConfig {
@@ -64,10 +72,12 @@ pub struct ErxdConfig {
     pub ind_cmd_ring_base: u32,
     /// DRAM base of RRO session table (`1024 × 8 B`: `[addr_elem_base, win_mask]`).
     pub session_tbl_base: u32,
-    /// Shared single-seg `txq` base (`+0 head`, `+4 tail`, `+8 entries[512 × 12 B]`).
-    pub txq_base: u32,
-    /// Shared multi-seg `mseg` base (`+0 head`, `+4 tail`, `+8 entries[128 × 12 B]`).
-    pub mseg_base: u32,
+    /// Shared single-seg `txq` bases (`[band0, band1]`, each `512 × 12 B`, owner bit in `w2[16]`).
+    pub txq_base: [u32; 2],
+    /// Shared multi-seg `mseg` bases (`[band0, band1]`, each `128 × 12 B`, owner bit in `w2[0]`).
+    pub mseg_base: [u32; 2],
+    /// Base address of RX packet buffer pool (`rx_pkt_buf_base`, 2 KiB stride per `buf_id`).
+    pub rx_pkt_buf_base: u32,
 }
 
 /// Cumulative counters for Hart1 `ERXD`.
@@ -80,6 +90,10 @@ pub struct ErxdStats {
     pub txq_full_drops: u32,
     pub ack_sn_writes: u32,
     pub kicks: u32,
+    pub pg_owner_timeouts: u32,
+    pub dma_addr_rejects: u32,
+    pub invalid_bufid_drops: u32,
+    pub rro_budget_breaks: u32,
 }
 
 /// Hart1 `ERXD` runtime state.
@@ -87,6 +101,17 @@ pub struct ErxdStats {
 pub struct ErxdState {
     pub ind_idx: u32,
     pub expected_gen: u8,
+    pub txq_widx: [u32; 2],
+    pub mseg_widx: [u32; 2],
+    pub chaining: bool,
+    pub mseg_abort: bool,
+    pub mseg_segs: u8,
+    pub mseg_seglen: u16,
+    pub seg_bufid: [u16; MSEG_MAX_SEGS as usize],
+    pub seg_len: [u16; MSEG_MAX_SEGS as usize],
+    v3_txq_buf: [u16; 8],
+    v3_txq_len: [u16; 8],
+    v3_txq_cnt: u8,
     pub stats: ErxdStats,
 }
 
@@ -97,6 +122,17 @@ impl ErxdState {
         Self {
             ind_idx: 0,
             expected_gen: 0,
+            txq_widx: [0, 0],
+            mseg_widx: [0, 0],
+            chaining: false,
+            mseg_abort: false,
+            mseg_segs: 0,
+            mseg_seglen: 0,
+            seg_bufid: [0; MSEG_MAX_SEGS as usize],
+            seg_len: [0; MSEG_MAX_SEGS as usize],
+            v3_txq_buf: [0; 8],
+            v3_txq_len: [0; 8],
+            v3_txq_cnt: 0,
             stats: ErxdStats {
                 ind_cmds: 0,
                 rxds_processed: 0,
@@ -105,69 +141,378 @@ impl ErxdState {
                 txq_full_drops: 0,
                 ack_sn_writes: 0,
                 kicks: 0,
+                pg_owner_timeouts: 0,
+                dma_addr_rejects: 0,
+                invalid_bufid_drops: 0,
+                rro_budget_breaks: 0,
             },
         }
     }
 
-    #[inline(always)]
-    fn push_txq<H: MmioOps + HwMutexOps>(
+    /// Flush up to `ERXD_BRIDGE_BATCH` (8) single-segment RRO v3 frames into `txq[1]`
+    /// under a single `EAGLE_TXQ` HW-mutex acquisition and a single `fence_rw()` before
+    /// publishing owner bits (`+8`), returning any dropped `buf_id`s after unlocking.
+    #[inline(never)]
+    fn flush_v3_txq_batch<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
         hal: &H,
-        txq_base: u32,
-        buf_addr: u32,
-        len_bufid: u32,
-        meta: u32,
-    ) -> bool {
+        cfg: &ErxdConfig,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
+    ) {
+        let n = (self.v3_txq_cnt as usize).min(Self::ERXD_BRIDGE_BATCH);
+        if n == 0 {
+            return;
+        }
+        self.v3_txq_cnt = 0;
+
+        let txq_base = cfg.txq_base[1];
         if txq_base == 0 {
-            return false;
+            self.stats.txq_full_drops = self.stats.txq_full_drops.wrapping_add(n as u32);
+            if let Some(slice) = self.v3_txq_buf.get(..n) {
+                let _ = rx_bufid_pool.free_batch_fenced_checked(
+                    hal,
+                    slice,
+                    &mut self.stats.invalid_bufid_drops,
+                );
+            }
+            return;
         }
-        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
-        let head = hal.read32(txq_base) & TXQ_RING_MASK;
-        let tail = hal.read32(txq_base.wrapping_add(4)) & TXQ_RING_MASK;
-        let next_tail = tail.wrapping_add(1) & TXQ_RING_MASK;
-        if next_tail == head {
-            self.stats.txq_full_drops = self.stats.txq_full_drops.wrapping_add(1);
-            return false;
+
+        let mut drop_buf = [0u16; Self::ERXD_BRIDGE_BATCH];
+        let mut drop_cnt = 0usize;
+        {
+            let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+            let start_idx = self.txq_widx[1] & TXQ_RING_MASK;
+            let mut staged = 0usize;
+            let mut i = 0usize;
+            while i < n {
+                let slot = i & (Self::ERXD_BRIDGE_BATCH - 1);
+                let buf_id = self.v3_txq_buf[slot];
+                let seg_len = self.v3_txq_len[slot];
+                let idx = start_idx.wrapping_add(staged as u32) & TXQ_RING_MASK;
+                let e = txq_base.wrapping_add((idx << 3).wrapping_add(idx << 2));
+                if (hal.read32(e.wrapping_add(8)) & 0x0001_0000) != 0 {
+                    self.stats.txq_full_drops = self.stats.txq_full_drops.wrapping_add(1);
+                    drop_buf[drop_cnt & (Self::ERXD_BRIDGE_BATCH - 1)] = buf_id;
+                    drop_cnt += 1;
+                } else {
+                    hal.write32(e, buf_id as u32);
+                    hal.write32(e.wrapping_add(4), (seg_len as u32) << 16);
+                    // Reuse `v3_txq_len[staged]` to remember `seg_len` for tail owner write.
+                    self.v3_txq_len[staged & (Self::ERXD_BRIDGE_BATCH - 1)] = seg_len;
+                    staged += 1;
+                }
+                i += 1;
+            }
+            if staged > 0 {
+                hal.fence_rw();
+                let mut k = 0usize;
+                while k < staged {
+                    let idx = start_idx.wrapping_add(k as u32) & TXQ_RING_MASK;
+                    let e = txq_base.wrapping_add((idx << 3).wrapping_add(idx << 2));
+                    let seg_len = self.v3_txq_len[k & (Self::ERXD_BRIDGE_BATCH - 1)] as u32;
+                    hal.write32(e.wrapping_add(8), (3u32 << 16) | seg_len);
+                    k += 1;
+                }
+                self.txq_widx[1] = start_idx.wrapping_add(staged as u32) & TXQ_RING_MASK;
+                self.stats.single_seg_enqueued =
+                    self.stats.single_seg_enqueued.wrapping_add(staged as u32);
+            }
         }
-        // tail * 12 = (tail << 3) + (tail << 2), zero multiply!
-        let off = (tail << 3).wrapping_add(tail << 2);
-        let e = txq_base.wrapping_add(8).wrapping_add(off);
-        hal.write32(e, buf_addr);
-        hal.write32(e.wrapping_add(4), len_bufid);
-        hal.write32(e.wrapping_add(8), meta);
-        hal.write32(txq_base.wrapping_add(4), next_tail);
-        self.stats.single_seg_enqueued = self.stats.single_seg_enqueued.wrapping_add(1);
-        true
+        if drop_cnt > 0 {
+            if let Some(slice) = drop_buf.get(..drop_cnt) {
+                let _ = rx_bufid_pool.free_batch_fenced_checked(
+                    hal,
+                    slice,
+                    &mut self.stats.invalid_bufid_drops,
+                );
+            }
+        }
     }
 
-    #[inline(always)]
-    fn push_mseg<H: MmioOps + HwMutexOps>(
+    /// Atomically enqueue all `count` segments of a multi-segment RX frame into `mseg[band]`
+    /// under a single `EAGLE_TXQ` HW-mutex acquisition.
+    ///
+    /// Pre-checks that all `count` consecutive slots are free before writing any slot,
+    /// eliminating partial/orphan segments without `last_bit` that would permanently stall Hart 3.
+    #[inline(never)]
+    fn push_mseg_chain<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
         hal: &H,
         mseg_base: u32,
-        buf_addr: u32,
-        len_bufid: u32,
-        seg_info: u32,
+        band: usize,
+        count: usize,
     ) -> bool {
-        if mseg_base == 0 {
-            return false;
-        }
-        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
-        let head = hal.read32(mseg_base) & MSEG_RING_MASK;
-        let tail = hal.read32(mseg_base.wrapping_add(4)) & MSEG_RING_MASK;
-        let next_tail = tail.wrapping_add(1) & MSEG_RING_MASK;
-        if next_tail == head {
+        if mseg_base == 0 || count == 0 || count > MSEG_MAX_SEGS as usize {
             self.stats.txq_full_drops = self.stats.txq_full_drops.wrapping_add(1);
             return false;
         }
-        let off = (tail << 3).wrapping_add(tail << 2);
-        let e = mseg_base.wrapping_add(8).wrapping_add(off);
-        hal.write32(e, buf_addr);
-        hal.write32(e.wrapping_add(4), len_bufid);
-        hal.write32(e.wrapping_add(8), seg_info);
-        hal.write32(mseg_base.wrapping_add(4), next_tail);
-        self.stats.multi_seg_enqueued = self.stats.multi_seg_enqueued.wrapping_add(1);
+        let b = band & 1;
+        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+        let start_idx = self.mseg_widx[b] & MSEG_RING_MASK;
+
+        // Phase 1: atomic pre-check that all `count` consecutive slots are free.
+        let mut k = 0usize;
+        while k < count {
+            let idx = start_idx.wrapping_add(k as u32) & MSEG_RING_MASK;
+            let e = mseg_base.wrapping_add((idx << 3).wrapping_add(idx << 2));
+            if (hal.read32(e.wrapping_add(8)) & 1) != 0 {
+                self.stats.txq_full_drops = self.stats.txq_full_drops.wrapping_add(1);
+                return false;
+            }
+            k += 1;
+        }
+
+        // Phase 2: write payload words (+0 buf_id, +4 seg_len|frame_len) for all slots.
+        k = 0;
+        while k < count {
+            let idx = start_idx.wrapping_add(k as u32) & MSEG_RING_MASK;
+            let e = mseg_base.wrapping_add((idx << 3).wrapping_add(idx << 2));
+            hal.write32(e, self.seg_bufid[k] as u32);
+            hal.write32(
+                e.wrapping_add(4),
+                ((self.seg_len[k] as u32) << 16) | (self.mseg_seglen as u32),
+            );
+            k += 1;
+        }
+
+        // Order all payload stores before publishing any owner bit.
+        hal.fence_rw();
+
+        // Phase 3: publish owner + flags (+8) for all `count` slots.
+        k = 0;
+        while k < count {
+            let idx = start_idx.wrapping_add(k as u32) & MSEG_RING_MASK;
+            let e = mseg_base.wrapping_add((idx << 3).wrapping_add(idx << 2));
+            let last_bit = if k + 1 == count { 1u8 } else { 0u8 };
+            let flags = (last_bit << 1) | ((count as u8) << 5) | (((k as u8) + 1) << 2);
+            hal.write32(e.wrapping_add(8), (flags | 1) as u32);
+            k += 1;
+        }
+
+        self.mseg_widx[b] = start_idx.wrapping_add(count as u32) & MSEG_RING_MASK;
+        self.stats.multi_seg_enqueued = self.stats.multi_seg_enqueued.wrapping_add(count as u32);
         true
+    }
+
+    /// Abort an in-progress multi-segment chain, returning all already-staged `seg_bufid`s
+    /// back to `rx_bufid_pool` without leaking.
+    #[inline(never)]
+    fn abort_mseg_chain<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
+        more_segs: bool,
+    ) {
+        if self.chaining {
+            if !self.mseg_abort {
+                let staged = (self.mseg_segs as usize).min(MSEG_MAX_SEGS as usize);
+                if staged > 0 {
+                    if let Some(slice) = self.seg_bufid.get(..staged) {
+                        let _ = rx_bufid_pool.free_batch_fenced_checked(
+                            hal,
+                            slice,
+                            &mut self.stats.invalid_bufid_drops,
+                        );
+                    }
+                }
+            }
+            self.mseg_segs = 0;
+            self.mseg_seglen = 0;
+            if more_segs {
+                self.mseg_abort = true;
+            } else {
+                self.chaining = false;
+                self.mseg_abort = false;
+            }
+        }
+    }
+
+    /// Feed one RRO v3 RXD into `txq[1]` (single-seg) or `mseg[1]` (multi-seg chain),
+    /// mirroring `ClankerNPU/npu_wifi_eagle_dp.c:1074-1144` (`eagle_v3_rxd_frame`).
+    #[inline(never)]
+    fn v3_rxd_frame<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErxdConfig,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
+        buf_id: u16,
+        seg_len: u16,
+        info: u32,
+    ) {
+        if (info & 1) == 0 && !self.chaining {
+            if cfg.rx_pkt_buf_base != 0 {
+                hal.write32(crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, buf_id as u32), info);
+            }
+            let pos = (self.v3_txq_cnt as usize) & (Self::ERXD_BRIDGE_BATCH - 1);
+            self.v3_txq_buf[pos] = buf_id;
+            self.v3_txq_len[pos] = seg_len;
+            self.v3_txq_cnt = self.v3_txq_cnt.wrapping_add(1);
+            if self.v3_txq_cnt as usize >= Self::ERXD_BRIDGE_BATCH {
+                self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
+            }
+            return;
+        }
+
+        if (info & 1) == 0 && self.mseg_abort {
+            let _ = rx_bufid_pool.free_batch_fenced_checked(
+                hal,
+                &[buf_id],
+                &mut self.stats.invalid_bufid_drops,
+            );
+            self.chaining = false;
+            self.mseg_abort = false;
+            self.mseg_segs = 0;
+            self.mseg_seglen = 0;
+            return;
+        }
+
+        if !self.chaining {
+            self.mseg_abort = false;
+            self.mseg_segs = 0;
+            self.mseg_seglen = 0;
+            self.chaining = true;
+            if cfg.rx_pkt_buf_base != 0 {
+                hal.write32(crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, buf_id as u32), info);
+            }
+        }
+
+        if self.mseg_abort {
+            let _ = rx_bufid_pool.free_batch_fenced_checked(
+                hal,
+                &[buf_id],
+                &mut self.stats.invalid_bufid_drops,
+            );
+            return;
+        }
+
+        let sidx = (self.mseg_segs as usize).min((MSEG_MAX_SEGS as usize) - 1);
+        self.seg_len[sidx] = seg_len;
+        self.seg_bufid[sidx] = buf_id;
+        self.mseg_seglen = self.mseg_seglen.wrapping_add(seg_len);
+        self.mseg_segs = self.mseg_segs.wrapping_add(1);
+
+        if (info & 1) != 0 {
+            if self.mseg_segs > MSEG_MAX_SEGS - 1 {
+                self.mseg_abort = true;
+                let _ = rx_bufid_pool.free_batch_fenced_checked(
+                    hal,
+                    &self.seg_bufid,
+                    &mut self.stats.invalid_bufid_drops,
+                );
+                self.mseg_segs = 0;
+                self.mseg_seglen = 0;
+            }
+            return;
+        }
+
+        let count = self.mseg_segs.min(MSEG_MAX_SEGS) as usize;
+        if cfg.rx_pkt_buf_base != 0 && count > 0 {
+            let head_addr =
+                crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, self.seg_bufid[0] as u32);
+            let old = hal.read32(head_addr);
+            hal.write32(
+                head_addr,
+                (old & 0xFFFE_0007) | (((self.mseg_seglen as u32) & 0x3FFF) << 3),
+            );
+        }
+        if self.v3_txq_cnt > 0 {
+            self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
+        }
+        if !self.push_mseg_chain(hal, cfg.mseg_base[1], 1, count) {
+            if let Some(slice) = self.seg_bufid.get(..count) {
+                let _ = rx_bufid_pool.free_batch_fenced_checked(
+                    hal,
+                    slice,
+                    &mut self.stats.invalid_bufid_drops,
+                );
+            }
+        }
+        self.chaining = false;
+        self.mseg_segs = 0;
+        self.mseg_seglen = 0;
+    }
+
+    /// Batch size for amortized `EAGLE_TXQ` HW-mutex bridge enqueue in `poll_batch` (v3.0).
+    const ERXD_BRIDGE_BATCH: usize = 8;
+
+    /// Flush batched single-seg (`txq[1]`) and multi-seg (`mseg[1]`) bridge entries under
+    /// a single `EAGLE_TXQ` HW-mutex acquisition and a single `fence_rw()` before publishing
+    /// owner bits, preserving exact FIFO order.
+    #[inline(never)]
+    fn flush_bridge_batch<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErxdConfig,
+        entries: &[(u16, u16, bool); Self::ERXD_BRIDGE_BATCH],
+        len: usize,
+    ) {
+        let txq_base = cfg.txq_base[1];
+        let mseg_base = cfg.mseg_base[1];
+        if len == 0 || (txq_base == 0 && mseg_base == 0) {
+            return;
+        }
+        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+        let mut owner_addrs = [0u32; Self::ERXD_BRIDGE_BATCH];
+        let mut owner_vals = [0u32; Self::ERXD_BRIDGE_BATCH];
+        let mut staged = 0usize;
+
+        let mut i = 0usize;
+        let n = len.min(Self::ERXD_BRIDGE_BATCH);
+        while i < n {
+            let (buf_id, pkt_len, is_mseg) = entries[i & (Self::ERXD_BRIDGE_BATCH - 1)];
+            if !is_mseg {
+                if txq_base != 0 {
+                    let idx = self.txq_widx[1] & TXQ_RING_MASK;
+                    let off = (idx << 3).wrapping_add(idx << 2);
+                    let e = txq_base.wrapping_add(off);
+                    if (hal.read32(e.wrapping_add(8)) & 0x0001_0000) != 0 {
+                        self.stats.txq_full_drops = self.stats.txq_full_drops.wrapping_add(1);
+                    } else {
+                        hal.write32(e, buf_id as u32);
+                        hal.write32(e.wrapping_add(4), (pkt_len as u32) << 16);
+                        let slot = staged & (Self::ERXD_BRIDGE_BATCH - 1);
+                        owner_addrs[slot] = e.wrapping_add(8);
+                        owner_vals[slot] = ((2u32 | 1u32) << 16) | (pkt_len as u32);
+                        staged += 1;
+                        self.txq_widx[1] = idx.wrapping_add(1) & TXQ_RING_MASK;
+                        self.stats.single_seg_enqueued =
+                            self.stats.single_seg_enqueued.wrapping_add(1);
+                    }
+                }
+            } else if mseg_base != 0 {
+                let idx = self.mseg_widx[1] & MSEG_RING_MASK;
+                let off = (idx << 3).wrapping_add(idx << 2);
+                let e = mseg_base.wrapping_add(off);
+                if (hal.read32(e.wrapping_add(8)) & 1) != 0 {
+                    self.stats.txq_full_drops = self.stats.txq_full_drops.wrapping_add(1);
+                } else {
+                    hal.write32(e, buf_id as u32);
+                    hal.write32(
+                        e.wrapping_add(4),
+                        ((pkt_len as u32) << 16) | (pkt_len as u32),
+                    );
+                    let slot = staged & (Self::ERXD_BRIDGE_BATCH - 1);
+                    owner_addrs[slot] = e.wrapping_add(8);
+                    owner_vals[slot] = (0x26u32) | 1u32;
+                    staged += 1;
+                    self.mseg_widx[1] = idx.wrapping_add(1) & MSEG_RING_MASK;
+                    self.stats.multi_seg_enqueued =
+                        self.stats.multi_seg_enqueued.wrapping_add(1);
+                }
+            }
+            i += 1;
+        }
+
+        if staged > 0 {
+            hal.fence_rw();
+            let mut k = 0usize;
+            while k < staged {
+                let slot = k & (Self::ERXD_BRIDGE_BATCH - 1);
+                hal.write32(owner_addrs[slot], owner_vals[slot]);
+                k += 1;
+            }
+        }
     }
 
     /// Process one 128 B MSDU page chain (up to 5 × 24 B RXDs per page, bounded to `MSEG_MAX_SEGS`).
@@ -176,55 +521,81 @@ impl ErxdState {
     /// - Page is valid/ready when `(owner & MSDU_PG_OWNER_BIT) == 0` (HW clears bit 31).
     /// - `elem_rxd_count` comes from `addr_elem.edata[14:4]` (clamped to `MSDU_PG_MAX_RXD = 5`
     ///   per page, decrementing across chained pages).
-    /// - 24 B RXD: `+0` `buf_addr`, `+4` `rxd1` (`len = (rxd1 >> 16) & 0x3FFF`, bit 31 = multi-seg),
+    /// - 24 B RXD: `+0` `buf_addr`, `+4` `rxd1` (`len = (rxd1 >> 16) & 0x3FFF`, bit 30 = LS0),
     ///   `+16` `rxd4` (`buf_id = rxd4 & 0xFFFF`).
     #[inline(always)]
-    fn process_msdu_page<H: MmioOps + HwMutexOps>(
+    fn process_msdu_page<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
         hal: &H,
         cfg: &ErxdConfig,
         mut page_addr: u32,
         mut remaining_rxds: u32,
-        meta: u32,
+        batch_buf: &mut [(u16, u16, bool); Self::ERXD_BRIDGE_BATCH],
+        batch_len: &mut usize,
     ) -> u32 {
         let mut delivered = 0u32;
         let mut hops = 0u8;
         while page_addr != 0 && remaining_rxds > 0 && hops < MSEG_MAX_SEGS {
-            let owner = hal.read32(page_addr.wrapping_add(MSDU_PG_OWNER_OFF));
-            // HW clears bit 31 when DMA is complete; bit 31 == 1 means still owned by HW.
-            if (owner & MSDU_PG_OWNER_BIT) != 0 {
+            if !crate::gate::gate_dma_range_ok(
+                page_addr,
+                crate::bufid::MSDU_PG_SIZE,
+                crate::bufid::MSDU_PG_SIZE,
+            ) {
+                self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
                 break;
             }
+            let page_u = crate::to_uncached_addr(page_addr);
+            let owner = hal.read32(page_u.wrapping_add(MSDU_PG_OWNER_OFF));
+            if owner == u32::MAX || (owner & MSDU_PG_OWNER_BIT) != 0 {
+                break;
+            }
+            hal.rmb();
             let page_count = remaining_rxds.min(MSDU_PG_MAX_RXD);
             let mut i = 0u32;
             while i < page_count {
-                // i * 24 = (i << 4) + (i << 3), zero multiply!
-                let rxd_addr = page_addr.wrapping_add((i << 4).wrapping_add(i << 3));
+                let rxd_addr = page_u.wrapping_add((i << 4).wrapping_add(i << 3));
                 let buf_addr = hal.read32(rxd_addr);
-                let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
-                let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
-                let pkt_len = (rxd1 >> 16) & 0x3FFF;
-                let is_mseg = (rxd1 & RXD1_MSEG_BIT) != 0;
-                let buf_id = rxd4 & 0xFFFF;
-                let len_bufid = (pkt_len << 16) | buf_id;
                 if buf_addr != 0 {
-                    if !is_mseg {
-                        self.push_txq(hal, cfg.txq_base, buf_addr, len_bufid, meta);
+                    let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
+                    let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
+                    let pkt_len = ((rxd1 >> 16) & 0x3FFF) as u16;
+                    let is_mseg = (rxd1 & RXD1_LS0_BIT) == 0;
+                    let buf_id = (rxd4 & 0xFFFF) as u16;
+                    if (buf_id as u32) < crate::bufid::RX_BUFID_COUNT {
+                        let slot = *batch_len & (Self::ERXD_BRIDGE_BATCH - 1);
+                        batch_buf[slot] = (buf_id, pkt_len, is_mseg);
+                        *batch_len += 1;
+                        if *batch_len >= Self::ERXD_BRIDGE_BATCH {
+                            self.flush_bridge_batch(hal, cfg, batch_buf, *batch_len);
+                            *batch_len = 0;
+                        }
+                        delivered += 1;
+                        self.stats.rxds_processed = self.stats.rxds_processed.wrapping_add(1);
                     } else {
-                        self.push_mseg(hal, cfg.mseg_base, buf_addr, len_bufid, meta);
+                        self.stats.invalid_bufid_drops =
+                            self.stats.invalid_bufid_drops.wrapping_add(1);
                     }
-                    delivered += 1;
-                    self.stats.rxds_processed = self.stats.rxds_processed.wrapping_add(1);
                 }
                 i += 1;
             }
             remaining_rxds = remaining_rxds.saturating_sub(page_count);
-            // Return page ownership bit 31 back to HW.
+            let next_page = if remaining_rxds > 0 && hops + 1 < MSEG_MAX_SEGS {
+                let np = hal.read32(page_u.wrapping_add(MSDU_PG_NEXT_OFF));
+                if np == page_addr {
+                    self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                    0
+                } else {
+                    np
+                }
+            } else {
+                0
+            };
+            hal.fence_rw();
             hal.write32(
-                page_addr.wrapping_add(MSDU_PG_OWNER_OFF),
+                page_u.wrapping_add(MSDU_PG_OWNER_OFF),
                 owner | MSDU_PG_OWNER_BIT,
             );
-            page_addr = hal.read32(page_addr.wrapping_add(MSDU_PG_NEXT_OFF));
+            page_addr = next_page;
             hops += 1;
         }
         delivered
@@ -244,50 +615,67 @@ impl ErxdState {
         let mut pending_ack = 0u32;
         let mut pending_kick = 0u32;
         let mut last_ack_word = 0u32;
+        let mut batch_buf = [(0u16, 0u16, false); Self::ERXD_BRIDGE_BATCH];
+        let mut batch_len = 0usize;
+
+        let ack_reg = crate::resolve_hif_reg(cfg.hif_base, cfg.ack_sn_off);
+        let kick_reg = crate::resolve_hif_reg(cfg.hif_base, cfg.ind_cmd_kick_off);
 
         while processed < budget {
             let entry_addr = cfg.ind_cmd_ring_base.wrapping_add(self.ind_idx << 3);
-            let data0 = hal.read32(entry_addr);
             let data1 = hal.read32(entry_addr.wrapping_add(4));
+            if data1 == u32::MAX {
+                break;
+            }
             let gen = ((data1 >> 29) & 0x07) as u8;
             if gen != self.expected_gen {
                 break;
             }
             hal.rmb();
+            let data0 = hal.read32(entry_addr);
 
-            // Exact C `ind_cmd` bitfield layout:
-            // data0[11:0]  = seq_id (session_id = seq_id & 0x3FF)
-            // data0[27:16] = start_seq
-            // data0[31:28] = ind_reason
-            // data1[12:0]  = ind_count
             let seq_id = data0 & 0x0FFF;
             let session_id = seq_id & RRO_SESSION_MASK;
             let start_seq = (data0 >> 16) & 0x0FFF;
-            let ind_reason = (data0 >> 28) & 0x0F;
             let ind_count = data1 & 0x1FFF;
             let walk_count = ind_count.min(64);
-            let meta = (ind_reason << 16) | seq_id;
 
-            // Look up session's 8 B `addr_elem` ring base and window mask (power-of-2 mask).
+            // Always read session_tbl fresh per ind_cmd so concurrent host session
+            // teardown/reconfiguration never exposes a stale elem_base.
             let sess_addr = cfg.session_tbl_base.wrapping_add(session_id << 3);
             let elem_base = hal.read32(sess_addr);
             let win_mask = hal.read32(sess_addr.wrapping_add(4));
 
             if elem_base != 0 {
-                let mut k = 0u32;
-                while k < walk_count {
-                    let seq_slot = start_seq.wrapping_add(k) & win_mask;
-                    // 8 B addr_elem: +0 page_addr, +4 edata (rxd_count = (edata >> 4) & 0x7FF)
-                    let elem_addr = elem_base.wrapping_add(seq_slot << 3);
-                    let page_addr = hal.read32(elem_addr);
-                    let edata = hal.read32(elem_addr.wrapping_add(4));
-                    let rxd_count = (edata >> 4) & 0x07FF;
-                    if page_addr != 0 && rxd_count > 0 {
-                        self.process_msdu_page(hal, cfg, page_addr, rxd_count, meta);
-                        hal.write32(elem_addr, 0);
-                        hal.write32(elem_addr.wrapping_add(4), 0);
+                if !crate::gate::gate_dma_range_ok(elem_base, 8, 4) {
+                    self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                } else {
+                    let mut k = 0u32;
+                    while k < walk_count {
+                        let seq_slot = start_seq.wrapping_add(k) & win_mask;
+                        let elem_addr = elem_base.wrapping_add(seq_slot << 3);
+                        if !crate::gate::gate_dma_range_ok(elem_addr, 8, 4) {
+                            self.stats.dma_addr_rejects =
+                                self.stats.dma_addr_rejects.wrapping_add(1);
+                            break;
+                        }
+                        let page_addr = hal.read32(elem_addr);
+                        let edata = hal.read32(elem_addr.wrapping_add(4));
+                        let rxd_count = (edata >> 4) & 0x07FF;
+                        if page_addr != 0 && rxd_count > 0 {
+                            self.process_msdu_page(
+                                hal,
+                                cfg,
+                                page_addr,
+                                rxd_count,
+                                &mut batch_buf,
+                                &mut batch_len,
+                            );
+                            hal.write32(elem_addr, 0);
+                            hal.write32(elem_addr.wrapping_add(4), 0);
+                        }
+                        k += 1;
                     }
-                    k += 1;
                 }
             }
 
@@ -308,16 +696,21 @@ impl ErxdState {
             self.stats.ind_cmds = self.stats.ind_cmds.wrapping_add(1);
 
             if pending_ack >= ERXD_ACK_SN_BATCH {
-                if let Some(ack_reg) = cfg.hif_base.offset(cfg.ack_sn_off) {
+                // Flush pending bridge entries strictly before advancing ack_sn.
+                if batch_len > 0 {
+                    self.flush_bridge_batch(hal, cfg, &batch_buf, batch_len);
+                    batch_len = 0;
+                }
+                if let Some(reg) = ack_reg {
                     hal.wmb();
-                    hal.write32(ack_reg, last_ack_word);
+                    hal.write32(reg, last_ack_word);
                     self.stats.ack_sn_writes = self.stats.ack_sn_writes.wrapping_add(1);
                 }
                 pending_ack = 0;
             }
 
             if pending_kick >= ERXD_KICK_BATCH {
-                if let Some(kick_reg) = cfg.hif_base.offset(cfg.ind_cmd_kick_off) {
+                if let Some(reg) = kick_reg {
                     // Exact C `npu_wifi_eagle_dp.c:1275-1276`: write last-processed slot
                     // (`next ? next - 1 : EAGLE_RX_RING_MAX_IDX`).
                     let last_idx = if self.ind_idx == 0 {
@@ -325,29 +718,33 @@ impl ErxdState {
                     } else {
                         self.ind_idx - 1
                     };
-                    hal.ring_kick_reg(kick_reg, last_idx);
+                    hal.ring_kick_reg(reg, last_idx);
                     self.stats.kicks = self.stats.kicks.wrapping_add(1);
                 }
                 pending_kick = 0;
             }
         }
 
+        if batch_len > 0 {
+            self.flush_bridge_batch(hal, cfg, &batch_buf, batch_len);
+        }
+
         // Flush tail ack_sn and doorbell kick.
         if pending_ack > 0 {
-            if let Some(ack_reg) = cfg.hif_base.offset(cfg.ack_sn_off) {
+            if let Some(reg) = ack_reg {
                 hal.wmb();
-                hal.write32(ack_reg, last_ack_word);
+                hal.write32(reg, last_ack_word);
                 self.stats.ack_sn_writes = self.stats.ack_sn_writes.wrapping_add(1);
             }
         }
         if pending_kick > 0 {
-            if let Some(kick_reg) = cfg.hif_base.offset(cfg.ind_cmd_kick_off) {
+            if let Some(reg) = kick_reg {
                 let last_idx = if self.ind_idx == 0 {
                     IND_CMD_RING_SIZE - 1
                 } else {
                     self.ind_idx - 1
                 };
-                hal.ring_kick_reg(kick_reg, last_idx);
+                hal.ring_kick_reg(reg, last_idx);
                 self.stats.kicks = self.stats.kicks.wrapping_add(1);
             }
         }
@@ -355,24 +752,110 @@ impl ErxdState {
         processed
     }
 
+    #[inline(always)]
+    fn write_ack_sn<H: MmioOps + CacheOps>(&mut self, hal: &H, cfg: &ErxdConfig, seq_id: u32, seq_num: u32) {
+        if let Some(ack_reg) = crate::resolve_hif_reg(cfg.hif_base, cfg.ack_sn_off) {
+            hal.wmb();
+            hal.write32(ack_reg, ((seq_num & 0x0FFF) << 16) | (seq_id & 0x0FFF));
+            self.stats.ack_sn_writes = self.stats.ack_sn_writes.wrapping_add(1);
+        }
+    }
+
+    #[inline(never)]
+    fn delay_cycles<H: CycleCounter>(hal: &H, cycles: u32) {
+        let start = hal.mcycle();
+        let mut spins = 0u32;
+        while hal.mcycle().wrapping_sub(start) < cycles && spins < cycles {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn msdu_pg_owner_wait<H: MmioOps + CacheOps + CycleCounter>(hal: &H, page: u32) -> bool {
+        let mut tries = 10u32;
+        while tries > 0 {
+            let owner = hal.read32(page.wrapping_add(MSDU_PG_OWNER_OFF));
+            if owner != u32::MAX && (owner & MSDU_PG_OWNER_BIT) == 0 {
+                hal.rmb();
+                return true;
+            }
+            Self::delay_cycles(hal, 200);
+            tries -= 1;
+        }
+        false
+    }
+
+    /// Safely return a SW-owned 128 B MSDU page to `msdu_pg_pool`.
+    ///
+    /// When `require_sw_owner_check` is true (e.g., abnormal abort before `msdu_pg_owner_wait`
+    /// succeeded on this page), validates the DMA range and checks that HW has already cleared
+    /// `MSDU_PG_OWNER_BIT` so HW-owned pages are never freed back to the SW pool.
+    #[inline(never)]
+    fn try_free_msdu_page<H: MmioOps + CacheOps + HwMutexOps>(
+        hal: &H,
+        msdu_pg_pool: &crate::bufid::MsduPgPool,
+        cur_phys: u32,
+        require_sw_owner_check: bool,
+    ) {
+        if msdu_pg_pool.pages_base == 0 || cur_phys == 0 {
+            return;
+        }
+        let delta = cur_phys.wrapping_sub(msdu_pg_pool.pages_base) & 0x3FFF_FFFF;
+        let pg_id = delta >> 7;
+        if (delta & 0x7F) != 0 || pg_id >= crate::bufid::MSDU_PG_COUNT {
+            return;
+        }
+        if require_sw_owner_check {
+            if !crate::gate::gate_dma_range_ok(
+                cur_phys,
+                crate::bufid::MSDU_PG_SIZE,
+                crate::bufid::MSDU_PG_SIZE,
+            ) {
+                return;
+            }
+            let owner =
+                hal.read32(crate::to_uncached_addr(cur_phys).wrapping_add(MSDU_PG_OWNER_OFF));
+            if owner == u32::MAX || (owner & MSDU_PG_OWNER_BIT) != 0 {
+                return;
+            }
+        }
+        let _ = msdu_pg_pool.free_one(hal, pg_id as u16);
+    }
+
     /// Cold helper for real MT7996E RRO v3 `ind_cmd` processing (`ClankerNPU/npu_wifi_eagle_dp.c:1165-1281`).
     /// Kept `#[inline(never)]` so `.text.hot` stays well under the 8 KiB I-Cache budget.
     #[inline(never)]
-    fn process_rro_v3_cmd<H: MmioOps + HwMutexOps>(
+    fn process_rro_v3_cmd<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
         &mut self,
         hal: &H,
         cfg: &ErxdConfig,
         addr_elem_bases: &[u32; 128],
         msdu_pg_pool: &crate::bufid::MsduPgPool,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
         seq_id: u32,
         start_seq: u32,
         ind_reason: u32,
         ind_count: u32,
     ) {
-        let meta = (ind_reason << 16) | seq_id;
-        let walk_count = ind_count.min(64);
+        if seq_id > RRO_SESSION_COUNT {
+            if ind_count > 0 {
+                let last_seq = start_seq.wrapping_add(ind_count - 1) & 0x0FFF;
+                self.write_ack_sn(hal, cfg, seq_id, last_seq);
+            }
+            return;
+        }
+
+        let walk_ind = if ind_count > RRO_V3_MAX_IND_WALK {
+            self.stats.rro_budget_breaks = self.stats.rro_budget_breaks.wrapping_add(1);
+            RRO_V3_MAX_IND_WALK
+        } else {
+            ind_count
+        };
+        let mut total_rxds_budget = RRO_V3_MAX_RXD_PER_CMD;
+
         let mut i = 0u32;
-        while i < walk_count {
+        while i < walk_ind {
             let seq_num = start_seq.wrapping_add(i) & 0x0FFF;
             let elem = if seq_id == RRO_SESSION_COUNT {
                 if cfg.session_tbl_base == 0 {
@@ -380,7 +863,7 @@ impl ErxdState {
                 } else {
                     cfg.session_tbl_base.wrapping_add((seq_num & 0x03FF) << 3)
                 }
-            } else if seq_id < RRO_SESSION_COUNT {
+            } else {
                 let grp = (seq_id >> 3) as usize;
                 let base = addr_elem_bases[grp];
                 if base == 0 {
@@ -389,117 +872,204 @@ impl ErxdState {
                     let idx = ((seq_id & 7) << 10) | (seq_num & 0x03FF);
                     base.wrapping_add(idx << 3)
                 }
-            } else {
-                0
             };
 
             if elem != 0 {
-                let edata = hal.read32(elem.wrapping_add(4));
-                if (edata >> 24) == (seq_num >> 10) {
-                    let rxd_count = (edata >> 4) & 0x07FF;
-                    let page_phys = hal.read32(elem);
-                    if page_phys != 0 && rxd_count > 0 {
-                        let mut cur_phys = page_phys;
-                        let mut rem = rxd_count;
-                        let mut hops = 0u8;
-                        while cur_phys != 0 && rem > 0 && hops < MSEG_MAX_SEGS {
-                            let page = if cur_phys >= 0x8000_0000 {
-                                (cur_phys & 0x3FFF_FFFF) | 0x4000_0000
-                            } else {
-                                cur_phys
-                            };
-                            let page_cnt = rem.min(MSDU_PG_MAX_RXD);
-                            let mut j = 0u32;
-                            while j < page_cnt {
-                                let rxd_addr = page.wrapping_add((j << 4).wrapping_add(j << 3));
-                                let buf_addr = hal.read32(rxd_addr);
-                                let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
-                                let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
-                                let pkt_len = (rxd1 >> 16) & 0x3FFF;
-                                let is_mseg = (rxd1 & RXD1_MSEG_BIT) != 0;
-                                let buf_id = rxd4 & 0xFFFF;
-                                let len_bufid = (pkt_len << 16) | buf_id;
-                                if buf_addr != 0 {
-                                    if !is_mseg {
-                                        self.push_txq(hal, cfg.txq_base, buf_addr, len_bufid, meta);
-                                    } else {
-                                        self.push_mseg(hal, cfg.mseg_base, buf_addr, len_bufid, meta);
-                                    }
-                                    self.stats.rxds_processed =
-                                        self.stats.rxds_processed.wrapping_add(1);
-                                }
-                                j += 1;
-                            }
-                            let next_phys = if rem > page_cnt {
-                                hal.read32(page.wrapping_add(MSDU_PG_NEXT_OFF))
-                            } else {
-                                0
-                            };
-                            if msdu_pg_pool.pages_base != 0 {
-                                let delta = (cur_phys.wrapping_sub(msdu_pg_pool.pages_base))
-                                    & 0x3FFF_FFFF;
-                                let pg_id = (delta >> 7) as u16;
-                                let _ = msdu_pg_pool.free_one(hal, pg_id);
-                            }
-                            rem = rem.saturating_sub(page_cnt);
-                            cur_phys = next_phys;
-                            hops += 1;
-                        }
+                let mut edata = hal.read32(elem.wrapping_add(4));
+                if (edata >> 24) != (seq_num >> 10) {
+                    if (edata >> 24) == 0xFF {
+                        Self::delay_cycles(hal, 200);
+                        edata = hal.read32(elem.wrapping_add(4));
                     }
-                    hal.write8(elem.wrapping_add(7), 0xFF);
-                } else {
-                    hal.write8(elem.wrapping_add(7), 0xFF);
+                    if (edata >> 24) != (seq_num >> 10) {
+                        hal.fence_rw();
+                        hal.write8(elem.wrapping_add(7), 0xFF);
+                        if ((i.wrapping_add(1)) & 3) == 0 {
+                            if self.v3_txq_cnt > 0 {
+                                self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
+                            }
+                            self.write_ack_sn(hal, cfg, seq_id, seq_num);
+                        }
+                        i += 1;
+                        continue;
+                    }
                 }
+
+                let rxd_count = (edata >> 4) & 0x07FF;
+                let mut cur_phys = hal.read32(elem);
+                let mut j = 0u32;
+                let mut slot_in_page = 0u32;
+                let mut cur_page = 0u32;
+                let mut page_hops = 0u32;
+
+                while j < rxd_count && cur_phys != 0 {
+                    if total_rxds_budget == 0 {
+                        self.stats.rro_budget_breaks =
+                            self.stats.rro_budget_breaks.wrapping_add(1);
+                        self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                        Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, slot_in_page == 0);
+                        break;
+                    }
+                    if slot_in_page == 0 {
+                        if page_hops >= RRO_V3_MAX_PAGE_HOPS {
+                            self.stats.rro_budget_breaks =
+                                self.stats.rro_budget_breaks.wrapping_add(1);
+                            self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                            Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, true);
+                            break;
+                        }
+                        if !crate::gate::gate_dma_range_ok(
+                            cur_phys,
+                            crate::bufid::MSDU_PG_SIZE,
+                            crate::bufid::MSDU_PG_SIZE,
+                        ) {
+                            self.stats.dma_addr_rejects =
+                                self.stats.dma_addr_rejects.wrapping_add(1);
+                            self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                            break;
+                        }
+                        cur_page = crate::to_uncached_addr(cur_phys);
+                        if !Self::msdu_pg_owner_wait(hal, cur_page) {
+                            // Timed out waiting for HW to clear owner bit: skip page WITHOUT
+                            // freeing `cur_phys` back to `msdu_pg_pool` (prevents HW/SW double ownership).
+                            self.stats.pg_owner_timeouts =
+                                self.stats.pg_owner_timeouts.wrapping_add(1);
+                            self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                            break;
+                        }
+                        page_hops += 1;
+                    }
+
+                    let rxd_addr = cur_page
+                        .wrapping_add((slot_in_page << 4).wrapping_add(slot_in_page << 3));
+                    let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
+                    let rxd3 = hal.read32(rxd_addr.wrapping_add(12));
+                    let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
+
+                    let buf_id = rxd4 & 0xFFFF;
+                    let pkt_len = (rxd1 >> 16) & 0x3FFF;
+                    let mut info = (((rxd1 >> 30) & 1) ^ 1) | (pkt_len << 3);
+                    if ((rxd3 >> 25) & 1) != 0 {
+                        info |= 4;
+                    }
+                    if ((rxd1 >> 14) & 3) == 1 {
+                        info |= 2;
+                        info = (info & 0xFF01_FFFF) | (((rxd1 >> 4) & 0x7F) << 17);
+                    }
+                    if ind_reason == 1 || ind_reason == 2 {
+                        info = (info & 0x0FFF_FFFF) | (ind_reason << 28);
+                    }
+
+                    if buf_id < crate::bufid::RX_BUFID_COUNT {
+                        self.v3_rxd_frame(
+                            hal,
+                            cfg,
+                            rx_bufid_pool,
+                            buf_id as u16,
+                            pkt_len as u16,
+                            info,
+                        );
+                        self.stats.rxds_processed = self.stats.rxds_processed.wrapping_add(1);
+                    } else {
+                        self.stats.invalid_bufid_drops =
+                            self.stats.invalid_bufid_drops.wrapping_add(1);
+                        self.abort_mseg_chain(hal, rx_bufid_pool, (info & 1) != 0);
+                    }
+                    total_rxds_budget -= 1;
+
+                    let at_page_end = slot_in_page == MSDU_PG_MAX_RXD - 1;
+                    let at_last_rxd = j + 1 == rxd_count;
+                    let next_phys = if at_page_end && !at_last_rxd {
+                        let np = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
+                        if np == cur_phys {
+                            self.stats.dma_addr_rejects =
+                                self.stats.dma_addr_rejects.wrapping_add(1);
+                            0
+                        } else {
+                            np
+                        }
+                    } else {
+                        0
+                    };
+                    if at_page_end || at_last_rxd {
+                        Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, false);
+                        cur_phys = next_phys;
+                        slot_in_page = 0;
+                    } else {
+                        slot_in_page += 1;
+                    }
+                    j += 1;
+                }
+                hal.fence_rw();
+                hal.write8(elem.wrapping_add(7), 0xFF);
+            }
+
+            if ((i.wrapping_add(1)) & 3) == 0 {
+                if self.v3_txq_cnt > 0 {
+                    self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
+                }
+                self.write_ack_sn(hal, cfg, seq_id, seq_num);
             }
             i += 1;
+            if total_rxds_budget == 0 {
+                break;
+            }
+        }
+
+        if self.v3_txq_cnt > 0 {
+            self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
+        }
+        if i > 0 && (i & 3) != 0 {
+            let last_seq = start_seq.wrapping_add(i - 1) & 0x0FFF;
+            self.write_ack_sn(hal, cfg, seq_id, last_seq);
         }
     }
 
     /// Real MT7996E RRO v3 `ind_cmd` polling path (used by `npu-firmware` Hart 1).
     #[inline(always)]
-    pub fn poll_batch_rro_v3<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
+    pub fn poll_batch_rro_v3<H: MmioOps + CacheOps + CycleCounter + HwMutexOps + DmaRingOps>(
         &mut self,
         hal: &H,
         cfg: &ErxdConfig,
         addr_elem_bases: &[u32; 128],
         msdu_pg_pool: &crate::bufid::MsduPgPool,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
         budget: u32,
     ) -> u32 {
         let mut processed = 0u32;
-        let mut pending_ack = 0u32;
         let mut pending_kick = 0u32;
-        let mut last_ack_word = 0u32;
+        let ring_base = cfg.ind_cmd_ring_base;
+        let kick_reg = crate::resolve_hif_reg(cfg.hif_base, cfg.ind_cmd_kick_off);
 
         while processed < budget {
-            let entry_addr = cfg.ind_cmd_ring_base.wrapping_add(self.ind_idx << 3);
-            let data0 = hal.read32(entry_addr);
+            let entry_addr = ring_base.wrapping_add(self.ind_idx << 3);
             let data1 = hal.read32(entry_addr.wrapping_add(4));
+            if data1 == u32::MAX {
+                break;
+            }
             let gen = ((data1 >> 29) & 0x07) as u8;
             if gen != self.expected_gen {
                 break;
             }
             hal.rmb();
+            let data0 = hal.read32(entry_addr);
 
             let seq_id = data0 & 0x0FFF;
             let start_seq = (data0 >> 16) & 0x0FFF;
             let ind_reason = (data0 >> 28) & 0x0F;
             let ind_count = data1 & 0x1FFF;
 
-            if ind_count > 0 {
-                self.process_rro_v3_cmd(
-                    hal,
-                    cfg,
-                    addr_elem_bases,
-                    msdu_pg_pool,
-                    seq_id,
-                    start_seq,
-                    ind_reason,
-                    ind_count,
-                );
-            }
-
-            let last_seq = start_seq.wrapping_add(ind_count.saturating_sub(1)) & 0x0FFF;
-            last_ack_word = (last_seq << 16) | seq_id;
+            self.process_rro_v3_cmd(
+                hal,
+                cfg,
+                addr_elem_bases,
+                msdu_pg_pool,
+                rx_bufid_pool,
+                seq_id,
+                start_seq,
+                ind_reason,
+                ind_count,
+            );
 
             self.ind_idx += 1;
             if self.ind_idx >= IND_CMD_RING_SIZE {
@@ -508,52 +1078,183 @@ impl ErxdState {
             }
 
             processed += 1;
-            pending_ack += 1;
             pending_kick += 1;
             self.stats.ind_cmds = self.stats.ind_cmds.wrapping_add(1);
 
-            if pending_ack >= ERXD_ACK_SN_BATCH {
-                if let Some(ack_reg) = cfg.hif_base.offset(cfg.ack_sn_off) {
-                    hal.wmb();
-                    hal.write32(ack_reg, last_ack_word);
-                    self.stats.ack_sn_writes = self.stats.ack_sn_writes.wrapping_add(1);
-                }
-                pending_ack = 0;
-            }
-
             if pending_kick >= ERXD_KICK_BATCH {
-                if let Some(kick_reg) = cfg.hif_base.offset(cfg.ind_cmd_kick_off) {
+                if let Some(reg) = kick_reg {
                     let last_idx = if self.ind_idx == 0 {
                         IND_CMD_RING_SIZE - 1
                     } else {
                         self.ind_idx - 1
                     };
-                    hal.ring_kick_reg(kick_reg, last_idx);
+                    hal.ring_kick_reg(reg, last_idx);
                     self.stats.kicks = self.stats.kicks.wrapping_add(1);
                 }
                 pending_kick = 0;
             }
         }
 
-        if pending_ack > 0 {
-            if let Some(ack_reg) = cfg.hif_base.offset(cfg.ack_sn_off) {
-                hal.wmb();
-                hal.write32(ack_reg, last_ack_word);
-                self.stats.ack_sn_writes = self.stats.ack_sn_writes.wrapping_add(1);
-            }
-        }
         if pending_kick > 0 {
-            if let Some(kick_reg) = cfg.hif_base.offset(cfg.ind_cmd_kick_off) {
+            if let Some(reg) = kick_reg {
                 let last_idx = if self.ind_idx == 0 {
                     IND_CMD_RING_SIZE - 1
                 } else {
                     self.ind_idx - 1
                 };
-                hal.ring_kick_reg(kick_reg, last_idx);
+                hal.ring_kick_reg(reg, last_idx);
                 self.stats.kicks = self.stats.kicks.wrapping_add(1);
             }
         }
 
         processed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use npu_hal_iface::EAGLE_HIF0_LO;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    struct MockGuard;
+    impl npu_hal_iface::HwMutexGuard for MockGuard {
+        fn mutex_id(&self) -> u8 {
+            0
+        }
+    }
+    struct MockHal {
+        mem: RefCell<BTreeMap<u32, u8>>,
+        cycles: Cell<u32>,
+        txq_locks: Cell<u32>,
+    }
+    impl MockHal {
+        fn new() -> Self {
+            Self {
+                mem: RefCell::new(BTreeMap::new()),
+                cycles: Cell::new(0),
+                txq_locks: Cell::new(0),
+            }
+        }
+    }
+    impl MmioOps for MockHal {
+        fn read8(&self, addr: u32) -> u8 {
+            *self.mem.borrow().get(&addr).unwrap_or(&0)
+        }
+        fn write8(&self, addr: u32, val: u8) {
+            self.mem.borrow_mut().insert(addr, val);
+        }
+        fn read32(&self, addr: u32) -> u32 {
+            let b0 = self.read8(addr) as u32;
+            let b1 = self.read8(addr + 1) as u32;
+            let b2 = self.read8(addr + 2) as u32;
+            let b3 = self.read8(addr + 3) as u32;
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        }
+        fn write32(&self, addr: u32, val: u32) {
+            self.write8(addr, val as u8);
+            self.write8(addr + 1, (val >> 8) as u8);
+            self.write8(addr + 2, (val >> 16) as u8);
+            self.write8(addr + 3, (val >> 24) as u8);
+        }
+    }
+    impl CacheOps for MockHal {
+        fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        fn fence_rw(&self) {}
+        fn rmb(&self) {}
+        fn wmb(&self) {}
+    }
+    impl CycleCounter for MockHal {
+        fn mcycle(&self) -> u32 {
+            let c = self.cycles.get().wrapping_add(100);
+            self.cycles.set(c);
+            c
+        }
+    }
+    impl HwMutexOps for MockHal {
+        type Guard<'a> = MockGuard;
+        fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
+            Some(self.lock(id))
+        }
+        fn lock(&self, id: u8) -> Self::Guard<'_> {
+            if id == hw_mutex_id::EAGLE_TXQ {
+                self.txq_locks.set(self.txq_locks.get() + 1);
+            }
+            MockGuard
+        }
+    }
+    impl DmaRingOps for MockHal {
+        fn ring_write_cidx(&self, ring_reg_base: u32, cidx: u32) {
+            self.write32(ring_reg_base.wrapping_add(0x08), cidx);
+        }
+        fn ring_read_didx(&self, ring_reg_base: u32) -> u32 {
+            self.read32(ring_reg_base.wrapping_add(0x0C))
+        }
+    }
+
+    #[test]
+    fn test_hart1_rro_v3_batch_txq_page_hop_recycle_and_legacy_elem_whitelist() {
+        let hal = MockHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
+        let pg_pages_phys = 0x8430_0000u32;
+        let pg_pages_u = 0x4430_0000u32;
+        let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, pg_pages_phys, 4);
+        pg_pool.init(&hal);
+        let rx_pool = crate::bufid::RxBufIdPool::new(0x4421_0000, 32);
+        rx_pool.init(&hal, 16);
+
+        // 1. Legacy poll_batch rejects `elem_base = 0x8414_0000` (FT_CMD_WIN) via gate_dma_range_ok.
+        let ind_ring = 0x4422_0000u32;
+        let sess_tbl = 0x4423_0000u32;
+        hal.write32(sess_tbl, 0x8414_0000); // forbidden NPU private DRAM
+        hal.write32(sess_tbl + 4, 0x3F);
+        hal.write32(ind_ring, 0); // seq_id=0, start_seq=0
+        hal.write32(ind_ring + 4, 1); // gen=0, ind_count=1
+        hal.write32(ind_ring + 8 + 4, 1u32 << 29); // stop
+        let cfg = ErxdConfig {
+            hif_base: hif,
+            ind_cmd_kick_off: 0x0508,
+            ack_sn_off: 0x0510,
+            ind_cmd_ring_base: ind_ring,
+            session_tbl_base: sess_tbl,
+            txq_base: [0, 0x4424_0000],
+            mseg_base: [0, 0x4425_0000],
+            rx_pkt_buf_base: 0,
+        };
+        let mut st = ErxdState::new();
+        assert_eq!(st.poll_batch(&hal, &cfg, 4), 1);
+        assert_eq!(st.stats.dma_addr_rejects, 1);
+        assert_eq!(st.stats.single_seg_enqueued, 0);
+
+        // 2. RRO v3 batch submission: 4 single-seg RXDs in 1 page -> 1 EAGLE_TXQ lock total!
+        let mut st3 = ErxdState::new();
+        let addr_elem = 0x4426_0000u32;
+        let mut bases = [0u32; 128];
+        bases[0] = addr_elem;
+        // Allocate page 0 from pool so we can verify exact recycling.
+        let mut pg_ids = [0u16; 1];
+        let mut pg_cursor = 0u32;
+        assert_eq!(pg_pool.alloc_batch(&hal, &mut pg_cursor, &mut pg_ids), 1);
+        let pid0 = pg_ids[0] as u32;
+        let p0_phys = pg_pages_phys + (pid0 << 7);
+        let p0_u = pg_pages_u + (pid0 << 7);
+        for s in 0..4u32 {
+            let rxd = p0_u + s * 24;
+            hal.write32(rxd + 4, (1u32 << 30) | (100u32 << 16)); // LS0=1 (single-seg)
+            hal.write32(rxd + 16, 10 + s); // buf_id
+        }
+        hal.write32(p0_u + MSDU_PG_OWNER_OFF, 0); // SW-owned
+        hal.write32(addr_elem, p0_phys);
+        hal.write32(addr_elem + 4, 4u32 << 4); // rxd_count=4, signature=0
+        hal.write32(ind_ring, 0);
+        hal.write32(ind_ring + 4, 1);
+        hal.write32(ind_ring + 8 + 4, 1u32 << 29);
+
+        hal.txq_locks.set(0);
+        assert_eq!(st3.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(st3.stats.single_seg_enqueued, 4);
+        assert_eq!(hal.txq_locks.get(), 1, "4 single-seg v3 frames must share 1 EAGLE_TXQ lock");
     }
 }

@@ -1,10 +1,10 @@
 //! Hart 6 AOT Operator Sandbox Hook (`OperatorSandboxHook`) and `OP_SAVE` ABI.
 //!
 //! Strictly aligned with ClankerNPU `npu_op_entry.S` and `npu_op.c`:
-//! - `OP_SAVE_BASE      = 0x3E90_4300` (256 bytes, callee-saved + mcycle + trap state)
-//! - `OP_CTX_ADDR       = 0x3E90_4100`
-//! - `OP_TRAP_STACK_TOP = 0x3E90_5000` (mscratch recovery stack)
-//! - `OP_SANDBOX_STACK  = 0x3E90_5400` (isolated AOT operator stack)
+//! - `OP_SAVE_BASE      = 0x3E90_4000` (256 bytes, isolated below `OP_CTX_ADDR`)
+//! - `OP_TRAP_STACK_TOP = 0x3E90_4800` (mscratch recovery stack, below `OP_CTX_ADDR`)
+//! - `OP_CTX_ADDR       = 0x3E90_4900` (positive offsets cannot reach `OP_SAVE`/`OP_TRAP_STACK`)
+//! - `OP_SANDBOX_STACK  = 0x3E90_5C00` (isolated AOT operator stack)
 //! - Full Hart 6 lifecycle: OP_SAVE zeroing, `mscratch`/`mtvec`/`mie.MEIE` setup,
 //!   PLIC mailbox (src 14) isolation, Timer 1 (src 19) watchdog arm/stop-clear.
 
@@ -13,14 +13,18 @@ use core::mem::{offset_of, size_of};
 use npu_hal_iface::regs;
 use npu_supervisor::operator::{OperatorFault, OperatorSandboxHook, OP_MAX_CYCLES};
 
+#[cfg(target_arch = "riscv32")]
+use crate::boot::clear_mie_bits;
 use crate::boot::{trap_insn_step, write_mie, write_mscratch, write_mtvec, MIE_MEIE_BIT};
 
-pub const OP_SAVE_BASE: u32 = 0x3E90_4300;
+pub const OP_SAVE_BASE: u32 = 0x3E90_4000;
 pub const OP_SAVE_SIZE: usize = 256;
-pub const OP_CTX_ADDR: u32 = 0x3E90_4100;
-pub const OP_TRAP_STACK_TOP: u32 = 0x3E90_5000;
-pub const OP_SANDBOX_STACK: u32 = 0x3E90_5400;
+pub const OP_TRAP_STACK_TOP: u32 = 0x3E90_4800;
+pub const OP_CTX_ADDR: u32 = 0x3E90_4900;
+pub const OP_SANDBOX_STACK: u32 = 0x3E90_5C00;
 pub const OP_TRAP_FRAME_SIZE: usize = 128;
+/// Private AOT execution slot window (Agent 1 & Agent 5 contract: 4 x 32 KiB).
+pub const OP_EXEC_PRIVATE_BASE: u32 = 0x841D_0000;
 
 pub const OP_PLIC_SRC_MBOX: u32 = 14;
 pub const OP_PLIC_SRC_TIMER1: u32 = 19;
@@ -33,7 +37,7 @@ pub const OP_ABORT_FAULT: u32 = 2;
 pub const OP_ACTION_FALLBACK_TIMEOUT: u32 = 0xF000_0000 | OP_ABORT_TIMEOUT;
 pub const OP_ACTION_FALLBACK_FAULT: u32 = 0xF000_0000 | OP_ABORT_FAULT;
 
-// Exact byte offsets inside OP_SAVE (0x3E90_4300), matching `asm/op_entry.S` & `npu_op.c`.
+// Exact byte offsets inside OP_SAVE (0x3E90_4000), matching `asm/op_entry.S` & `npu_op.c`.
 pub const SAVE_SP: usize = 0x00;
 pub const SAVE_RA: usize = 0x04;
 pub const SAVE_S0: usize = 0x08;
@@ -61,7 +65,7 @@ pub const SAVE_MEPC: usize = 0x5C;
 pub const SAVE_MTVAL: usize = 0x60;
 pub const SAVE_TIMER_STATE: usize = 0x80;
 
-/// Exact C-ABI overlay for `OP_SAVE_BASE (0x3E90_4300, 256 bytes)`.
+/// Exact C-ABI overlay for `OP_SAVE_BASE (0x3E90_4000, 256 bytes)`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct OpSaveState {
@@ -106,8 +110,12 @@ const _: () = {
     assert!(offset_of!(OpSaveState, mepc) == SAVE_MEPC);
     assert!(offset_of!(OpSaveState, mtval) == SAVE_MTVAL);
     assert!(offset_of!(OpSaveState, timer_state) == SAVE_TIMER_STATE);
-    assert!(OP_TRAP_STACK_TOP < OP_SANDBOX_STACK);
+    assert!(OP_SAVE_BASE >= regs::OP_SCRATCH_BASE);
+    assert!(OP_SAVE_BASE + (OP_SAVE_SIZE as u32) <= OP_TRAP_STACK_TOP - 0x400);
+    assert!(OP_TRAP_STACK_TOP < OP_CTX_ADDR);
+    assert!(OP_CTX_ADDR < OP_SANDBOX_STACK);
     assert!(OP_SANDBOX_STACK <= regs::OP_SCRATCH_END);
+    assert!(OP_EXEC_PRIVATE_BASE == 0x841D_0000);
 };
 
 #[cfg(target_arch = "riscv32")]
@@ -131,6 +139,53 @@ pub const fn compute_watchdog_ticks(max_cycles: u32, cpt_shift: u32) -> u32 {
     if ticks == 0 { 1 } else { ticks }
 }
 
+/// Snapshot of `OP_PLIC_SRC_MBOX` (14) enable/mask bits saved before entering the Hart 6
+/// AOT sandbox and restored unconditionally on exit.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SavedPlicMboxState {
+    pub was_enabled: bool,
+    pub was_masked: bool,
+}
+
+/// Isolate Hart 6 PLIC before AOT sandbox entry: snapshot `OP_PLIC_SRC_MBOX` (14) enable/mask
+/// state, disable `OP_PLIC_SRC_MBOX`, and enable `OP_PLIC_SRC_TIMER1` (19).
+pub fn sandbox_plic_enter<M: npu_hal_iface::MmioOps>(mmio: &M) -> SavedPlicMboxState {
+    let plic = npu_plic_timer::An7581Plic::new();
+    let saved = if let Some((word, bit)) = npu_plic_timer::plic_word_and_bit(OP_PLIC_SRC_MBOX) {
+        let en = mmio.read32(npu_plic_timer::plic_enable_reg(word));
+        let mask = mmio.read32(npu_plic_timer::plic_mask_reg(word));
+        SavedPlicMboxState {
+            was_enabled: (en & bit) != 0,
+            was_masked: (mask & bit) != 0,
+        }
+    } else {
+        SavedPlicMboxState {
+            was_enabled: false,
+            was_masked: true,
+        }
+    };
+    let _ = plic.disable(mmio, OP_PLIC_SRC_MBOX);
+    let _ = plic.enable(mmio, OP_PLIC_SRC_TIMER1);
+    saved
+}
+
+/// Restore `OP_PLIC_SRC_MBOX` (14) enable/mask bits to their pre-sandbox snapshot without
+/// disturbing other PLIC sources in the same register word.
+pub fn sandbox_plic_exit<M: npu_hal_iface::MmioOps>(mmio: &M, saved: SavedPlicMboxState) {
+    if let Some((word, bit)) = npu_plic_timer::plic_word_and_bit(OP_PLIC_SRC_MBOX) {
+        if saved.was_masked {
+            mmio.rmw32(npu_plic_timer::plic_mask_reg(word), 0, bit);
+        } else {
+            mmio.rmw32(npu_plic_timer::plic_mask_reg(word), bit, 0);
+        }
+        if saved.was_enabled {
+            mmio.rmw32(npu_plic_timer::plic_enable_reg(word), 0, bit);
+        } else {
+            mmio.rmw32(npu_plic_timer::plic_enable_reg(word), bit, 0);
+        }
+    }
+}
+
 /// Pure decision result for `op_trap_dispatch`, testable on host.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct OpTrapDecision {
@@ -139,9 +194,14 @@ pub struct OpTrapDecision {
     pub abort_ret: u32,
     pub complete_claim: Option<u32>,
     pub stop_timer1: bool,
+    pub clear_mie_bit: Option<u32>,
 }
 
 /// Deterministic trap routing logic matching `ClankerNPU/npu_op.c:op_trap_dispatch`.
+///
+/// Checks `(mcause & 0x8000_0000) != 0` FIRST so non-MEI asynchronous interrupts
+/// (e.g. MTI=7, MSI=3) never fall through into synchronous instruction stepping;
+/// instead they mask their `mie` bit and return `mepc` unchanged.
 #[inline(always)]
 pub const fn decide_op_trap(
     mcause: u32,
@@ -151,30 +211,48 @@ pub const fn decide_op_trap(
     claim_raw: u32,
     insn_hw: u16,
 ) -> OpTrapDecision {
-    if mcause == regs::MCAUSE_MACHINE_EXT_IRQ {
-        let claim = claim_raw & 0x3FF;
-        if claim == 0 {
+    if (mcause & 0x8000_0000) != 0 {
+        if mcause == regs::MCAUSE_MACHINE_EXT_IRQ {
+            let claim = claim_raw & 0x3FF;
+            if claim == 0 {
+                return OpTrapDecision {
+                    resume_pc: if active { abort_pc } else { mepc },
+                    aborted: active,
+                    abort_ret: OP_ACTION_FALLBACK_FAULT,
+                    complete_claim: None,
+                    stop_timer1: false,
+                    clear_mie_bit: None,
+                };
+            }
+            let src = claim - 1;
+            let stop_timer1 = src == OP_PLIC_SRC_TIMER1;
+            let abort_ret = if stop_timer1 {
+                OP_ACTION_FALLBACK_TIMEOUT
+            } else {
+                OP_ACTION_FALLBACK_FAULT
+            };
             return OpTrapDecision {
                 resume_pc: if active { abort_pc } else { mepc },
                 aborted: active,
-                abort_ret: OP_ACTION_FALLBACK_FAULT,
-                complete_claim: None,
-                stop_timer1: false,
+                abort_ret,
+                complete_claim: Some(claim),
+                stop_timer1,
+                clear_mie_bit: None,
             };
         }
-        let src = claim - 1;
-        let stop_timer1 = src == OP_PLIC_SRC_TIMER1;
-        let abort_ret = if stop_timer1 {
-            OP_ACTION_FALLBACK_TIMEOUT
+        let code = mcause & 0x7FFF_FFFF;
+        let clear_mie_bit = if code < 32 {
+            Some(1u32 << code)
         } else {
-            OP_ACTION_FALLBACK_FAULT
+            Some(!MIE_MEIE_BIT)
         };
         return OpTrapDecision {
-            resume_pc: if active { abort_pc } else { mepc },
-            aborted: active,
-            abort_ret,
-            complete_claim: Some(claim),
-            stop_timer1,
+            resume_pc: mepc,
+            aborted: false,
+            abort_ret: 0,
+            complete_claim: None,
+            stop_timer1: false,
+            clear_mie_bit,
         };
     }
 
@@ -185,6 +263,7 @@ pub const fn decide_op_trap(
             abort_ret: OP_ACTION_FALLBACK_FAULT,
             complete_claim: None,
             stop_timer1: false,
+            clear_mie_bit: None,
         }
     } else {
         let step = if mepc >= regs::DRAM_WINDOW_BASE && mepc < regs::DRAM_WINDOW_END && (mepc & 1) == 0 {
@@ -198,6 +277,7 @@ pub const fn decide_op_trap(
             abort_ret: 0,
             complete_claim: None,
             stop_timer1: false,
+            clear_mie_bit: None,
         }
     }
 }
@@ -217,6 +297,30 @@ impl npu_hal_iface::MmioOps for Hart6RawMmio {
     }
 }
 
+#[cfg(target_arch = "riscv32")]
+impl npu_hal_iface::CacheOps for Hart6RawMmio {
+    #[inline(always)]
+    fn fence_rw(&self) {
+        an7581_npu_hal::fence_rw();
+    }
+    #[inline(always)]
+    fn dcache_inv_line_0xfc2(&self, addr: u32) {
+        an7581_npu_hal::dcache_inv_line_0xfc2(addr);
+    }
+    #[inline(always)]
+    fn dcache_wb_inv_line_0xfc0(&self, addr: u32) {
+        an7581_npu_hal::dcache_wb_inv_line_0xfc0(addr);
+    }
+    #[inline]
+    fn dcache_inv_range(&self, addr: u32, len: u32) {
+        an7581_npu_hal::dcache_inv_range_0xfc2(addr, len);
+    }
+    #[inline]
+    fn dcache_wb_inv_range(&self, addr: u32, len: u32) {
+        an7581_npu_hal::dcache_wb_inv_range_0xfc0(addr, len);
+    }
+}
+
 /// Zero the 256-byte `OP_SAVE` area in Data SRAM (`active = 0` guaranteed before enabling traps).
 #[inline(always)]
 pub fn zero_op_save_state() {
@@ -225,9 +329,9 @@ pub fn zero_op_save_state() {
         let mut off = 0u32;
         while off < (OP_SAVE_SIZE as u32) {
             unsafe {
-                core::ptr::write_volatile((OP_SAVE_BASE + off) as *mut u32, 0);
+                an7581_npu_hal::desc_zero_8w_ptr((OP_SAVE_BASE + off) as *mut u32);
             }
-            off += 4;
+            off += 32;
         }
         an7581_npu_hal::fence_rw();
     }
@@ -251,7 +355,7 @@ pub extern "C" fn op_trap_dispatch(
         0
     };
     let insn_hw = if !active
-        && mcause != regs::MCAUSE_MACHINE_EXT_IRQ
+        && (mcause & 0x8000_0000) == 0
         && (regs::DRAM_WINDOW_BASE..regs::DRAM_WINDOW_END).contains(&mepc)
         && (mepc & 1) == 0
     {
@@ -261,6 +365,10 @@ pub extern "C" fn op_trap_dispatch(
     };
 
     let dec = decide_op_trap(mcause, mepc, active, abort_pc, claim_raw, insn_hw);
+
+    if let Some(bit) = dec.clear_mie_bit {
+        clear_mie_bits(bit);
+    }
 
     if dec.stop_timer1 {
         let timer = npu_plic_timer::An7581Timer::new();
@@ -345,6 +453,8 @@ impl Hart6SandboxHook {
     /// 2. Installs `mscratch = OP_TRAP_STACK_TOP`, `mtvec = op_trap_vector`, `mie = MIE_MEIE_BIT`.
     /// 3. Enables PLIC source 19 (Timer 1 watchdog) on Hart 6.
     pub fn install_trap_vector(&mut self) {
+        #[cfg(target_arch = "riscv32")]
+        debug_assert_eq!(an7581_npu_hal::read_mhartid(), 6, "op_sandbox is single-context (Hart 6 only)");
         let saved_irq = an7581_npu_hal::irq_save();
         zero_op_save_state();
         write_mscratch(OP_TRAP_STACK_TOP);
@@ -358,7 +468,6 @@ impl Hart6SandboxHook {
                 OP_PLIC_SRC_TIMER1,
                 npu_plic_timer::PLIC_DEFAULT_PRIORITY,
             );
-            let _ = plic.disable(&Hart6RawMmio, OP_PLIC_SRC_MBOX);
             let _ = plic.enable(&Hart6RawMmio, OP_PLIC_SRC_TIMER1);
         }
         #[cfg(not(target_arch = "riscv32"))]
@@ -374,9 +483,10 @@ impl Hart6SandboxHook {
         if (slot_id as usize) >= regs::OP_SLOT_COUNT || (entry_addr & 3) != 0 {
             return false;
         }
-        let slot_base = regs::OP_SLOT_BASE + (slot_id as u32) * regs::OP_SLOT_SIZE;
-        let slot_end = slot_base + regs::OP_SLOT_SIZE;
-        entry_addr >= slot_base && entry_addr < slot_end
+        let off = (slot_id as u32) * regs::OP_SLOT_SIZE;
+        let priv_base = OP_EXEC_PRIVATE_BASE + off;
+        let priv_end = priv_base + regs::OP_SLOT_SIZE;
+        entry_addr >= priv_base && entry_addr < priv_end
     }
 }
 
@@ -409,20 +519,18 @@ impl OperatorSandboxHook for Hart6SandboxHook {
 
         #[cfg(target_arch = "riscv32")]
         {
-            let plic = npu_plic_timer::An7581Plic::new();
             let timer = npu_plic_timer::An7581Timer::new();
 
             let saved_irq = an7581_npu_hal::irq_save();
-            // Isolate Hart 6 during AOT execution: mask mailbox IRQ 14, keep only Timer 1 watchdog IRQ 19.
-            let _ = plic.disable(&Hart6RawMmio, OP_PLIC_SRC_MBOX);
-            let _ = plic.enable(&Hart6RawMmio, OP_PLIC_SRC_TIMER1);
+            // Isolate Hart 6 during AOT execution: snapshot & mask mailbox IRQ 14, keep Timer 1 watchdog IRQ 19.
+            let saved_plic = sandbox_plic_enter(&Hart6RawMmio);
             write_mie(MIE_MEIE_BIT);
             write_mscratch(OP_TRAP_STACK_TOP);
 
             let wd_ticks = compute_watchdog_ticks(max_cycles, self.cycles_per_tick_shift);
-            let _ = timer.arm_raw(&Hart6RawMmio, 1, wd_ticks);
+            let _ = timer.arm_raw_fenced(&Hart6RawMmio, 1, wd_ticks);
 
-            // Populate deterministic op_pkt_ctx header at OP_CTX_ADDR (0x3E90_4100)
+            // Populate deterministic op_pkt_ctx header at OP_CTX_ADDR (0x3E90_4900)
             // and flush I-cache so Hart 6 fetches newly loaded slot instructions coherently.
             unsafe {
                 let ctx = OP_CTX_ADDR as *mut u32;
@@ -441,6 +549,8 @@ impl OperatorSandboxHook for Hart6SandboxHook {
             let ret = unsafe { op_enter(entry_addr) };
 
             let _ = timer.stop_clear(&Hart6RawMmio, 1);
+            // Restore OP_PLIC_SRC_MBOX (14) enable/mask state before re-enabling interrupts.
+            sandbox_plic_exit(&Hart6RawMmio, saved_plic);
             an7581_npu_hal::fence_rw();
 
             let save = OP_SAVE_BASE as *const OpSaveState;
@@ -522,10 +632,12 @@ mod tests {
 
     #[test]
     fn op_save_offsets_and_constants_match_clankernpu() {
-        assert_eq!(OP_SAVE_BASE, 0x3E90_4300);
-        assert_eq!(OP_CTX_ADDR, 0x3E90_4100);
-        assert_eq!(OP_TRAP_STACK_TOP, 0x3E90_5000);
-        assert_eq!(OP_SANDBOX_STACK, 0x3E90_5400);
+        assert_eq!(OP_SAVE_BASE, 0x3E90_4000);
+        assert_eq!(OP_TRAP_STACK_TOP, 0x3E90_4800);
+        assert_eq!(OP_CTX_ADDR, 0x3E90_4900);
+        assert_eq!(OP_SANDBOX_STACK, 0x3E90_5C00);
+        assert!(OP_SAVE_BASE + (OP_SAVE_SIZE as u32) < OP_CTX_ADDR);
+        assert!(OP_TRAP_STACK_TOP < OP_CTX_ADDR);
         assert_eq!(size_of::<OpSaveState>(), 256);
 
         assert_eq!(offset_of!(OpSaveState, sp), 0x00);
@@ -552,7 +664,7 @@ mod tests {
 
         let abort_pc = 0x8400_1200;
         // Active sync exception -> aborts to op_abort_leave with FAULT reason
-        let d_sync = decide_op_trap(2, 0x8418_0040, true, abort_pc, 0, 0x0013);
+        let d_sync = decide_op_trap(2, 0x841D_0040, true, abort_pc, 0, 0x0013);
         assert_eq!(d_sync.resume_pc, abort_pc);
         assert!(d_sync.aborted);
         assert_eq!(d_sync.abort_ret, OP_ACTION_FALLBACK_FAULT);
@@ -561,7 +673,7 @@ mod tests {
         // Active Timer1 watchdog IRQ (src=19 -> hw claim=20) -> stops timer1, completes claim, aborts with TIMEOUT
         let d_wdt = decide_op_trap(
             regs::MCAUSE_MACHINE_EXT_IRQ,
-            0x8418_0080,
+            0x841D_0080,
             true,
             abort_pc,
             20,
@@ -578,31 +690,97 @@ mod tests {
         assert_eq!(d_idle.resume_pc, 0x8400_0202);
         assert!(!d_idle.aborted);
 
-        // OperatorSandboxHook behavior
+        // OperatorSandboxHook behavior (must strictly accept private OP_EXEC_PRIVATE_BASE only)
         let mut hook = Hart6SandboxHook::with_mock(HostMockOutcome::Normal { cycles: 500, ret: 1 });
         assert!(!hook.trap_installed);
-        assert!(hook.run_sandbox(0, 0x8418_0040, 1000) == Ok(500));
+        assert!(hook.run_sandbox(0, 0x841D_0040, 1000) == Ok(500));
         assert!(hook.trap_installed);
-        assert!(hook.run_sandbox(0, 0x8418_0040, 200) == Err(OperatorFault::CycleOverrun));
-        assert!(hook.run_sandbox(0, 0x8418_0040, 0) == Err(OperatorFault::BudgetTooLarge));
-        assert!(hook.run_sandbox(0, 0x8418_0040, OP_MAX_CYCLES + 1) == Err(OperatorFault::BudgetTooLarge));
-        assert!(hook.run_sandbox(4, 0x8418_0040, 1000) == Err(OperatorFault::InvalidSlot));
-        assert!(hook.run_sandbox(0, 0x8418_8040, 1000) == Err(OperatorFault::EntryOutOfBounds));
-        assert!(hook.run_sandbox(0, 0x8418_0042, 1000) == Err(OperatorFault::EntryOutOfBounds));
+        assert!(hook.run_sandbox(0, 0x841D_0040, 200) == Err(OperatorFault::CycleOverrun));
+        assert!(hook.run_sandbox(0, 0x841D_0040, 0) == Err(OperatorFault::BudgetTooLarge));
+        assert!(hook.run_sandbox(0, 0x841D_0040, OP_MAX_CYCLES + 1) == Err(OperatorFault::BudgetTooLarge));
+        assert!(hook.run_sandbox(4, 0x841D_0040, 1000) == Err(OperatorFault::InvalidSlot));
+        assert!(hook.run_sandbox(0, 0x841D_8040, 1000) == Err(OperatorFault::EntryOutOfBounds));
+        assert!(hook.run_sandbox(0, 0x841D_0042, 1000) == Err(OperatorFault::EntryOutOfBounds));
+        assert!(hook.run_sandbox(0, 0x8418_0040, 1000) == Err(OperatorFault::EntryOutOfBounds));
 
         hook.set_mock(HostMockOutcome::Trapped {
             cause: 5,
-            mepc: 0x8418_0100,
+            mepc: 0x841D_0100,
             mtval: 0xDEAD_0000,
             cycles: 320,
         });
-        assert!(hook.run_sandbox(0, 0x8418_0040, 1000) == Err(OperatorFault::SandboxTrapped));
+        assert!(hook.run_sandbox(0, 0x841D_0040, 1000) == Err(OperatorFault::SandboxTrapped));
         assert_eq!(hook.last_cause, 5);
-        assert_eq!(hook.last_mepc, 0x8418_0100);
+        assert_eq!(hook.last_mepc, 0x841D_0100);
         assert_eq!(hook.last_mtval, 0xDEAD_0000);
 
         hook.set_mock(HostMockOutcome::WatchdogTimeout { cycles: 1005 });
-        assert!(hook.run_sandbox(0, 0x8418_0040, 1000) == Err(OperatorFault::CycleOverrun));
+        assert!(hook.run_sandbox(0, 0x841D_0040, 1000) == Err(OperatorFault::CycleOverrun));
         assert_eq!(hook.last_ret, OP_ACTION_FALLBACK_TIMEOUT);
+    }
+
+    #[test]
+    fn non_mei_async_irq_never_steps_mepc_or_aborts() {
+        let abort_pc = 0x8400_1200;
+        // MTI (0x8000_0007) while idle: must NOT step mepc, must clear mie bit 7
+        let d_mti_idle = decide_op_trap(0x8000_0007, 0x8400_0300, false, abort_pc, 0, 0x0013);
+        assert_eq!(d_mti_idle.resume_pc, 0x8400_0300);
+        assert!(!d_mti_idle.aborted);
+        assert_eq!(d_mti_idle.clear_mie_bit, Some(1u32 << 7));
+
+        // MSI (0x8000_0003) while active: must NOT step mepc, must clear mie bit 3
+        let d_msi_act = decide_op_trap(0x8000_0003, 0x841D_0100, true, abort_pc, 0, 0x0013);
+        assert_eq!(d_msi_act.resume_pc, 0x841D_0100);
+        assert!(!d_msi_act.aborted);
+        assert_eq!(d_msi_act.clear_mie_bit, Some(1u32 << 3));
+
+        // Custom async code >= 32: must NOT step mepc, masks all non-MEI mie bits
+        let d_custom = decide_op_trap(0x8000_002A, 0x841D_0120, false, abort_pc, 0, 0x0013);
+        assert_eq!(d_custom.resume_pc, 0x841D_0120);
+        assert!(!d_custom.aborted);
+        assert_eq!(d_custom.clear_mie_bit, Some(!MIE_MEIE_BIT));
+    }
+
+    #[test]
+    fn sandbox_plic_enter_and_exit_restores_mbox_source_without_clobbering_peers() {
+        extern crate std;
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        struct MockMmio(RefCell<BTreeMap<u32, u32>>);
+        impl npu_hal_iface::MmioOps for MockMmio {
+            fn read32(&self, addr: u32) -> u32 {
+                *self.0.borrow().get(&addr).unwrap_or(&0)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.0.borrow_mut().insert(addr, val);
+            }
+        }
+
+        let mmio = MockMmio(RefCell::new(BTreeMap::new()));
+        let (word, mbox_bit) = npu_plic_timer::plic_word_and_bit(OP_PLIC_SRC_MBOX).unwrap();
+        let (_, tmr1_bit) = npu_plic_timer::plic_word_and_bit(OP_PLIC_SRC_TIMER1).unwrap();
+        let peer_bit = 1u32 << 3;
+        let en_reg = npu_plic_timer::plic_enable_reg(word);
+        let mask_reg = npu_plic_timer::plic_mask_reg(word);
+
+        // Pre-sandbox: MBOX enabled + unmasked, peer_bit enabled + unmasked
+        mmio.0.borrow_mut().insert(en_reg, mbox_bit | peer_bit);
+        mmio.0.borrow_mut().insert(mask_reg, 0);
+
+        let saved = sandbox_plic_enter(&mmio);
+        assert!(saved.was_enabled);
+        assert!(!saved.was_masked);
+        // Inside sandbox: MBOX disabled & masked, TIMER1 enabled & unmasked, peer untouched
+        assert_eq!(mmio.0.borrow().get(&en_reg).copied().unwrap() & mbox_bit, 0);
+        assert_ne!(mmio.0.borrow().get(&mask_reg).copied().unwrap() & mbox_bit, 0);
+        assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & tmr1_bit, 0);
+        assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & peer_bit, 0);
+
+        sandbox_plic_exit(&mmio, saved);
+        // Post-sandbox: MBOX restored to enabled & unmasked, peer still untouched
+        assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & mbox_bit, 0);
+        assert_eq!(mmio.0.borrow().get(&mask_reg).copied().unwrap() & mbox_bit, 0);
+        assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & peer_bit, 0);
     }
 }
