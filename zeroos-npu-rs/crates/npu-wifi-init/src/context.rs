@@ -286,7 +286,7 @@ impl WifiInitContext {
         } else {
             self.tx_token_pool.init(hal, normal_tokens);
         }
-        self.tx_token_pool.init_jumbo(hal);
+        self.init_tx_jumbo(hal);
         self.msdu_pg_pool.pages_base = self.msdu_pg_pages_base;
         self.msdu_pg_pool.init(hal);
         if self.sram.sta_q41_base != 0 {
@@ -295,13 +295,36 @@ impl WifiInitContext {
         self.pools_initialized = true;
     }
 
-    /// Initialize AN7581 TDMA TX/RX rings, flow control, and 2 × 1024 TDMA RX descriptors
-    /// (`ClankerNPU/npu_tdma.c:385-563`).
-    pub fn init_tdma_hw<H: MmioOps>(&mut self, hal: &H) {
-        if self.tx_pkt_buf_base == 0
-            || self.sram.tdma_tx_ring_base == 0
-            || self.sram.tdma_rx_ring_base == 0
-        {
+    /// Arm or clear the isolated jumbo token stack based on `token_id_size`.
+    /// Jumbo tokens (`13,056..13,312`) exist only when `token_id_size == 0` (max) or
+    /// `token_id_size > TX_JUMBO_FIRST` (e.g. `13,312`); otherwise clear the stack top
+    /// and free bitmap so jumbo tokens can never be allocated.
+    pub fn init_tx_jumbo<H: MmioOps>(&self, hal: &H) {
+        if self.token_id_size == 0 || self.token_id_size > TX_JUMBO_FIRST as u32 {
+            self.tx_token_pool.init_jumbo(hal);
+            return;
+        }
+        let base = self.tx_token_pool.jumbo_stack_base;
+        if base == 0 {
+            return;
+        }
+        hal.write32(base.wrapping_add(TxTokenPool::JUMBO_TOP_OFF), 0);
+        let mut w = 0u32;
+        while w < TxTokenPool::JUMBO_BITMAP_WORDS {
+            hal.write32(
+                base.wrapping_add(TxTokenPool::JUMBO_BITMAP_OFF)
+                    .wrapping_add(w << 2),
+                0,
+            );
+            w += 1;
+        }
+    }
+
+    /// Initialize AN7581 TDMA TX ring 0 and shared TDMA/CDM4 flow control
+    /// (`ClankerNPU/npu_tdma.c:358-380`, `tdma_tx_init`). Runs in both `nputx0` and
+    /// `nputx1` modes on `WaitNpuInitDone` / `WaitInodeTxrxRegAddr(sub_id = 7)`.
+    pub fn init_tdma_tx_hw<H: MmioOps>(&mut self, hal: &H) {
+        if self.sram.tdma_tx_ring_base == 0 {
             return;
         }
 
@@ -336,12 +359,21 @@ impl WifiInitContext {
         hal.write32(TDMA_GLB_CFG, hal.read32(TDMA_GLB_CFG) | 0x30);
         hal.write32(TDMA_FC_CFG2, 3);
         hal.write32(TDMA_FC_CFG0, 0xC004_C004);
+        // AN7581 (`!HAS_BME`) uses the 0xFFF300FF field mask
+        // (`ClankerNPU/npu_tdma.c:561-562`); the 0xFFB300FF mask is AN7552-only.
         hal.write32(
             TDMA_WIFI_BUF_CFG,
             (hal.read32(TDMA_WIFI_BUF_CFG) & 0xFFF3_00FF) | 0x0019_0100,
         );
+    }
 
-        // TDMA RX rings 0 & 1 (`tdma_rx_init`).
+    /// Initialize AN7581 TDMA RX rings 0 & 1 (2 × 1024 descriptors pre-filled with TX
+    /// packet-buffer tokens) (`ClankerNPU/npu_tdma.c:385-563`, `tdma_rx_init`).
+    /// Runs only under `nputx1` (`FullOffload`) once `tx_pkt_buf_base != 0`.
+    pub fn init_tdma_rx_hw<H: MmioOps>(&mut self, hal: &H) {
+        if self.tx_pkt_buf_base == 0 || self.sram.tdma_rx_ring_base == 0 {
+            return;
+        }
         hal.write32(TDMA_RX_CFG, hal.read32(TDMA_RX_CFG) | 0x8000_0000);
         let rx_base = self.sram.tdma_rx_ring_base;
         let tx_pkt_base_phys = self.tx_pkt_buf_phys();
@@ -586,6 +618,11 @@ impl WifiInitContext {
             hif_base,
             txdone_reg_off: txdone_off,
             txdone_desc_base: to_uncached(txdone_desc),
+            txdone_ring_size: if self.txdone_desc_cnt[0] != 0 {
+                self.txdone_desc_cnt[0]
+            } else {
+                npu_eagle_wifi::TXDONE_RING_SIZE
+            },
             txdone_ids_base: self.sram.txdone_ids_base,
             npu_token_limit: limit,
             rx_pkt_buf_base: self.rx_pkt_buf_base,
@@ -627,6 +664,23 @@ impl WifiInitContext {
             1023
         };
         let rx1_mask = if rx1_cnt >= 2 { rx1_cnt - 1 } else { 1023 };
+        let pg_ring_mask = [
+            if self.msdu_pg_desc_cnt[0] >= 2 {
+                self.msdu_pg_desc_cnt[0] - 1
+            } else {
+                npu_eagle_wifi::MSDU_PG_RING0_SIZE - 1
+            },
+            if self.msdu_pg_desc_cnt[1] >= 2 {
+                self.msdu_pg_desc_cnt[1] - 1
+            } else {
+                npu_eagle_wifi::MSDU_PG_RING1_SIZE - 1
+            },
+            if self.msdu_pg_desc_cnt[2] >= 2 {
+                self.msdu_pg_desc_cnt[2] - 1
+            } else {
+                npu_eagle_wifi::MSDU_PG_RING2_SIZE - 1
+            },
+        ];
         let rx_buf_base = if self.rx_pkt_buf_base >= 0x4000_0000 {
             ((self.rx_pkt_buf_base & 0x3FFF_FFFF) | 0x8000_0000).wrapping_add(192)
         } else {
@@ -641,6 +695,7 @@ impl WifiInitContext {
             ],
             rx_ring_mask: [rx0_mask, rx1_mask],
             rx_buf_base,
+            pg_ring_mask,
             pg_ring_reg_off: [pg0_off, pg1_off, pg2_off],
             pg_ring_desc_base: [
                 eagle_ring_desc_base(self.sram.pcie_desc_base, 7),

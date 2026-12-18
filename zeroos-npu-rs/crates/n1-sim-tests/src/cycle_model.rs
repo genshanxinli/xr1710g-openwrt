@@ -801,6 +801,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0200,
             txdone_desc_base: DRAM_UNC_TXDONE_DESC,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0,
@@ -842,6 +843,7 @@ mod tests {
             rx_buf_base: DRAM_CACHED_PKT_MEM,
             pg_ring_reg_off: [0x0400, 0x0420, 0x0440],
             pg_ring_desc_base: [DRAM_UNC_PG_RING0, 0, 0],
+            pg_ring_mask: [255, 511, 1023],
             rx_bufid_pool: rx_pool,
             msdu_pg_pool: pg_pool,
         };
@@ -1127,6 +1129,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0200,
             txdone_desc_base: DRAM_UNC_TXDONE_DESC,
+            txdone_ring_size: 512,
             txdone_ids_base: DRAM_UNC_TXDONE_IDS,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: DRAM_CACHED_RX_PKT_POOL,

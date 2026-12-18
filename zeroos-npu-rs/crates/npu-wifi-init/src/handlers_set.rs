@@ -95,12 +95,13 @@ impl WifiInitContext {
                 if !self.pools_initialized {
                     self.init_hardware_pools(hal);
                 }
+                self.init_tdma_tx_hw(hal);
                 if self.tx_mode == npu_eagle_wifi::NpuTxMode::FullOffload
                     && self.tx_pkt_buf_base != 0
                     && !self.tdma_rx_initialized
                     && self.tdma_rx_desc_base[0] == 0
                 {
-                    self.init_tdma_hw(hal);
+                    self.init_tdma_rx_hw(hal);
                 }
                 self.hw_stopped = false;
                 self.init_done = true;
@@ -325,6 +326,7 @@ impl WifiInitContext {
                 } else {
                     self.tx_token_pool.init(hal, normal_tokens);
                 }
+                self.init_tx_jumbo(hal);
                 Ok(1)
             }
         }
@@ -546,9 +548,9 @@ impl WifiInitContext {
             }
             _ => return Err(MboxError::BadRing(ring as u32)),
         }
+        self.reinit_gen = self.reinit_gen.wrapping_add(1);
         if self.init_done {
             self.cfg_gen = self.cfg_gen.wrapping_add(1);
-            self.reinit_gen = self.reinit_gen.wrapping_add(1);
         }
         Ok(1)
     }
@@ -651,6 +653,20 @@ impl WifiInitContext {
             };
             let d = desc_base.wrapping_add(i << 4);
             let pkt = to_dma_phys(self.rx_pkt_buf_base.wrapping_add(bid << 11)).wrapping_add(192);
+            // Cold-boot WFDMA0 may prefetch TXDONE descriptors and write TXFREE events
+            // into these buffers before we arm them. Stamp the `0xFFFF_FFFF` sentinel
+            // into the 192-B headroom header so any prefetched slot MT7996E did NOT DMA
+            // into deterministically reads `hdr == 0xFFFF_FFFF` (safely skipped and
+            // rearmed by Hart3) even after previous RX traffic left stale tokens in the
+            // buffer. Fence the stamp before arming `d+4` so MT7996E can never race the
+            // write and have a real report header overwritten.
+            hal.write32(
+                to_uncached(self.rx_pkt_buf_base)
+                    .wrapping_add(bid << 11)
+                    .wrapping_add(192),
+                0xFFFF_FFFF,
+            );
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             hal.write32(d.wrapping_add(4), 0);
             hal.write32(d, pkt);
             hal.write32(d.wrapping_add(8), 0);
@@ -677,6 +693,15 @@ impl WifiInitContext {
         }
         if let Some(slot) = self.pcie_tx_ring_reg.get_mut(ring as usize) {
             *slot = addr;
+        }
+        if ring == 0 || ring == 1 || ring == 2 {
+            self.tx_ring_cpu_idx[if ring == 0 { 0 } else { 1 }] = 0;
+            npu_eagle_wifi::reset_live_tx_cidx();
+            // Hart 2's authoritative `etxf.tx_cidx` must reset on ring base reprogramming.
+            self.reinit_gen = self.reinit_gen.wrapping_add(1);
+            if self.init_done {
+                self.cfg_gen = self.cfg_gen.wrapping_add(1);
+            }
         }
         if ring == 0 || ring == 2 {
             self.publish_pcie_inbound_windows(hal);
@@ -957,12 +982,13 @@ impl WifiInitContext {
                 if !self.pools_initialized {
                     self.init_hardware_pools(hal);
                 }
+                self.init_tdma_tx_hw(hal);
                 if self.tx_mode == npu_eagle_wifi::NpuTxMode::FullOffload
                     && self.tx_pkt_buf_base != 0
                     && !self.tdma_rx_initialized
                     && self.tdma_rx_desc_base[0] == 0
                 {
-                    self.init_tdma_hw(hal);
+                    self.init_tdma_rx_hw(hal);
                 }
                 self.hw_stopped = false;
                 self.init_done = true;
@@ -1001,8 +1027,11 @@ impl WifiInitContext {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use core::cell::Cell;
+    use std::collections::BTreeMap;
 
     struct CountingCacheHal {
         writes: Cell<u32>,
@@ -1017,6 +1046,37 @@ mod tests {
                 fences: Cell::new(0),
                 writes_at_last_fence: Cell::new(0),
             }
+        }
+    }
+
+    struct MemHal {
+        mem: core::cell::RefCell<BTreeMap<u32, u8>>,
+    }
+
+    impl MemHal {
+        fn new() -> Self {
+            Self {
+                mem: core::cell::RefCell::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    impl MmioOps for MemHal {
+        fn read32(&self, addr: u32) -> u32 {
+            let m = self.mem.borrow();
+            let b0 = *m.get(&addr).unwrap_or(&0) as u32;
+            let b1 = *m.get(&addr.wrapping_add(1)).unwrap_or(&0) as u32;
+            let b2 = *m.get(&addr.wrapping_add(2)).unwrap_or(&0) as u32;
+            let b3 = *m.get(&addr.wrapping_add(3)).unwrap_or(&0) as u32;
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        }
+
+        fn write32(&self, addr: u32, val: u32) {
+            let mut m = self.mem.borrow_mut();
+            m.insert(addr, (val & 0xFF) as u8);
+            m.insert(addr.wrapping_add(1), ((val >> 8) & 0xFF) as u8);
+            m.insert(addr.wrapping_add(2), ((val >> 16) & 0xFF) as u8);
+            m.insert(addr.wrapping_add(3), ((val >> 24) & 0xFF) as u8);
         }
     }
 
@@ -1124,5 +1184,55 @@ mod tests {
         assert_eq!(hal.writes.get(), (0x2000 + 0x400) * 2);
         assert_eq!(hal.writes_at_last_fence.get(), (0x2000 + 0x400) * 2);
         assert_eq!(ctx.rro_tbl_gen, 2);
+    }
+
+    #[test]
+    fn init_txdone_ring_descs_stamps_ffff_sentinel_into_unwritten_slots() {
+        let hal = MemHal::new();
+        let mut ctx = WifiInitContext::new();
+
+        let mut w = [0, 0, 0x4600_0000, 0];
+        assert_eq!(
+            ctx.handle_set(&hal, 0, WlanSetCmd::WaitRxRingForTxdoneHwBase, &mut w),
+            Ok(1)
+        );
+        // Cached host DRAM base exercises `to_uncached` alias mapping; uncached base
+        // (real Linux handshake value) must map to the same sentinel address.
+        let mut next_bid = 0u32;
+        for base in [0x8700_0000u32, 0x4700_0000] {
+            let mut w_pkt = [0, 0, base, 0];
+            assert_eq!(
+                ctx.handle_set(&hal, 0, WlanSetCmd::WaitPktBufAddr, &mut w_pkt),
+                Ok(1)
+            );
+            let mut w_desc = [0, 0, 4, 0];
+            assert_eq!(
+                ctx.handle_set(
+                    &hal,
+                    EAGLE_RING_TXDONE0,
+                    WlanSetCmd::WaitDesc,
+                    &mut w_desc
+                ),
+                Ok(1)
+            );
+            // Every initialized slot header must read the sentinel at the uncached
+            // alias, and the descriptor must point at the same 192-B headroom.
+            for i in 0..4u32 {
+                let bid = next_bid + i; // rx_bufid_pool allocates 0..8 in order
+                let hdr = to_uncached(base)
+                    .wrapping_add(bid << 11)
+                    .wrapping_add(192);
+                assert_eq!(hal.read32(hdr), 0xFFFF_FFFF, "slot {bid} sentinel");
+                let d = 0x4600_0000u32 + (i << 4);
+                let pkt = to_dma_phys(base.wrapping_add(bid << 11)).wrapping_add(192);
+                assert_eq!(hal.read32(d), pkt);
+                assert_eq!(hal.read32(d + 4), 0x0700_0100);
+                assert_eq!(
+                    hal.read16(ctx.sram.txdone_ids_base + (i << 1)),
+                    bid as u16
+                );
+            }
+            next_bid += 4;
+        }
     }
 }

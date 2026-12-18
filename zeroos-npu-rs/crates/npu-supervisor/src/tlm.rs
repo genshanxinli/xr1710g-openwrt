@@ -54,6 +54,9 @@ pub const TLM_CTL_OFF_TX_PKTS_LO: u32 = 0x050;
 pub const TLM_CTL_OFF_TX_PKTS_HI: u32 = 0x054;
 pub const TLM_CTL_OFF_TX_BYTES_LO: u32 = 0x058;
 pub const TLM_CTL_OFF_TX_BYTES_HI: u32 = 0x05C;
+pub const TLM_CTL_OFF_AGG_DROP: u32 = 0x060; // 24 x u64 (0x60..0x11F)
+pub const TLM_CTL_OFF_AGG_HIST: u32 = 0x120; // 16 x u64 (0x120..0x19F)
+pub const TLM_CTL_OFF_WM: u32 = 0x1A0; // 8 x u32 (0x1A0..0x1BF)
 pub const TLM_CTL_OFF_RING_DESC_BASE: u32 = 0x200; // 16 x 16 B (`head`, `tail`, `lost`, `rsv`)
 
 // ClankerNPU `struct tlm_ring_desc` field offsets (`+0x200 + lane * 16`)
@@ -449,6 +452,89 @@ impl TlmRing {
         self.epoch
     }
 
+    /// Publish an Eagle datapath X-ray snapshot into the uncached `TLM_CTL_BASE`
+    /// (`0x441A_B400`) aggregate block under the odd/even `agg_epoch` seqlock.
+    ///
+    /// Byte offsets match Linux `airoha_npu.c` `NPU_TLM_CTL_*`:
+    /// `heartbeat=0x30`, `rx_pkts=0x40/0x44`, `tx_pkts=0x50/0x54`,
+    /// `rro_drop[0..23]=0x60+8*i` (u64, high word 0), `wm[0..7]=0x1A0+4*i`.
+    /// Diagnostic slot mapping (Hart 0 cold tick):
+    /// `rro_drop[0..23]` = host_in_drained, host_tx_sent, tx_ring_full,
+    /// live_tx_cidx[0], live_tx_cidx[1], tx_kicks, txdone_reports, host_sw_tokens,
+    /// txdone_host_forwarded, txdone_fwd_drops, out_txq_drained, out_mseg_drained,
+    /// host_out_full, dma_addr_rejects, dma_copy_timeouts, bus_faults,
+    /// ind_cmds, rxds_processed, pg_owner_timeouts, rro_budget_breaks,
+    /// rx_refilled, pg_refilled, host_in_non_sw_frames,
+    /// `(in_ring_size[0] << 16) | in_ring_size[1]`;
+    /// `wm[0..7]` = in_ring_base[0], in_ring_base[1], out_ring_base[0],
+    /// out_ring_base[1], txd_space[0], txdone_desc_base,
+    /// last_host_in_pkt_phys, last_rejected_addr.
+    #[cold]
+    #[inline(never)]
+    pub fn publish_eagle_snapshot<H: MmioOps + CacheOps>(
+        &mut self,
+        hal: &H,
+        rx_pkts: u64,
+        tx_pkts: u64,
+        heartbeat: u32,
+        diag_24: &[u32; 24],
+        wm_8: &[u32; 8],
+    ) {
+        let ctl = regs::TLM_CTL_BASE;
+        let cur = hal.read32(ctl + TLM_CTL_OFF_AGG_EPOCH);
+        let odd = cur.wrapping_add(1) | 1;
+        // Hart 6 is the single writer of TLM_CTL: preserve its existing byte-transfer and
+        // ring-loss counters while refreshing the packet/diagnostic fields.
+        let ring_lost_lo = hal.read32(ctl + TLM_CTL_OFF_RING_LOST_LO);
+        let ring_lost_hi = hal.read32(ctl + TLM_CTL_OFF_RING_LOST_HI);
+        let rx_bytes_lo = hal.read32(ctl + TLM_CTL_OFF_RX_BYTES_LO);
+        let rx_bytes_hi = hal.read32(ctl + TLM_CTL_OFF_RX_BYTES_HI);
+        let tx_bytes_lo = hal.read32(ctl + TLM_CTL_OFF_TX_BYTES_LO);
+        let tx_bytes_hi = hal.read32(ctl + TLM_CTL_OFF_TX_BYTES_HI);
+
+        hal.write32(ctl + TLM_CTL_OFF_AGG_EPOCH, odd);
+        hal.fence_rw();
+
+        hal.write32(ctl + TLM_CTL_OFF_HEARTBEAT, heartbeat);
+        hal.write32(ctl + TLM_CTL_OFF_RING_LOST_LO, ring_lost_lo);
+        hal.write32(ctl + TLM_CTL_OFF_RING_LOST_HI, ring_lost_hi);
+        hal.write32(ctl + TLM_CTL_OFF_RX_PKTS_LO, rx_pkts as u32);
+        hal.write32(ctl + TLM_CTL_OFF_RX_PKTS_HI, (rx_pkts >> 32) as u32);
+        hal.write32(ctl + TLM_CTL_OFF_RX_BYTES_LO, rx_bytes_lo);
+        hal.write32(ctl + TLM_CTL_OFF_RX_BYTES_HI, rx_bytes_hi);
+        hal.write32(ctl + TLM_CTL_OFF_TX_PKTS_LO, tx_pkts as u32);
+        hal.write32(ctl + TLM_CTL_OFF_TX_PKTS_HI, (tx_pkts >> 32) as u32);
+        hal.write32(ctl + TLM_CTL_OFF_TX_BYTES_LO, tx_bytes_lo);
+        hal.write32(ctl + TLM_CTL_OFF_TX_BYTES_HI, tx_bytes_hi);
+
+        let mut i = 0u32;
+        while i < TLM_DROP_SLOTS {
+            let v = match diag_24.get(i as usize) {
+                Some(&d) => d,
+                None => 0,
+            };
+            let off = TLM_CTL_OFF_AGG_DROP + i * 8;
+            hal.write32(ctl + off, v);
+            hal.write32(ctl + off + 4, 0);
+            i += 1;
+        }
+        let mut w = 0u32;
+        while w < 8 {
+            let v = match wm_8.get(w as usize) {
+                Some(&v) => v,
+                None => 0,
+            };
+            hal.write32(ctl + TLM_CTL_OFF_WM + w * 4, v);
+            w += 1;
+        }
+        hal.fence_rw();
+
+        let even = odd.wrapping_add(1);
+        self.epoch = even;
+        hal.write32(ctl + TLM_CTL_OFF_AGG_EPOCH, even);
+        hal.fence_rw();
+    }
+
     /// Aggregate `(total_pkts, total_bytes, epoch)` across all 16 telemetry lanes for T6 Blackbox snapshots.
     pub fn summary_totals(&self) -> (u64, u64, u32) {
         let mut pkts = 0u64;
@@ -772,4 +858,71 @@ mod tests {
         assert_eq!(snap.total_pkts, 3);
         assert_eq!(snap.total_bytes, 896);
     }
+
+    #[test]
+    fn test_publish_eagle_snapshot_exact_offsets_and_even_epoch() {
+        let hal = TestHal::new();
+        let mut tlm = TlmRing::new();
+        tlm.init(&hal, &hal);
+        let mut diag = [0u32; 24];
+        let mut i = 0usize;
+        while i < 24 {
+            diag[i] = 0x1000 + i as u32;
+            i += 1;
+        }
+        let mut wm = [0u32; 8];
+        let mut w = 0usize;
+        while w < 8 {
+            wm[w] = 0x2000 + w as u32;
+            w += 1;
+        }
+        let ctl = regs::TLM_CTL_BASE;
+        // Preserve Hart 6's existing byte/ring-loss counters across the publish.
+        hal.write32(ctl + TLM_CTL_OFF_RX_BYTES_LO, 0x1122_3344);
+        hal.write32(ctl + TLM_CTL_OFF_RX_BYTES_HI, 0x5);
+        hal.write32(ctl + TLM_CTL_OFF_TX_BYTES_LO, 0x5566_7788);
+        hal.write32(ctl + TLM_CTL_OFF_TX_BYTES_HI, 0x6);
+        hal.write32(ctl + TLM_CTL_OFF_RING_LOST_LO, 0x99);
+        hal.write32(ctl + TLM_CTL_OFF_RING_LOST_HI, 0);
+        tlm.publish_eagle_snapshot(&hal, 0x1_0000_0002, 0x3, 0x42, &diag, &wm);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_AGG_EPOCH) & 1, 0);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_AGG_EPOCH), 2);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_HEARTBEAT), 0x42);
+        assert_eq!(hal.read32(ctl + 0x40), 2);
+        assert_eq!(hal.read32(ctl + 0x44), 1);
+        assert_eq!(hal.read32(ctl + 0x50), 3);
+        assert_eq!(hal.read32(ctl + 0x54), 0);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_RX_BYTES_LO), 0x1122_3344);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_RX_BYTES_HI), 0x5);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_TX_BYTES_LO), 0x5566_7788);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_TX_BYTES_HI), 0x6);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_RING_LOST_LO), 0x99);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_RING_LOST_HI), 0);
+        let mut i = 0u32;
+        while i < 24 {
+            assert_eq!(hal.read32(ctl + 0x60 + i * 8), diag[i as usize]);
+            assert_eq!(hal.read32(ctl + 0x60 + i * 8 + 4), 0);
+            i += 1;
+        }
+        let mut w = 0u32;
+        while w < 8 {
+            assert_eq!(hal.read32(ctl + 0x1a0 + w * 4), wm[w as usize]);
+            w += 1;
+        }
+        let snap = TlmRing::read_summary_from_uncached_ctl(&hal);
+        assert!(snap.consistent);
+        assert_eq!(snap.rx_pkts, 0x1_0000_0002);
+        assert_eq!(snap.tx_pkts, 3);
+        assert_eq!(snap.epoch, 2);
+        assert_eq!(snap.rx_bytes, (0x5u64 << 32) | 0x1122_3344);
+        assert_eq!(snap.tx_bytes, (0x6u64 << 32) | 0x5566_7788);
+        assert_eq!(snap.ring_lost, 0x99);
+
+        // A second publish advances the even epoch by two and updates counters.
+        tlm.publish_eagle_snapshot(&hal, 7, 9, 0x43, &diag, &wm);
+        assert_eq!(hal.read32(ctl + TLM_CTL_OFF_AGG_EPOCH), 4);
+        assert_eq!(hal.read32(ctl + 0x40), 7);
+        assert_eq!(hal.read32(ctl + 0x50), 9);
+    }
+
 }

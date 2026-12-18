@@ -55,9 +55,16 @@ pub const ERXD_ACK_SN_BATCH: u32 = 4;
 pub const ERXD_KICK_BATCH: u32 = 16;
 
 /// Hard safety budgets for a single `process_rro_v3_cmd` invocation (anti-cycle / anti-WDT).
-pub const RRO_V3_MAX_IND_WALK: u32 = 256;
-pub const RRO_V3_MAX_PAGE_HOPS: u32 = 16;
-pub const RRO_V3_MAX_RXD_PER_CMD: u32 = 256;
+///
+/// `RRO_V3_MAX_IND_WALK = 8192` and `RRO_V3_MAX_PAGE_HOPS = 1024` (MT7996 max `msdu_pg_cnt`)
+/// cover full valid hardware chains/commands. `RRO_V3_MAX_RXD_PER_CMD = 65536` covers the
+/// full 13-bit `ind_count` (max 8191) with typical RXD counts. Hitting either the page-hop
+/// or RXD budget is strictly an anti-infinite-loop / corrupted-ring safety abort: remaining
+/// HW-owned pages are preserved (never freed back to `msdu_pg_pool`) and the corrupt
+/// `IND_CMD` entry is still retired (`ack_sn` tail) so the RRO ring can never stall forever.
+pub const RRO_V3_MAX_IND_WALK: u32 = 8_192;
+pub const RRO_V3_MAX_PAGE_HOPS: u32 = 1_024;
+pub const RRO_V3_MAX_RXD_PER_CMD: u32 = 65_536;
 
 /// Hart1 `ERXD` hardware ring & shared queue addresses (validated HIF base).
 #[derive(Copy, Clone, Debug)]
@@ -112,6 +119,9 @@ pub struct ErxdState {
     v3_txq_buf: [u16; 8],
     v3_txq_len: [u16; 8],
     v3_txq_cnt: u8,
+    /// Test-only override for the page-hop safety bound (0 = use `RRO_V3_MAX_PAGE_HOPS`).
+    #[cfg(test)]
+    page_hop_limit_override: u32,
     pub stats: ErxdStats,
 }
 
@@ -133,6 +143,8 @@ impl ErxdState {
             v3_txq_buf: [0; 8],
             v3_txq_len: [0; 8],
             v3_txq_cnt: 0,
+            #[cfg(test)]
+            page_hop_limit_override: 0,
             stats: ErxdStats {
                 ind_cmds: 0,
                 rxds_processed: 0,
@@ -638,7 +650,7 @@ impl ErxdState {
             let session_id = seq_id & RRO_SESSION_MASK;
             let start_seq = (data0 >> 16) & 0x0FFF;
             let ind_count = data1 & 0x1FFF;
-            let walk_count = ind_count.min(64);
+            let walk_count = ind_count.min(RRO_V3_MAX_IND_WALK);
 
             // Always read session_tbl fresh per ind_cmd so concurrent host session
             // teardown/reconfiguration never exposes a stale elem_base.
@@ -771,19 +783,29 @@ impl ErxdState {
         }
     }
 
+    /// Wait up to `100 × 400` cycles (`50 us` at 800 MHz) for HW to clear the MSDU page
+    /// owner bit. Returns `0` = ready; any nonzero result (`1` = timed out with the owner
+    /// bit still set, `2` = bus fault `owner == 0xFFFF_FFFF`) makes the caller record
+    /// `pg_owner_timeouts`, abort the page walk, and only attempt owner-checked reclamation
+    /// via `try_free_msdu_page(..., true)` so HW-owned pages are never returned to the pool.
     #[inline(always)]
-    fn msdu_pg_owner_wait<H: MmioOps + CacheOps + CycleCounter>(hal: &H, page: u32) -> bool {
-        let mut tries = 10u32;
-        while tries > 0 {
+    fn msdu_pg_owner_wait<H: MmioOps + CacheOps + CycleCounter>(hal: &H, page: u32) -> u8 {
+        let mut tries = 100u32;
+        loop {
             let owner = hal.read32(page.wrapping_add(MSDU_PG_OWNER_OFF));
-            if owner != u32::MAX && (owner & MSDU_PG_OWNER_BIT) == 0 {
-                hal.rmb();
-                return true;
+            if owner == u32::MAX {
+                return 2;
             }
-            Self::delay_cycles(hal, 200);
+            if (owner & MSDU_PG_OWNER_BIT) == 0 {
+                hal.rmb();
+                return 0;
+            }
+            if tries == 0 {
+                return 1;
+            }
             tries -= 1;
+            Self::delay_cycles(hal, 400);
         }
-        false
     }
 
     /// Safely return a SW-owned 128 B MSDU page to `msdu_pg_pool`.
@@ -797,14 +819,14 @@ impl ErxdState {
         msdu_pg_pool: &crate::bufid::MsduPgPool,
         cur_phys: u32,
         require_sw_owner_check: bool,
-    ) {
+    ) -> bool {
         if msdu_pg_pool.pages_base == 0 || cur_phys == 0 {
-            return;
+            return false;
         }
         let delta = cur_phys.wrapping_sub(msdu_pg_pool.pages_base) & 0x3FFF_FFFF;
         let pg_id = delta >> 7;
         if (delta & 0x7F) != 0 || pg_id >= crate::bufid::MSDU_PG_COUNT {
-            return;
+            return false;
         }
         if require_sw_owner_check {
             if !crate::gate::gate_dma_range_ok(
@@ -812,15 +834,213 @@ impl ErxdState {
                 crate::bufid::MSDU_PG_SIZE,
                 crate::bufid::MSDU_PG_SIZE,
             ) {
-                return;
+                return false;
             }
             let owner =
                 hal.read32(crate::to_uncached_addr(cur_phys).wrapping_add(MSDU_PG_OWNER_OFF));
             if owner == u32::MAX || (owner & MSDU_PG_OWNER_BIT) != 0 {
-                return;
+                return false;
             }
         }
-        let _ = msdu_pg_pool.free_one(hal, pg_id as u16);
+        msdu_pg_pool.free_one(hal, pg_id as u16)
+    }
+
+    /// Cold helper: return a linked MSDU page chain to `msdu_pg_pool` when a safety
+    /// break abandons the walk so no pages leak back to HW ownership.
+    #[cold]
+    #[inline(never)]
+    fn free_msdu_page_chain<H: MmioOps + CacheOps + HwMutexOps>(
+        hal: &H,
+        msdu_pg_pool: &crate::bufid::MsduPgPool,
+        mut cur_phys: u32,
+    ) {
+        let mut left = 4_096u32;
+        while cur_phys != 0 && left > 0 {
+            if !crate::gate::gate_dma_range_ok(
+                cur_phys,
+                crate::bufid::MSDU_PG_SIZE,
+                crate::bufid::MSDU_PG_SIZE,
+            ) {
+                break;
+            }
+            let cur_page = crate::to_uncached_addr(cur_phys);
+            // Never return a HW-owned page (or a 0xFFFF_FFFF bus-fault owner) to the SW pool.
+            let owner = hal.read32(cur_page.wrapping_add(MSDU_PG_OWNER_OFF));
+            if owner == u32::MAX || (owner & MSDU_PG_OWNER_BIT) != 0 {
+                break;
+            }
+            hal.rmb();
+            // Read the chain link before freeing this page.
+            let next = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
+            let next_phys = if next == cur_phys { 0 } else { next };
+            if !Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, true) {
+                // Already freed / cyclic chain / out-of-range: stop immediately.
+                break;
+            }
+            cur_phys = next_phys;
+            left -= 1;
+        }
+    }
+
+    /// Process one RRO v3 `addr_elem` entry: validate signature and walk its chained
+    /// 128 B MSDU pages, enqueueing frames and recycling pages. Returns `true` when the
+    /// entry signature is still invalid after the 0xFF retry (caller skips/acks it).
+    #[inline(never)]
+    fn process_rro_v3_elem<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErxdConfig,
+        msdu_pg_pool: &crate::bufid::MsduPgPool,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
+        elem: u32,
+        packed_seq_reason: u32,
+        total_rxds_budget: &mut u32,
+    ) -> bool {
+        let seq_num = packed_seq_reason & 0x0FFF;
+        let ind_reason = (packed_seq_reason >> 16) & 0x0F;
+        let mut edata = hal.read32(elem.wrapping_add(4));
+        if (edata >> 24) != (seq_num >> 10) {
+            if (edata >> 24) == 0xFF {
+                Self::delay_cycles(hal, 200);
+                edata = hal.read32(elem.wrapping_add(4));
+            }
+            if (edata >> 24) != (seq_num >> 10) {
+                hal.fence_rw();
+                hal.write8(elem.wrapping_add(7), 0xFF);
+                return true;
+            }
+        }
+
+        let rxd_count = (edata >> 4) & 0x07FF;
+        let mut cur_phys = hal.read32(elem);
+        let mut j = 0u32;
+        let mut slot_in_page = 0u32;
+        let mut cur_page = 0u32;
+        let mut page_hops = 0u32;
+
+        while j < rxd_count && cur_phys != 0 {
+            if *total_rxds_budget == 0 {
+                self.stats.rro_budget_breaks = self.stats.rro_budget_breaks.wrapping_add(1);
+                self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                if slot_in_page == 0 {
+                    Self::free_msdu_page_chain(hal, msdu_pg_pool, cur_phys);
+                } else {
+                    // The current page was already owner-waited. Read its chain link before
+                    // freeing it, then walk/free the remaining linked pages as well.
+                    let cur_page = crate::to_uncached_addr(cur_phys);
+                    let next = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
+                    let next_phys = if next == cur_phys { 0 } else { next };
+                    let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, false);
+                    Self::free_msdu_page_chain(hal, msdu_pg_pool, next_phys);
+                }
+                break;
+            }
+            if slot_in_page == 0 {
+                #[cfg(test)]
+                let max_page_hops = if self.page_hop_limit_override != 0 {
+                    self.page_hop_limit_override
+                } else {
+                    RRO_V3_MAX_PAGE_HOPS
+                };
+                #[cfg(not(test))]
+                let max_page_hops = RRO_V3_MAX_PAGE_HOPS;
+                if page_hops >= max_page_hops {
+                    self.stats.rro_budget_breaks =
+                        self.stats.rro_budget_breaks.wrapping_add(1);
+                    self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                    // Return the remaining chained pages so a page-hop safety break
+                    // never leaves pages stranded in HW ownership.
+                    Self::free_msdu_page_chain(hal, msdu_pg_pool, cur_phys);
+                    break;
+                }
+                if !crate::gate::gate_dma_range_ok(
+                    cur_phys,
+                    crate::bufid::MSDU_PG_SIZE,
+                    crate::bufid::MSDU_PG_SIZE,
+                ) {
+                    self.stats.dma_addr_rejects =
+                        self.stats.dma_addr_rejects.wrapping_add(1);
+                    self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                    break;
+                }
+                cur_page = crate::to_uncached_addr(cur_phys);
+                if Self::msdu_pg_owner_wait(hal, cur_page) != 0 {
+                    // Bus fault (0xFFFF_FFFF) or 50 us timeout with the owner bit still set:
+                    // never process/free a page MT7996E RRO may still own. Abort the walk;
+                    // `try_free_msdu_page(..., true)` only reclaims it if the owner bit is
+                    // actually clear and the address is valid.
+                    self.stats.pg_owner_timeouts =
+                        self.stats.pg_owner_timeouts.wrapping_add(1);
+                    self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                    let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, true);
+                    break;
+                }
+                page_hops += 1;
+            }
+
+            let rxd_addr =
+                cur_page.wrapping_add((slot_in_page << 4).wrapping_add(slot_in_page << 3));
+            let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
+            let rxd3 = hal.read32(rxd_addr.wrapping_add(12));
+            let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
+
+            let buf_id = rxd4 & 0xFFFF;
+            let pkt_len = (rxd1 >> 16) & 0x3FFF;
+            let mut info = (((rxd1 >> 30) & 1) ^ 1) | (pkt_len << 3);
+            if ((rxd3 >> 25) & 1) != 0 {
+                info |= 4;
+            }
+            if ((rxd1 >> 14) & 3) == 1 {
+                info |= 2;
+                info = (info & 0xFF01_FFFF) | (((rxd1 >> 4) & 0x7F) << 17);
+            }
+            if ind_reason == 1 || ind_reason == 2 {
+                info = (info & 0x0FFF_FFFF) | (ind_reason << 28);
+            }
+
+            if buf_id < crate::bufid::RX_BUFID_COUNT {
+                self.v3_rxd_frame(
+                    hal,
+                    cfg,
+                    rx_bufid_pool,
+                    buf_id as u16,
+                    pkt_len as u16,
+                    info,
+                );
+                self.stats.rxds_processed = self.stats.rxds_processed.wrapping_add(1);
+            } else {
+                self.stats.invalid_bufid_drops =
+                    self.stats.invalid_bufid_drops.wrapping_add(1);
+                self.abort_mseg_chain(hal, rx_bufid_pool, (info & 1) != 0);
+            }
+            *total_rxds_budget -= 1;
+
+            let at_page_end = slot_in_page == MSDU_PG_MAX_RXD - 1;
+            let at_last_rxd = j + 1 == rxd_count;
+            let next_phys = if at_page_end && !at_last_rxd {
+                let np = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
+                if np == cur_phys {
+                    self.stats.dma_addr_rejects =
+                        self.stats.dma_addr_rejects.wrapping_add(1);
+                    0
+                } else {
+                    np
+                }
+            } else {
+                0
+            };
+            if at_page_end || at_last_rxd {
+                let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, false);
+                cur_phys = next_phys;
+                slot_in_page = 0;
+            } else {
+                slot_in_page += 1;
+            }
+            j += 1;
+        }
+        hal.fence_rw();
+        hal.write8(elem.wrapping_add(7), 0xFF);
+        false
     }
 
     /// Cold helper for real MT7996E RRO v3 `ind_cmd` processing (`ClankerNPU/npu_wifi_eagle_dp.c:1165-1281`).
@@ -856,6 +1076,12 @@ impl ErxdState {
 
         let mut i = 0u32;
         while i < walk_ind {
+            if crate::wifi_is_stopping() {
+                break;
+            }
+            if total_rxds_budget == 0 {
+                break;
+            }
             let seq_num = start_seq.wrapping_add(i) & 0x0FFF;
             let elem = if seq_id == RRO_SESSION_COUNT {
                 if cfg.session_tbl_base == 0 {
@@ -875,133 +1101,28 @@ impl ErxdState {
             };
 
             if elem != 0 {
-                let mut edata = hal.read32(elem.wrapping_add(4));
-                if (edata >> 24) != (seq_num >> 10) {
-                    if (edata >> 24) == 0xFF {
-                        Self::delay_cycles(hal, 200);
-                        edata = hal.read32(elem.wrapping_add(4));
-                    }
-                    if (edata >> 24) != (seq_num >> 10) {
-                        hal.fence_rw();
-                        hal.write8(elem.wrapping_add(7), 0xFF);
-                        if ((i.wrapping_add(1)) & 3) == 0 {
-                            if self.v3_txq_cnt > 0 {
-                                self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
-                            }
-                            self.write_ack_sn(hal, cfg, seq_id, seq_num);
+                let packed = (ind_reason << 16) | seq_num;
+                if self.process_rro_v3_elem(
+                    hal,
+                    cfg,
+                    msdu_pg_pool,
+                    rx_bufid_pool,
+                    elem,
+                    packed,
+                    &mut total_rxds_budget,
+                ) {
+                    if ((i.wrapping_add(1)) & 3) == 0 {
+                        if self.v3_txq_cnt > 0 {
+                            self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
                         }
-                        i += 1;
-                        continue;
+                        self.write_ack_sn(hal, cfg, seq_id, seq_num);
                     }
-                }
-
-                let rxd_count = (edata >> 4) & 0x07FF;
-                let mut cur_phys = hal.read32(elem);
-                let mut j = 0u32;
-                let mut slot_in_page = 0u32;
-                let mut cur_page = 0u32;
-                let mut page_hops = 0u32;
-
-                while j < rxd_count && cur_phys != 0 {
+                    i += 1;
                     if total_rxds_budget == 0 {
-                        self.stats.rro_budget_breaks =
-                            self.stats.rro_budget_breaks.wrapping_add(1);
-                        self.abort_mseg_chain(hal, rx_bufid_pool, false);
-                        Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, slot_in_page == 0);
                         break;
                     }
-                    if slot_in_page == 0 {
-                        if page_hops >= RRO_V3_MAX_PAGE_HOPS {
-                            self.stats.rro_budget_breaks =
-                                self.stats.rro_budget_breaks.wrapping_add(1);
-                            self.abort_mseg_chain(hal, rx_bufid_pool, false);
-                            Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, true);
-                            break;
-                        }
-                        if !crate::gate::gate_dma_range_ok(
-                            cur_phys,
-                            crate::bufid::MSDU_PG_SIZE,
-                            crate::bufid::MSDU_PG_SIZE,
-                        ) {
-                            self.stats.dma_addr_rejects =
-                                self.stats.dma_addr_rejects.wrapping_add(1);
-                            self.abort_mseg_chain(hal, rx_bufid_pool, false);
-                            break;
-                        }
-                        cur_page = crate::to_uncached_addr(cur_phys);
-                        if !Self::msdu_pg_owner_wait(hal, cur_page) {
-                            // Timed out waiting for HW to clear owner bit: skip page WITHOUT
-                            // freeing `cur_phys` back to `msdu_pg_pool` (prevents HW/SW double ownership).
-                            self.stats.pg_owner_timeouts =
-                                self.stats.pg_owner_timeouts.wrapping_add(1);
-                            self.abort_mseg_chain(hal, rx_bufid_pool, false);
-                            break;
-                        }
-                        page_hops += 1;
-                    }
-
-                    let rxd_addr = cur_page
-                        .wrapping_add((slot_in_page << 4).wrapping_add(slot_in_page << 3));
-                    let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
-                    let rxd3 = hal.read32(rxd_addr.wrapping_add(12));
-                    let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
-
-                    let buf_id = rxd4 & 0xFFFF;
-                    let pkt_len = (rxd1 >> 16) & 0x3FFF;
-                    let mut info = (((rxd1 >> 30) & 1) ^ 1) | (pkt_len << 3);
-                    if ((rxd3 >> 25) & 1) != 0 {
-                        info |= 4;
-                    }
-                    if ((rxd1 >> 14) & 3) == 1 {
-                        info |= 2;
-                        info = (info & 0xFF01_FFFF) | (((rxd1 >> 4) & 0x7F) << 17);
-                    }
-                    if ind_reason == 1 || ind_reason == 2 {
-                        info = (info & 0x0FFF_FFFF) | (ind_reason << 28);
-                    }
-
-                    if buf_id < crate::bufid::RX_BUFID_COUNT {
-                        self.v3_rxd_frame(
-                            hal,
-                            cfg,
-                            rx_bufid_pool,
-                            buf_id as u16,
-                            pkt_len as u16,
-                            info,
-                        );
-                        self.stats.rxds_processed = self.stats.rxds_processed.wrapping_add(1);
-                    } else {
-                        self.stats.invalid_bufid_drops =
-                            self.stats.invalid_bufid_drops.wrapping_add(1);
-                        self.abort_mseg_chain(hal, rx_bufid_pool, (info & 1) != 0);
-                    }
-                    total_rxds_budget -= 1;
-
-                    let at_page_end = slot_in_page == MSDU_PG_MAX_RXD - 1;
-                    let at_last_rxd = j + 1 == rxd_count;
-                    let next_phys = if at_page_end && !at_last_rxd {
-                        let np = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
-                        if np == cur_phys {
-                            self.stats.dma_addr_rejects =
-                                self.stats.dma_addr_rejects.wrapping_add(1);
-                            0
-                        } else {
-                            np
-                        }
-                    } else {
-                        0
-                    };
-                    if at_page_end || at_last_rxd {
-                        Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, false);
-                        cur_phys = next_phys;
-                        slot_in_page = 0;
-                    } else {
-                        slot_in_page += 1;
-                    }
-                    j += 1;
+                    continue;
                 }
-                hal.fence_rw();
-                hal.write8(elem.wrapping_add(7), 0xFF);
             }
 
             if ((i.wrapping_add(1)) & 3) == 0 {
@@ -1019,9 +1140,14 @@ impl ErxdState {
         if self.v3_txq_cnt > 0 {
             self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
         }
-        if i > 0 && (i & 3) != 0 {
-            let last_seq = start_seq.wrapping_add(i - 1) & 0x0FFF;
-            self.write_ack_sn(hal, cfg, seq_id, last_seq);
+        if ind_count > 0 {
+            // The in-loop ack already covers the final sequence only when the full walk
+            // completed and `ind_count % 4 == 0`; any other case (including a safety-budget
+            // break) MUST still ack `start_seq + ind_count - 1`.
+            if !(i == ind_count && (ind_count & 3) == 0) {
+                let last_seq = start_seq.wrapping_add(ind_count - 1) & 0x0FFF;
+                self.write_ack_sn(hal, cfg, seq_id, last_seq);
+            }
         }
     }
 
@@ -1042,6 +1168,9 @@ impl ErxdState {
         let kick_reg = crate::resolve_hif_reg(cfg.hif_base, cfg.ind_cmd_kick_off);
 
         while processed < budget {
+            if crate::wifi_is_stopping() {
+                break;
+            }
             let entry_addr = ring_base.wrapping_add(self.ind_idx << 3);
             let data1 = hal.read32(entry_addr.wrapping_add(4));
             if data1 == u32::MAX {
@@ -1257,4 +1386,337 @@ mod tests {
         assert_eq!(st3.stats.single_seg_enqueued, 4);
         assert_eq!(hal.txq_locks.get(), 1, "4 single-seg v3 frames must share 1 EAGLE_TXQ lock");
     }
+    #[test]
+    fn test_hart1_rro_v3_ind_count_gt_256_and_walk_break_ack_full_count() {
+        let hal = MockHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
+        let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 4);
+        pg_pool.init(&hal);
+        let rx_pool = crate::bufid::RxBufIdPool::new(0x4421_0000, 32);
+        rx_pool.init(&hal, 16);
+        let cfg = ErxdConfig {
+            hif_base: hif,
+            ind_cmd_kick_off: 0x0508,
+            ack_sn_off: 0x0510,
+            ind_cmd_ring_base: 0x4422_0000,
+            session_tbl_base: 0,
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            rx_pkt_buf_base: 0,
+        };
+        let bases = [0u32; 128];
+        let ack_addr = EAGLE_HIF0_LO + 0x0510;
+
+        // 1. ind_count = 300 (> old 256 cap, multiple of 4): walks all 300 and acks start+299.
+        let mut st = ErxdState::new();
+        hal.write32(cfg.ind_cmd_ring_base, 7 | (0x10u32 << 16));
+        hal.write32(cfg.ind_cmd_ring_base + 4, 300);
+        hal.write32(cfg.ind_cmd_ring_base + 12, 1 << 29); // entry 1 gen != 0 -> stop
+        assert_eq!(
+            st.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1),
+            1
+        );
+        assert_eq!(hal.read32(ack_addr), (((0x10u32 + 299) & 0x0FFF) << 16) | 7);
+
+        // 2. ind_count = 4100 now completes the full walk (RRO_V3_MAX_IND_WALK = 8192)
+        //    and acknowledges start+4099 with no budget break.
+        let mut st2 = ErxdState::new();
+        hal.write32(cfg.ind_cmd_ring_base, 7 | (0x10u32 << 16));
+        hal.write32(cfg.ind_cmd_ring_base + 4, 4100);
+        hal.write32(ack_addr, 0);
+        assert_eq!(
+            st2.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1),
+            1
+        );
+        assert_eq!(hal.read32(ack_addr), (((0x10u32 + 4099) & 0x0FFF) << 16) | 7);
+        assert_eq!(st2.stats.rro_budget_breaks, 0);
+
+        // 3. Full 13-bit maximum ind_count = 8191 with sequence wrap: walks all 8191
+        //    entries and acks `start_seq + 8190`.
+        let mut st3 = ErxdState::new();
+        hal.write32(cfg.ind_cmd_ring_base, 7 | (0x0FF0u32 << 16));
+        hal.write32(cfg.ind_cmd_ring_base + 4, 8191);
+        hal.write32(ack_addr, 0);
+        assert_eq!(
+            st3.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1),
+            1
+        );
+        assert_eq!(
+            hal.read32(ack_addr),
+            (((0x0FF0u32.wrapping_add(8190) & 0x0FFF) << 16) | 7)
+        );
+        assert_eq!(st3.stats.rro_budget_breaks, 0);
+    }
+
+    #[test]
+    fn test_hart1_rro_v3_page_hop_safety_break_frees_remaining_chain() {
+        // A test override (4 hops) exercises the safety break deterministically and fast;
+        // the production bound is 1024 pages, above the 11-bit rxd_count max (2047 RXDs /
+        // 410 pages per element). Case 2 leaves an unvisited chain page HW-owned: pages
+        // before it are freed but the HW-owned page and everything after it are preserved.
+        for (page5_owner, expect_rest_freed) in [(0u32, true), (MSDU_PG_OWNER_BIT, false)] {
+            let hal = MockHal::new();
+            let hif = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
+            let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 1);
+            pg_pool.init(&hal);
+            let rx_pool = crate::bufid::RxBufIdPool::new(0x4421_0000, 32);
+            rx_pool.init(&hal, 16);
+            let elem = 0x4426_0000u32;
+            let mut bases = [0u32; 128];
+            bases[0] = elem;
+            const N_PAGES: usize = 6;
+            let mut ids = [0u16; N_PAGES];
+            let mut cursor = 0u32;
+            assert_eq!(pg_pool.alloc_batch(&hal, &mut cursor, &mut ids), N_PAGES);
+            let rxd_count = (N_PAGES as u32) * MSDU_PG_MAX_RXD;
+            hal.write32(elem, pg_pool.page_addr(ids[0]));
+            hal.write32(elem + 4, rxd_count << 4);
+            for k in 0..N_PAGES {
+                let u = pg_pool.page_addr(ids[k]) - 0x4000_0000;
+                for slot in 0..MSDU_PG_MAX_RXD {
+                    let rxd = u + slot * 24;
+                    hal.write32(rxd + 4, (1u32 << 30) | (64u32 << 16));
+                    hal.write32(rxd + 16, 0xFFFF);
+                }
+                let owner = if k == 4 { page5_owner } else { 0 };
+                hal.write32(u + MSDU_PG_OWNER_OFF, owner);
+                let next = if k + 1 < N_PAGES {
+                    pg_pool.page_addr(ids[k + 1])
+                } else {
+                    0
+                };
+                hal.write32(u + MSDU_PG_NEXT_OFF, next);
+            }
+            let cfg = ErxdConfig {
+                hif_base: hif,
+                ind_cmd_kick_off: 0x0508,
+                ack_sn_off: 0x0510,
+                ind_cmd_ring_base: 0x4422_0000,
+                session_tbl_base: 0,
+                txq_base: [0, 0],
+                mseg_base: [0, 0],
+                rx_pkt_buf_base: 0,
+            };
+            hal.write32(cfg.ind_cmd_ring_base, 0);
+            hal.write32(cfg.ind_cmd_ring_base + 4, 1);
+            hal.write32(cfg.ind_cmd_ring_base + 12, 1 << 29);
+            let mut st = ErxdState::new();
+            st.page_hop_limit_override = 4;
+            assert_eq!(
+                st.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1),
+                1
+            );
+            assert_eq!(st.stats.rro_budget_breaks, 1);
+            for (k, &id) in ids.iter().enumerate() {
+                let word = hal.read32(pg_pool.bitmap_base + (((id as u32) >> 5) << 2));
+                let freed = (word & (1u32 << (id & 31))) != 0;
+                if k < 4 || expect_rest_freed {
+                    assert!(freed, "page-hop safety break leaked SW page {k}");
+                } else {
+                    assert!(
+                        !freed,
+                        "page-hop safety break freed HW-owned page {k}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_hart1_free_msdu_page_chain_preserves_hw_owned_and_bus_fault_pages() {
+        for (fault_owner, label) in [
+            (MSDU_PG_OWNER_BIT, "HW-owned"),
+            (u32::MAX, "bus-fault"),
+        ] {
+            let hal = MockHal::new();
+            let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 1);
+            pg_pool.init(&hal);
+            let mut cursor = 0u32;
+            let mut ids = [0u16; 3];
+            assert_eq!(pg_pool.alloc_batch(&hal, &mut cursor, &mut ids), 3);
+            let a = pg_pool.page_addr(ids[0]);
+            let b = pg_pool.page_addr(ids[1]);
+            let c = pg_pool.page_addr(ids[2]);
+            for (id, next, owner) in [
+                (ids[0], b, 0u32),
+                (ids[1], c, fault_owner),
+                (ids[2], 0u32, 0u32),
+            ] {
+                let u = pg_pool.page_addr(id) - 0x4000_0000;
+                hal.write32(u + MSDU_PG_OWNER_OFF, owner);
+                hal.write32(u + MSDU_PG_NEXT_OFF, next);
+            }
+            ErxdState::free_msdu_page_chain(&hal, &pg_pool, a);
+            let freed = |id: u16| -> bool {
+                let w = hal.read32(pg_pool.bitmap_base + (((id as u32) >> 5) << 2));
+                (w & (1u32 << (id & 31))) != 0
+            };
+            assert!(freed(ids[0]), "{label}: first SW-owned page must be freed");
+            assert!(!freed(ids[1]), "{label}: HW-owned/bus-fault page must NOT be freed");
+            assert!(!freed(ids[2]), "{label}: page after HW-owned page must NOT be freed");
+        }
+
+        // Cyclic SW-owned chain terminates without looping or double-freeing.
+        let hal = MockHal::new();
+        let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 1);
+        pg_pool.init(&hal);
+        let mut cursor = 0u32;
+        let mut ids = [0u16; 2];
+        assert_eq!(pg_pool.alloc_batch(&hal, &mut cursor, &mut ids), 2);
+        let a = pg_pool.page_addr(ids[0]);
+        let b = pg_pool.page_addr(ids[1]);
+        let ua = a - 0x4000_0000;
+        let ub = b - 0x4000_0000;
+        hal.write32(ua + MSDU_PG_OWNER_OFF, 0);
+        hal.write32(ua + MSDU_PG_NEXT_OFF, b);
+        hal.write32(ub + MSDU_PG_OWNER_OFF, 0);
+        hal.write32(ub + MSDU_PG_NEXT_OFF, a);
+        ErxdState::free_msdu_page_chain(&hal, &pg_pool, a);
+        for &id in ids.iter() {
+            let w = hal.read32(pg_pool.bitmap_base + (((id as u32) >> 5) << 2));
+            assert_ne!(w & (1u32 << (id & 31)), 0, "cyclic chain pages freed once");
+        }
+    }
+
+    #[test]
+    fn test_hart1_rro_v3_rxd_budget_midpage_frees_linked_next_page() {
+        // Case A: mid-page budget exhaustion frees current page and SW-owned next page.
+        let hal = MockHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
+        let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 1);
+        pg_pool.init(&hal);
+        let rx_pool = crate::bufid::RxBufIdPool::new(0x4421_0000, 32);
+        rx_pool.init(&hal, 16);
+        let mut cursor = 0u32;
+        let mut ids = [0u16; 2];
+        assert_eq!(pg_pool.alloc_batch(&hal, &mut cursor, &mut ids), 2);
+        let elem = 0x4426_0000u32;
+        let p1 = pg_pool.page_addr(ids[0]);
+        let p2 = pg_pool.page_addr(ids[1]);
+        let p1_u = p1 - 0x4000_0000;
+        let p2_u = p2 - 0x4000_0000;
+        hal.write32(elem, p1);
+        hal.write32(elem + 4, 3u32 << 4); // rxd_count=3, signature=0
+        hal.write32(p1_u + 4, (1u32 << 30) | (64u32 << 16));
+        hal.write32(p1_u + 16, 0xFFFF);
+        hal.write32(p1_u + MSDU_PG_OWNER_OFF, 0);
+        hal.write32(p1_u + MSDU_PG_NEXT_OFF, p2);
+        hal.write32(p2_u + MSDU_PG_OWNER_OFF, 0);
+        hal.write32(p2_u + MSDU_PG_NEXT_OFF, 0);
+        let cfg = ErxdConfig {
+            hif_base: hif,
+            ind_cmd_kick_off: 0x0508,
+            ack_sn_off: 0x0510,
+            ind_cmd_ring_base: 0x4422_0000,
+            session_tbl_base: 0,
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            rx_pkt_buf_base: 0,
+        };
+        let mut st = ErxdState::new();
+        let mut budget = 1u32;
+        assert!(!st.process_rro_v3_elem(
+            &hal, &cfg, &pg_pool, &rx_pool, elem, 0, &mut budget
+        ));
+        assert_eq!(budget, 0);
+        assert_eq!(st.stats.rro_budget_breaks, 1);
+        let freed_a = |id: u16| -> bool {
+            let w = hal.read32(pg_pool.bitmap_base + (((id as u32) >> 5) << 2));
+            (w & (1u32 << (id & 31))) != 0
+        };
+        assert!(freed_a(ids[0]), "current mid-page page must be freed");
+        assert!(freed_a(ids[1]), "SW-owned linked next page must be freed");
+
+        // Case B: linked next page still HW-owned must NOT be freed.
+        let hal_b = MockHal::new();
+        let pg_pool_b = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 1);
+        pg_pool_b.init(&hal_b);
+        let rx_pool_b = crate::bufid::RxBufIdPool::new(0x4421_0000, 32);
+        rx_pool_b.init(&hal_b, 16);
+        let mut cursor_b = 0u32;
+        let mut ids_b = [0u16; 2];
+        assert_eq!(pg_pool_b.alloc_batch(&hal_b, &mut cursor_b, &mut ids_b), 2);
+        let p1b = pg_pool_b.page_addr(ids_b[0]);
+        let p2b = pg_pool_b.page_addr(ids_b[1]);
+        let p1b_u = p1b - 0x4000_0000;
+        let p2b_u = p2b - 0x4000_0000;
+        hal_b.write32(elem, p1b);
+        hal_b.write32(elem + 4, 3u32 << 4);
+        hal_b.write32(p1b_u + 4, (1u32 << 30) | (64u32 << 16));
+        hal_b.write32(p1b_u + 16, 0xFFFF);
+        hal_b.write32(p1b_u + MSDU_PG_OWNER_OFF, 0);
+        hal_b.write32(p1b_u + MSDU_PG_NEXT_OFF, p2b);
+        hal_b.write32(p2b_u + MSDU_PG_OWNER_OFF, MSDU_PG_OWNER_BIT);
+        hal_b.write32(p2b_u + MSDU_PG_NEXT_OFF, 0);
+        let mut st_b = ErxdState::new();
+        let mut budget_b = 1u32;
+        assert!(!st_b.process_rro_v3_elem(
+            &hal_b,
+            &cfg,
+            &pg_pool_b,
+            &rx_pool_b,
+            elem,
+            0,
+            &mut budget_b
+        ));
+        assert_eq!(budget_b, 0);
+        let freed_b = |id: u16| -> bool {
+            let w = hal_b.read32(pg_pool_b.bitmap_base + (((id as u32) >> 5) << 2));
+            (w & (1u32 << (id & 31))) != 0
+        };
+        assert!(freed_b(ids_b[0]), "current mid-page page must be freed");
+        assert!(
+            !freed_b(ids_b[1]),
+            "HW-owned linked next page must NOT be freed"
+        );
+    }
+
+    #[test]
+    fn test_hart1_rro_v3_owner_bus_fault_and_timeout_preserve_hw_page() {
+        for (owner_word, label) in [(u32::MAX, "bus-fault"), (MSDU_PG_OWNER_BIT, "timeout")] {
+            let hal = MockHal::new();
+            let hif = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
+            let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 4);
+            pg_pool.init(&hal);
+            let rx_pool = crate::bufid::RxBufIdPool::new(0x4421_0000, 32);
+            rx_pool.init(&hal, 16);
+            let mut cursor = 0u32;
+            let pg_id = pg_pool.alloc_one(&hal, &mut cursor).unwrap();
+            let page_phys = pg_pool.page_addr(pg_id);
+            let page_u = page_phys - 0x4000_0000;
+            hal.write32(page_u + MSDU_PG_OWNER_OFF, owner_word);
+            let elem = 0x4426_0000u32;
+            let mut bases = [0u32; 128];
+            bases[0] = elem;
+            hal.write32(elem, page_phys);
+            hal.write32(elem + 4, 1u32 << 4);
+            let cfg = ErxdConfig {
+                hif_base: hif,
+                ind_cmd_kick_off: 0x0508,
+                ack_sn_off: 0x0510,
+                ind_cmd_ring_base: 0x4422_0000,
+                session_tbl_base: 0,
+                txq_base: [0, 0],
+                mseg_base: [0, 0],
+                rx_pkt_buf_base: 0,
+            };
+            hal.write32(cfg.ind_cmd_ring_base, 0);
+            hal.write32(cfg.ind_cmd_ring_base + 4, 1);
+            hal.write32(cfg.ind_cmd_ring_base + 12, 1 << 29);
+            let mut st = ErxdState::new();
+            assert_eq!(
+                st.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1),
+                1
+            );
+            assert_eq!(st.stats.pg_owner_timeouts, 1, "{label}");
+            assert_eq!(st.stats.rxds_processed, 0, "{label}");
+            let w = hal.read32(pg_pool.bitmap_base);
+            assert_eq!(
+                w & (1u32 << (pg_id & 31)),
+                0,
+                "{label}: HW-owned page must stay allocated"
+            );
+        }
+    }
+
 }

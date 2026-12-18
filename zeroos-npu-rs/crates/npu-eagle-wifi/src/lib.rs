@@ -32,9 +32,9 @@ pub use emlsr::{
     WCID_SLOT_COUNT, WCID_SLOT_INVALID, WCID_SLOT_PHYS,
 };
 pub use gate::{
-    gate_dma_addr_ok, gate_dma_range_ok, gate_ring_allowed, gate_validate_hif_base,
-    RING_MASK_GET_RXDESC, RING_MASK_RX_TXDONE_HW, RING_MASK_SET_DESC, RING_MASK_SET_PCIE_ADDR,
-    RING_MASK_TX_BUF_HW, RING_MASK_TX_RING_PCIE,
+    gate_dma_addr_ok, gate_dma_range_ok, gate_host_bus_dma_range_ok, gate_ring_allowed,
+    gate_validate_hif_base, RING_MASK_GET_RXDESC, RING_MASK_RX_TXDONE_HW, RING_MASK_SET_DESC,
+    RING_MASK_SET_PCIE_ADDR, RING_MASK_TX_BUF_HW, RING_MASK_TX_RING_PCIE,
 };
 pub use hart1_erxd::{
     ErxdConfig, ErxdState, ErxdStats, IND_CMD_RING_SIZE, MSDU_PG_MAX_RXD, RXD1_LS0_BIT,
@@ -48,12 +48,62 @@ pub use hart2_etxf::{
 };
 pub use hart3_ec3l::{
     Ec3lConfig, Ec3lState, Ec3lStats, EAGLE_TXDONE_REPORT_MAX, EAGLE_TXD_BYTES, EAGLE_TXD_WORDS,
-    HOST_OUT_RING_SIZE, TXDONE_RING_SIZE,
+    HOST_IN_RING_MAX, HOST_OUT_RING_SIZE, TXDONE_RING_SIZE,
 };
 pub use hart4_erfl::{
     ErflConfig, ErflState, ErflStats, EAGLE_PG_DESC_CTRL, EAGLE_RX_DESC_CTRL, MSDU_PG_RING0_SIZE,
     MSDU_PG_RING1_SIZE, MSDU_PG_RING2_SIZE,
 };
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Live Hart2 TX ring CPU indices mirrored by Hart 2 so Hart 0 can answer
+/// `WlanGetCmd::WaitNpuInfo(0/1/2)` without aliasing Hart 2's `EtxfState`.
+/// Reset to `[0, 0]` on `reset_states` and `WaitTxRingPcieAddr(0/1/2)`.
+pub static LIVE_TX_CIDX: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Read the mirrored live Hart2 TX ring CPU indices (`Relaxed` aligned 32-bit accesses).
+#[inline(always)]
+pub fn live_tx_cidx() -> [u32; 2] {
+    [
+        LIVE_TX_CIDX[0].load(Ordering::Relaxed),
+        LIVE_TX_CIDX[1].load(Ordering::Relaxed),
+    ]
+}
+
+/// Publish Hart 2's current `tx_cidx[0..2]` into the shared live mirror.
+#[inline(always)]
+pub fn mirror_live_tx_cidx(tx_cidx: [u32; 2]) {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    LIVE_TX_CIDX[0].store(tx_cidx[0], Ordering::Relaxed);
+    LIVE_TX_CIDX[1].store(tx_cidx[1], Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Reset the shared live TX ring CPU index mirror to `[0, 0]`.
+#[inline(always)]
+pub fn reset_live_tx_cidx() {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    mirror_live_tx_cidx([0, 0]);
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Synchronous quiesce flag mirroring ClankerNPU's `eagle_stopping`:
+/// set immediately on `mt7996_npu_hw_stop()` / `WaitInodeStopAction(1)` and cleared only
+/// right before Hart 0 re-enables the datapath.
+static WIFI_STOPPING: AtomicU32 = AtomicU32::new(0);
+
+#[inline(always)]
+pub fn set_wifi_stopping(stopping: bool) {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    WIFI_STOPPING.store(if stopping { 1 } else { 0 }, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+#[inline(always)]
+pub fn wifi_is_stopping() -> bool {
+    WIFI_STOPPING.load(Ordering::Relaxed) != 0
+}
 
 #[inline(always)]
 pub(crate) const fn to_uncached_addr(addr: u32) -> u32 {

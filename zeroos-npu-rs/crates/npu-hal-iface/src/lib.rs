@@ -294,8 +294,16 @@ pub mod regs {
         DMA_COPY_BASE + ch * 16 + 8
     }
     pub const DMA_COPY_STATUS: u32 = DMA_COPY_BASE + 0x204;
-    /// Bounded poll limit for GDMA copy completion (matches `TDMA_DMA_POLL_LIMIT`).
-    pub const DMA_COPY_POLL_LIMIT: u32 = 4096;
+    /// Bounded poll limit for GDMA copy completion (65,536 ~= 82 us at 800 MHz).
+    pub const DMA_COPY_POLL_LIMIT: u32 = 65_536;
+
+    // PPE -> Wi-Fi returned RX buffer FIFO (PLIC 95 on AN7581)
+    pub const PPE_WIFI_BUF_INFO: u32 = 0x1FB5_0FDC;
+    pub const PPE_WIFI_BUF_ID: u32 = 0x1FB5_0FE0;
+    pub const PPE_WIFI_BUF_CNT: u32 = 0x1FB5_0FE4;
+    pub const PPE_WIFI_BUF_WCID: u32 = 0xFFFF;
+    pub const PPE_WIFI_BUF_FREE: u32 = 0x0001_0000;
+    pub const PPE_WIFI_BUF_POP: u32 = 0x4000_0000;
 
     // Host adaptor
     pub const NPU_HOSTADPT_BASE: u32 = 0x1EC0_D100;
@@ -317,6 +325,10 @@ pub mod regs {
     pub const fn hostadpt_in_cpu_idx(r: u32) -> u32 {
         NPU_HOSTADPT_BASE - 0x054 + (r * 0x10)
     }
+
+    // Buffer SRAM (Wi-Fi TX/RX queue & packet buffer region)
+    pub const NPU_BUFFER_SRAM_BASE: u32 = 0x3E80_0000;
+    pub const NPU_BUFFER_SRAM_SIZE: u32 = 0x78000;
 
     // Fixed Data SRAM windows (strictly < 0x3E908000)
     pub const DATA_SRAM_BASE: u32 = 0x3E90_0000;
@@ -755,7 +767,12 @@ mod tests {
         assert_eq!(regs::DMA_SAFE_DRAM_HI, 0x841B_0000);
         assert_eq!(regs::DMA_SAFE_UNCACHED_LO, 0x4404_0000);
         assert_eq!(regs::DMA_SAFE_UNCACHED_HI, 0x441B_0000);
-        assert_eq!(regs::DMA_COPY_POLL_LIMIT, 4096);
+        assert_eq!(regs::DMA_COPY_POLL_LIMIT, 65_536);
+        assert_eq!(regs::NPU_BUFFER_SRAM_BASE, 0x3E80_0000);
+        assert_eq!(regs::NPU_BUFFER_SRAM_SIZE, 0x78000);
+        assert_eq!(regs::PPE_WIFI_BUF_ID, 0x1FB5_0FE0);
+        assert_eq!(regs::PPE_WIFI_BUF_FREE, 0x0001_0000);
+        assert_eq!(regs::PPE_WIFI_BUF_POP, 0x4000_0000);
 
         struct MemRing(RefCell<[u32; 16]>);
         impl DmaRingOps for MemRing {

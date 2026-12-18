@@ -466,8 +466,37 @@ impl EtxfState {
     ///
     /// Copies 76 B TXD from `stage_txd_phys` into `txd = cfg.txd_space[band] + (cpu << 8)` via
     /// DMA copy channel 1 (or 19-word MMIO fallback in host mock tests), patches token/buf/len
-    /// ONLY when `tok != TX_TOKEN_HOST_SW (0x7FFE)`, then writes `desc+0/+8/+12`, `fence_rw()`,
-    /// `desc+4 = EAGLE_TX_DESC_CTRL`.
+    /// ONLY when `tok != TX_TOKEN_HOST_SW (0x7FFE)`, then writes `desc+0 = slot_phys`,
+    /// `fence_rw()`, `desc+4 = EAGLE_TX_DESC_CTRL` (bounded retry), `desc+8 = pkt_buf`,
+    /// `desc+12 = 0`, `fence_rw()` (`ClankerNPU:1733-1743`).
+    #[cold]
+    #[inline(never)]
+    fn wait_tx_desc_ddone<H: MmioOps + CycleCounter>(hal: &H, desc: u32) -> bool {
+        let mut tries = 64u32;
+        loop {
+            if crate::wifi_is_stopping() {
+                return false;
+            }
+            let ctrl = hal.read32(desc.wrapping_add(4));
+            if ctrl == 0xFFFF_FFFF {
+                return false;
+            }
+            if (ctrl & 0x8000_0000) != 0 {
+                return true;
+            }
+            if tries == 0 {
+                return false;
+            }
+            tries -= 1;
+            let t0 = hal.mcycle();
+            let mut spins = 0u32;
+            while hal.mcycle().wrapping_sub(t0) < 200 && spins < 200 {
+                core::hint::spin_loop();
+                spins += 1;
+            }
+        }
+    }
+
     #[inline(never)]
     pub fn tx_ring_push_host_txd<H: MmioOps + CacheOps + CycleCounter + DmaRingOps>(
         &mut self,
@@ -488,15 +517,11 @@ impl EtxfState {
         let mask = Self::band_mask(b);
         let cpu = self.tx_cidx[b] & mask;
         let desc = ring.wrapping_add(cpu << 4);
-        // Require HW DDONE (bit 31) on current & next descriptor slots, rejecting L1 SER `0xFFFF_FFFF`.
-        let cur_ctrl = hal.read32(desc.wrapping_add(4));
-        if cur_ctrl == 0xFFFF_FFFF || (cur_ctrl & 0x8000_0000) == 0 {
-            return false;
-        }
+        // Bounded DDONE wait on current & next descriptor slots, rejecting L1 SER
+        // `0xFFFF_FFFF` immediately (`64 × 200` cycles).
         let next = cpu.wrapping_add(1) & mask;
         let next_desc = ring.wrapping_add(next << 4);
-        let next_ctrl = hal.read32(next_desc.wrapping_add(4));
-        if next_ctrl == 0xFFFF_FFFF || (next_ctrl & 0x8000_0000) == 0 {
+        if !Self::wait_tx_desc_ddone(hal, desc) || !Self::wait_tx_desc_ddone(hal, next_desc) {
             return false;
         }
 
@@ -540,15 +565,20 @@ impl EtxfState {
             }
         }
 
-        hal.write32(desc.wrapping_add(8), pkt_buf);
-        hal.write32(desc.wrapping_add(12), 0);
+        // Exact C `ClankerNPU:1733-1743` descriptor publication order:
+        // `desc+0 = slot_phys`, `fence_rw()`, `desc+4 = EAGLE_TX_DESC_CTRL` retry,
+        // then `desc+8 = pkt_buf`, `desc+12 = 0`, `fence_rw()`.
         let mut wait = 5u32;
         let mut published = false;
         while wait > 0 {
             hal.write32(desc, slot_phys);
             hal.fence_rw();
             hal.write32(desc.wrapping_add(4), EAGLE_TX_DESC_CTRL);
-            if (hal.read32(desc.wrapping_add(4)) & 0x8000_0000) == 0 {
+            let post = hal.read32(desc.wrapping_add(4));
+            if post == 0xFFFF_FFFF {
+                return false;
+            }
+            if (post & 0x8000_0000) == 0 {
                 published = true;
                 break;
             }
@@ -560,10 +590,12 @@ impl EtxfState {
             }
             wait -= 1;
         }
-        hal.fence_rw();
         if !published {
             return false;
         }
+        hal.write32(desc.wrapping_add(8), pkt_buf);
+        hal.write32(desc.wrapping_add(12), 0);
+        hal.fence_rw();
 
         self.tx_cidx[b] = next;
         true
@@ -612,6 +644,9 @@ impl EtxfState {
         let mut total_pushed = 0u32;
         let mut b = 0usize;
         while b < 2 {
+            if crate::wifi_is_stopping() {
+                break;
+            }
             let stage_base = cfg.tx_stage_base[b];
             if stage_base != 0 && cfg.txd_space[b] != 0 && cfg.tx_ring_desc_base[b] != 0 {
                 let mut idx = self.stage_ridx[b] & HOST_STAGED_RING_MASK;
@@ -619,6 +654,9 @@ impl EtxfState {
                 let mut pushed = 0u32;
 
                 while consumed < EAGLE_TX_HOST_BUDGET {
+                    if crate::wifi_is_stopping() {
+                        break;
+                    }
                     let e = stage_base.wrapping_add(idx << 4);
                     if hal.read8(e.wrapping_add(12)) != 1 {
                         break;

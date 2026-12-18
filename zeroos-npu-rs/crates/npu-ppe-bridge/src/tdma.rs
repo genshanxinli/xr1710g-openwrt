@@ -9,7 +9,7 @@ pub const TDMA_RING_COUNT: usize = 2;
 pub const TDMA_DESC_BYTES: u32 = 32; // AN7581 32-byte TX descriptors
 pub const TDMA_RING_ENTRIES: u32 = 1024;
 pub const TDMA_RING_MASK: u32 = TDMA_RING_ENTRIES - 1;
-pub const TDMA_DMA_POLL_LIMIT: u32 = 4096;
+pub const TDMA_DMA_POLL_LIMIT: u32 = regs::DMA_COPY_POLL_LIMIT;
 
 #[inline]
 pub const fn tdma_tx_base_ptr(ring: u32) -> u32 {
@@ -48,6 +48,9 @@ pub fn bridge_dma_copy<H: MmioOps + CacheOps>(
     }
     let ch = channel & 7;
     let mask = 1u32 << ch;
+    // W1C pre-clear any stale completion bit before arming this transfer.
+    hal.write32(regs::DMA_COPY_STATUS, mask);
+    hal.fence_rw();
     hal.write32(regs::dma_copy_src(ch), src);
     hal.write32(regs::dma_copy_dst(ch), dst);
     hal.write32(regs::dma_copy_ctrl(ch), (len << 16) | 0x23);
@@ -215,6 +218,14 @@ mod tests {
             *self.regs.borrow().get(&addr).unwrap_or(&0)
         }
         fn write32(&self, addr: u32, val: u32) {
+            if addr == regs::DMA_COPY_STATUS {
+                let mut m = self.regs.borrow_mut();
+                let old = *m.get(&addr).unwrap_or(&0);
+                // Bus-fault sentinel is sticky; otherwise W1C semantics.
+                let new = if old == u32::MAX { old } else { old & !val };
+                m.insert(addr, new);
+                return;
+            }
             self.regs.borrow_mut().insert(addr, val);
         }
     }
@@ -256,7 +267,10 @@ mod tests {
 
         // Bus-hang sentinel (u32::MAX) on DMA_COPY_STATUS must return BusFault instead of false Ok(()).
         let hal_fault = MockTdmaHal::new(false);
-        hal_fault.write32(regs::DMA_COPY_STATUS, u32::MAX);
+        hal_fault
+            .regs
+            .borrow_mut()
+            .insert(regs::DMA_COPY_STATUS, u32::MAX);
         assert_eq!(
             bridge_dma_copy(&hal_fault, 3, 0x4000, 0x5000, 64),
             Err(TdmaError::BusFault)

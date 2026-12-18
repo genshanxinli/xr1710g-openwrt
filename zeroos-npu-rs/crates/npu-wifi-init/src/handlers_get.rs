@@ -118,7 +118,11 @@ impl WifiInitContext {
                     };
                     let mut i = 0u32;
                     while i < n {
-                        hal.write32(raw_base.wrapping_add(i << 4).wrapping_add(4), 0x8000_0000);
+                        let d = raw_base.wrapping_add(i << 4);
+                        hal.write32(d, 0);
+                        hal.write32(d.wrapping_add(8), 0);
+                        hal.write32(d.wrapping_add(12), 0);
+                        hal.write32(d.wrapping_add(4), 0x8000_0000);
                         i += 1;
                     }
                 }

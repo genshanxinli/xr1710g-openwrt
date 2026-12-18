@@ -7,7 +7,7 @@
 //!   with post-12B-header payload clamped to `EAGLE_TXDONE_REPORT_MAX = 1844` (1856 B total).
 //! - Header types `6` and `24`:
 //!   - `hdr = REG32(report_addr)`, `hdr_type = (hdr >> 27) & 0x1F`,
-//!     `payload_len = (hdr & 0xFFFF).saturating_sub(12).min(1844)`, `tok_count = (hdr >> 16) & 0x3FF`.
+//!     `payload_len = (hdr & 0xFFFF).saturating_sub(12).min(1844)`, `tok_count = (hdr >> 16) & 0xFF`.
 //!   - Token words start at `report_addr + 12`; words with `(w & 0xC000_0000) != 0` are
 //!     skipped (metadata/status words).
 //!   - Two 15-bit tokens packed per word: `tok0 = w & 0x7FFF`, `tok1 = (w >> 15) & 0x7FFF`.
@@ -49,6 +49,7 @@ pub const EC3L_KICK_BATCH: u32 = 16;
 /// Host adaptor IN entry stride (`208 B`), ring max, and exact C TXD copy
 /// length (`npu_wifi.h:321`: `EAGLE_TXD_BYTES = 76` = 19 `u32` words).
 pub const HOST_ADAPTOR_IN_STRIDE: u32 = 208;
+pub const HOST_IN_RING_MAX: u32 = 2_048;
 pub const EAGLE_TXD_BYTES: u32 = 76;
 pub const EAGLE_TXD_WORDS: u32 = EAGLE_TXD_BYTES / 4;
 
@@ -61,6 +62,7 @@ pub const EAGLE_TX_BUF_BYTES: u32 = 2_048;
 const _: () = {
     assert!(TXDONE_RING_SIZE.is_power_of_two());
     assert!(HOST_OUT_RING_SIZE.is_power_of_two());
+    assert!(HOST_IN_RING_MAX >= 1024);
     assert!(EAGLE_TXD_BYTES == 76);
     assert!(EAGLE_TXD_BYTES % 4 == 0);
     assert!(EAGLE_TXD_WORDS == 19);
@@ -75,6 +77,8 @@ pub struct Ec3lConfig {
     pub txdone_reg_off: u32,
     /// DRAM base of TXDONE descriptor ring (`512 × 16 B`).
     pub txdone_desc_base: u32,
+    /// TXDONE ring entry count (default `TXDONE_RING_SIZE = 512`, from host `WaitDesc`).
+    pub txdone_ring_size: u32,
     /// DRAM base of TXDONE `u16[512]` BufID shadow table (SRAM type 23; `0` falls back to `desc+0`).
     pub txdone_ids_base: u32,
     /// Maximum NPU-owned token ID (`min(token_id_size, 0x3400 = 13_312)`).
@@ -118,6 +122,13 @@ pub struct Ec3lStats {
     pub dma_addr_rejects: u32,
     pub dma_copy_timeouts: u32,
     pub invalid_bufid_drops: u32,
+    pub txdone_fwd_drops: u32,
+    /// Count of HostAdaptor IN frames classified as non-host-SW (`is_host_sw == false`).
+    pub host_in_non_sw_frames: u32,
+    /// Last `pkt_phys` observed in `drain_host_in_band` (X-ray diagnostic).
+    pub last_host_in_pkt_phys: u32,
+    /// Last failing address recorded with `dma_addr_rejects` (X-ray diagnostic).
+    pub last_rejected_addr: u32,
 }
 
 /// Compact read-only metadata passed by reference to TXDONE report helpers to keep
@@ -180,8 +191,18 @@ impl Ec3lState {
                 dma_addr_rejects: 0,
                 dma_copy_timeouts: 0,
                 invalid_bufid_drops: 0,
+                txdone_fwd_drops: 0,
+                host_in_non_sw_frames: 0,
+                last_host_in_pkt_phys: 0,
+                last_rejected_addr: 0,
             },
         }
+    }
+
+    /// Returns `true` if any HostAdaptor OUT or IN ring still needs discovery.
+    #[inline(always)]
+    pub const fn hostadpt_needs_init(&self) -> bool {
+        !self.hostadpt_out_ready || self.in_ring_size[0] == 0 || self.in_ring_size[1] == 0
     }
 
     /// Lazily discover AN7581 HostAdaptor IN & OUT rings once `mt7996e` has programmed them.
@@ -208,6 +229,12 @@ impl Ec3lState {
                     hal.fence_rw();
                 } else {
                     self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                    self.stats.last_rejected_addr =
+                        if !crate::gate::gate_dma_range_ok(tx_ptr, out_bytes, 4) {
+                            tx_ptr
+                        } else {
+                            rx_ptr
+                        };
                 }
             }
         }
@@ -220,7 +247,7 @@ impl Ec3lState {
                     && base != 0xFFFF_FFFF
                     && sz != 0
                     && sz != 0xFFFF_FFFF
-                    && sz <= HOST_OUT_RING_SIZE
+                    && sz <= HOST_IN_RING_MAX
                 {
                     // `HOST_ADAPTOR_IN_STRIDE = 208 = 128 + 64 + 16` (zero multiply).
                     let in_bytes = (sz << 7).wrapping_add(sz << 6).wrapping_add(sz << 4);
@@ -233,6 +260,7 @@ impl Ec3lState {
                     } else {
                         self.stats.dma_addr_rejects =
                             self.stats.dma_addr_rejects.wrapping_add(1);
+                        self.stats.last_rejected_addr = base;
                     }
                 }
             }
@@ -240,12 +268,15 @@ impl Ec3lState {
         }
     }
 
-    /// Classify whether a non-terminator 15-bit TXDONE token belongs to the host SW range.
-    /// Jumbo tokens (`13,056..13,312`) are ALWAYS NPU-owned even when `npu_limit < 13,056`
-    /// (e.g. Linux 7.4 `WaitTokenIdSize(8192)`), so they must never be misclassified as host-SW.
+    /// Classify whether a non-terminator 15-bit TXDONE token belongs to the host SW range
+    /// (`ClankerNPU/npu_wifi_eagle_dp.c:1833-1878`): `tok >= npu_limit` (or the explicit
+    /// `TX_TOKEN_HOST_SW` marker) is host-SW. When `npu_limit == 8192`
+    /// (`MT7996_HW_TOKEN_SIZE`) tokens `8192..24575` (including jumbo ids `13056..13311`) are
+    /// ALWAYS host-SW; jumbo tokens are NPU-owned only when `npu_limit > TX_JUMBO_FIRST`
+    /// (e.g. `13312`, or `0` normalized to `13312`).
     #[inline(always)]
     const fn is_host_sw_token(tok: u16, npu_limit: u16) -> bool {
-        !TxTokenPool::is_jumbo(tok) && (tok == TX_TOKEN_HOST_SW || tok >= npu_limit)
+        tok == TX_TOKEN_HOST_SW || tok >= npu_limit
     }
 
     /// Unified Type-6/24 TXDONE report processor (merges buffered small-report, large two-pass,
@@ -332,8 +363,23 @@ impl Ec3lState {
             }
 
             if has_host_tok {
-                cur_bid =
-                    self.forward_txdone_to_host(hal, cfg, meta.idx, meta.old_bid, meta.pkt_len)?;
+                match self.forward_txdone_to_host(
+                    hal,
+                    cfg,
+                    meta.idx,
+                    meta.old_bid,
+                    meta.pkt_len,
+                ) {
+                    Some(new_bid) => cur_bid = new_bid,
+                    // Never stall the TXDONE ring on txq[0] full / rx_bufid_pool empty:
+                    // drop the host forward, keep `old_bid` for descriptor rearm, and still
+                    // reclaim NPU tokens + advance `txdone_idx` (`ClankerNPU:1880-1921`).
+                    None => {
+                        self.stats.txdone_fwd_drops =
+                            self.stats.txdone_fwd_drops.wrapping_add(1);
+                        cur_bid = meta.old_bid;
+                    }
+                }
             }
 
             if mode == 1 {
@@ -411,11 +457,132 @@ impl Ec3lState {
 
     #[inline(never)]
     fn kick_txdone<H: DmaRingOps>(&mut self, hal: &H, cfg: &Ec3lConfig) {
+        let ring_size = if cfg.txdone_ring_size == 0 {
+            TXDONE_RING_SIZE
+        } else {
+            cfg.txdone_ring_size
+        };
         if let Some(reg_base) = crate::resolve_hif_reg(cfg.hif_base, cfg.txdone_reg_off) {
-            let last_idx = self.txdone_idx.wrapping_sub(1) & TXDONE_RING_MASK;
+            let last_idx = if self.txdone_idx == 0 {
+                ring_size - 1
+            } else {
+                self.txdone_idx - 1
+            };
             hal.ring_write_cidx(reg_base, last_idx);
             self.stats.kicks = self.stats.kicks.wrapping_add(1);
         }
+    }
+
+    /// Enqueue one PPE-returned unbound RX buffer into `txq[0]` under `EAGLE_TXQ`
+    /// (`ClankerNPU/npu_wifi_eagle_dp.c:578-616`, `eagle_pkt_enqueue`).
+    #[inline(never)]
+    fn ppe_wifi_buf_enqueue<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        cfg: &Ec3lConfig,
+        id: u16,
+        seg_len: u16,
+        wcid: u16,
+        info_byte: u8,
+    ) -> bool {
+        let txq0 = cfg.txq_base[0];
+        if txq0 == 0 || (id as u32) >= crate::bufid::RX_BUFID_COUNT {
+            return false;
+        }
+        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+        let widx = self.txq0_widx & TXQ_RING_MASK;
+        let e = txq0.wrapping_add((widx << 3).wrapping_add(widx << 2));
+        if (hal.read8(e.wrapping_add(10)) & 1) != 0 {
+            return false;
+        }
+        hal.write32(e, id as u32);
+        hal.write16(e.wrapping_add(4), wcid);
+        hal.write16(e.wrapping_add(6), seg_len);
+        hal.write16(e.wrapping_add(8), seg_len);
+        hal.write8(e.wrapping_add(11), info_byte);
+        hal.fence_rw();
+        hal.write8(e.wrapping_add(10), 2 | 1);
+        self.txq0_widx = widx.wrapping_add(1) & TXQ_RING_MASK;
+        true
+    }
+
+    /// Drain the AN7581 PPE-returned Wi-Fi RX buffer FIFO (`PPE_WIFI_BUF_ID`, PLIC 95):
+    /// batch-free `PPE_WIFI_BUF_FREE` entries and forward unbound frames to `txq[0]`
+    /// (`ClankerNPU/npu_wifi_eagle_dp.c:711-769`), up to 256 entries per pass.
+    #[inline(never)]
+    pub fn drain_ppe_wifi_buf<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        cfg: &Ec3lConfig,
+    ) -> u32 {
+        let mut done = 0u32;
+        let mut free_ids = [0u16; 16];
+        let mut nf = 0usize;
+        loop {
+            if crate::wifi_is_stopping() {
+                break;
+            }
+            let n = hal.read32(regs::PPE_WIFI_BUF_CNT) & 0xFFFF;
+            if n == 0 {
+                break;
+            }
+            let mut i = 0u32;
+            let mut v = hal.read32(regs::PPE_WIFI_BUF_ID);
+            while (v & 0x8000_0000) == 0 {
+                let id = (v & 0xFFFF) as u16;
+                let mut free_id = (v & regs::PPE_WIFI_BUF_FREE) != 0;
+                if !free_id {
+                    let info = hal.read32(regs::PPE_WIFI_BUF_INFO);
+                    let mut seg_len = 0u16;
+                    if cfg.rx_pkt_buf_base != 0 && (id as u32) < crate::bufid::RX_BUFID_COUNT {
+                        let hdr = hal.read32(crate::eagle_buf_uncached(
+                            cfg.rx_pkt_buf_base,
+                            id as u32,
+                        ));
+                        seg_len = ((hdr >> 3) & 0x3FFF) as u16;
+                    }
+                    let wcid = (info & 0xFFFF) as u16;
+                    let info_byte = ((info >> 16) & 31) as u8;
+                    if !self.ppe_wifi_buf_enqueue(
+                        hal, cfg, id, seg_len, wcid, info_byte,
+                    ) {
+                        free_id = true;
+                    }
+                }
+                if free_id {
+                    free_ids[nf & 15] = id;
+                    nf += 1;
+                    if nf >= free_ids.len() {
+                        let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
+                            hal,
+                            &free_ids,
+                            &mut self.stats.invalid_bufid_drops,
+                        );
+                        nf = 0;
+                    }
+                }
+                hal.write32(regs::PPE_WIFI_BUF_ID, regs::PPE_WIFI_BUF_POP);
+                i += 1;
+                if i == n {
+                    break;
+                }
+                v = hal.read32(regs::PPE_WIFI_BUF_ID);
+            }
+            done = done.wrapping_add(i);
+            if i != n || done >= 256 {
+                break;
+            }
+        }
+        if nf > 0 {
+            if let Some(slice) = free_ids.get(..nf) {
+                let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
+                    hal,
+                    slice,
+                    &mut self.stats.invalid_bufid_drops,
+                );
+            }
+        }
+        done
     }
 
     /// Forward a TXDONE buffer (host SW token or non-6/24 event) to band 0 `txq[0]` (`npu_rx0`)
@@ -494,68 +661,102 @@ impl Ec3lState {
             0xFFFF
         };
         let old_bid_valid = (old_bid as u32) < crate::bufid::RX_BUFID_COUNT;
+        let pkt_len = ((word1 >> 16) & 0x3FFF) as u16;
+        let mut bus_fault = false;
         let report_uncached = if old_bid_valid && cfg.rx_pkt_buf_base != 0 {
-            crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, old_bid as u32)
-                .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM)
+            Some(
+                crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, old_bid as u32)
+                    .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM),
+            )
         } else {
             let raw = hal.read32(desc);
+            // Invalid shadow BufID: fall back to `desc+0`. If even that pointer is
+            // absent/sentinel there is no valid buffer to rearm, so keep `None` (the
+            // caller breaks without advancing `txdone_idx`).
             if raw == 0 || raw == 0xFFFF_FFFF {
-                self.stats.bus_faults = self.stats.bus_faults.wrapping_add(1);
-                return None;
-            }
-            if !crate::gate::gate_dma_range_ok(raw, 12 + EAGLE_TXDONE_REPORT_MAX, 4) {
+                bus_fault = true;
+                None
+            } else if !crate::gate::gate_dma_range_ok(raw, 12 + EAGLE_TXDONE_REPORT_MAX, 4) {
                 self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                self.stats.last_rejected_addr = raw;
                 return None;
+            } else {
+                Some(crate::to_uncached_addr(raw))
             }
-            crate::to_uncached_addr(raw)
         };
 
-        let hdr = hal.read32(report_uncached);
-        if hdr == 0xFFFF_FFFF {
-            // PCIe/DRAM bus fault on report header: do not silently advance `txdone_idx`
-            // or drop tokens; defer-retry on next poll and record fault.
-            self.stats.bus_faults = self.stats.bus_faults.wrapping_add(1);
-            return None;
-        }
+        let result = if let Some(report_uncached) = report_uncached {
+            let hdr = hal.read32(report_uncached);
+            if hdr == 0xFFFF_FFFF {
+                // Cold-boot WFDMA0 prefetch: MT7996E may have prefetched Linux
+                // `page_pool` descriptors before SET_WAIT_DESC armed our TXDONE ring,
+                // then written TXFREE events to those prefetched addresses instead of
+                // our buffers. The NPU-local buffer header still holds the
+                // `0xFFFF_FFFF` sentinel stamped by `init_txdone_ring_descs` (unwritten
+                // local DDR4, not a transient bus fault; retrying can never resolve it).
+                // Skip token parsing/forwarding so bogus tokens are never freed and
+                // garbage is never forwarded to `txq[0]`, then return `Some(old_bid)`
+                // so `poll_txdone` rearms the descriptor with `old_bid`, advances
+                // `txdone_idx`, and kicks the ring, draining past the prefetched slots
+                // so subsequent TXFREE reports land in NPU buffers and flow normally.
+                bus_fault = true;
+                Some(old_bid)
+            } else {
+                let hdr_type = (hdr >> 27) & 0x1F;
+                let raw_len = hdr & 0xFFFF;
+                let tok_count = (hdr >> 16) & 0xFF;
 
-        let hdr_type = (hdr >> 27) & 0x1F;
-        let raw_len = hdr & 0xFFFF;
-        let tok_count = (hdr >> 16) & 0x3FF;
-
-        if hdr_type == TXDONE_HDR_TYPE_6 || hdr_type == TXDONE_HDR_TYPE_24 {
-            // Strict `tok_count == 0` skip (100% aligned with
-            // `ClankerNPU/npu_wifi_eagle_dp.c:1848`): 0 payload reads, 0 frees.
-            if tok_count > 0 && raw_len >= 12 {
-                // `EAGLE_TXDONE_REPORT_MAX` (1844) is the post-12B-header payload cap
-                // (`ClankerNPU/npu_wifi_eagle_dp.c:550, 1838-1842`).
-                let payload_len = raw_len.wrapping_sub(12).min(EAGLE_TXDONE_REPORT_MAX);
-                let word_count = payload_len >> 2;
-                let check_host_fwd = old_bid_valid && cfg.txdone_ids_base != 0;
-                let meta = TxdoneReportMeta {
-                    idx,
-                    report_uncached,
-                    word_count,
-                    tok_count,
-                    old_bid,
-                    pkt_len: ((word1 >> 16) & 0x3FFF) as u16,
-                    npu_limit,
-                };
-                return self.process_txdone_report(
-                    hal,
-                    cfg,
-                    &meta,
-                    check_host_fwd,
-                    free_buf,
-                    free_len,
-                );
+                if hdr_type == TXDONE_HDR_TYPE_6 || hdr_type == TXDONE_HDR_TYPE_24 {
+                    // Strict `tok_count == 0` skip (100% aligned with
+                    // `ClankerNPU/npu_wifi_eagle_dp.c:1848`): 0 payload reads, 0 frees.
+                    if tok_count > 0 && raw_len >= 12 {
+                        // `EAGLE_TXDONE_REPORT_MAX` (1844) is the post-12B-header payload
+                        // cap (`ClankerNPU/npu_wifi_eagle_dp.c:550, 1838-1842`).
+                        let payload_len = raw_len.wrapping_sub(12).min(EAGLE_TXDONE_REPORT_MAX);
+                        let word_count = payload_len >> 2;
+                        // `old_bid_valid` can only hold when `txdone_ids_base != 0`
+                        // (the `else` branch yields 0xFFFF, which is out of range).
+                        let check_host_fwd = old_bid_valid;
+                        let meta = TxdoneReportMeta {
+                            idx,
+                            report_uncached,
+                            word_count,
+                            tok_count,
+                            old_bid,
+                            pkt_len,
+                            npu_limit,
+                        };
+                        self.process_txdone_report(
+                            hal,
+                            cfg,
+                            &meta,
+                            check_host_fwd,
+                            free_buf,
+                            free_len,
+                        )
+                    } else {
+                        Some(old_bid)
+                    }
+                } else if old_bid_valid {
+                    match self.forward_txdone_to_host(hal, cfg, idx, old_bid, pkt_len) {
+                        Some(new_bid) => Some(new_bid),
+                        None => {
+                            self.stats.txdone_fwd_drops =
+                                self.stats.txdone_fwd_drops.wrapping_add(1);
+                            Some(old_bid)
+                        }
+                    }
+                } else {
+                    Some(old_bid)
+                }
             }
-            Some(old_bid)
-        } else if old_bid_valid && cfg.txdone_ids_base != 0 {
-            let pkt_len = ((word1 >> 16) & 0x3FFF) as u16;
-            self.forward_txdone_to_host(hal, cfg, idx, old_bid, pkt_len)
         } else {
-            Some(old_bid)
+            None
+        };
+        if bus_fault {
+            self.stats.bus_faults = self.stats.bus_faults.wrapping_add(1);
         }
+        result
     }
 
     /// S0 hot path: poll TXDONE ring, resolve report address from `txdone_ids_base` (`u16[512]`,
@@ -585,9 +786,20 @@ impl Ec3lState {
         let mut free_len = 0usize;
         let mut reports = 0u32;
         let mut pending_kick = 0u32;
+        let ring_size = if cfg.txdone_ring_size == 0 {
+            TXDONE_RING_SIZE
+        } else {
+            cfg.txdone_ring_size
+        };
 
         while reports < budget {
-            let idx = self.txdone_idx & TXDONE_RING_MASK;
+            if crate::wifi_is_stopping() {
+                break;
+            }
+            let mut idx = self.txdone_idx;
+            if idx >= ring_size {
+                idx = 0;
+            }
             let desc = cfg.txdone_desc_base.wrapping_add(idx << 4);
             let word1 = hal.read32(desc.wrapping_add(4));
             if word1 == 0xFFFF_FFFF || (word1 & (1 << 31)) == 0 {
@@ -624,7 +836,8 @@ impl Ec3lState {
                 crate::hart4_erfl::EAGLE_RX_DESC_CTRL
             };
             hal.write32(desc.wrapping_add(4), rearm_ctrl);
-            self.txdone_idx = idx.wrapping_add(1) & TXDONE_RING_MASK;
+            let next_idx = idx.wrapping_add(1);
+            self.txdone_idx = if next_idx < ring_size { next_idx } else { 0 };
             reports += 1;
             pending_kick += 1;
             self.stats.txdone_reports = self.stats.txdone_reports.wrapping_add(1);
@@ -705,11 +918,23 @@ impl Ec3lState {
         if is_host_sw {
             if len != 0 {
                 let txd_src_phys = crate::to_dma_phys_addr(src.wrapping_add(16));
-                if !crate::gate::gate_dma_range_ok(pkt_phys, len, 1)
+                if !crate::gate::gate_host_bus_dma_range_ok(pkt_phys, len, 1)
                     || !crate::gate::gate_dma_range_ok(stage_txd_dst, EAGLE_TXD_BYTES, 4)
                     || !crate::gate::gate_dma_range_ok(txd_src_phys, EAGLE_TXD_BYTES, 4)
                 {
                     self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                    self.stats.last_rejected_addr =
+                        if !crate::gate::gate_host_bus_dma_range_ok(pkt_phys, len, 1) {
+                            pkt_phys
+                        } else if !crate::gate::gate_dma_range_ok(
+                            stage_txd_dst,
+                            EAGLE_TXD_BYTES,
+                            4,
+                        ) {
+                            stage_txd_dst
+                        } else {
+                            txd_src_phys
+                        };
                     return Some((false, 0xFFFF, 0));
                 }
                 Self::copy_host_txd(hal, src.wrapping_add(16), stage_txd_dst);
@@ -717,15 +942,24 @@ impl Ec3lState {
             return Some((true, TX_TOKEN_HOST_SW, pkt_phys));
         }
 
+        self.stats.host_in_non_sw_frames = self.stats.host_in_non_sw_frames.wrapping_add(1);
         if len == 0 || len > EAGLE_TX_BUF_BYTES {
             return Some((false, 0xFFFF, 0));
         }
         let txd_src_phys = crate::to_dma_phys_addr(src.wrapping_add(16));
-        if !crate::gate::gate_dma_range_ok(pkt_phys, len, 1)
+        if !crate::gate::gate_host_bus_dma_range_ok(pkt_phys, len, 1)
             || !crate::gate::gate_dma_range_ok(stage_txd_dst, EAGLE_TXD_BYTES, 4)
             || !crate::gate::gate_dma_range_ok(txd_src_phys, EAGLE_TXD_BYTES, 4)
         {
             self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+            self.stats.last_rejected_addr =
+                if !crate::gate::gate_host_bus_dma_range_ok(pkt_phys, len, 1) {
+                    pkt_phys
+                } else if !crate::gate::gate_dma_range_ok(stage_txd_dst, EAGLE_TXD_BYTES, 4) {
+                    stage_txd_dst
+                } else {
+                    txd_src_phys
+                };
             return Some((false, 0xFFFF, 0));
         }
         if cfg.tx_pkt_buf_base == 0 {
@@ -742,6 +976,7 @@ impl Ec3lState {
         if !crate::gate::gate_pkt_buf_range_ok(npu_buf, len, 1) {
             cfg.token_pool.free_batch_fenced(hal, &[t]);
             self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+            self.stats.last_rejected_addr = npu_buf;
             return Some((false, 0xFFFF, 0));
         }
         if !hal.dma_copy(0, pkt_phys, npu_buf, len) {
@@ -775,6 +1010,9 @@ impl Ec3lState {
         let mut drained = 0u32;
 
         while drained < budget {
+            if crate::wifi_is_stopping() {
+                break;
+            }
             let in_off = (idx << 7).wrapping_add(idx << 6).wrapping_add(idx << 4);
             let src = in_base.wrapping_add(in_off);
             let w0 = hal.read32(src);
@@ -790,6 +1028,7 @@ impl Ec3lState {
 
             let len = (w0 << 1) >> 19;
             let pkt_phys = hal.read32(src.wrapping_add(4));
+            self.stats.last_host_in_pkt_phys = pkt_phys;
             let stage_txd_dst = hal.read32(se);
             if pkt_phys == 0xFFFF_FFFF
                 || stage_txd_dst == 0
@@ -877,9 +1116,15 @@ impl Ec3lState {
 
         if dma_len != 0 && dst_buf != 0 {
             if !crate::gate::gate_pkt_buf_range_ok(buf_phys, dma_len, 1)
-                || !crate::gate::gate_dma_range_ok(dst_buf, dma_len, 1)
+                || !crate::gate::gate_host_bus_dma_range_ok(dst_buf, dma_len, 1)
             {
                 self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                self.stats.last_rejected_addr =
+                    if !crate::gate::gate_pkt_buf_range_ok(buf_phys, dma_len, 1) {
+                        buf_phys
+                    } else {
+                        dst_buf
+                    };
                 return false;
             }
             if !hal.dma_copy(3, buf_phys, dst_buf, dma_len) {
@@ -959,9 +1204,15 @@ impl Ec3lState {
             if seg_len != 0 && dst_buf != 0 {
                 let src_phys = crate::eagle_buf_phys(rx_pkt_buf_base, buf_id);
                 if !crate::gate::gate_pkt_buf_range_ok(src_phys, seg_len, 1)
-                    || !crate::gate::gate_dma_range_ok(dst_buf, seg_len, 1)
+                    || !crate::gate::gate_host_bus_dma_range_ok(dst_buf, seg_len, 1)
                 {
                     self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                    self.stats.last_rejected_addr =
+                        if !crate::gate::gate_pkt_buf_range_ok(src_phys, seg_len, 1) {
+                            src_phys
+                        } else {
+                            dst_buf
+                        };
                     return false;
                 }
             }
@@ -981,6 +1232,20 @@ impl Ec3lState {
             let dst_buf = hal.read32(d.wrapping_add(12));
             if seg_len != 0 && dst_buf != 0 {
                 let src_phys = crate::eagle_buf_phys(rx_pkt_buf_base, buf_id);
+                // Revalidate immediately before DMA: a concurrent host write between
+                // Pass 1 and Pass 2 must not bypass the DMA whitelist.
+                if !crate::gate::gate_pkt_buf_range_ok(src_phys, seg_len, 1)
+                    || !crate::gate::gate_host_bus_dma_range_ok(dst_buf, seg_len, 1)
+                {
+                    self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+                    self.stats.last_rejected_addr =
+                        if !crate::gate::gate_pkt_buf_range_ok(src_phys, seg_len, 1) {
+                            src_phys
+                        } else {
+                            dst_buf
+                        };
+                    return false;
+                }
                 if !hal.dma_copy(3, src_phys, dst_buf, seg_len) {
                     self.stats.dma_copy_timeouts = self.stats.dma_copy_timeouts.wrapping_add(1);
                     return false;
@@ -1041,6 +1306,9 @@ impl Ec3lState {
         let mut total = 0u32;
 
         while left > 0 {
+            if crate::wifi_is_stopping() {
+                break;
+            }
             let e = txq.wrapping_add((idx << 3).wrapping_add(idx << 2));
             let w2 = hal.read32(e.wrapping_add(8));
             if w2 == 0xFFFF_FFFF || (w2 & 0x0001_0000) == 0 {
@@ -1222,10 +1490,11 @@ impl Ec3lState {
         hal: &H,
         cfg: &Ec3lConfig,
     ) -> u32 {
+        let mut total = self.drain_ppe_wifi_buf(hal, cfg);
         if !self.hostadpt_out_ready {
-            return 0;
+            return total;
         }
-        let mut total = self.drain_out_txq_band(hal, cfg, 0);
+        total = total.wrapping_add(self.drain_out_txq_band(hal, cfg, 0));
         total = total.wrapping_add(self.drain_out_txq_band(hal, cfg, 1));
         total = total.wrapping_add(self.drain_out_mseg(hal, cfg));
         total
@@ -1256,6 +1525,8 @@ mod tests {
         mem: RefCell<BTreeMap<u32, u8>>,
         cycles: Cell<u32>,
         dma_copy_ok: Cell<bool>,
+        ppe_ids: RefCell<std::vec::Vec<u32>>,
+        ppe_pops: Cell<u32>,
     }
 
     impl MockHal {
@@ -1264,6 +1535,8 @@ mod tests {
                 mem: RefCell::new(BTreeMap::new()),
                 cycles: Cell::new(0),
                 dma_copy_ok: Cell::new(true),
+                ppe_ids: RefCell::new(std::vec::Vec::new()),
+                ppe_pops: Cell::new(0),
             }
         }
     }
@@ -1285,6 +1558,14 @@ mod tests {
             self.write8(addr.wrapping_add(1), (val >> 8) as u8);
         }
         fn read32(&self, addr: u32) -> u32 {
+            if addr == regs::PPE_WIFI_BUF_ID {
+                let mut q = self.ppe_ids.borrow_mut();
+                if !q.is_empty() {
+                    return q.remove(0);
+                }
+                // Empty FIFO: entry bit 31 set == invalid.
+                return 0x8000_0000;
+            }
             let b0 = self.read8(addr) as u32;
             let b1 = self.read8(addr.wrapping_add(1)) as u32;
             let b2 = self.read8(addr.wrapping_add(2)) as u32;
@@ -1292,6 +1573,10 @@ mod tests {
             b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
         }
         fn write32(&self, addr: u32, val: u32) {
+            if addr == regs::PPE_WIFI_BUF_ID && val == regs::PPE_WIFI_BUF_POP {
+                self.ppe_pops.set(self.ppe_pops.get().wrapping_add(1));
+                return;
+            }
             self.write8(addr, val as u8);
             self.write8(addr.wrapping_add(1), (val >> 8) as u8);
             self.write8(addr.wrapping_add(2), (val >> 16) as u8);
@@ -1353,6 +1638,7 @@ mod tests {
             hif_base: hif,
             txdone_reg_off: 0x0100,
             txdone_desc_base: 0,
+            txdone_ring_size: TXDONE_RING_SIZE,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0x32_0000,
@@ -1417,6 +1703,7 @@ mod tests {
             hif_base: hif,
             txdone_reg_off: 0x0100,
             txdone_desc_base: 0x42_0000,
+            txdone_ring_size: TXDONE_RING_SIZE,
             txdone_ids_base: 0x43_0000,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0x44_0000,
@@ -1485,6 +1772,7 @@ mod tests {
             hif_base: hif,
             txdone_reg_off: 0x0100,
             txdone_desc_base: 0x52_0000,
+            txdone_ring_size: TXDONE_RING_SIZE,
             txdone_ids_base: 0x53_0000,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0x54_0000,
@@ -1519,9 +1807,19 @@ mod tests {
         assert_eq!(ec3l.in_ring_size[0], 0);
 
         hal.write32(regs::hostadpt_in_base_ptr(0), 0x3000);
-        hal.write32(regs::hostadpt_in_max_cnt(0), HOST_OUT_RING_SIZE + 1);
+        hal.write32(regs::hostadpt_in_max_cnt(0), HOST_IN_RING_MAX + 1);
         ec3l.try_init_hostadpt(&hal);
         assert_eq!(ec3l.in_ring_size[0], 0);
+
+        // MT7996E Band 0 uses `ndesc = 1024`: must be accepted (`<= HOST_IN_RING_MAX`).
+        let mut ec3l_1024 = Ec3lState::new();
+        hal.write32(regs::HOSTADPT_TX_DMA_PTR, 0x444A_0000);
+        hal.write32(regs::HOSTADPT_RX_DMA_PTR, 0x444B_0000);
+        hal.write32(regs::hostadpt_in_base_ptr(0), 0x444D_0000);
+        hal.write32(regs::hostadpt_in_max_cnt(0), 1024);
+        ec3l_1024.try_init_hostadpt(&hal);
+        assert!(ec3l_1024.hostadpt_out_ready);
+        assert_eq!(ec3l_1024.in_ring_size[0], 1024);
 
         // 2. P1-2 SER guard: when payload word is 0xFFFF_FFFF under tok_count == 0, abort
         //    immediately so subsequent words are never spuriously freed.
@@ -1536,9 +1834,9 @@ mod tests {
         assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 1);
         assert_eq!(tx_pool.available(&hal), avail_before_zero);
 
-        // 3. P1-1: mixed report (1 NPU token + 1 host-SW token) while txq[0] is full:
-        //    must defer_retry without freeing NPU token or advancing txdone_idx;
-        //    once txq[0] has room, retry frees NPU token exactly once and forwards host token.
+        // 3. Mixed report (1 NPU token + 1 host-SW token) while txq[0] is full:
+        //    must reclaim the NPU token, count the dropped host forward, rearm the
+        //    descriptor with `old_bid`, and advance `txdone_idx` without stalling the ring.
         let idx = ec3l.txdone_idx; // 1
         let rep1 = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 2)
             .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM);
@@ -1552,16 +1850,35 @@ mod tests {
         // Mark txq[0] slot 0 as occupied (bit 16 = 0x0001_0000) so forward_txdone_to_host fails.
         hal.write32(cfg.txq_base[0] + 8, 0x0001_0000);
         let avail_before_mixed = tx_pool.available(&hal);
-        assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 0);
-        assert_eq!(ec3l.txdone_idx, idx); // did NOT advance
-        assert_eq!(tx_pool.available(&hal), avail_before_mixed); // NPU token NOT freed yet
-
-        // Free txq[0] slot 0 and retry: succeeds, forwards host report, frees popped[1] once.
-        hal.write32(cfg.txq_base[0] + 8, 0);
+        let host_sw_before = ec3l.stats.host_sw_tokens;
         assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 1);
-        assert_eq!(ec3l.txdone_idx, idx + 1);
-        assert_eq!(tx_pool.available(&hal), avail_before_mixed + 1);
+        assert_eq!(ec3l.txdone_idx, idx + 1); // advanced (no ring stall)
+        assert_eq!(tx_pool.available(&hal), avail_before_mixed + 1); // NPU token freed
+        assert_eq!(ec3l.stats.host_sw_tokens, host_sw_before + 1);
+        assert_eq!(ec3l.stats.txdone_host_forwarded, 0);
+        assert_eq!(ec3l.stats.txdone_fwd_drops, 1);
+        assert_eq!(
+            hal.read32(cfg.txdone_desc_base + (idx << 4)),
+            crate::eagle_buf_phys(cfg.rx_pkt_buf_base, 2)
+        );
+        assert_eq!(
+            hal.read32(cfg.txdone_desc_base + (idx << 4) + 4),
+            crate::hart4_erfl::EAGLE_RX_DESC_CTRL
+        );
+
+        // With txq[0] room, the next host-SW report forwards normally.
+        hal.write32(cfg.txq_base[0] + 8, 0);
+        let idx_fwd = ec3l.txdone_idx;
+        let rep_fwd = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 3)
+            .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM);
+        hal.write16(cfg.txdone_ids_base + (idx_fwd << 1), 3);
+        hal.write32(cfg.txdone_desc_base + (idx_fwd << 4) + 4, (1u32 << 31) | (64u32 << 16));
+        hal.write32(rep_fwd, (TXDONE_HDR_TYPE_24 << 27) | (1u32 << 16) | 16);
+        hal.write32(rep_fwd + 12, (TX_TOKEN_HOST_SW as u32) | ((TX_TOKEN_TERM as u32) << 15));
+        assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 1);
+        assert_eq!(ec3l.txdone_idx, idx_fwd + 1);
         assert_eq!(ec3l.stats.txdone_host_forwarded, 1);
+        assert_eq!(hal.read32(cfg.txq_base[0]), 3);
     }
 
     #[test]
@@ -1583,6 +1900,7 @@ mod tests {
             hif_base: hif,
             txdone_reg_off: 0x0100,
             txdone_desc_base: 0x62_0000,
+            txdone_ring_size: TXDONE_RING_SIZE,
             txdone_ids_base: 0x63_0000,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0x64_0000,
@@ -1630,7 +1948,9 @@ mod tests {
         assert_eq!(tx_pool.available(&hal), avail0 + 3);
         assert_eq!(tx_pool.jumbo_available(&hal), jumbo_before + 1);
 
-        // 3. Large mixed report (tok_count = 35 > 16) hits cold two-pass path with defer-retry.
+        // 3. Large mixed report (tok_count = 35 > 16) hits cold two-pass path; when txq[0]
+        //    is full the host forward is dropped but NPU tokens are still reclaimed and
+        //    `txdone_idx` advances.
         let idx2 = ec3l.txdone_idx;
         let rep2 = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 3)
             .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM);
@@ -1644,25 +1964,23 @@ mod tests {
         }
         // 35th token is host-SW at word 17
         hal.write32(rep2 + 12 + (17 << 2), (TX_TOKEN_HOST_SW as u32) | ((TX_TOKEN_TERM as u32) << 15));
-        // Block txq[0] -> must defer with 0 NPU tokens freed
+        // Block txq[0] -> drop host forward, still free all 34 NPU tokens and advance.
         hal.write32(cfg.txq_base[0] + 8, 0x0001_0000);
         let avail_before_large = tx_pool.available(&hal);
-        assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 0);
-        assert_eq!(ec3l.txdone_idx, idx2);
-        assert_eq!(tx_pool.available(&hal), avail_before_large);
-        // Unblock txq[0] -> succeeds, forwards once, frees all 34 NPU tokens
-        hal.write32(cfg.txq_base[0] + 8, 0);
+        let host_sw_before_large = ec3l.stats.host_sw_tokens;
         assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 1);
         assert_eq!(ec3l.txdone_idx, idx2 + 1);
         assert_eq!(tx_pool.available(&hal), avail_before_large + 34);
-        assert_eq!(ec3l.stats.txdone_host_forwarded, 1);
+        assert_eq!(ec3l.stats.host_sw_tokens, host_sw_before_large + 1);
+        assert_eq!(ec3l.stats.txdone_host_forwarded, 0);
+        assert_eq!(ec3l.stats.txdone_fwd_drops, 1);
+        assert_eq!(hal.read32(cfg.txq_base[0]), 0);
 
-        // 4. P1-1 regression: under Linux 7.4 `WaitTokenIdSize(8192)` (`npu_token_limit = 8192 < TX_JUMBO_FIRST`),
-        //    jumbo pair-head token `13056` MUST still be reclaimed via `free_jumbo` and NEVER misclassified
-        //    as host-SW or spuriously forwarded to `txq[0]`.
+        // 4. Regression: under Linux 7.4 `WaitTokenIdSize(8192)` (`npu_token_limit = 8192`),
+        //    host SW token `13100` (in the jumbo id range) MUST be classified as host-SW and
+        //    forwarded to `txq[0]`, never touched as an NPU jumbo token.
         let mut cfg_8k = cfg;
         cfg_8k.npu_token_limit = 8192;
-        let jumbo2 = tx_pool.alloc_jumbo(&hal).unwrap();
         let jumbo_before_8k = tx_pool.jumbo_available(&hal);
         let host_sw_before_8k = ec3l.stats.host_sw_tokens;
         let fwd_before_8k = ec3l.stats.txdone_host_forwarded;
@@ -1672,15 +1990,153 @@ mod tests {
         hal.write16(cfg_8k.txdone_ids_base + (idx3 << 1), 4);
         hal.write32(cfg_8k.txdone_desc_base + (idx3 << 4) + 4, (1u32 << 31) | (64u32 << 16));
         hal.write32(rep3, (TXDONE_HDR_TYPE_24 << 27) | (1u32 << 16) | 16);
-        hal.write32(rep3 + 12, (jumbo2 as u32) | ((TX_TOKEN_TERM as u32) << 15));
+        hal.write32(rep3 + 12, 13100u32 | ((TX_TOKEN_TERM as u32) << 15));
+        hal.write32(cfg_8k.txq_base[0] + 8, 0);
         assert_eq!(ec3l.poll_txdone(&hal, &cfg_8k, 1), 1);
-        assert_eq!(tx_pool.jumbo_available(&hal), jumbo_before_8k + 1);
-        assert_eq!(ec3l.stats.host_sw_tokens, host_sw_before_8k);
-        assert_eq!(ec3l.stats.txdone_host_forwarded, fwd_before_8k);
+        assert_eq!(tx_pool.jumbo_available(&hal), jumbo_before_8k);
+        assert_eq!(ec3l.stats.host_sw_tokens, host_sw_before_8k + 1);
+        assert_eq!(ec3l.stats.txdone_host_forwarded, fwd_before_8k + 1);
+        assert_eq!(hal.read32(cfg_8k.txq_base[0]), 4);
     }
 
     #[test]
-    fn test_hart3_wave5_hdr_ffff_defer_retry_and_dma_whitelist() {
+    fn test_hart3_npu_limit_8192_host_sw_token_13100_forwarded_not_jumbo() {
+        let hal = MockHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let tx_pool = TxTokenPool::new(0x68_0000, 64, 0x68_8000);
+        tx_pool.init(&hal, 16);
+        tx_pool.init_jumbo(&hal);
+        let jumbo_before = tx_pool.jumbo_available(&hal);
+        let rx_pool = RxBufIdPool::new(0x69_0000, 32);
+        rx_pool.init(&hal, 16);
+        let cfg = Ec3lConfig {
+            hif_base: hif,
+            txdone_reg_off: 0x0100,
+            txdone_desc_base: 0x6A_0000,
+            txdone_ring_size: TXDONE_RING_SIZE,
+            txdone_ids_base: 0x6B_0000,
+            npu_token_limit: 8192,
+            rx_pkt_buf_base: 0x6C_0000,
+            tx_pkt_buf_base: 0x6D_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::new(0, 0),
+            token_pool: tx_pool,
+            rx_bufid_pool: rx_pool,
+            txq_base: [0x6E_0000, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0x6F_0000, 0],
+        };
+        let mut ec3l = Ec3lState::new();
+        let rep = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 1)
+            .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM);
+        hal.write16(cfg.txdone_ids_base, 1);
+        hal.write32(cfg.txdone_desc_base + 4, (1u32 << 31) | (64u32 << 16));
+        hal.write32(rep, (TXDONE_HDR_TYPE_24 << 27) | (1u32 << 16) | 16);
+        hal.write32(rep + 12, 13100u32 | ((TX_TOKEN_TERM as u32) << 15));
+        assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 1);
+        assert_eq!(tx_pool.available(&hal), 16);
+        assert_eq!(tx_pool.jumbo_available(&hal), jumbo_before);
+        assert_eq!(ec3l.stats.tokens_reclaimed, 0);
+        assert_eq!(ec3l.stats.jumbo_tokens, 0);
+        assert_eq!(ec3l.stats.host_sw_tokens, 1);
+        assert_eq!(ec3l.stats.txdone_host_forwarded, 1);
+        assert_eq!(ec3l.stats.txdone_fwd_drops, 0);
+        let e = cfg.txq_base[0];
+        assert_eq!(hal.read32(e), 1);
+        assert_eq!(hal.read16(e + 6), 64);
+        assert_eq!(hal.read8(e + 10), 3);
+    }
+
+    #[test]
+    fn test_hart3_ppe_wifi_buf_batch_free_and_unbound_host_forward() {
+        let hal = MockHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let tx_pool = TxTokenPool::new(0x70_0000, 32, 0);
+        tx_pool.init(&hal, 8);
+        let rx_pool = RxBufIdPool::new(0x71_0000, 64);
+        rx_pool.init(&hal, 16);
+        let cfg = Ec3lConfig {
+            hif_base: hif,
+            txdone_reg_off: 0x0100,
+            txdone_desc_base: 0x72_0000,
+            txdone_ring_size: TXDONE_RING_SIZE,
+            txdone_ids_base: 0x73_0000,
+            npu_token_limit: TX_TOKEN_COUNT as u16,
+            rx_pkt_buf_base: 0x74_0000,
+            tx_pkt_buf_base: 0,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::new(0, 0),
+            token_pool: tx_pool,
+            rx_bufid_pool: rx_pool,
+            txq_base: [0x76_0000, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
+        };
+        let mut ec3l = Ec3lState::new();
+
+        // 1. 16 FREE entries: batch-flushed at 16, all popped.
+        let avail_before = rx_pool.available(&hal);
+        hal.write32(regs::PPE_WIFI_BUF_CNT, 16);
+        {
+            let mut q = hal.ppe_ids.borrow_mut();
+            for i in 0..16u32 {
+                q.push(regs::PPE_WIFI_BUF_FREE | (20 + i));
+            }
+        }
+        assert_eq!(ec3l.drain_ppe_wifi_buf(&hal, &cfg), 16);
+        assert_eq!(hal.ppe_pops.get(), 16);
+        assert_eq!(rx_pool.available(&hal), avail_before + 16);
+        assert_eq!(ec3l.txq0_widx, 0);
+        assert_eq!(ec3l.stats.invalid_bufid_drops, 0);
+
+        // 2. Unbound entry (FREE clear): forward to txq[0] with wcid/info/seg_len and pop.
+        hal.write32(regs::PPE_WIFI_BUF_CNT, 1);
+        hal.ppe_ids.borrow_mut().push(5u32);
+        hal.write32(regs::PPE_WIFI_BUF_INFO, (7u32 << 16) | 0x1234);
+        hal.write32(crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 5), 300u32 << 3);
+        let pops_before = hal.ppe_pops.get();
+        let avail_before_fwd = rx_pool.available(&hal);
+        assert_eq!(ec3l.drain_ppe_wifi_buf(&hal, &cfg), 1);
+        assert_eq!(hal.ppe_pops.get(), pops_before + 1);
+        assert_eq!(rx_pool.available(&hal), avail_before_fwd);
+        assert_eq!(ec3l.txq0_widx, 1);
+        let e = cfg.txq_base[0];
+        assert_eq!(hal.read32(e), 5);
+        assert_eq!(hal.read16(e + 4), 0x1234);
+        assert_eq!(hal.read16(e + 6), 300);
+        assert_eq!(hal.read16(e + 8), 300);
+        assert_eq!(hal.read8(e + 10), 3);
+        assert_eq!(hal.read8(e + 11), 7);
+
+        // 3. Unbound entry while txq[0] slot is owned: pop + free id back to rx_bufid_pool.
+        let e1 = cfg.txq_base[0].wrapping_add(12);
+        hal.write8(e1.wrapping_add(10), 1);
+        hal.write32(regs::PPE_WIFI_BUF_CNT, 1);
+        hal.ppe_ids.borrow_mut().push(6u32);
+        hal.write32(regs::PPE_WIFI_BUF_INFO, 0);
+        hal.write32(crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 6), 64u32 << 3);
+        let pops_before_full = hal.ppe_pops.get();
+        let avail_before_full = rx_pool.available(&hal);
+        assert_eq!(ec3l.drain_ppe_wifi_buf(&hal, &cfg), 1);
+        assert_eq!(hal.ppe_pops.get(), pops_before_full + 1);
+        assert_eq!(rx_pool.available(&hal), avail_before_full + 1);
+        assert_eq!(ec3l.txq0_widx, 1);
+
+        // 4. `drain_out_queues` drains PPE FIFO even before HostAdaptor OUT is ready.
+        assert!(!ec3l.hostadpt_out_ready);
+        let pops_before_notready = hal.ppe_pops.get();
+        hal.write32(regs::PPE_WIFI_BUF_CNT, 1);
+        hal.ppe_ids.borrow_mut().push(regs::PPE_WIFI_BUF_FREE | 7);
+        let avail_before_notready = rx_pool.available(&hal);
+        assert_eq!(ec3l.drain_out_queues(&hal, &cfg), 1);
+        assert_eq!(hal.ppe_pops.get(), pops_before_notready + 1);
+        assert_eq!(rx_pool.available(&hal), avail_before_notready + 1);
+    }
+
+    #[test]
+    fn test_hart3_wave5_hdr_ffff_skip_rearm_and_dma_whitelist() {
         let hal = MockHal::new();
         let hif_base = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
         let tx_pool = TxTokenPool::new(0x4440_0000, 32, 0x4441_0000);
@@ -1692,6 +2148,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x100,
             txdone_desc_base: 0x4443_0000,
+            txdone_ring_size: TXDONE_RING_SIZE,
             txdone_ids_base: 0x4444_0000,
             npu_token_limit: 1000,
             rx_pkt_buf_base: 0x4450_0000,
@@ -1707,16 +2164,59 @@ mod tests {
         };
         let mut ec3l = Ec3lState::new();
 
-        // 1. `hdr == 0xFFFF_FFFF` must defer-retry (no txdone_idx advance, bus_faults += 1).
+        // 1. `hdr == 0xFFFF_FFFF` (cold-boot prefetched TXDONE slot: NPU-local buffer
+        //    header sentinel was never overwritten by MT7996E) must be skipped and
+        //    rearmed, NOT defer-retried forever: bus_faults += 1, no token parse/free,
+        //    no forward to `txq[0]`, descriptor rearmed with `old_bid` and
+        //    `EAGLE_RX_DESC_CTRL`, `txdone_idx` advances 0 -> 1, and the ring is kicked.
+        //    Slot 1 with a valid Type-24 report must then process cleanly in the same poll.
+        let mut popped = [0u16; 2];
+        assert_eq!(tx_pool.alloc_batch(&hal, &mut popped), 2);
         let rep0 = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 1)
             .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM);
+        let rep1 = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 2)
+            .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM);
         hal.write16(cfg.txdone_ids_base, 1);
+        hal.write16(cfg.txdone_ids_base + 2, 2);
         hal.write32(cfg.txdone_desc_base + 4, (1u32 << 31) | (64u32 << 16));
+        hal.write32(cfg.txdone_desc_base + 16 + 4, (1u32 << 31) | (64u32 << 16));
         hal.write32(rep0, 0xFFFF_FFFF);
-        assert_eq!(ec3l.poll_txdone(&hal, &cfg, 4), 0);
-        assert_eq!(ec3l.txdone_idx, 0);
+        // Valid-looking tokens after the sentinel header must NOT be reclaimed/forwarded.
+        hal.write32(rep0 + 12, (popped[1] as u32) | ((TX_TOKEN_TERM as u32) << 15));
+        hal.write32(rep1, (TXDONE_HDR_TYPE_24 << 27) | (1u32 << 16) | 16);
+        hal.write32(rep1 + 12, (popped[0] as u32) | ((TX_TOKEN_TERM as u32) << 15));
+        let kick_reg = crate::resolve_hif_reg(cfg.hif_base, cfg.txdone_reg_off)
+            .expect("valid HIF base")
+            .wrapping_add(8);
+        hal.write32(kick_reg, 0xDEAD_BEEF);
+        let avail_before = tx_pool.available(&hal);
+        assert_eq!(ec3l.poll_txdone(&hal, &cfg, 4), 2);
+        assert_eq!(ec3l.txdone_idx, 2);
         assert_eq!(ec3l.stats.bus_faults, 1);
-        assert_eq!(hal.read32(cfg.txdone_desc_base + 4) & (1 << 31), 1 << 31);
+        assert_eq!(ec3l.stats.txdone_reports, 2);
+        assert_eq!(ec3l.stats.tokens_reclaimed, 1);
+        assert_eq!(ec3l.stats.host_sw_tokens, 0);
+        assert_eq!(ec3l.stats.txdone_host_forwarded, 0);
+        assert_eq!(tx_pool.available(&hal), avail_before + 1);
+        // Slot 0 rearmed with `old_bid` (1), DDONE cleared, then slot 1 with bid 2.
+        assert_eq!(
+            hal.read32(cfg.txdone_desc_base),
+            crate::eagle_buf_phys(cfg.rx_pkt_buf_base, 1)
+        );
+        assert_eq!(
+            hal.read32(cfg.txdone_desc_base + 4),
+            crate::hart4_erfl::EAGLE_RX_DESC_CTRL
+        );
+        assert_eq!(
+            hal.read32(cfg.txdone_desc_base + 16),
+            crate::eagle_buf_phys(cfg.rx_pkt_buf_base, 2)
+        );
+        assert_eq!(
+            hal.read32(cfg.txdone_desc_base + 16 + 4),
+            crate::hart4_erfl::EAGLE_RX_DESC_CTRL
+        );
+        // Tail kick publishes cidx = last processed index (1) to `txdone_reg + 8`.
+        assert_eq!(hal.read32(kick_reg), 1);
 
         // 2. `drain_host_in` rejects invalid `pkt_phys` (MMIO / NPU private FW / .dram_bss / overflow)
         //    without allocating a token or staging an entry.
@@ -1728,7 +2228,7 @@ mod tests {
         ec3l.try_init_hostadpt(&hal);
         let stage_txd = 0x444C_0000u32;
         hal.write32(cfg.tx_stage_base[0], stage_txd);
-        let bad_addrs = [0u32, 0x1F00_0000, 0x8401_0000, 0x841C_0000, 0xBFFF_FF00];
+        let bad_addrs = [0u32, 0x1F00_0000, 0x8401_0000, 0x841C_0000, 0x7FFF_FF00, 0xFFFF_FF00];
         let tok_avail_before = tx_pool.available(&hal);
         for (i, &bad_addr) in bad_addrs.iter().enumerate() {
             let entry = in_base + (i as u32) * HOST_ADAPTOR_IN_STRIDE;
@@ -1740,8 +2240,27 @@ mod tests {
         assert_eq!(tx_pool.available(&hal), tok_avail_before);
         assert_eq!(hal.read8(cfg.tx_stage_base[0] + 12), 0);
 
+        // 2b. `drain_host_in` accepts 2 GiB streaming `pkt_phys` (`>= 0xC000_0000`, including
+        //     `0xC400_1000` / `0xC414_1000` which are upper-1GiB host RAM, NOT NPU private DRAM).
+        let in_idx_ok = ec3l.in_ridx[0];
+        let ok_addrs = [0xD400_1002u32, 0xC400_1000, 0xC414_1000];
+        for (i, &ok_addr) in ok_addrs.iter().enumerate() {
+            let entry = in_base + (in_idx_ok + i as u32) * HOST_ADAPTOR_IN_STRIDE;
+            hal.write32(entry, (128u32 << 18) | 1);
+            hal.write32(entry + 4, ok_addr);
+            hal.write32(cfg.tx_stage_base[0] + ((i as u32) << 4), stage_txd);
+        }
+        assert_eq!(ec3l.drain_host_in(&hal, &cfg, 4), ok_addrs.len() as u32);
+        assert_eq!(ec3l.stats.dma_addr_rejects, bad_addrs.len() as u32);
+        assert_eq!(ec3l.stage_widx[0], ok_addrs.len() as u32);
+        for i in 0..ok_addrs.len() {
+            hal.write8(cfg.tx_stage_base[0] + ((i as u32) << 4) + 12, 0);
+        }
+        ec3l.stage_widx[0] = 0;
+
         // 3. `host_ring_submit` rejects invalid `dst_buf` (NPU private DRAM / FT_CMD_WIN / MMIO),
-        //    while accepting 2B-aligned payload addresses (`align = 1`, e.g. `NET_IP_ALIGN`).
+        //    while accepting 2B-aligned payload addresses (`align = 1`, e.g. `NET_IP_ALIGN`)
+        //    and 2 GiB streaming `page_pool` buffers (`>= 0xC000_0000`).
         let out_ring1 = 0x444B_0000u32;
         hal.write32(out_ring1 + 12, 0x8400_1000); // NPU private FW DRAM
         assert!(!ec3l.host_ring_submit(&hal, 1, 0x8450_0000, 128, 1, 0, 0, 128, true, 0));
@@ -1754,6 +2273,15 @@ mod tests {
         hal.write32(out_ring1 + 12, 0x8450_0002);
         assert!(ec3l.host_ring_submit(&hal, 1, 0x8450_0002, 128, 1, 0, 0, 128, true, 0));
         assert_eq!(hal.read32(regs::hostadpt_rx_dma_idx(1)), 1);
+
+        // 2 GiB `page_pool` buffers (`0xE800_0040`, `0xC414_0040`) are accepted.
+        hal.write32(out_ring1 + 24 + 12, 0xE800_0040);
+        assert!(ec3l.host_ring_submit(&hal, 1, 0x8450_0002, 128, 1, 0, 0, 128, true, 0));
+        hal.write32(out_ring1 + 48 + 12, 0xC414_0040);
+        assert!(ec3l.host_ring_submit(&hal, 1, 0x8450_0002, 128, 1, 0, 0, 128, true, 0));
+        hal.write32(out_ring1 + 24, 0);
+        hal.write32(out_ring1 + 48, 0);
+        hal.write32(regs::hostadpt_rx_dma_idx(1), 1);
 
         // 4. `dma_copy` failure rolls back without publishing dirty descriptors or leaking tokens.
         hal.dma_copy_ok.set(false);

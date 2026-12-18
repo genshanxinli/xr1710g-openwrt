@@ -26,7 +26,9 @@ use npu_wifi_init::{
     EAGLE_TX_BUF_SLOT, PCIE0_WIN_BASE, PCIE0_WIN_END, PCIE1_WIN_BASE, PCIE1_WIN_END,
     PCIE2_WIN_BASE, PCIE2_WIN_END, RX_BUFID_SRAM_CAPACITY, TDMA_FC_CFG0, TDMA_FC_CFG2,
     TDMA_GLB_CFG, TDMA_RX_CFG, TDMA_RX_RING_DESCS, TDMA_TX_RING0_BASE, TDMA_TX_RING0_CFG,
+    TDMA_TX_RING0_IDX, TDMA_WIFI_BUF_CFG,
 };
+use npu_wifi_init::{EAGLE_TX_RING_ENTRIES, TDMA_TX_RING0_DESCS};
 
 struct MockHal {
     mem: RefCell<BTreeMap<u32, u8>>,
@@ -1034,4 +1036,104 @@ fn test_wave5_p0_dma_whitelist_ring11_sta_q41_reinit_gen_and_abi_alignment() {
     assert_eq!(ctrl.ctx.arht_chip_info, 0x7996);
     assert_eq!(ctrl.ctx.arht_chip_info_words, [0x7996, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555]);
     assert_eq!(ctrl.ctx.arht_phy_tx_gpio, 0x2A);
+}
+
+
+#[test]
+fn test_nputx0_init_tdma_tx_hw_runs_and_jumbo_gated_by_token_id_size() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+    ctrl.ctx.set_tx_mode(NpuTxMode::RxOnly);
+    let sram = ctrl.ctx.sram;
+
+    // Seed TDMA_WIFI_BUF_CFG to verify the AN7581 0xFFF300FF field mask on new fields.
+    hal.write32(TDMA_WIFI_BUF_CFG, 0xFFFF_FFFF);
+
+    // nputx0: TX packet buffer is never configured, yet WaitNpuInitDone must arm TDMA TX.
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitNpuInitDone, 1), Ok(1));
+    assert_eq!(
+        hal.read32(TDMA_TX_RING0_BASE),
+        sram.tdma_tx_ring_base & EAGLE_BUS_ADDR_MASK
+    );
+    assert_eq!(hal.read32(TDMA_TX_RING0_CFG), 0x800);
+    assert_eq!(hal.read32(TDMA_TX_RING0_IDX), 0);
+    assert_eq!(hal.read32(TDMA_FC_CFG2), 3);
+    assert_eq!(hal.read32(TDMA_FC_CFG0), 0xC004_C004);
+    assert_eq!(
+        hal.read32(TDMA_WIFI_BUF_CFG),
+        (0xFFFF_FFFFu32 & 0xFFF3_00FF) | 0x0019_0100
+    );
+    // TX ring descriptor 0 and last descriptor were initialized.
+    assert_eq!(hal.read32(sram.tdma_tx_ring_base + 20), 0x7F40_87FF);
+    assert_eq!(
+        hal.read32(sram.tdma_tx_ring_base + (TDMA_TX_RING0_DESCS - 1) * 32 + 20),
+        0x7F40_87FF
+    );
+    assert_eq!(hal.read8(sram.tdma_tx_ring_base + 7) & 0x80, 0x80);
+    // nputx0 must NOT initialize TDMA RX rings.
+    assert!(!ctrl.ctx.tdma_rx_initialized);
+    assert_eq!(ctrl.ctx.tdma_rx_gen, 0);
+    assert_eq!(hal.read32(TDMA_RX_CFG) & 0x8000_0000, 0);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR0), 0);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR1), 0);
+
+    // `sub_id = 7` follows the same TX-only path in nputx0.
+    assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
+    assert!(!ctrl.ctx.tdma_rx_initialized);
+    assert_eq!(hal.read32(TDMA_RX_BASE_PTR0), 0);
+    assert_eq!(
+        hal.read32(TDMA_WIFI_BUF_CFG),
+        (0xFFFF_FFFFu32 & 0xFFF3_00FF) | 0x0019_0100
+    );
+
+    // Jumbo stack gating: token_id_size == 8192 (<= TX_JUMBO_FIRST) clears top + bitmap;
+    // token_id_size == 13312 (> TX_JUMBO_FIRST) initializes the 128-pair jumbo stack.
+    let hal2 = MockHal::new();
+    let mut ctrl2 = WifiMboxController::new();
+    let jumbo = ctrl2.ctx.sram.tx_jumbo_stack_base;
+    let top_off = TxTokenPool::JUMBO_TOP_OFF;
+    let bitmap_off = TxTokenPool::JUMBO_BITMAP_OFF;
+    hal2.write32(jumbo + top_off, 128);
+    hal2.write32(jumbo + bitmap_off, 0xFFFF_FFFF);
+    assert_eq!(send_set(&mut ctrl2, &hal2, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
+    assert_eq!(hal2.read32(jumbo + top_off), 0);
+    assert_eq!(hal2.read32(jumbo + bitmap_off), 0);
+    assert_eq!(ctrl2.ctx.tx_token_pool.jumbo_available(&hal2), 0);
+
+    assert_eq!(send_set(&mut ctrl2, &hal2, 0, WlanSetCmd::WaitTokenIdSize, 13312), Ok(1));
+    assert_eq!(hal2.read32(jumbo + top_off), TX_JUMBO_PAIRS);
+    assert_eq!(hal2.read32(jumbo + bitmap_off), 0xFFFF_FFFF);
+    assert_eq!(ctrl2.ctx.tx_token_pool.jumbo_available(&hal2), TX_JUMBO_PAIRS);
+}
+
+#[test]
+fn test_wait_rxdesc_base_tx_rings_clear_descriptors() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+    let base_desc = ctrl.ctx.sram.pcie_desc_base;
+    for (ifindex, desc_id, entries) in [
+        (5u8, 3u32, EAGLE_TX_RING_ENTRIES[0]),
+        (6u8, 4u32, EAGLE_TX_RING_ENTRIES[1]),
+        (7u8, 4u32, EAGLE_TX_RING_ENTRIES[1]),
+    ] {
+        let ring_base = eagle_ring_desc_base(base_desc, desc_id);
+        assert_ne!(ring_base, 0);
+        let first = ring_base;
+        let last = ring_base + (entries - 1) * 16;
+        for d in [first, last] {
+            hal.write32(d, 0xDEAD_BEEF);
+            hal.write32(d + 4, 0x1234_5678);
+            hal.write32(d + 8, 0xCAFE_BABE);
+            hal.write32(d + 12, 0x0BAD_F00D);
+        }
+        let (rc, words) = send_get3(&mut ctrl, &hal, ifindex, WlanGetCmd::WaitRxdescBase, 0).unwrap();
+        assert_eq!(rc, 1);
+        assert_eq!(words[2], ring_base & EAGLE_BUS_ADDR_MASK);
+        for d in [first, last] {
+            assert_eq!(hal.read32(d), 0);
+            assert_eq!(hal.read32(d + 4), 0x8000_0000);
+            assert_eq!(hal.read32(d + 8), 0);
+            assert_eq!(hal.read32(d + 12), 0);
+        }
+    }
 }

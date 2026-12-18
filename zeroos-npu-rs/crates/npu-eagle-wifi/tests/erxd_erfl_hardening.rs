@@ -243,6 +243,7 @@ fn test_erfl_fence_before_kick_didx_cache_and_dual_hif1() {
         rx_buf_base: 0x8700_00C0,
         pg_ring_reg_off: [0x000D_4600, u32::MAX, hif1_pg2],
         pg_ring_desc_base: [0x0032_0000, 0, 0x0033_0000],
+        pg_ring_mask: [255, 511, 1023],
         rx_bufid_pool: rx_pool,
         msdu_pg_pool: pg_pool,
     };
@@ -351,6 +352,7 @@ fn test_erxd_legacy_poll_batch_tail_ack_dual_hif1_and_pg_didx_mask() {
         rx_buf_base: 0,
         pg_ring_reg_off: [0x000D_4600, u32::MAX, u32::MAX],
         pg_ring_desc_base: [0x0032_0000, 0, 0],
+        pg_ring_mask: [255, 511, 1023],
         rx_bufid_pool: rx_pool,
         msdu_pg_pool: pg_pool,
     };
@@ -454,6 +456,7 @@ fn test_erfl_pg_ring_rejects_0xffffffff_ser_didx_without_draining_pool() {
         rx_buf_base: 0x8700_0000,
         pg_ring_reg_off: [0x000D_4600, u32::MAX, u32::MAX],
         pg_ring_desc_base: [0x0032_0000, 0, 0],
+        pg_ring_mask: [255, 511, 1023],
         rx_bufid_pool: rx_pool,
         msdu_pg_pool: pg_pool,
     };
@@ -533,6 +536,7 @@ fn test_erfl_4word_desc_and_single_batch_fence_before_kick() {
         rx_buf_base: 0x8700_0000,
         pg_ring_reg_off: [0x000D_4600, u32::MAX, u32::MAX],
         pg_ring_desc_base: [pg_desc_base, 0, 0],
+        pg_ring_mask: [255, 511, 1023],
         rx_bufid_pool: rx_pool,
         msdu_pg_pool: pg_pool,
     };
@@ -551,7 +555,10 @@ fn test_erfl_4word_desc_and_single_batch_fence_before_kick() {
         .enumerate()
         .filter_map(|(idx, &op)| (op == TraceOp::FenceRw).then_some(idx))
         .collect();
-    assert_eq!(rx_desc_writes, 32, "8 RX descs must write exactly 4 words each (32 writes)");
+    assert_eq!(
+        rx_desc_writes, 40,
+        "8 RX descs must write pre-clear CTRL + 3 payload words + published CTRL (40 writes)"
+    );
     assert_eq!(
         rx_fences.len(),
         3,
@@ -592,7 +599,10 @@ fn test_erfl_4word_desc_and_single_batch_fence_before_kick() {
         .enumerate()
         .filter_map(|(idx, &op)| (op == TraceOp::FenceRw).then_some(idx))
         .collect();
-    assert_eq!(pg_desc_writes, 32, "8 PG descs must write exactly 4 words each (32 writes)");
+    assert_eq!(
+        pg_desc_writes, 40,
+        "8 PG descs must write pre-clear CTRL + 3 payload words + published CTRL (40 writes)"
+    );
     assert_eq!(
         pg_fences.len(),
         2,
@@ -797,12 +807,13 @@ fn test_erxd_wave5_atomic_mseg_no_orphan_rro_cycle_timeout_and_bad_bufid() {
     );
     assert_eq!(st.stats.dma_addr_rejects, 2);
 
-    // 3. `msdu_pg_owner_wait` timeout skips page WITHOUT freeing `cur_phys` to `msdu_pg_pool`.
+    // 3. `msdu_pg_owner_wait` timeout (valid owner word, bit 31 stuck) records
+    //    `pg_owner_timeouts` and must NOT free the HW-owned page back to `MsduPgPool`.
     let pg2 = msdu_pool.alloc_one(&hal, &mut cur).unwrap();
     let p2_phys = msdu_pool.page_addr(pg2);
     let p2_u = p2_phys - 0x4000_0000;
     hal.write32(p2_u + 124, 1u32 << 31); // MSDU_PG_OWNER_BIT = 1 (stuck!)
-    // Read bitmap word 0 before: bit `pg2` must remain 0 (allocated, NOT freed on timeout).
+    // Read bitmap word 0 before: bit `pg2` is 0 (allocated).
     assert_eq!(hal.read32(0x0020_0000) & (1u32 << pg2), 0);
     hal.write32(sess_tbl + 24, p2_phys);
     hal.write32(sess_tbl + 28, 1u32 << 4);
@@ -817,7 +828,7 @@ fn test_erxd_wave5_atomic_mseg_no_orphan_rro_cycle_timeout_and_bad_bufid() {
     assert_eq!(
         hal.read32(0x0020_0000) & (1u32 << pg2),
         0,
-        "timed-out page must NOT be freed back to MsduPgPool"
+        "timed-out HW-owned page must NOT be freed back to MsduPgPool"
     );
 
     // 4. `buf_id >= RX_BUFID_COUNT` mid-chain aborts chain and frees already-staged segments.

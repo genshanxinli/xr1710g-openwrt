@@ -231,7 +231,7 @@ impl<H: MmioOps + CacheOps + CycleCounter> HwMutexOps for MmioEagleHal<'_, H> {
 }
 
 /// Maximum bounded spin iterations waiting for hardware DMA copy completion.
-pub const DMA_COPY_POLL_TIMEOUT_SPINS: u32 = 4096;
+pub const DMA_COPY_POLL_TIMEOUT_SPINS: u32 = regs::DMA_COPY_POLL_LIMIT;
 
 impl<'a, H: MmioOps + CacheOps + CycleCounter> MmioEagleHal<'a, H> {
     /// Bounded completion poll for hardware DMA copy status register.
@@ -303,13 +303,15 @@ impl<H: MmioOps + CacheOps + CycleCounter> DmaRingOps for MmioEagleHal<'_, H> {
             return false;
         }
         let mask = 1u32 << ch;
+        self.hal.write32(regs::DMA_COPY_STATUS, mask);
+        self.hal.fence_rw();
         self.hal.write32(regs::dma_copy_src(ch), src);
         self.hal.write32(regs::dma_copy_dst(ch), dst);
         self.hal.write32(regs::dma_copy_ctrl(ch), (len << 16) | 0x23);
         self.hal.fence_rw();
         #[cfg(target_arch = "riscv32")]
         {
-            self.poll_dma_copy_done(mask, DMA_COPY_POLL_TIMEOUT_SPINS)
+            self.poll_dma_copy_done(mask, regs::DMA_COPY_POLL_LIMIT)
         }
         #[cfg(not(target_arch = "riscv32"))]
         {
@@ -421,6 +423,7 @@ impl EagleWifiHooks {
             hif_base,
             txdone_reg_off: 0x0000_0400,
             txdone_desc_base: 0,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0,
@@ -442,6 +445,7 @@ impl EagleWifiHooks {
             rx_buf_base: 0,
             pg_ring_reg_off: [0x0000_0530, 0x0000_0540, 0x0000_0550],
             pg_ring_desc_base: [0, 0, 0],
+            pg_ring_mask: [255, 511, 1023],
             rx_bufid_pool,
             msdu_pg_pool,
         };
@@ -460,6 +464,7 @@ impl EagleWifiHooks {
         self.etxf = EtxfState::new(rng_seed);
         self.ec3l = Ec3lState::new();
         self.erfl = ErflState::new();
+        npu_eagle_wifi::reset_live_tx_cidx();
         #[cfg(feature = "nputx1")]
         {
             self.tdma_rr = 0;
@@ -499,10 +504,22 @@ impl EagleWifiHooks {
                 return 0;
             }
             let eagle_hal = MmioEagleHal::new(hal, 2);
-            let ring = self.tdma_rr & 1;
+            let start = (self.tdma_rr & 1) as u8;
             self.tdma_rr = self.tdma_rr.wrapping_add(1);
-            self.etxf
-                .poll_batch(&eagle_hal, &self.etxf_cfg, ring, self.etxf_budget)
+            let mut total = 0u32;
+            let mut n = 0u8;
+            while n < 2 {
+                let ring = (start + n) & 1;
+                total = total.wrapping_add(self.etxf.poll_batch(
+                    &eagle_hal,
+                    &self.etxf_cfg,
+                    ring,
+                    self.etxf_budget,
+                ));
+                n += 1;
+            }
+            npu_eagle_wifi::mirror_live_tx_cidx(self.etxf.tx_cidx);
+            total
         }
     }
 
@@ -636,6 +653,11 @@ mod tests {
             self.get(addr)
         }
         fn write32(&self, addr: u32, val: u32) {
+            // Bus-error status is sticky: the W1C DMA pre-clear write is ignored while
+            // the register reads back as 0xFFFF_FFFF.
+            if addr == regs::DMA_COPY_STATUS && self.get(addr) == u32::MAX {
+                return;
+            }
             self.set(addr, val);
         }
     }

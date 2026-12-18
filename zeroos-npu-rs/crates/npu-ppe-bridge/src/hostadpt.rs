@@ -5,6 +5,7 @@
 use npu_hal_iface::{regs, CacheOps, DmaRingOps, MmioOps};
 
 pub const HOSTADPT_RING_SIZE: u32 = 512;
+pub const HOSTADPT_IN_RING_MAX: u32 = 2_048;
 pub const HOSTADPT_BUFFER_LEN: u16 = 1792;
 pub const HOSTADPT_DESC_STRIDE: u32 = 24;
 pub const HOSTADPT_OUT_RING_BYTES: u32 = HOSTADPT_RING_SIZE * HOSTADPT_DESC_STRIDE;
@@ -17,35 +18,27 @@ pub const NPU_PRIV_DRAM_LO_END: u32 = 0x0404_0000;
 pub const NPU_PRIV_DRAM_HI_START: u32 = 0x0414_0000;
 pub const NPU_PRIV_DRAM_HI_END: u32 = 0x0420_0000;
 
-/// Validates a host-programmed RX descriptor destination buffer (`dst_buf`) before DMA copy:
-/// - Non-zero, not bus-hang sentinel (`u32::MAX`), within DRAM aperture (`0x4000_0000..0xC000_0000`)
-///   without wrapping or crossing the `0x8000_0000` alias boundary.
-/// - Must not overlap NPU private firmware/stacks (`off 0x0400_0000..0x0404_0000`) or
-///   NPU private `FT_CMD_WIN`/AOT/control pages/BSS (`off 0x0414_0000..0x0420_0000`).
+/// Validates a host-programmed RX descriptor destination buffer (`dst_buf`) before GDMA copy:
+/// - Non-zero, not bus-hang sentinel (`u32::MAX`), within full 2 GiB physical DRAM
+///   (`0x4000_0000..=0xFFFF_FFFF`) without `u32` wraparound or crossing the `0x8000_0000`
+///   uncached/cached alias boundary.
+/// - Must not overlap NPU private firmware/stacks (`0x8400_0000..0x8404_0000` / `0x4400_0000..0x4404_0000`)
+///   or NPU private `FT_CMD_WIN`/AOT/control pages/BSS (`0x8414_0000..0x8420_0000` / `0x4414_0000..0x4420_0000`).
 #[inline]
 pub const fn hostadpt_dst_buf_ok(dst_buf: u32, len: u32) -> bool {
-    if dst_buf == 0 || dst_buf == u32::MAX || len == 0 {
-        return false;
-    }
-    if dst_buf < 0x4000_0000 || dst_buf >= 0xC000_0000 {
+    if dst_buf == 0 || dst_buf == u32::MAX || len == 0 || dst_buf < 0x4000_0000 {
         return false;
     }
     let Some(end) = dst_buf.checked_add(len) else {
         return false;
     };
-    if dst_buf < 0x8000_0000 {
-        if end > 0x8000_0000 {
-            return false;
-        }
-    } else if end > 0xC000_0000 {
+    if dst_buf < 0x8000_0000 && end > 0x8000_0000 {
         return false;
     }
-    let off = dst_buf & 0x3FFF_FFFF;
-    let off_end = off + len;
-    if off < NPU_PRIV_DRAM_LO_END && off_end > NPU_PRIV_DRAM_LO_START {
+    if (dst_buf < 0x8404_0000 && end > 0x8400_0000) || (dst_buf < 0x4404_0000 && end > 0x4400_0000) {
         return false;
     }
-    if off < NPU_PRIV_DRAM_HI_END && off_end > NPU_PRIV_DRAM_HI_START {
+    if (dst_buf < 0x8420_0000 && end > 0x8414_0000) || (dst_buf < 0x4420_0000 && end > 0x4414_0000) {
         return false;
     }
     true
@@ -137,7 +130,7 @@ impl HostAdaptor {
                 return false;
             }
             if in_base != 0 || in_sz != 0 {
-                if in_sz == 0 || in_sz > HOSTADPT_RING_SIZE {
+                if in_sz == 0 || in_sz > HOSTADPT_IN_RING_MAX {
                     return false;
                 }
                 let Some(in_bytes) = in_sz.checked_mul(HOSTADPT_IN_DESC_STRIDE) else {
@@ -424,8 +417,7 @@ mod tests {
             0x4418_0000,
             0x841A_7400,
             0x7FFF_FF80,
-            0xBFFF_FF80,
-            0xC000_0000,
+            0xFFFF_FF80,
         ] {
             hal.ring_write_word(ha.tx_ring_base + 12, bad_dst);
             assert_eq!(
@@ -436,6 +428,13 @@ mod tests {
             );
         }
         assert_eq!(*hal.dma_calls.borrow(), calls_before);
+
+        // 2 GiB streaming `page_pool` dst_bufs (`>= 0xC000_0000`) MUST succeed.
+        for good_dst in [0xC000_0000u32, 0xC400_0000, 0xC414_0000, 0xF000_0000] {
+            hal.write32(regs::hostadpt_rx_dma_idx(0), 0);
+            hal.ring_write_word(ha.tx_ring_base + 12, good_dst);
+            assert_eq!(ha.submit(&hal, 0, &meta), Ok(1));
+        }
     }
 
     #[test]
@@ -463,17 +462,17 @@ mod tests {
         // IN ring spilling into FT_CMD_WIN across 512 * 208 = 0x1_A000 bytes -> reject.
         hal.write32(regs::hostadpt_in_base_ptr(0), 0x8413_0000);
         assert!(!ha.try_init(&hal));
-        // IN ring oversized (> 512) -> reject.
+        // IN ring oversized (> HOSTADPT_IN_RING_MAX) -> reject.
         hal.write32(regs::hostadpt_in_base_ptr(0), 0x8700_0000);
-        hal.write32(regs::hostadpt_in_max_cnt(0), 513);
+        hal.write32(regs::hostadpt_in_max_cnt(0), HOSTADPT_IN_RING_MAX + 1);
         assert!(!ha.try_init(&hal));
         // IN ring bus-hang sentinel -> reject.
         hal.write32(regs::hostadpt_in_max_cnt(0), u32::MAX);
         assert!(!ha.try_init(&hal));
 
-        // Valid IN ring 0 -> succeed.
+        // Valid IN ring 0 (MT7996E Band 0 uses ndesc = 1024) -> succeed.
         hal.write32(regs::hostadpt_in_base_ptr(0), 0x8700_0000);
-        hal.write32(regs::hostadpt_in_max_cnt(0), 512);
+        hal.write32(regs::hostadpt_in_max_cnt(0), 1024);
         assert!(ha.try_init(&hal));
     }
 }

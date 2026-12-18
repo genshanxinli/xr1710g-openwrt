@@ -57,6 +57,8 @@ pub struct ErflConfig {
     pub pg_ring_reg_off: [u32; 3],
     /// DRAM bases of MSDU PG descriptor rings 0/1/2 (`16 B` per descriptor).
     pub pg_ring_desc_base: [u32; 3],
+    /// Power-of-2 masks (`size - 1`) for MSDU PG rings 0/1/2 (default `[255, 511, 1023]`).
+    pub pg_ring_mask: [u32; 3],
     /// RX BufID pool (`12,288` entries).
     pub rx_bufid_pool: RxBufIdPool,
     /// MSDU PG pool (`8,192` × `128 B` pages).
@@ -111,15 +113,6 @@ impl ErflState {
         }
     }
 
-    #[inline(always)]
-    const fn pg_ring_mask(ring: usize) -> u32 {
-        match ring {
-            0 => MSDU_PG_RING0_SIZE - 1,
-            1 => MSDU_PG_RING1_SIZE - 1,
-            _ => MSDU_PG_RING2_SIZE - 1,
-        }
-    }
-
     /// Out-of-line RX data ring refill body (`#[inline(never)]`) with `<= 128 B` RV32 stack frame
     /// (7 register args + 32 B chunk scratchpad) so it never bloats `poll_hart4_erfl_disjoint`.
     #[inline(never)]
@@ -145,6 +138,9 @@ impl ErflState {
         let mut gen_bits = ((self.rx_gen[r] & 0x0F) as u32) << 28;
 
         while refilled < avail {
+            if crate::wifi_is_stopping() {
+                break;
+            }
             let want = (avail - refilled).min(ERFL_RX_FILL_CHUNK as u32) as usize;
             let got = match bufids.get_mut(..want) {
                 Some(slice) => cfg.rx_bufid_pool.alloc_batch_fenced(hal, slice),
@@ -163,6 +159,7 @@ impl ErflState {
                 let pkt_addr = rx_buf_base.wrapping_add((bid as u32) << EAGLE_PKT_BUF_SHIFT);
                 let desc = desc_base.wrapping_add(cidx << 4);
 
+                hal.write32(desc.wrapping_add(4), 0);
                 hal.write32(desc, pkt_addr);
                 hal.write32(desc.wrapping_add(8), (bid as u32) << 16);
                 hal.write32(desc.wrapping_add(12), gen_bits);
@@ -286,66 +283,47 @@ impl ErflState {
         self.refill_rx_ring_fill(hal, cfg, r, reg_base, didx, avail)
     }
 
-    /// Refill one of the 3 MSDU PG rings (`0`: 256, `1`: 512, `2`: 1024),
-    /// batch-allocating up to `ERFL_PG_KICK_BATCH` pages per HW mutex 19 acquisition,
-    /// writing exact C PG descriptor (`+0 = pg_addr`, `+8 = pg_id << 16`, `+12 = (pg_gen & 0xF) << 28`,
-    /// `+4 = 0x0080_0100`), wrapping 4-bit `pg_gen` at slot 0, and kicking
-    /// last-refilled slot with `fence_rw()` every 16 + tail.
+    /// Out-of-line MSDU PG ring fill body (`#[inline(never)]`, `<= 128 B` RV32 frame).
     #[inline(never)]
-    pub fn refill_pg_ring<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
+    fn pg_publish_ctrl<H: MmioOps>(
+        hal: &H,
+        desc_base: u32,
+        start_cidx: u32,
+        got: usize,
+        mask: u32,
+    ) {
+        let mut pub_cidx = start_cidx;
+        let mut j = 0usize;
+        while j < got {
+            let desc = desc_base.wrapping_add(pub_cidx << 4);
+            hal.write32(desc.wrapping_add(4), EAGLE_PG_DESC_CTRL);
+            pub_cidx = pub_cidx.wrapping_add(1) & mask;
+            j += 1;
+        }
+    }
+
+    #[inline(never)]
+    fn refill_pg_ring_fill<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
         &mut self,
         hal: &H,
         cfg: &ErflConfig,
-        ring: u8,
-        budget: u32,
+        r: usize,
+        reg_base: u32,
+        didx: u32,
+        avail: u32,
     ) -> u32 {
-        let r = if ring >= 3 { 2 } else { ring as usize };
         let desc_base = cfg.pg_ring_desc_base[r];
-        if desc_base == 0 || budget == 0 {
-            return 0;
-        }
-        let reg_base = match crate::resolve_hif_reg(cfg.hif_base, cfg.pg_ring_reg_off[r]) {
-            Some(a) => a,
-            None => return 0,
-        };
-
-        let mask = Self::pg_ring_mask(r);
-        let size = mask.wrapping_add(1);
+        let mask = cfg.pg_ring_mask[r];
         let mut cidx = self.pg_cidx[r] & mask;
-        let cached = self.pg_didx_cached[r];
-        let didx = if cached < size && cached != cidx {
-            cached
-        } else {
-            // Guard against PCIe L1 SER bus-hang (0xFFFF_FFFF) and out-of-range
-            // `(raw_didx & 0xFFFF) >= size` before updating cached DIDX.
-            let raw_didx = hal.ring_read_didx(reg_base);
-            if raw_didx == u32::MAX {
-                self.pg_didx_cached[r] = u32::MAX;
-                return 0;
-            }
-            let hw_didx = raw_didx & 0xFFFF;
-            if hw_didx >= size {
-                self.pg_didx_cached[r] = u32::MAX;
-                return 0;
-            }
-            self.pg_didx_cached[r] = hw_didx;
-            hw_didx
-        };
-        let mut avail = didx.wrapping_sub(cidx) & mask;
-        if avail > budget {
-            avail = budget;
-        }
-        if avail == 0 {
-            self.pg_didx_cached[r] = u32::MAX;
-            return 0;
-        }
-
         let mut pg_ids = [0u16; ERFL_PG_KICK_BATCH as usize];
         let mut refilled = 0u32;
         let mut pending_kick = 0u32;
         let mut gen_bits = ((self.pg_gen[r] & 0x0F) as u32) << 28;
 
         while refilled < avail {
+            if crate::wifi_is_stopping() {
+                break;
+            }
             let want = (avail - refilled).min(ERFL_PG_KICK_BATCH) as usize;
             let got = match pg_ids.get_mut(..want) {
                 Some(slice) => cfg
@@ -366,6 +344,7 @@ impl ErflState {
                 let pg_addr = cfg.msdu_pg_pool.page_addr(pg_id);
                 let desc = desc_base.wrapping_add(cidx << 4);
 
+                hal.write32(desc.wrapping_add(4), 0);
                 hal.write32(desc, pg_addr);
                 hal.write32(desc.wrapping_add(8), (pg_id as u32) << 16);
                 hal.write32(desc.wrapping_add(12), gen_bits);
@@ -385,14 +364,7 @@ impl ErflState {
             hal.fence_rw();
 
             // Phase 2: publish CTRL (+4 = EAGLE_PG_DESC_CTRL, clearing DDONE bit 31).
-            let mut pub_cidx = batch_start_cidx;
-            let mut j = 0usize;
-            while j < got {
-                let desc = desc_base.wrapping_add(pub_cidx << 4);
-                hal.write32(desc.wrapping_add(4), EAGLE_PG_DESC_CTRL);
-                pub_cidx = pub_cidx.wrapping_add(1) & mask;
-                j += 1;
-            }
+            Self::pg_publish_ctrl(hal, desc_base, batch_start_cidx, got, mask);
 
             refilled = refilled.wrapping_add(got as u32);
             pending_kick = pending_kick.wrapping_add(got as u32);
@@ -422,5 +394,65 @@ impl ErflState {
             self.stats.pg_kicks = self.stats.pg_kicks.wrapping_add(1);
         }
         refilled
+    }
+
+    /// Refill one of the 3 MSDU PG rings (`0`: 256, `1`: 512, `2`: 1024),
+    /// batch-allocating up to `ERFL_PG_KICK_BATCH` pages per HW mutex 19 acquisition,
+    /// writing exact C PG descriptor (`+0 = pg_addr`, `+8 = pg_id << 16`, `+12 = (pg_gen & 0xF) << 28`,
+    /// `+4 = 0x0080_0100`), wrapping 4-bit `pg_gen` at slot 0, and kicking
+    /// last-refilled slot with `fence_rw()` every 16 + tail.
+    #[inline(never)]
+    pub fn refill_pg_ring<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErflConfig,
+        ring: u8,
+        budget: u32,
+    ) -> u32 {
+        let r = if ring >= 3 { 2 } else { ring as usize };
+        let desc_base = cfg.pg_ring_desc_base[r];
+        if desc_base == 0 || budget == 0 {
+            return 0;
+        }
+        let reg_base = match crate::resolve_hif_reg(cfg.hif_base, cfg.pg_ring_reg_off[r]) {
+            Some(a) => a,
+            None => return 0,
+        };
+
+        let mask = cfg.pg_ring_mask[r];
+        if mask == 0 {
+            return 0;
+        }
+        let size = mask.wrapping_add(1);
+        let cidx = self.pg_cidx[r] & mask;
+        let cached = self.pg_didx_cached[r];
+        let didx = if cached < size && cached != cidx {
+            cached
+        } else {
+            // Guard against PCIe L1 SER bus-hang (0xFFFF_FFFF) and out-of-range
+            // `(raw_didx & 0xFFFF) >= size` before updating cached DIDX.
+            let raw_didx = hal.ring_read_didx(reg_base);
+            if raw_didx == u32::MAX {
+                self.pg_didx_cached[r] = u32::MAX;
+                return 0;
+            }
+            let hw_didx = raw_didx & 0xFFFF;
+            if hw_didx >= size {
+                self.pg_didx_cached[r] = u32::MAX;
+                return 0;
+            }
+            self.pg_didx_cached[r] = hw_didx;
+            hw_didx
+        };
+        let mut avail = didx.wrapping_sub(cidx) & mask;
+        if avail > budget {
+            avail = budget;
+        }
+        if avail == 0 {
+            self.pg_didx_cached[r] = u32::MAX;
+            return 0;
+        }
+
+        self.refill_pg_ring_fill(hal, cfg, r, reg_base, didx, avail)
     }
 }

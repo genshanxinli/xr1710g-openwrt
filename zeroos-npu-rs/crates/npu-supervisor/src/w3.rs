@@ -520,6 +520,33 @@ impl W3Supervisor {
         hal.fence_rw();
     }
 
+    /// Mirror all 8 harts' live W3 state, beat, CSRs (`PC`/`SP`/`RA`), safe-point flag,
+    /// `bypass_seq`, and `miss` into `.sram_priv` (`0x3E90_7840 + h * 0x40`) so
+    /// `/sys/kernel/debug/airoha_npu/selfheal` reports real-time per-hart liveness.
+    #[inline(never)]
+    fn mirror_harts_to_sram<H: MmioOps>(&self, hal: &H) {
+        let mut h = 0usize;
+        while h < 8 {
+            let hs_base = regs::W3_BASE + W3_SH_HART_BASE_OFF + (h as u32) * W3_SH_HART_STRIDE;
+            let pc = hal.read32(regs::npu_csr_pc(h as u8));
+            let sp = hal.read32(regs::npu_csr_sp(h as u8));
+            let ra = hal.read32(regs::npu_csr_ra(h as u8));
+            let mon = self.harts[h];
+            hal.write32(hs_base + 0x00, mon.state as u32);
+            hal.write32(hs_base + 0x08, mon.last_beat);
+            if mon.miss == 0 {
+                hal.write32(hs_base + 0x0C, pc);
+            }
+            hal.write32(hs_base + 0x10, pc);
+            hal.write32(hs_base + 0x14, sp);
+            hal.write32(hs_base + 0x18, ra);
+            hal.write32(hs_base + 0x1C, if mon.safe_point { 1 } else { 0 });
+            hal.write32(hs_base + 0x38, mon.bypass_seq);
+            hal.write32(hs_base + 0x3C, mon.miss);
+            h += 1;
+        }
+    }
+
     /// Hart 0 periodic poll (backwards-compatible wrapper passing `(0, 0, 0)` TLM summary).
     pub fn hart0_poll<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
         &mut self,
@@ -562,6 +589,11 @@ impl W3Supervisor {
         let tc = self.tick_cycles(hal);
         self.next_tick_cycle = now.wrapping_add(tc);
         self.wd_beat = self.wd_beat.wrapping_add(1);
+        self.harts[0].state = W3HartState::Alive;
+        self.harts[0].last_beat = live_beats[0];
+        self.recorded_beats[0] = live_beats[0];
+        self.harts[0].miss = 0;
+        self.harts[0].safe_point = safe_points[0];
 
         // Oracle elapsed-overrun guard (`ClankerNPU/npu_w3.c::w3_hart0_poll`):
         // If Hart 0 itself was delayed > 5 ticks (> 250 ms), resync all hart baselines
@@ -579,8 +611,10 @@ impl W3Supervisor {
                 }
                 h += 1;
             }
+            hal.write32(regs::W3_BASE + 0x14, self.next_tick_cycle);
             hal.write32(regs::W3_BASE + 0x20, self.wd_beat);
             hal.write32(regs::W3_BASE + 0x24, self.overrun_count);
+            self.mirror_harts_to_sram(hal);
             self.update_mib16(hal);
             hal.fence_rw();
             return true;
@@ -664,13 +698,15 @@ impl W3Supervisor {
             self.capture_blackbox(hal, self.last_tick_critical_trigger, tlm_summary);
         }
 
-        // Mirror updated header state to .sram_priv and MIB16
+        // Mirror updated header state and live per-hart status to .sram_priv and MIB16
         hal.write32(regs::W3_BASE + 0x0C, self.flags);
+        hal.write32(regs::W3_BASE + 0x14, self.next_tick_cycle);
         hal.write32(regs::W3_BASE + 0x18, self.bypass_mask);
         hal.write32(regs::W3_BASE + 0x1C, self.stall_mask);
         hal.write32(regs::W3_BASE + 0x20, self.wd_beat);
         hal.write32(regs::W3_BASE + 0x24, self.overrun_count);
         hal.write32(regs::W3_BASE + 0x2C, self.prod_seq);
+        self.mirror_harts_to_sram(hal);
         self.update_mib16(hal);
         hal.fence_rw();
         true
@@ -1051,5 +1087,37 @@ mod tests {
         assert_eq!(w3.harts[3].state, W3HartState::Alive);
         assert_eq!(w3.harts[3].miss, 0);
         assert_eq!(hal.read32(regs::W3_BASE + 0x1C), 0);
+    }
+
+    #[test]
+    fn test_w3_mirrors_live_per_hart_status_to_sram_priv() {
+        let hal = RecordingHal::new();
+        hal.init_guard_canary();
+        let mut w3 = W3Supervisor::new(false);
+        w3.init(&hal);
+
+        for h in 0..8u8 {
+            hal.write32(regs::npu_csr_pc(h), 0x8400_1000 + (h as u32) * 0x10);
+            hal.write32(regs::npu_csr_sp(h), 0x8403_FF00 - (h as u32) * 0x100);
+            hal.write32(regs::npu_csr_ra(h), 0x8400_2000 + (h as u32) * 0x10);
+        }
+
+        let beats = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        let safe_points = [true; 8];
+        hal.advance_ms(W3_TICK_MS);
+        assert!(w3.hart0_poll_with_tlm(&hal, &beats, &safe_points, (0, 0, 0)));
+
+        assert_ne!(hal.read32(regs::W3_BASE + 0x14), 0);
+        for h in 0..8u32 {
+            let hs = regs::W3_BASE + W3_SH_HART_BASE_OFF + h * W3_SH_HART_STRIDE;
+            assert_eq!(hal.read32(hs + 0x00), W3HartState::Alive as u32);
+            assert_eq!(hal.read32(hs + 0x08), beats[h as usize]);
+            assert_eq!(hal.read32(hs + 0x0C), 0x8400_1000 + h * 0x10);
+            assert_eq!(hal.read32(hs + 0x10), 0x8400_1000 + h * 0x10);
+            assert_eq!(hal.read32(hs + 0x14), 0x8403_FF00 - h * 0x100);
+            assert_eq!(hal.read32(hs + 0x18), 0x8400_2000 + h * 0x10);
+            assert_eq!(hal.read32(hs + 0x1C), 1);
+            assert_eq!(hal.read32(hs + 0x3C), 0);
+        }
     }
 }

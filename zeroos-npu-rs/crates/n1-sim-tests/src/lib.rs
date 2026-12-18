@@ -930,6 +930,7 @@ mod tests {
             hif_base: etxf_cfg.hif_base,
             txdone_reg_off: 0x0200,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0,
@@ -1332,6 +1333,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0x0400_0000,
@@ -1379,6 +1381,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0,
@@ -1438,6 +1441,7 @@ mod tests {
             rx_buf_base: PKT_MEM_BASE,
             pg_ring_reg_off: [0x0200, 0x0210, 0x0220],
             pg_ring_desc_base: [PG_RING0_DESC_BASE, 0, 0],
+            pg_ring_mask: [255, 511, 1023],
             rx_bufid_pool: rx_pool,
             msdu_pg_pool: pg_pool,
         };
@@ -1573,6 +1577,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: TXDONE_IDS_BASE,
             npu_token_limit: 8192,
             rx_pkt_buf_base: 0x0400_0000,
@@ -1716,6 +1721,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0,
@@ -1827,6 +1833,7 @@ mod tests {
             hif_base: hif1,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0,
@@ -1865,6 +1872,7 @@ mod tests {
             rx_buf_base: PKT_MEM_BASE,
             pg_ring_reg_off: [0x0200, 0x0210, 0x0220],
             pg_ring_desc_base: [PG_RING0_DESC_BASE, 0, 0],
+            pg_ring_mask: [255, 511, 1023],
             rx_bufid_pool: rx_pool,
             msdu_pg_pool: pg_pool,
         };
@@ -1964,6 +1972,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: TXDONE_IDS_BASE,
             npu_token_limit: 8192,
             rx_pkt_buf_base: 0x0400_0000,
@@ -1999,7 +2008,8 @@ mod tests {
         assert_eq!(pool.available(&hal3), 2);
         assert_eq!(hal3.read16(TXDONE_IDS_BASE), 0);
 
-        // Report 1: 10-bit tok_count = 260 (> 255) reclaims all 260 tokens.
+        // Report 1: `tok_count` is an 8-bit field (`(hdr >> 16) & 0xFF`, matching
+        // ClankerNPU): 260 & 0xFF == 4 reclaims exactly the first 4 tokens.
         let cur_bid = hal3.read16(TXDONE_IDS_BASE + 2) as u32;
         let buf_r1 = 0x0400_0000u32 + (cur_bid << 11) + 192;
         let len_r1 = 12 + 130 * 4;
@@ -2012,8 +2022,8 @@ mod tests {
         let d1 = TXDONE_DESC_BASE + 16;
         hal3.write32(d1 + 4, (1u32 << 31) | (64u32 << 16));
         assert_eq!(ec3l.poll_txdone(&hal3, &cfg, 4), 1);
-        assert_eq!(ec3l.stats.tokens_reclaimed, 262);
-        assert_eq!(pool.available(&hal3), 262);
+        assert_eq!(ec3l.stats.tokens_reclaimed, 6);
+        assert_eq!(pool.available(&hal3), 6);
     }
 
     #[test]
@@ -2037,6 +2047,7 @@ mod tests {
             hif_base,
             txdone_reg_off: 0x0100,
             txdone_desc_base: TXDONE_DESC_BASE,
+            txdone_ring_size: 512,
             txdone_ids_base: 0,
             npu_token_limit: TX_TOKEN_COUNT as u16,
             rx_pkt_buf_base: 0x0400_0000,

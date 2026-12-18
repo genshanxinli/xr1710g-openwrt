@@ -79,6 +79,38 @@ pub const fn gate_dma_range_ok(addr: u32, len: u32, align: u32) -> bool {
     true
 }
 
+/// Bus-mastering DMA range whitelist for AN7581 GDMA (`0x1FB3_0000`) and MT7996E PCIe WFDMA
+/// streaming packet buffers (`pkt_phys` / `dst_buf`) on 2 GiB systems (`0x8000_0000..0xFFFF_FFFF`).
+///
+/// Unlike [`gate_dma_range_ok`] (which caps RV32 CPU-dereferenced pointers at `< 0xC000_0000`),
+/// GDMA and PCIe WFDMA address the full 32-bit physical DRAM space. Still rejects `< 0x4000_0000`
+/// (MMIO/SRAM), `u32::MAX`, `len == 0`, misalignment, `u32` wraparound, crossing `0x8000_0000`,
+/// and any overlap with NPU private DRAM (`0x8400_0000..0x8404_0000`, `0x8414_0000..0x8420_0000`
+/// and their `0x44xx_xxxx` uncached aliases) without masking off bit 30 (`0xC4xx_xxxx` is valid).
+#[inline(never)]
+pub const fn gate_host_bus_dma_range_ok(addr: u32, len: u32, align: u32) -> bool {
+    if addr < 0x4000_0000 || addr == u32::MAX || len == 0 {
+        return false;
+    }
+    if align > 1 && (addr & (align - 1)) != 0 {
+        return false;
+    }
+    let end = match addr.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    if addr < 0x8000_0000 && end > 0x8000_0000 {
+        return false;
+    }
+    if (addr < 0x8404_0000 && end > 0x8400_0000) || (addr < 0x4404_0000 && end > 0x4400_0000) {
+        return false;
+    }
+    if (addr < 0x8420_0000 && end > 0x8414_0000) || (addr < 0x4420_0000 && end > 0x4414_0000) {
+        return false;
+    }
+    true
+}
+
 /// Strict DMA range check for NPU packet buffer pool pointers (`rx_pkt_buf_base` / `tx_pkt_buf_base`
 /// + `id << 11`).
 ///
@@ -169,5 +201,23 @@ mod tests {
         assert!(!gate_pkt_buf_range_ok(0xC000_0000, 64, 4));
         assert!(!gate_pkt_buf_range_ok(0x8404_0002, 64, 4));
         assert!(gate_pkt_buf_range_ok(0x8404_0000, 64, 4));
+
+        // 2 GiB streaming GDMA / PCIe WFDMA whitelist (`gate_host_bus_dma_range_ok`).
+        assert!(gate_host_bus_dma_range_ok(0xC000_0000, 4, 4));
+        assert!(gate_host_bus_dma_range_ok(0xC400_0000, 128, 4));
+        assert!(gate_host_bus_dma_range_ok(0xC414_0000, 128, 4));
+        assert!(gate_host_bus_dma_range_ok(0xD5A0_1002, 128, 1));
+        assert!(gate_host_bus_dma_range_ok(0xBFFF_FF00, 512, 4));
+        assert!(gate_host_bus_dma_range_ok(0xFFFF_F000, 2048, 4));
+        assert!(!gate_host_bus_dma_range_ok(0, 64, 4));
+        assert!(!gate_host_bus_dma_range_ok(u32::MAX, 4, 4));
+        assert!(!gate_host_bus_dma_range_ok(0x1FA0_0000, 64, 4));
+        assert!(!gate_host_bus_dma_range_ok(0x3E90_0000, 64, 4));
+        assert!(!gate_host_bus_dma_range_ok(0x7FFF_FFC0, 128, 4));
+        assert!(!gate_host_bus_dma_range_ok(0x8400_0000, 64, 4));
+        assert!(!gate_host_bus_dma_range_ok(0x4400_0000, 64, 4));
+        assert!(!gate_host_bus_dma_range_ok(0x8414_0000, 64, 4));
+        assert!(!gate_host_bus_dma_range_ok(0x4414_0000, 64, 4));
+        assert!(!gate_host_bus_dma_range_ok(0xFFFF_FF00, 512, 4));
     }
 }
