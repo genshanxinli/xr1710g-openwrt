@@ -840,10 +840,16 @@ impl QdmaShaperBackend for QdmaNetlinkBackend {
         let q = HTB_10G_QUANTUM_BYTES.to_string();
         // One-time pre-creation (direct `Command::new("tc")`, NEVER `sh -c`):
         // Must pass `offload` (avoids 986 rejection) and `default 2` (aligned to WAN ch 2).
-        self.run_tc(&[
-            "qdisc", "replace", "dev", &self.wan_dev, "root", "handle", "1:", "htb", "default", "2",
-            "offload",
-        ])?;
+        if self.run_tc(&[
+            "qdisc", "replace", "dev", &self.wan_dev, "root", "handle", "1:", "htb", "default",
+            "2", "offload",
+        ]).is_err() {
+            let _ = self.run_tc(&["qdisc", "del", "dev", &self.wan_dev, "root"]);
+            self.run_tc(&[
+                "qdisc", "replace", "dev", &self.wan_dev, "root", "handle", "1:", "htb", "default",
+                "2", "offload",
+            ])?;
+        }
         // Mark initialized immediately so any partial class setup error triggers teardown via Drop.
         self.initialized = true;
         if let Err(e) = self.run_tc(&[
@@ -919,10 +925,11 @@ impl QdmaShaperBackend for QdmaNetlinkBackend {
             return Ok(());
         }
         self.initialized = false;
-        // Restore default mq root + fq_codel leaf qdiscs on hardware TX queues.
-        self.run_tc(&["qdisc", "replace", "dev", &self.wan_dev, "root", "handle", "1:", "mq"])?;
+        // Restore default mq root (handle 8001: matches xr-net-tuning) + fq_codel leaf qdiscs.
+        let _ = self.run_tc(&["qdisc", "del", "dev", &self.wan_dev, "root"]);
+        self.run_tc(&["qdisc", "replace", "dev", &self.wan_dev, "root", "handle", "8001:", "mq"])?;
         for q in 1u8..=8 {
-            let parent = format!("1:{q:x}");
+            let parent = format!("8001:{q:x}");
             let _ = self.run_tc(&[
                 "qdisc", "replace", "dev", &self.wan_dev, "parent", &parent, "fq_codel",
             ]);

@@ -1,0 +1,363 @@
+From: Gemtek XR1710G OpenWrt <dev@xr1710g.local>
+Subject: [PATCH] net: airoha: ppe: fix CDM4 phantom bind, add O(1) UNBIND hint, make rate/age tunable
+
+Remove the broken FE_PSE_PORT_CDM4 branch in airoha_ppe_foe_flow_commit_entry()
+introduced by patch 993-25, which wrote entry data directly to the legacy
+software bucket hash index instead of the EN7581 hardware SRAM slot. That
+produced phantom BND entries (wrong slot / wrong PPE, duplicating live UNB
+entries) and risked overwriting unrelated active flows on bucket collision.
+
+Replace it with an O(1) per-bucket hint table (foe_unb_hint[], u16 * num_entries):
+- airoha_ppe_foe_insert_entry() records the hardware UNBIND slot (and rx_wlan
+  in bit 15) when neither an L4 entry nor an L2 subflow claims the packet.
+- airoha_ppe_foe_flow_commit_entry() performs at most one SRAM read on the
+  hinted slot, verifies STATE_UNBIND + packet type + tuple match, clears the
+  hint, and commits immediately without waiting out the 100 ms foe_check_time
+  lockout window (e.g. after FlowSense ai_qos_gate unlocks at pkt #8).
+
+Lower default ppe_bind_rate from 30 (0x1e) to 5 pps and convert
+ppe_bind_rate, ppe_bnd_age_tcp, and ppe_bnd_age_udp from 0444 to runtime
+0644 module_param_cb setters that update all enabled PPE instances live
+under flow_offload_mutex.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -779,6 +779,10 @@
+ #define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
+ #define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
+ 
++#define AIROHA_PPE_HINT_NONE		0xffffU
++#define AIROHA_PPE_HINT_HASH_MASK	0x7fffU
++#define AIROHA_PPE_HINT_RX_WLAN		BIT(15)
++
+ struct airoha_ppe {
+ 	struct airoha_ppe_dev dev;
+ 	struct airoha_eth *eth;
+@@ -790,6 +794,7 @@
+ 
+ 	struct hlist_head *foe_flow;
+ 	u16 *foe_check_time;
++	u16 *foe_unb_hint;
+ 	unsigned int soe_quiesce_count;
+ 	struct list_head soe_bind_pending;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -292,27 +292,139 @@
+ 			      __field_prep(FP_EGRESS_MTU_MASK(index), len));
+ }
+ 
+-static unsigned int ppe_bind_rate = 0x1e;
+-module_param(ppe_bind_rate, uint, 0444);
+-MODULE_PARM_DESC(ppe_bind_rate,
+-		 "PPE packet-per-second bind threshold (default 0x1e = 30 pps)");
++static struct airoha_ppe *airoha_ppe_genl_inst;
+ 
++static unsigned int ppe_bind_rate = 5;
+ static unsigned int ppe_bnd_age_tcp = 60;
+-module_param(ppe_bnd_age_tcp, uint, 0444);
++static unsigned int ppe_bnd_age_udp = 60;
++
++static void airoha_ppe_hw_update_bind_rate(struct airoha_ppe *ppe, u32 bind_rate)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int i;
++
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		if (!airoha_ppe_is_enabled(eth, i))
++			continue;
++		airoha_fe_rmw(eth, REG_PPE_BIND_RATE(i),
++			      PPE_BIND_RATE_L2B_BIND_MASK |
++			      PPE_BIND_RATE_BIND_MASK,
++			      FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK,
++					 bind_rate) |
++			      FIELD_PREP(PPE_BIND_RATE_BIND_MASK, bind_rate));
++	}
++}
++
++static void airoha_ppe_hw_update_age_tcp(struct airoha_ppe *ppe, u32 age_tcp)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int i;
++
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		if (!airoha_ppe_is_enabled(eth, i))
++			continue;
++		airoha_fe_rmw(eth, REG_PPE_BND_AGE1(i),
++			      PPE_BIND_AGE1_DELTA_TCP,
++			      FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP, age_tcp));
++	}
++}
++
++static void airoha_ppe_hw_update_age_udp(struct airoha_ppe *ppe, u32 age_udp)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int i;
++
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		if (!airoha_ppe_is_enabled(eth, i))
++			continue;
++		airoha_fe_rmw(eth, REG_PPE_BND_AGE0(i),
++			      PPE_BIND_AGE0_DELTA_UDP,
++			      FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP, age_udp));
++	}
++}
++
++static int airoha_ppe_tuning_param_set(const char *val,
++				       const struct kernel_param *kp,
++				       u32 min_val, u32 max_val,
++				       void (*apply)(struct airoha_ppe *, u32))
++{
++	struct airoha_ppe *ppe;
++	unsigned int v;
++	int err;
++
++	err = kstrtouint(val, 0, &v);
++	if (err)
++		return err;
++
++	v = clamp(v, min_val, max_val);
++	mutex_lock(&flow_offload_mutex);
++	WRITE_ONCE(*(unsigned int *)kp->arg, v);
++	ppe = airoha_ppe_genl_inst;
++	if (ppe && !ppe->deinit && !ppe->recovering && !ppe->npu_failed &&
++	    rcu_access_pointer(ppe->eth->npu))
++		apply(ppe, v);
++	mutex_unlock(&flow_offload_mutex);
++
++	return 0;
++}
++
++static int airoha_ppe_bind_rate_set(const char *val,
++				    const struct kernel_param *kp)
++{
++	return airoha_ppe_tuning_param_set(val, kp, 1U, 0xffffU,
++					   airoha_ppe_hw_update_bind_rate);
++}
++
++static int airoha_ppe_bnd_age_tcp_set(const char *val,
++				      const struct kernel_param *kp)
++{
++	return airoha_ppe_tuning_param_set(val, kp, 1U, 0x7fffU,
++					   airoha_ppe_hw_update_age_tcp);
++}
++
++static int airoha_ppe_bnd_age_udp_set(const char *val,
++				      const struct kernel_param *kp)
++{
++	return airoha_ppe_tuning_param_set(val, kp, 1U, 0x7fffU,
++					   airoha_ppe_hw_update_age_udp);
++}
++
++static const struct kernel_param_ops airoha_ppe_bind_rate_ops = {
++	.set = airoha_ppe_bind_rate_set,
++	.get = param_get_uint,
++};
++
++static const struct kernel_param_ops airoha_ppe_bnd_age_tcp_ops = {
++	.set = airoha_ppe_bnd_age_tcp_set,
++	.get = param_get_uint,
++};
++
++static const struct kernel_param_ops airoha_ppe_bnd_age_udp_ops = {
++	.set = airoha_ppe_bnd_age_udp_set,
++	.get = param_get_uint,
++};
++
++module_param_cb(ppe_bind_rate, &airoha_ppe_bind_rate_ops,
++		&ppe_bind_rate, 0644);
++MODULE_PARM_DESC(ppe_bind_rate,
++		 "PPE packet-per-second bind threshold (default 5, range 1-65535)");
++
++module_param_cb(ppe_bnd_age_tcp, &airoha_ppe_bnd_age_tcp_ops,
++		&ppe_bnd_age_tcp, 0644);
+ MODULE_PARM_DESC(ppe_bnd_age_tcp,
+-		 "PPE bound TCP flow aging timeout in seconds (default 60)");
++		 "PPE bound TCP flow aging timeout in seconds (default 60, range 1-32767)");
+ 
+-static unsigned int ppe_bnd_age_udp = 60;
+-module_param(ppe_bnd_age_udp, uint, 0444);
++module_param_cb(ppe_bnd_age_udp, &airoha_ppe_bnd_age_udp_ops,
++		&ppe_bnd_age_udp, 0644);
+ MODULE_PARM_DESC(ppe_bnd_age_udp,
+-		 "PPE bound UDP flow aging timeout in seconds (default 60)");
++		 "PPE bound UDP flow aging timeout in seconds (default 60, range 1-32767)");
+ 
+ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ {
+ 	u32 sram_ppe_num_data_entries = airoha_ppe_get_sram_num_entries(ppe);
+-	u32 bind_rate = clamp(ppe_bind_rate, 1U, 0xffffU);
+-	u32 age_tcp = clamp(ppe_bnd_age_tcp, 1U, 0x7fffU);
+-	u32 age_udp = clamp(ppe_bnd_age_udp, 1U, 0x7fffU);
++	u32 bind_rate = clamp(READ_ONCE(ppe_bind_rate), 1U, 0xffffU);
++	u32 age_tcp = clamp(READ_ONCE(ppe_bnd_age_tcp), 1U, 0x7fffU);
++	u32 age_udp = clamp(READ_ONCE(ppe_bnd_age_udp), 1U, 0x7fffU);
+ 	struct airoha_eth *eth = ppe->eth;
+ 	int i, sram_num_stats_entries;
+ 
+@@ -2133,14 +2245,31 @@
+ 		break;
+ 	}
+ 
+-	if (commit_done)
++	if (commit_done) {
++		if (ppe->foe_unb_hint &&
++		    hash < AIROHA_PPE_HINT_HASH_MASK &&
++		    (ppe->foe_unb_hint[index] & AIROHA_PPE_HINT_HASH_MASK) == hash)
++			ppe->foe_unb_hint[index] = AIROHA_PPE_HINT_NONE;
+ 		goto unlock;
++	}
+ 
+ 	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+ 	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+ 				   airoha_l2_flow_table_params);
+-	if (e && !airoha_ppe_foe_l2_claim(ppe, e, ingress))
+-		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
++	if (e && !airoha_ppe_foe_l2_claim(ppe, e, ingress) &&
++	    !airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan))
++		commit_done = true;
++
++	/* Record the hardware UNBIND slot so a subsequent flow_commit_entry()
++	 * (e.g. after ai_qos_gate unlocks) can bind immediately without
++	 * waiting out the 100 ms foe_check_time lockout window.
++	 */
++	if (!commit_done && ppe->foe_unb_hint &&
++	    hash < AIROHA_PPE_HINT_HASH_MASK &&
++	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) ==
++		    AIROHA_FOE_STATE_UNBIND)
++		ppe->foe_unb_hint[index] = hash |
++			(rx_wlan ? AIROHA_PPE_HINT_RX_WLAN : 0);
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -2249,7 +2378,6 @@
+ 					    struct airoha_flow_table_entry *e)
+ {
+ 	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
+-	struct airoha_foe_entry *hwe;
+ 	u32 hash;
+ 	int err = 0;
+ 
+@@ -2267,19 +2395,31 @@
+ 		if (airoha_ppe_foe_find_learned_entry(ppe, e, &soe_hash))
+ 			err = airoha_ppe_foe_flow_commit_soe_out(ppe, e,
+ 								 soe_hash);
+-	} else {
+-		u32 *ib2;
++	} else if (!e->soe_flow.sa && ppe->foe_unb_hint) {
++		u16 hint = ppe->foe_unb_hint[hash];
+ 
+-		airoha_foe_entry_fields(&e->data, NULL, &ib2, NULL);
+-		if (FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2) ==
+-		    FE_PSE_PORT_CDM4) {
+-			hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+-			if (hwe) {
+-				err = airoha_ppe_foe_commit_entry(ppe, &e->data,
+-								  hash, false);
+-				if (!err)
++		if (hint != AIROHA_PPE_HINT_NONE) {
++			u32 hint_hash = hint & AIROHA_PPE_HINT_HASH_MASK;
++			bool rx_wlan = !!(hint & AIROHA_PPE_HINT_RX_WLAN);
++			struct airoha_foe_entry *hwe;
++
++			hwe = airoha_ppe_foe_get_entry_locked(ppe, hint_hash);
++			if (!hwe ||
++			    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) !=
++				    AIROHA_FOE_STATE_UNBIND) {
++				ppe->foe_unb_hint[hash] = AIROHA_PPE_HINT_NONE;
++			} else if (!((hwe->ib1 ^ e->data.ib1) &
++				     AIROHA_FOE_IB1_BIND_PACKET_TYPE) &&
++				   airoha_ppe_foe_compare_entry(e, hwe)) {
++				ppe->foe_unb_hint[hash] = AIROHA_PPE_HINT_NONE;
++				/* Opportunistic bind: keep err = 0 on failure
++				 * so the flow stays in foe_flow[] for RX retry.
++				 */
++				if (!airoha_ppe_foe_commit_entry(ppe, &e->data,
++								 hint_hash,
++								 rx_wlan))
+ 					airoha_ppe_foe_claim_entry(ppe, e,
+-								   hash);
++								   hint_hash);
+ 			}
+ 		}
+ 	}
+@@ -3268,6 +3408,10 @@
+ 	}
+ 	if (ppe->foe_bnd_type)
+ 		memset(ppe->foe_bnd_type, 0, sram_num_entries);
++	if (ppe->foe_unb_hint)
++		memset(ppe->foe_unb_hint, 0xff,
++		       airoha_ppe_get_total_num_entries(ppe) *
++		       sizeof(*ppe->foe_unb_hint));
+ 	atomic_set(&ppe->bnd_total, 0);
+ 	atomic_set(&ppe->bnd_ipv4, 0);
+ 	atomic_set(&ppe->bnd_ipv6, 0);
+@@ -3492,6 +3636,9 @@
+ 
+ 	num_entries = airoha_ppe_get_total_num_entries(ppe);
+ 	spin_lock_bh(&ppe_lock);
++	if (ppe->foe_unb_hint)
++		memset(ppe->foe_unb_hint, 0xff,
++		       num_entries * sizeof(*ppe->foe_unb_hint));
+ 	for (i = 0; i < num_entries; i++) {
+ 		struct airoha_flow_table_entry *e;
+ 
+@@ -3746,7 +3893,6 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
+-static struct airoha_ppe *airoha_ppe_genl_inst;
+ static bool airoha_ppe_genl_registered;
+ 
+ static bool airoha_ppe_foe_match_v4_tuple(const struct airoha_foe_ipv4_tuple *t,
+@@ -4486,19 +4632,29 @@
+ 		goto error_free_foe_flow;
+ 	}
+ 
++	ppe->foe_unb_hint = kvmalloc_array(ppe_num_entries,
++					   sizeof(*ppe->foe_unb_hint),
++					   GFP_KERNEL);
++	if (!ppe->foe_unb_hint) {
++		err = -ENOMEM;
++		goto error_free_check_time;
++	}
++	memset(ppe->foe_unb_hint, 0xff,
++	       ppe_num_entries * sizeof(*ppe->foe_unb_hint));
++
+ 	ppe->foe_bnd_type = devm_kzalloc(eth->dev, ppe_num_entries, GFP_KERNEL);
+ 	if (!ppe->foe_bnd_type) {
+ 		err = -ENOMEM;
+-		goto error_free_check_time;
++		goto error_free_unb_hint;
+ 	}
+ 
+ 	err = airoha_ppe_flush_sram_entries(ppe);
+ 	if (err)
+-		goto error_free_check_time;
++		goto error_free_unb_hint;
+ 
+ 	err = rhashtable_init(&eth->flow_table, &airoha_flow_table_params);
+ 	if (err)
+-		goto error_free_check_time;
++		goto error_free_unb_hint;
+ 
+ 	err = rhashtable_init(&ppe->l2_flows, &airoha_l2_flow_table_params);
+ 	if (err)
+@@ -4530,6 +4686,8 @@
+ 	rhashtable_destroy(&ppe->l2_flows);
+ error_flow_table_destroy:
+ 	rhashtable_destroy(&eth->flow_table);
++error_free_unb_hint:
++	kvfree(ppe->foe_unb_hint);
+ error_free_check_time:
+ 	kvfree(ppe->foe_check_time);
+ error_free_foe_flow:
+@@ -4596,6 +4754,7 @@
+ 	debugfs_remove(eth->ppe->pse_debugfs_file);
+ 	debugfs_remove(eth->ppe->fe_debugfs_dir);
+ 	debugfs_remove(eth->ppe->debugfs_dir);
++	kvfree(eth->ppe->foe_unb_hint);
+ 	kvfree(eth->ppe->foe_check_time);
+ 	kvfree(eth->ppe->foe_flow);
+ }
