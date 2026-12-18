@@ -36,17 +36,17 @@ use kernel::uaccess::{UserPtr, UserSlice};
 use kernel::workqueue::{impl_has_work, Work, WorkItem};
 
 use crate::ctl::{
-    CtlCmd, CtlHeader, CtlInfoRsp, CTL_ABI_VERSION_V1, CTL_DRAM_MAX_CHUNK, CTL_MBOX_MAX_PAYLOAD,
-    NPU_CTL_MAGIC,
+    CtlCmd, CtlHeader, CtlInfoRsp, CTL_ABI_VERSION_V1, CTL_ABI_VERSION_V2, CTL_DRAM_MAX_CHUNK,
+    CTL_MBOX_MAX_PAYLOAD, NPU_CTL_MAGIC,
 };
 use crate::ctl_core::{
     decode_dram_req, decode_header, decode_mib_req, encode_header, encode_info_rsp, encode_mib_req,
-    is_write_cmd, validate_dram_read, validate_dram_write, validate_header, validate_ioctl_nr,
-    validate_mbox_req, validate_mib_read, validate_mib_write, CoreError, CTL_DRAM_REQ_SIZE,
+    is_write_cmd, validate_dram_read, validate_dram_write, validate_header_abi, validate_ioctl_nr,
+    validate_mbox_req, validate_mib_read_abi, validate_mib_write_abi, CoreError, CTL_DRAM_REQ_SIZE,
     CTL_HDR_SIZE, CTL_INFO_RSP_SIZE, CTL_MIB_REQ_SIZE, CTL_SEND_MSG_META_SIZE,
     CTL_SEND_MSG_REQ_SIZE,
 };
-use crate::mib::{MIB_READ_MASK, MIB_WRITE_MASK};
+use crate::mib::{MIB_READ_MASK, MIB_READ_MASK_V2, MIB_WRITE_MASK, MIB_WRITE_MASK_V2};
 
 // ============================================================================
 // Audited Unsafe TCB (strictly <= 120 LOC; zero `unsafe` outside `mod tcb`)
@@ -74,6 +74,7 @@ mod tcb {
         fn airoha_npu_ctl_dram_write_slot(npu: *mut c_void, win: u32, off: u32, src: *const c_void, len: usize) -> i32;
         fn airoha_npu_ctl_register_cb(npu: *mut c_void, cb: NpuCtlCb, ctx: *mut c_void) -> i32;
         fn airoha_npu_ctl_unregister_cb(npu: *mut c_void);
+        fn airoha_npu_ctl_abi_version(npu: *mut c_void) -> u32;
     }
 
     pub(crate) fn check_net_admin() -> Result {
@@ -136,6 +137,10 @@ mod tcb {
         pub(crate) fn dram_write_slot(&self, win: u32, off: u32, src: &[u8]) -> Result {
             // SAFETY: `src` is readable for `src.len()` bytes.
             to_result(unsafe { airoha_npu_ctl_dram_write_slot(self.0, win, off, src.as_ptr().cast(), src.len()) })
+        }
+        pub(crate) fn abi_version(&self) -> u32 {
+            // SAFETY: `self.0` is live; returns firmware NPU_BOOT_DATA.abi_version (1..=2).
+            unsafe { airoha_npu_ctl_abi_version(self.0) }
         }
         pub(crate) fn register_events(&self) -> Result {
             // SAFETY: Trampoline matches C ABI and does not dereference `ctx`.
@@ -265,14 +270,37 @@ fn map_ctl_err(err: CoreError) -> Error {
     }
 }
 
+/// Clamp a firmware-reported ABI version to the control-plane range we serve.
+fn negotiated_abi(npu: &tcb::NpuHandle) -> u16 {
+    if npu.abi_version() >= CTL_ABI_VERSION_V2 as u32 {
+        CTL_ABI_VERSION_V2
+    } else {
+        CTL_ABI_VERSION_V1
+    }
+}
+
+/// MIB masks advertised in `GET_INFO` / debugfs for the negotiated ABI.
+fn abi_masks(abi: u16) -> (u32, u32) {
+    if abi >= CTL_ABI_VERSION_V2 {
+        (MIB_READ_MASK_V2, MIB_WRITE_MASK_V2)
+    } else {
+        (MIB_READ_MASK, MIB_WRITE_MASK)
+    }
+}
+
 struct StatusDebug;
 
 impl fmt::Debug for StatusDebug {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "abi_version: {}", CTL_ABI_VERSION_V1)?;
+        let abi = match tcb::NpuHandle::get() {
+            Ok(npu) => negotiated_abi(&npu),
+            Err(_) => CTL_ABI_VERSION_V1,
+        };
+        let (rmask, wmask) = abi_masks(abi);
+        writeln!(f, "abi_version: {}", abi)?;
         writeln!(f, "generation: {}", GENERATION.load(Ordering::Relaxed))?;
-        writeln!(f, "mib_read_mask: 0x{:08x}", MIB_READ_MASK)?;
-        writeln!(f, "mib_write_mask: 0x{:08x}", MIB_WRITE_MASK)?;
+        writeln!(f, "mib_read_mask: 0x{:08x}", rmask)?;
+        writeln!(f, "mib_write_mask: 0x{:08x}", wmask)?;
         writeln!(f, "cmd_count: {}", CMD_COUNT.load(Ordering::Relaxed))?;
         writeln!(f, "reject_count: {}", REJECT_COUNT.load(Ordering::Relaxed))?;
         writeln!(f, "evt_count: {}", EVT_COUNT.load(Ordering::Relaxed))?;
@@ -332,6 +360,11 @@ fn handle_get_info(cmd: u32, arg: usize) -> Result {
         return Err(EINVAL);
     }
     let gen = GENERATION.load(Ordering::Relaxed);
+    let abi = match tcb::NpuHandle::get() {
+        Ok(npu) => negotiated_abi(&npu),
+        Err(_) => CTL_ABI_VERSION_V1,
+    };
+    let (rmask, wmask) = abi_masks(abi);
     let mut info = CtlInfoRsp {
         hdr: CtlHeader {
             magic: 0,
@@ -341,11 +374,13 @@ fn handle_get_info(cmd: u32, arg: usize) -> Result {
             payload_len: 0,
             crc32: 0,
         },
-        abi_version: CTL_ABI_VERSION_V1 as u32,
+        abi_version: abi as u32,
         capabilities: CTL_CAPABILITIES_V1,
-        mib_read_mask: MIB_READ_MASK,
-        mib_write_mask: MIB_WRITE_MASK,
+        mib_read_mask: rmask,
+        mib_write_mask: wmask,
     };
+    // Response header stays ABI v1 so frozen v1 clients can parse `GET_INFO`;
+    // the negotiated protocol level is carried in the `abi_version` payload.
     let raw = encode_info_rsp(&info);
     info.hdr = CtlHeader::new(0, gen, &raw[CTL_HDR_SIZE..]);
     let out = encode_info_rsp(&info);
@@ -363,20 +398,27 @@ fn handle_mib(cmd: u32, arg: usize, write: bool) -> Result {
         .reader()
         .read_slice(&mut raw)?;
     let mut req = decode_mib_req(&raw);
-    validate_header(&req.hdr, &raw[CTL_HDR_SIZE..], CTL_MIB_REQ_SIZE - CTL_HDR_SIZE)
-        .map_err(map_ctl_err)?;
-    if write {
-        validate_mib_write(req.mib_idx, req.value).map_err(map_ctl_err)?;
-    } else {
-        validate_mib_read(req.mib_idx).map_err(map_ctl_err)?;
-    }
     let npu = tcb::NpuHandle::get()?;
+    let abi = negotiated_abi(&npu);
+    validate_header_abi(&req.hdr, &raw[CTL_HDR_SIZE..], CTL_MIB_REQ_SIZE - CTL_HDR_SIZE, abi)
+        .map_err(map_ctl_err)?;
+    let abi_v2 = req.hdr.version == CTL_ABI_VERSION_V2;
+    if write {
+        validate_mib_write_abi(req.mib_idx, req.value, abi_v2).map_err(map_ctl_err)?;
+    } else {
+        validate_mib_read_abi(req.mib_idx, abi_v2).map_err(map_ctl_err)?;
+    }
     let mut val = req.value;
     npu.mib_rw(req.mib_idx, write, &mut val)?;
     if !write {
         req.value = val;
         let body = encode_mib_req(&req);
-        req.hdr = CtlHeader::new(0, GENERATION.load(Ordering::Relaxed), &body[CTL_HDR_SIZE..]);
+        req.hdr = CtlHeader::new_versioned(
+            req.hdr.version,
+            0,
+            GENERATION.load(Ordering::Relaxed),
+            &body[CTL_HDR_SIZE..],
+        );
         let out = encode_mib_req(&req);
         UserSlice::new(UserPtr::from_addr(arg), CTL_MIB_REQ_SIZE)
             .writer()
@@ -401,13 +443,15 @@ fn handle_send_msg(cmd: u32, arg: usize) -> Result {
     let rsp_len = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
     validate_mbox_req(req_len, rsp_len).map_err(map_ctl_err)?;
     let req_end = CTL_HDR_SIZE + CTL_SEND_MSG_META_SIZE + (req_len as usize);
-    validate_header(
+    let npu = tcb::NpuHandle::get()?;
+    let abi = negotiated_abi(&npu);
+    validate_header_abi(
         &hdr,
         &raw[CTL_HDR_SIZE..req_end],
         CTL_SEND_MSG_META_SIZE + CTL_MBOX_MAX_PAYLOAD,
+        abi,
     )
     .map_err(map_ctl_err)?;
-    let npu = tcb::NpuHandle::get()?;
     let mut rsp = KVec::<u8>::from_elem(0u8, rsp_len as usize, GFP_KERNEL)?;
     let data_off = CTL_HDR_SIZE + CTL_SEND_MSG_META_SIZE;
     npu.send_msg(
@@ -418,7 +462,8 @@ fn handle_send_msg(cmd: u32, arg: usize) -> Result {
     if rsp_len > 0 {
         let rsp_end = data_off + (rsp_len as usize);
         raw[data_off..rsp_end].copy_from_slice(&rsp);
-        let new_hdr = CtlHeader::new(
+        let new_hdr = CtlHeader::new_versioned(
+            hdr.version,
             0,
             GENERATION.load(Ordering::Relaxed),
             &raw[CTL_HDR_SIZE..rsp_end],
@@ -440,11 +485,12 @@ fn handle_dram_read(cmd: u32, arg: usize) -> Result {
         .reader()
         .read_slice(&mut raw)?;
     let req = decode_dram_req(&raw);
-    validate_header(&req.hdr, &raw[CTL_HDR_SIZE..], CTL_DRAM_REQ_SIZE - CTL_HDR_SIZE)
+    let npu = tcb::NpuHandle::get()?;
+    let abi = negotiated_abi(&npu);
+    validate_header_abi(&req.hdr, &raw[CTL_HDR_SIZE..], CTL_DRAM_REQ_SIZE - CTL_HDR_SIZE, abi)
         .map_err(map_ctl_err)?;
     let win = validate_dram_read(req.window, req.offset, req.len).map_err(map_ctl_err)?;
     let data_addr = arg.checked_add(CTL_DRAM_REQ_SIZE).ok_or(EFAULT)?;
-    let npu = tcb::NpuHandle::get()?;
     let mut buf = KVec::<u8>::from_elem(0u8, req.len as usize, GFP_KERNEL)?;
     npu.dram_copy_ro(win as u32, req.offset, &mut buf)?;
     UserSlice::new(UserPtr::from_addr(data_addr), req.len as usize)
@@ -461,17 +507,26 @@ fn handle_dram_write(cmd: u32, arg: usize) -> Result {
         .reader()
         .read_slice(&mut raw)?;
     let req = decode_dram_req(&raw);
-    let win = validate_dram_write(req.window, req.offset, req.len, false).map_err(map_ctl_err)?;
     let data_addr = arg.checked_add(CTL_DRAM_REQ_SIZE).ok_or(EFAULT)?;
     let meta_len = CTL_DRAM_REQ_SIZE - CTL_HDR_SIZE;
+    if (req.len as usize) > CTL_DRAM_MAX_CHUNK {
+        return Err(EMSGSIZE);
+    }
     let total_payload = meta_len + (req.len as usize);
     let mut buf = KVec::<u8>::from_elem(0u8, total_payload, GFP_KERNEL)?;
     buf[0..meta_len].copy_from_slice(&raw[CTL_HDR_SIZE..]);
     UserSlice::new(UserPtr::from_addr(data_addr), req.len as usize)
         .reader()
         .read_slice(&mut buf[meta_len..])?;
-    validate_header(&req.hdr, &buf, meta_len + CTL_DRAM_MAX_CHUNK).map_err(map_ctl_err)?;
     let npu = tcb::NpuHandle::get()?;
+    let abi = negotiated_abi(&npu);
+    validate_header_abi(&req.hdr, &buf, meta_len + CTL_DRAM_MAX_CHUNK, abi)
+        .map_err(map_ctl_err)?;
+    // v1 clients keep the v1 window set (DP_ArenaV2 stays rejected); only an
+    // explicit v2 request on v2-negotiated firmware passes allow_v2 = true.
+    let allow_v2 = req.hdr.version == CTL_ABI_VERSION_V2;
+    let win = validate_dram_write(req.window, req.offset, req.len, allow_v2)
+        .map_err(map_ctl_err)?;
     npu.dram_write_slot(win as u32, req.offset, &buf[meta_len..])
 }
 

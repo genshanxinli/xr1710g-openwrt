@@ -1,0 +1,52 @@
+From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Subject: [PATCH 992-57] net: phy: realtek: add RTL8261BE rate matching support
+
+Add rtl826x_get_rate_matching() returning RATE_MATCH_PAUSE for USXGMII
+and 10GBASE-R (XFI) host links, register it for the RTL8261BE driver,
+and refresh phydev->rate_matching from rtl826x_read_status().
+
+Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c	2026-12-16 23:33:18.108431273 +0800
++++ b/drivers/net/phy/realtek/realtek_main.c	2026-12-18 12:37:09.513604620 +0800
+@@ -4642,6 +4642,18 @@
+ 	return genphy_c45_check_and_restart_aneg(phydev, changed);
+ }
+ 
++static int rtl826x_get_rate_matching(struct phy_device *phydev,
++				     phy_interface_t iface)
++{
++	switch (iface) {
++	case PHY_INTERFACE_MODE_USXGMII:
++	case PHY_INTERFACE_MODE_10GBASER:
++		return RATE_MATCH_PAUSE;
++	default:
++		return RATE_MATCH_NONE;
++	}
++}
++
+ static int rtl826x_read_status(struct phy_device *phydev)
+ {
+ 	struct rtl826x_priv *priv = phydev->priv;
+@@ -4693,6 +4705,13 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (phydev->drv && phydev->drv->get_rate_matching) {
++		ret = phydev->drv->get_rate_matching(phydev,
++						     phydev->interface);
++		if (ret >= 0)
++			phydev->rate_matching = ret;
++	}
++
+ 	if (!priv || !priv->patch_rtk_serdes || !phydev->link)
+ 		return 0;
+ 
+@@ -5354,6 +5373,7 @@
+ 		.link_change_notify = rtl826x_link_change_notify,
+ 		.probe          = rtl826x_probe,
+ 		.get_features   = rtl826x_get_features,
++		.get_rate_matching = rtl826x_get_rate_matching,
+ 		.suspend        = rtl826x_suspend,
+ 		.resume         = rtlgen_c45_resume,
+ 		.config_aneg    = rtl826x_config_aneg,

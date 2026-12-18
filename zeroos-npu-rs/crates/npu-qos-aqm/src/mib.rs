@@ -20,6 +20,14 @@ pub mod aqm_flags {
     pub const DEBUG: u8 = 1 << 5;
 }
 
+/// Default `MIB13` AQM flags on cold boot: enable STA-QLimit + ECN marking (`STA_ECN | CLASSIC_ECN`),
+/// explicitly keeping unimplemented `BRIDGE_L4S` cleared (`STA_DROP` remains host-configurable).
+pub const AQM_DEFAULT_FLAGS: u8 =
+    aqm_flags::EN | aqm_flags::STA_ECN | aqm_flags::CLASSIC_ECN;
+
+/// Default `MIB13` register word (`epoch = 1`, `AQM_DEFAULT_FLAGS`).
+pub const AQM_DEFAULT_MIB13: u32 = encode_aqm_ctl(1, AQM_DEFAULT_FLAGS);
+
 /// Decoded `MIB13` AQM control word.
 ///
 /// Matches C `aqm_mib_read`: `valid` is `true` only when both `magic == 0xA5`

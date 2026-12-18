@@ -5,7 +5,6 @@ use npu_abi_spec::wifi::{WlanGetCmd, WlanSetCmd};
 use npu_eagle_wifi::{
     Ec3lConfig, EmlsrTable, ErflConfig, ErxdConfig, EtxfConfig, MsduPgPool, NpuTxMode,
     RxBufIdPool, TxTokenPool, MSDU_PG_COUNT, TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
-    TX_JUMBO_FIRST, TX_TOKEN_COUNT,
 };
 use npu_hal_iface::{HifMmioBase, MmioOps};
 use npu_mbox_abi::{MboxError, MboxState, WifiMboxDispatcher, WifiMboxHandler};
@@ -16,10 +15,10 @@ use crate::runtime_tables::{emlsr_update_slot, ApmControlState, BaWinTable};
 use crate::sram_layout::{
     eagle_ring_desc_base, EagleSramMap, EAGLE_BUS_ADDR_MASK, EAGLE_NPU_VERSION,
     EAGLE_RRO_ADDR_ELEM_SLOTS, EAGLE_RRO_MAX_SESSION, EAGLE_RRO_PARTICULAR_SESSION,
-    EAGLE_TOKEN_ID_MAX, RX_BUFID_SRAM_CAPACITY, TDMA_FC_CFG0, TDMA_FC_CFG2, TDMA_GLB_CFG,
-    TDMA_INT_CFG0, TDMA_INT_CFG1, TDMA_RX_CFG, TDMA_RX_RINGS, TDMA_RX_RING_DESCS,
-    TDMA_TX_RING0_BASE, TDMA_TX_RING0_CFG, TDMA_TX_RING0_DESCS, TDMA_TX_RING0_IDX,
-    TDMA_WIFI_BUF_CFG,
+    EAGLE_TOKEN_ID_MAX, EAGLE_TX_TOKEN_SRAM_SLOTS, RX_BUFID_SRAM_CAPACITY, TDMA_FC_CFG0,
+    TDMA_FC_CFG2, TDMA_GLB_CFG, TDMA_INT_CFG0, TDMA_INT_CFG1, TDMA_RX_CFG, TDMA_RX_RINGS,
+    TDMA_RX_RING_DESCS, TDMA_TX_RING0_BASE, TDMA_TX_RING0_CFG, TDMA_TX_RING0_DESCS,
+    TDMA_TX_RING0_IDX, TDMA_WIFI_BUF_CFG,
 };
 
 pub const HIF0_MMIO_BASE: u32 = 0x2000_0000;
@@ -183,7 +182,7 @@ impl WifiInitContext {
             tx_buf_check_addr: 0,
             mdc_lock_addr: 0,
             npu_version: EAGLE_NPU_VERSION,
-            token_id_size: TX_TOKEN_COUNT,
+            token_id_size: EAGLE_TX_TOKEN_SRAM_SLOTS,
             arht_chip_info: 0,
             arht_chip_info_words: [0; 6],
             arht_phy_tx_gpio: 0,
@@ -212,7 +211,7 @@ impl WifiInitContext {
             rx_bufid_pool: RxBufIdPool::new(sram.rx_bufid_pool_base, RX_BUFID_SRAM_CAPACITY),
             tx_token_pool: TxTokenPool::new(
                 sram.tx_token_pool_base,
-                (TX_JUMBO_FIRST as u32) + 1,
+                EAGLE_TX_TOKEN_SRAM_SLOTS + 1,
                 sram.tx_jumbo_stack_base,
             ),
             msdu_pg_pool: MsduPgPool::new(sram.msdu_pg_bitmap_base, 0, MSDU_PG_BITMAP_WORDS),
@@ -255,7 +254,7 @@ impl WifiInitContext {
                             let delta = ptr - tx_base;
                             if (delta & 0x7FF) == 0 {
                                 let tok = delta >> 11;
-                                if tok < (TX_JUMBO_FIRST as u32) {
+                                if tok < EAGLE_TX_TOKEN_SRAM_SLOTS {
                                     let word = (tok >> 5) as usize;
                                     if let Some(slot) = in_rx.get_mut(word) {
                                         *slot |= 1u32 << (tok & 31);
@@ -274,9 +273,13 @@ impl WifiInitContext {
     }
 
     pub fn init_hardware_pools<H: MmioOps>(&mut self, hal: &H) {
-        let normal_tokens = if self.token_id_size > (TX_JUMBO_FIRST as u32) || self.token_id_size == 0
+        // NPU Buffer SRAM only backs the 8,192 hardware tokens
+        // (`MT7996_HW_TOKEN_SIZE`). Larger host requests are clamped here as
+        // a second line of defence behind the WaitTokenIdSize validation.
+        let normal_tokens = if self.token_id_size == 0
+            || self.token_id_size > EAGLE_TX_TOKEN_SRAM_SLOTS
         {
-            TX_JUMBO_FIRST as u32
+            EAGLE_TX_TOKEN_SRAM_SLOTS
         } else {
             self.token_id_size
         };
@@ -296,11 +299,11 @@ impl WifiInitContext {
     }
 
     /// Arm or clear the isolated jumbo token stack based on `token_id_size`.
-    /// Jumbo tokens (`13,056..13,312`) exist only when `token_id_size == 0` (max) or
-    /// `token_id_size > TX_JUMBO_FIRST` (e.g. `13,312`); otherwise clear the stack top
-    /// and free bitmap so jumbo tokens can never be allocated.
+    /// With `HW_TOKEN_SIZE = 8,192` the type-31 jumbo block is retired and
+    /// `tx_jumbo_stack_base == 0`, so both paths are no-ops and the stack can
+    /// never be allocated from.
     pub fn init_tx_jumbo<H: MmioOps>(&self, hal: &H) {
-        if self.token_id_size == 0 || self.token_id_size > TX_JUMBO_FIRST as u32 {
+        if self.token_id_size == 0 || self.token_id_size > EAGLE_TX_TOKEN_SRAM_SLOTS {
             self.tx_token_pool.init_jumbo(hal);
             return;
         }
@@ -609,8 +612,8 @@ impl WifiInitContext {
         if txdone_desc == 0 {
             return None;
         }
-        let limit = if self.token_id_size > TX_TOKEN_COUNT {
-            TX_TOKEN_COUNT as u16
+        let limit = if self.token_id_size == 0 || self.token_id_size > EAGLE_TX_TOKEN_SRAM_SLOTS {
+            EAGLE_TX_TOKEN_SRAM_SLOTS as u16
         } else {
             self.token_id_size as u16
         };

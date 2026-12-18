@@ -63,11 +63,12 @@ const L4S_STATE_BASE: u32 = 0x441A_C800;
 const L4S_STATE_SIZE: u32 = 0x0200;
 const L4S_PORT_STATE_SIZE: u32 = 0x00E0;
 const L4S_STATE_MAGIC: u32 = 0x4C34_5331; // "L4S1"
+#[cfg(test)]
 const L4S_OFF_PKTS: u32 = 0x04;
+#[cfg(test)]
 const L4S_OFF_QLEN: u32 = 0x18;
 const L4S_OFF_RNG: u32 = 0x24;
-const L4S_OFF_SAMPLE_CNT: u32 = 0x28;
-const L4S_PASS_BUDGET: u32 = 32;
+const CTRL_BEAT_DIV_MASK: u32 = 63; // NdbgWindow::beat once every 64 iterations (well under W3 WDT)
 const L4S_SEED0: u32 = 0x9E37_79B9;
 const L4S_SEED1: u32 = 0x85EB_CA6B;
 
@@ -1194,9 +1195,9 @@ fn read_tlm_summary_uncached<H: MmioOps + CacheOps>(hal: &H, base: u32) -> (u64,
 
 #[inline(never)]
 fn l4s_init_window<H: MmioOps + CacheOps>(hal: &H, base: u32) {
+    // Initialize `L4S_STATE_BASE` window magic/RNG seeds only; real bridge L4S marking is not
+    // yet wired into the datapath and `MIB13` `BRIDGE_L4S` (bit 1) stays cleared by default.
     let p1 = base + L4S_PORT_STATE_SIZE;
-    // Match `npu_qos_aqm::L4sEngine::init_window`: preserve existing counters
-    // when both ports are already initialized with `L4S_STATE_MAGIC`.
     if hal.read32(base) == L4S_STATE_MAGIC && hal.read32(p1) == L4S_STATE_MAGIC {
         return;
     }
@@ -1212,23 +1213,15 @@ fn l4s_init_window<H: MmioOps + CacheOps>(hal: &H, base: u32) {
     hal.fence_rw();
 }
 
-#[inline(never)]
-fn l4s_poll_bridge_ch12<H: MmioOps + CacheOps>(hal: &H, base: u32, budget: u32) -> u32 {
-    // Non-destructive bounded window check only until `npu-qos-aqm` is added to
-    // `crates/npu-firmware/Cargo.toml` during cross-agent merge. Never fabricate
-    // PKTS/SAMPLE_CNT/QLEN mutations without real packet flow through `L4sEngine`.
-    let _ = budget.max(1);
-    let mut ready_ports = 0u32;
-    let mut ch = 0u32;
-    while ch < 2 {
-        let pbase = base + ch * L4S_PORT_STATE_SIZE;
-        if hal.read32(pbase) == L4S_STATE_MAGIC {
-            ready_ports = ready_ports.wrapping_add(1);
-        }
-        ch += 1;
+/// Shift-only exponential idle backoff for control harts (zero mul/div).
+#[inline(always)]
+const fn idle_backoff_step(cur: u32, max_cycles: u32) -> u32 {
+    let next = cur << 1;
+    if next > max_cycles || next < cur {
+        max_cycles
+    } else {
+        next
     }
-    let _ = ready_ports;
-    0
 }
 
 #[inline(never)]
@@ -1365,6 +1358,18 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                         (*cluster).wifi_reinit_gen = (*cluster).wifi_init.reinit_gen;
                         (*cluster).wifi_needs_reset = false;
                     }
+                    // M1 Core: wire `TDMA_TX_RING0` (`type 132` Buffer SRAM) and `force_to_cpu`
+                    // into Hart 1 `ErxdState` (applied after any `reset_states` so it is preserved).
+                    (*cluster)
+                        .wifi
+                        .inner
+                        .erxd
+                        .set_tdma_tx_ring_base((*cluster).wifi_init.sram.tdma_tx_ring_base);
+                    (*cluster)
+                        .wifi
+                        .inner
+                        .erxd
+                        .set_force_to_cpu((*cluster).wifi_init.force_to_cpu != 0);
                     fence_rw();
                     (*cluster).wifi.active = true;
                     (*cluster).wifi_cfg_gen = (*cluster).wifi_init.cfg_gen;
@@ -1373,6 +1378,9 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                     set_wifi_active_epoch(ep);
                 }
             }
+            // Sync runtime `WlanSetCmd::WaitIsForceToCpu` lock-free on every mailbox dispatch
+            // (it mutates `wifi_init.force_to_cpu` without bumping `cfg_gen`).
+            npu_eagle_wifi::set_wifi_force_to_cpu((*cluster).wifi_init.force_to_cpu != 0);
             true
         } else {
             false
@@ -1494,19 +1502,25 @@ unsafe fn publish_eagle_telemetry(
 #[inline(never)]
 fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
     const MAX_MBOX_STREAK_BEFORE_W3: u32 = 16;
+    const HART0_IDLE_BASE: u32 = 8_000;
+    const HART0_IDLE_MAX: u32 = 64_000;
     let hal = DynHartHal { hart_id: 0 };
     let mut beat = 0u32;
     let mut mail_streak = 0u32;
+    let mut idle_delay = HART0_IDLE_BASE;
     let mut beats = [0u32; 8];
     let mut safe = [false; 8];
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(0, beat, false);
-        let _ = unsafe { (*cluster).ndbg.beat(&hal, 0) };
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = unsafe { (*cluster).ndbg.beat(&hal, 0) };
+        }
         let had_mail = service_hart0_mbox_and_ndbg(cluster, &hal);
 
         if had_mail {
             mail_streak = mail_streak.wrapping_add(1);
+            idle_delay = HART0_IDLE_BASE;
         } else {
             mail_streak = 0;
         }
@@ -1524,7 +1538,7 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                 }
                 h += 1;
             }
-            unsafe {
+            let ticked = unsafe {
                 let _ = (*cluster).rt.w3.sync_mib30_v2(&hal);
                 let tlm_summary = read_tlm_summary_uncached(&hal, TLM_CTL_UNCACHED_BASE);
                 let ticked = (*cluster)
@@ -1534,10 +1548,15 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                 if ticked {
                     (*cluster).rt.emlsr.scan_tick(&hal, &mut (*cluster).rt.w3);
                 }
-            }
+                ticked
+            };
             record_local_beat(0, beat, true);
             if !had_mail {
-                delay_cycles(&hal, 8_000);
+                if ticked {
+                    idle_delay = HART0_IDLE_BASE;
+                }
+                delay_cycles(&hal, idle_delay);
+                idle_delay = idle_backoff_step(idle_delay, HART0_IDLE_MAX);
             }
         } else {
             record_local_beat(0, beat, true);
@@ -1889,25 +1908,36 @@ fn run_hart4_erfl(wifi: *mut HotEagleWifiHooks) -> ! {
 
 #[inline(never)]
 fn run_hart5_tunnel_acl(rt: *mut NpuRuntime) -> ! {
+    const HART5_IDLE_BASE: u32 = 16_000;
+    const HART5_IDLE_MAX: u32 = 128_000;
     let hal = DynHartHal { hart_id: 5 };
     l4s_init_window(&hal, L4S_STATE_BASE);
     let mut beat = 0u32;
+    let mut idle_delay = HART5_IDLE_BASE;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(5, beat, false);
-        let _ = NdbgWindow::new().beat(&hal, 5);
-        unsafe {
-            let _ = (*rt).tunnel_h5.poll_mib_cmd_clanker_v1(
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = NdbgWindow::new().beat(&hal, 5);
+        }
+        let had_event = unsafe {
+            let tun_ev = (*rt).tunnel_h5.poll_mib_cmd_clanker_v1(
                 &hal,
                 5,
                 npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
             );
-            let _ = (*rt).fasttab.poll_mib(&hal, &hal);
-            let _ = l4s_poll_bridge_ch12(&hal, L4S_STATE_BASE, L4S_PASS_BUDGET);
-            let _ = (*rt).tunnel_h5.frag.sweep_timeouts(hal.mcycle());
-        }
+            let ft_ev = (*rt).fasttab.poll_mib(&hal, &hal);
+            let frag_ev = (*rt).tunnel_h5.frag.sweep_timeouts(hal.mcycle());
+            tun_ev || ft_ev.is_some() || frag_ev != 0
+        };
         record_local_beat(5, beat, true);
-        delay_cycles(&hal, 16_000);
+        if had_event {
+            idle_delay = HART5_IDLE_BASE;
+        }
+        delay_cycles(&hal, idle_delay);
+        if !had_event {
+            idle_delay = idle_backoff_step(idle_delay, HART5_IDLE_MAX);
+        }
     }
 }
 
@@ -1917,9 +1947,12 @@ fn run_hart6_governance(
     sandbox: *mut Hart6SandboxHook,
     wifi: *mut HotEagleWifiHooks,
 ) -> ! {
+    const HART6_IDLE_BASE: u32 = 16_000;
+    const HART6_IDLE_MAX: u32 = 128_000;
     let hal = DynHartHal { hart_id: 6 };
     let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut idle_delay = HART6_IDLE_BASE;
     let mut seen_sig: [(u32, u32, u32); 4] = [(0, 0, 0); 4];
     let mut scan_div: u32 = 0;
     let mut last_telemetry_cycle = hal.mcycle();
@@ -1927,7 +1960,10 @@ fn run_hart6_governance(
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(6, beat, false);
-        let _ = ndbg.beat(&hal, 6);
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = ndbg.beat(&hal, 6);
+        }
+        let mut had_event = false;
         scan_div = scan_div.wrapping_add(1);
         if scan_div >= 64 {
             scan_div = 0;
@@ -1943,6 +1979,7 @@ fn run_hart6_governance(
                 let gen = hal.read32(read_base + 0x10);
                 let crc = hal.read32(read_base + 0x7C);
                 if (magic, gen, crc) != seen_sig[s] {
+                    had_event = true;
                     seen_sig[s] = (magic, gen, crc);
                     unsafe {
                         if magic == 0 {
@@ -2009,6 +2046,7 @@ fn run_hart6_governance(
                 .poll_tick(&hal, &hal, &hal, &mut (*rt).tlm, &mut *sandbox)
             {
                 Ok(Some((_slot_id, cycles))) => {
+                    had_event = true;
                     let _ = ndbg.inc_counter(&hal, NdbgCounter::AotExecCount);
                     ndbg.set_counter(&hal, NdbgCounter::AotLastCycles, cycles);
                     ndbg.set_counter(&hal, NdbgCounter::AotLastRet, (*sandbox).last_ret);
@@ -2021,6 +2059,7 @@ fn run_hart6_governance(
                 Ok(None) => {}
                 Err(fault) => {
                     if fault != npu_supervisor::operator::OperatorFault::Bypassed {
+                        had_event = true;
                         let _ = ndbg.inc_counter(&hal, NdbgCounter::AotFaultCount);
                         ndbg.set_counter(&hal, NdbgCounter::AotLastCycles, (*sandbox).last_cycles);
                         ndbg.set_counter(&hal, NdbgCounter::AotLastRet, (*sandbox).last_ret);
@@ -2039,6 +2078,7 @@ fn run_hart6_governance(
             }
             let now = hal.mcycle();
             if now.wrapping_sub(last_telemetry_cycle) >= 50_000_000 {
+                had_event = true;
                 last_telemetry_cycle = now;
                 telemetry_heartbeat = telemetry_heartbeat.wrapping_add(1);
                 publish_eagle_telemetry(wifi, &mut (*rt).tlm, &hal, telemetry_heartbeat);
@@ -2046,32 +2086,50 @@ fn run_hart6_governance(
             (*rt).operator.is_bypass()
         };
         record_local_beat(6, beat, !is_bypass);
-        delay_cycles(&hal, 16_000);
+        if had_event {
+            idle_delay = HART6_IDLE_BASE;
+        }
+        delay_cycles(&hal, idle_delay);
+        if !had_event {
+            idle_delay = idle_backoff_step(idle_delay, HART6_IDLE_MAX);
+        }
     }
 }
 
 #[inline(never)]
 fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
+    const HART7_IDLE_BASE: u32 = 16_000;
+    const HART7_IDLE_MAX: u32 = 128_000;
     let hal = DynHartHal { hart_id: 7 };
     unsafe {
         let _ = (*rt).tr471.init_page(&hal);
     }
     let mut beat = 0u32;
+    let mut idle_delay = HART7_IDLE_BASE;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(7, beat, false);
-        let _ = NdbgWindow::new().beat(&hal, 7);
-        unsafe {
-            let _ = (*rt).tunnel_h7.poll_mib_cmd_clanker_v1(
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = NdbgWindow::new().beat(&hal, 7);
+        }
+        let had_event = unsafe {
+            let tun_ev = (*rt).tunnel_h7.poll_mib_cmd_clanker_v1(
                 &hal,
                 7,
                 npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
             );
-            let _ = (*rt).tr471.poll_bridge_egress(&hal);
-            let _ = (*rt).tunnel_h7.frag.sweep_timeouts(hal.mcycle());
-        }
+            let tr_ev = (*rt).tr471.poll_bridge_egress(&hal);
+            let frag_ev = (*rt).tunnel_h7.frag.sweep_timeouts(hal.mcycle());
+            tun_ev || tr_ev != 0 || frag_ev != 0
+        };
         record_local_beat(7, beat, true);
-        delay_cycles(&hal, 16_000);
+        if had_event {
+            idle_delay = HART7_IDLE_BASE;
+        }
+        delay_cycles(&hal, idle_delay);
+        if !had_event {
+            idle_delay = idle_backoff_step(idle_delay, HART7_IDLE_MAX);
+        }
     }
 }
 
@@ -2106,6 +2164,11 @@ fn init_hart0_subsystems(c: &mut FirmwareCluster, hal0: &DynHartHal) {
     c.rt.operator.init(hal0, hal0);
     let _ = c.rt.dp_arena.poll_mib30(hal0);
     let _ = c.rt.hostadpt.try_init(hal0);
+    // Sync default `MIB13` (`0x1EC0_C174`) on cold boot: magic=0xA5, epoch=1,
+    // flags = EN(0x01) | STA_ECN(0x08) | CLASSIC_ECN(0x10) = 0x19 (no fake BRIDGE_L4S bit 1).
+    if hal0.read32(regs::npu_mib(13)) == 0 {
+        hal0.write32(regs::npu_mib(13), 0xA501_0019);
+    }
     hal0.write32(regs::npu_mib(31), 0xCCCC_CCCC);
 }
 
@@ -2394,7 +2457,7 @@ mod tests {
     }
 
     #[test]
-    fn l4s_init_and_poll_respects_budget_and_magic() {
+    fn l4s_init_window_is_idempotent_and_backoff_is_bounded() {
         let mmio = MockDmaMmio::new(0);
         let base = 0x441A_C800;
         l4s_init_window(&mmio, base);
@@ -2409,11 +2472,12 @@ mod tests {
         l4s_init_window(&mmio, base);
         assert_eq!(mmio.read32(base + L4S_OFF_PKTS), 99);
         assert_eq!(mmio.read32(base + L4S_OFF_QLEN), 20);
-        // Poll must not fabricate PKTS/SAMPLE_CNT/QLEN mutations without L4sEngine.
-        let done = l4s_poll_bridge_ch12(&mmio, base, 8);
-        assert_eq!(done, 0);
-        assert_eq!(mmio.read32(base + L4S_OFF_PKTS), 99);
-        assert_eq!(mmio.read32(base + L4S_OFF_QLEN), 20);
         assert_eq!(mmio.read32(base + L4S_PORT_STATE_SIZE + L4S_OFF_QLEN), 10);
+
+        // Verify shift-only exponential idle backoff clamps cleanly.
+        assert_eq!(idle_backoff_step(8_000, 64_000), 16_000);
+        assert_eq!(idle_backoff_step(32_000, 64_000), 64_000);
+        assert_eq!(idle_backoff_step(64_000, 64_000), 64_000);
+        assert_eq!(idle_backoff_step(0xC000_0000, 128_000), 128_000);
     }
 }

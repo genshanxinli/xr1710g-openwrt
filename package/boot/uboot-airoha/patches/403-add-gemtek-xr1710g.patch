@@ -13,7 +13,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- /dev/null
 +++ b/configs/an7581_xr1710g_defconfig
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,115 @@
 +CONFIG_ARM=y
 +CONFIG_ARCH_AIROHA=y
 +CONFIG_AUTOBOOT_KEYED=y
@@ -127,9 +127,11 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +CONFIG_ENV_USE_DEFAULT_ENV_TEXT_FILE=y
 +CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="defenvs/an7581_xr1710g_env"
 +CONFIG_SHA512=y
++CONFIG_BOOTCOUNT_LIMIT=y
++CONFIG_BOOTCOUNT_ENV=y
 --- /dev/null
 +++ b/defenvs/an7581_xr1710g_env
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,38 @@
 +loadaddr=0x85000000
 +initaddr=0x89000000
 +ipaddr=192.168.1.1
@@ -144,6 +146,12 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +boot_tftp=tftpboot $initaddr $bootfile && bootm $initaddr#$bootconf
 +boot_tftp_forever=led $bootled_rec on ; while true ; do run boot_tftp ; sleep 1 ; done
 +bootconf=config-1
++bootlimit=3
++upgrade_available=0
++ab_slot=fit
++ab_backup=fit_backup
++altbootcmd=run boot_ab_fallback
++boot_ab_fallback=led $bootled_rec on ; run ubi_prepare && if ubi check fit_backup ; then echo "Boot limit exceeded - rolling back to fit_backup" ; setenv ab_slot fit_backup ; setenv bootcount 0 ; setenv upgrade_available 0 ; saveenv ; ubi read $loadaddr fit_backup && iminfo $loadaddr && bootm $loadaddr#$bootconf ; fi ; echo "No fit_backup volume - falling back to production/TFTP" ; run boot_production ; run boot_tftp_forever
 +bootcmd=run boot_ubi
 +bootdelay=1
 +bootmenu_confirm_return=askenv - Press ENTER to return to menu ; bootmenu 60
@@ -156,7 +164,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +bootmenu_3=Reboot.=reset
 +check_reset_btn=if button reset; then echo Reset button held - entering RAM-only HTTP recovery; run boot_httpd; fi
 +preboot=run check_reset_btn
-+ubi_read_production=ubi read $loadaddr fit && iminfo $loadaddr
++ubi_read_production=if test "$ab_slot" = "fit_backup" && ubi check fit_backup ; then ubi read $loadaddr fit_backup && iminfo $loadaddr ; else ubi read $loadaddr fit && iminfo $loadaddr ; fi
 +ubi_prepare=ubi part ubi && run ubi_create_vols && run ubi_init_env
 +ubi_init_env=if env exists _init_env ; then run _init_env ; else true ; fi
 +ubi_format=ubi detach ; mtd erase ubi && ubi part ubi && reset

@@ -1,0 +1,252 @@
+From: XR1710G Wave 8 Agent 2 <agent2@xr1710g.local>
+Subject: [PATCH] wifi: mt76: mt7996: plan2 remap 6G/5G to dual PCIe0 NPU TX rings
+
+Wave 8 M3 plan 2 (first target): 2.4 GHz leaves the NPU and returns to
+plain Host DMA on Ring 21 (PCIe2 Gen2 x1), while 6 GHz and 5 GHz each get
+an independent NPU TX channel on PCIe0 Gen3 x2:
+  - 2.4G (band 0) -> Host DMA Ring 21 (no MT_NPU_Q_TX, 1024 deep)
+  - 6G   (band 2) -> WDMA0 / NPU tx0 / Ring 18 (1024 deep, npu_qid = 0)
+  - 5G   (band 1) -> WDMA1 / NPU tx1 / Ring 19 (1024 deep, npu_qid = 1)
+
+All dual-PCIe remap decisions are gated by dev->hif2 so single-PCIe
+MT7996 keeps its original flags, q_tx sharing, TXD sizes, forward-path
+mapping and NPU txd-init phys mapping. NPU txd-init safely fails with
+-ENODEV when phys[2] (or its q_tx[0]) is NULL.
+
+TXQ_CONFIG (NPU+HIF2) maps slot 0 -> BAND2 (Ring 21),
+slot 1 -> BAND1 (Ring 19), slot 2 -> BAND0 (Ring 18). The
+MT_WFDMA_HOST_CONFIG PDMA_BAND | BAND0_PCIE1 setting is intentionally
+kept because band 0 is the one on PCIe2/HIF2 in this plan.
+
+mt7996_init_tx_queues() explicitly disables the NPU flag for band 0 and
+overrides the NPU ring id for bands 1/2. mt7996_register_phy() no longer
+shares 6G's q_tx[0] with 5G and allocates both NPU queues 1024 deep.
+mt7996_npu_txrx_offload_init() points NPU tx0 at Ring 18 and NPU tx1 at
+Ring 19 without hif1_ofs; mt7996_npu_txd_init() writes the NPU TX0 base
+back to phys[2] and TX1 to phys[1]; mt7996_npu_hw_init() gives both NPU
+TXD groups 1024 slots in dual-PCIe mode (band0/tx0 grew from 512 to 1024).
+
+mt7996_net_fill_forward_path() returns -EOPNOTSUPP for band 0 and maps
+band 2 -> wdma_idx 0, band 1 -> wdma_idx 1 in dual-PCIe mode. Single-PCIe
+keeps band 2 -> wdma_idx 1 and allows band 0. MT_RXQ_TXFREE_BAND2
+(Ring 7) is deliberately kept for validating the 2.4G SW-token reclaim
+path on hardware.
+
+Depends on 0043 (per-queue NPU TX check) and on the plan2 NPU-side
+Buffer SRAM window reorder.
+
+Origin: local, xr1710g Wave 8 M3 plan 2
+Signed-off-by: XR1710G Wave 8 Agent 2 <agent2@xr1710g.local>
+---
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index 996c025..2872e66 100644
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -51,6 +51,7 @@ int mt7996_init_tx_queues(struct mt7996_phy *phy, int idx, int n_desc,
+ 			  int ring_base, struct mtk_wed_device *wed)
+ {
+ 	struct mt7996_dev *dev = phy->dev;
++	u8 band = phy->mt76->band_idx;
+ 	u32 flags = 0;
+ 
+ 	if (mtk_wed_device_active(wed)) {
+@@ -63,8 +64,34 @@ int mt7996_init_tx_queues(struct mt7996_phy *phy, int idx, int n_desc,
+ 			flags = MT_WED_Q_TX(idx);
+ 	}
+ 
+-	if (mt76_npu_device_active(&dev->mt76))
+-		flags = MT_NPU_Q_TX(phy->mt76->band_idx);
++	if (mt76_npu_device_active(&dev->mt76)) {
++		/*
++		 * The dual-PCIe remap is gated by dev->hif2. Single-PCIe
++		 * MT7996 and other chips keep the original band_idx mapping.
++		 */
++		if (!is_mt7996(&dev->mt76) || !dev->hif2) {
++			flags = MT_NPU_Q_TX(band);
++		} else {
++			/*
++			 * Plan 2 (Wave 8 M3): 2.4 GHz leaves the NPU and uses
++			 * plain Host DMA on Ring 21; 5 GHz owns NPU TX1
++			 * (Ring 19) and 6 GHz owns NPU TX0 (Ring 18). Override
++			 * the default band_idx-derived NPU ring id explicitly.
++			 */
++			switch (band) {
++			case MT_BAND0:
++				flags = 0;
++				break;
++			case MT_BAND1:
++				flags = MT_NPU_Q_TX(1);
++				break;
++			case MT_BAND2:
++			default:
++				flags = MT_NPU_Q_TX(0);
++				break;
++			}
++		}
++	}
+ 
+ 	return mt76_connac_init_tx_queues(phy->mt76, idx, n_desc,
+ 					  ring_base, wed, flags);
+@@ -172,10 +199,10 @@ static void mt7996_dma_config(struct mt7996_dev *dev)
+ 			if (mt76_npu_device_active(&dev->mt76)) {
+ 				TXQ_CONFIG(0, WFDMA0, MT_INT_TX_DONE_BAND2,
+ 					   MT7996_TXQ_BAND2);
+-				TXQ_CONFIG(1, WFDMA0, MT_INT_TX_DONE_BAND0,
+-					   MT7996_TXQ_BAND0);
+-				TXQ_CONFIG(2, WFDMA0, MT_INT_TX_DONE_BAND1,
++				TXQ_CONFIG(1, WFDMA0, MT_INT_TX_DONE_BAND1,
+ 					   MT7996_TXQ_BAND1);
++				TXQ_CONFIG(2, WFDMA0, MT_INT_TX_DONE_BAND0,
++					   MT7996_TXQ_BAND0);
+ 			} else {
+ 				/* default bn1:ring19 bn2:ring21 */
+ 				TXQ_CONFIG(0, WFDMA0, MT_INT_TX_DONE_BAND0,
+diff --git a/mt7996/init.c b/mt7996/init.c
+index b6649ab..c111c4e 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -810,7 +810,8 @@ static int mt7996_register_phy(struct mt7996_dev *dev, enum mt76_band_id band)
+ 
+ 	if (is_mt7996(&dev->mt76) &&
+ 	    ((band == MT_BAND1 && !dev->hif2) ||
+-	     (band == MT_BAND2 && mt76_npu_device_active(&dev->mt76)))) {
++	     (!dev->hif2 && band == MT_BAND2 &&
++	      mt76_npu_device_active(&dev->mt76)))) {
+ 		int i;
+ 
+ 		for (i = 0; i <= MT_TXQ_PSD; i++)
+@@ -818,7 +819,9 @@ static int mt7996_register_phy(struct mt7996_dev *dev, enum mt76_band_id band)
+ 	} else {
+ 		int size = is_mt7996(&dev->mt76) &&
+ 			   mt76_npu_device_active(&dev->mt76)
+-			   ? mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE / 2)
++			   ? mt7996_tx_ring_size(dev->hif2
++						 ? MT7996_NPU_TX_RING_SIZE
++						 : MT7996_NPU_TX_RING_SIZE / 2)
+ 			   : mt7996_tx_ring_size(MT7996_TX_RING_SIZE);
+ 
+ 		ret = mt7996_init_tx_queues(mphy->priv, MT_TXQ_ID(band), size,
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 033f180..f9c3b47 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -3584,6 +3584,14 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	    !mt76_npu_device_active(&dev->mt76))
+ 		return -ENODEV;
+ 
++	/* Plan 2: 2.4 GHz leaves the NPU/PPE flowtable path and uses plain
++	 * Host DMA (Ring 21), so no flow can be offloaded for this band.
++	 */
++	if (dev->hif2 && is_mt7996(&dev->mt76) &&
++	    mt76_npu_device_active(&dev->mt76) &&
++	    msta_link->wcid.phy_idx == MT_BAND0)
++		return -EOPNOTSUPP;
++
+ 	if (!mtk_wed_device_active(wed) &&
+ 	    mt7996_npu_bypass_5g_active(dev) &&
+ 	    msta_link->wcid.phy_idx == MT_BAND1)
+@@ -3597,10 +3605,26 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	else
+ #endif
+ 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76) &&
+-	    msta_link->wcid.phy_idx == MT_BAND2)
++	    dev->hif2) {
++		switch (msta_link->wcid.phy_idx) {
++		case MT_BAND2:
++			path->mtk_wdma.wdma_idx = 0;
++			break;
++		case MT_BAND1:
++			path->mtk_wdma.wdma_idx = 1;
++			break;
++		default:
++			path->mtk_wdma.wdma_idx = link->mt76.band_idx;
++			break;
++		}
++	} else if (is_mt7996(&dev->mt76) &&
++		   mt76_npu_device_active(&dev->mt76) &&
++		   msta_link->wcid.phy_idx == MT_BAND2) {
++		/* Single-PCIe original semantics. */
+ 		path->mtk_wdma.wdma_idx = 1;
+-	else
++	} else {
+ 		path->mtk_wdma.wdma_idx = link->mt76.band_idx;
++	}
+ 	path->mtk_wdma.bss = link->mt76.idx;
+ 	path->mtk_wdma.queue = 0;
+ 	path->mtk_wdma.wcid = msta_link->wcid.idx;
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index 1560972..dd8d56a 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -189,8 +189,12 @@ static int mt7996_npu_txrx_offload_init(struct mt7996_dev *dev,
+ 		return err;
+ 	}
+ 
+-	/* npu tx */
+-	dma_addr = phy_addr + MT_TXQ_RING_BASE(1) + 0x120;
++	/* NPU tx0 -> Ring 18 (6 GHz, PCIe0) in dual-PCIe plan 2. */
++	if (dev->hif2)
++		dma_addr = phy_addr + MT_TXQ_RING_BASE(0) +
++			   MT7996_TXQ_BAND0 * 0x10;
++	else
++		dma_addr = phy_addr + MT_TXQ_RING_BASE(1) + 0x120;
+ 	err = mt76_npu_send_msg(npu, 0, WLAN_FUNC_SET_WAIT_TX_RING_PCIE_ADDR,
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+@@ -199,7 +203,12 @@ static int mt7996_npu_txrx_offload_init(struct mt7996_dev *dev,
+ 		return err;
+ 	}
+ 
+-	dma_addr = phy_addr + MT_TXQ_RING_BASE(0) + 0x150 + hif1_ofs;
++	/* Dual-PCIe plan 2: NPU tx1 -> Ring 19 (5 GHz, PCIe0, no hif1_ofs). */
++	if (dev->hif2)
++		dma_addr = phy_addr + MT_TXQ_RING_BASE(0) +
++			   MT7996_TXQ_BAND1 * 0x10;
++	else
++		dma_addr = phy_addr + MT_TXQ_RING_BASE(0) + 0x150 + hif1_ofs;
+ 	err = mt76_npu_send_msg(npu, 2, WLAN_FUNC_SET_WAIT_TX_RING_PCIE_ADDR,
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+@@ -441,8 +450,19 @@ static int mt7996_npu_txd_init(struct mt7996_dev *dev, struct airoha_npu *npu)
+ 			goto err_unwind;
+ 		}
+ 
+-		phy_id = is_mt7996(&dev->mt76) ? band == MT_BAND0 ? 1 : 0
+-					       : band;
++		/*
++		 * Dual-PCIe plan 2: NPU tx0 (GET ifindex 5) feeds 6 GHz
++		 * (phys[2], Ring 18), NPU tx1 (GET ifindex 7) feeds 5 GHz
++		 * (phys[1], Ring 19). 2.4 GHz (phys[0], Ring 21) stays plain
++		 * Host DMA and is not rewritten here. Single-PCIe MT7996 keeps
++		 * the original phys[1]/phys[0] assignment.
++		 */
++		if (!is_mt7996(&dev->mt76))
++			phy_id = band;
++		else if (dev->hif2)
++			phy_id = band == MT_BAND0 ? MT_BAND2 : MT_BAND1;
++		else
++			phy_id = band == MT_BAND0 ? 1 : 0;
+ 		q = dev->mt76.phys[phy_id] ? dev->mt76.phys[phy_id]->q_tx[0] : NULL;
+ 		if (!q || !q->regs) {
+ 			err = -ENODEV;
+@@ -670,10 +690,16 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->npu_txd_addr); i += 3) {
+ 		int band = i && is_mt7996(&dev->mt76) ? MT_BAND2 : MT_BAND0;
+-		u32 size = is_mt7996(&dev->mt76) ? band == MT_BAND2
+-						 ? mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE)
+-						 : mt7996_tx_ring_size(MT7996_NPU_RX_RING_SIZE / 2)
+-						 : mt7996_tx_ring_size(MT7996_TX_RING_SIZE);
++		u32 size;
++
++		if (!is_mt7996(&dev->mt76))
++			size = mt7996_tx_ring_size(MT7996_TX_RING_SIZE);
++		else if (dev->hif2)
++			size = mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE);
++		else
++			size = band == MT_BAND2
++			       ? mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE)
++			       : mt7996_tx_ring_size(MT7996_NPU_RX_RING_SIZE / 2);
+ 
+ 		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * size,
+ 					 &dev->npu_txd_addr[i], GFP_KERNEL))

@@ -4,7 +4,11 @@
 START=39
 
 QDMA_IRQ_NAME="${QDMA_IRQ_NAME:-airoha_eth}"
-OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-mt76-npu mt7996e-hif mt7996e 1fb70000.crypto}"
+OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-mt76-npu mt7996e-hif mt7996e 1fb70000.crypto 1fc00000.pcie 1fc40000.pcie}"
+CPU_ONLINE_FILE="${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
+PROC_INTERRUPTS="${PROC_INTERRUPTS:-/proc/interrupts}"
+SYS_PCI_DEVICES="${SYS_PCI_DEVICES:-/sys/bus/pci/devices}"
+IRQ_ROOT="${IRQ_ROOT:-/proc/irq}"
 LOG_TAG="qdma-irq-affinity"
 
 log() {
@@ -12,7 +16,7 @@ log() {
 }
 
 online_cpu_list() {
-	tr ',' ' ' < /sys/devices/system/cpu/online 2>/dev/null | \
+	tr ',' ' ' < "$CPU_ONLINE_FILE" 2>/dev/null | \
 	tr ' ' '\n' | \
 	while read -r range; do
 		case "$range" in
@@ -44,7 +48,7 @@ qdma_bank0() {
 msi_function() {
 	local dir
 
-	for dir in /sys/bus/pci/devices/*/msi_irqs; do
+	for dir in "$SYS_PCI_DEVICES"/*/msi_irqs; do
 		[ -e "$dir/$1" ] && { echo "${dir%/msi_irqs}"; return 0; }
 	done
 	return 1
@@ -75,22 +79,26 @@ parent_pcie_irq() {
 				exit 0
 			}
 		}
-	' /proc/interrupts 2>/dev/null
+	' "$PROC_INTERRUPTS" 2>/dev/null
 }
 
 unmovable_msi_functions() {
-	local dir irq cur
+	local dir dev irq
 
-	for dir in /sys/bus/pci/devices/*/msi_irqs; do
+	for dir in "$SYS_PCI_DEVICES"/*/msi_irqs; do
 		[ -d "$dir" ] || continue
+		dev="${dir%/msi_irqs}"
 		for irq in "$dir"/*; do
+			[ -e "$irq" ] || [ -L "$irq" ] || continue
 			break
 		done
 		irq=${irq##*/}
-		[ -e "/proc/irq/$irq" ] || continue
-		cur=$(cat "/proc/irq/$irq/smp_affinity" 2>/dev/null)
-		echo "$cur" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || \
-			echo "${dir%/msi_irqs}"
+		[ "$irq" != "*" ] || continue
+		[ -e "$IRQ_ROOT/$irq/smp_affinity" ] || continue
+		# Read-only classification: PCIe MSI domains with a resolvable parent
+		# host SPI (kernel patch 992-35) must pin the parent IRQ, never the
+		# child MSI IRQ, and probing must not write smp_affinity.
+		parent_pcie_irq "$dev" >/dev/null 2>&1 && echo "$dev"
 	done
 }
 
@@ -118,10 +126,10 @@ pin_irq() {
 		case " $NO_AFFINITY_MSI " in
 		*" $dev "*)
 			parent_irq=$(parent_pcie_irq "$dev") || parent_irq=""
-			if [ -n "$parent_irq" ] && [ -e "/proc/irq/$parent_irq/smp_affinity" ]; then
-				cur=$(cat "/proc/irq/$parent_irq/smp_affinity" 2>/dev/null)
+			if [ -n "$parent_irq" ] && [ -e "$IRQ_ROOT/$parent_irq/smp_affinity" ]; then
+				cur=$(cat "$IRQ_ROOT/$parent_irq/smp_affinity" 2>/dev/null)
 				[ "$(norm_mask "$cur")" = "$want" ] && return 0
-				if err=$(echo "$mask" 2>&1 > "/proc/irq/$parent_irq/smp_affinity"); then
+				if err=$(echo "$mask" 2>&1 > "$IRQ_ROOT/$parent_irq/smp_affinity"); then
 					log "irq $parent_irq (parent PCIe host of ${dev##*/}) pinned to cpu$cpu"
 					return 0
 				fi
@@ -134,10 +142,10 @@ pin_irq() {
 		esac
 	fi
 
-	cur=$(cat "/proc/irq/$irq/smp_affinity" 2>/dev/null)
+	cur=$(cat "$IRQ_ROOT/$irq/smp_affinity" 2>/dev/null)
 	[ "$(norm_mask "$cur")" = "$want" ] && return 0
 
-	if err=$(echo "$mask" 2>&1 > "/proc/irq/$irq/smp_affinity"); then
+	if err=$(echo "$mask" 2>&1 > "$IRQ_ROOT/$irq/smp_affinity"); then
 		log "irq $irq pinned to cpu$cpu"
 		return 0
 	fi
@@ -186,7 +194,7 @@ matching_irqs() {
 			gsub(/[ \t]/, "", irq)
 			print irq, name, suffix
 		}
-	' /proc/interrupts 2>/dev/null
+	' "$PROC_INTERRUPTS" 2>/dev/null
 }
 
 cpu_at() {
@@ -199,11 +207,17 @@ deterministic_cpu() {
 	case "$name" in
 	mt76-npu)
 		case "${suffix#.}" in
-		0) [ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; } ;;
+		0) [ "$ncpu" -ge 2 ] && { cpu_at 1; return 0; } ;;
 		1) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
 		esac
 		;;
 	1fb70000.crypto)
+		[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
+		;;
+	1fc00000.pcie)
+		[ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; }
+		;;
+	1fc40000.pcie)
 		[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
 		;;
 	mt7996e|mt7996e-hif)
@@ -220,6 +234,16 @@ deterministic_cpu() {
 				[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
 			fi
 			;;
+		esac
+		;;
+	airoha_eth)
+		case "${suffix#.}" in
+		1) [ "$ncpu" -ge 2 ] && { cpu_at 1; return 0; } ;;
+		2) [ "$ncpu" -ge 1 ] && { cpu_at 0; return 0; } ;;
+		3) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
+		5) [ "$ncpu" -ge 2 ] && { cpu_at 1; return 0; } ;;
+		6) [ "$ncpu" -ge 1 ] && { cpu_at 0; return 0; } ;;
+		7) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
 		esac
 		;;
 	esac

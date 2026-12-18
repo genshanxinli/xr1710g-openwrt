@@ -13,12 +13,20 @@
 
 	npu_pkt: npu-pkt@8a000000 {
 		no-map;
-		reg = <0x0 0x8a000000 0x0 0x2c00000>;
+		/*
+		 * 28 MiB: 12,288 RX buffer IDs x 2 KiB = 24 MiB plus 4 MiB
+		 * headroom. Was 44 MiB; 16 MiB reclaimed (Wave 8 dts-01).
+		 */
+		reg = <0x0 0x8a000000 0x0 0x1c00000>;
 	};
 
 	npu_txpkt: npu-txpkt@8cc00000 {
 		no-map;
-		reg = <0x0 0x8cc00000 0x0 0x4000000>;
+		/*
+		 * 32 MiB: max-compat 13,312 TX tokens x 2 KiB = 26 MiB plus
+		 * 6 MiB headroom. Was 64 MiB; 32 MiB reclaimed (Wave 8 dts-01).
+		 */
+		reg = <0x0 0x8cc00000 0x0 0x2000000>;
 	};
 
 	npu_txbufid: npu-txbufid@90c00000 {

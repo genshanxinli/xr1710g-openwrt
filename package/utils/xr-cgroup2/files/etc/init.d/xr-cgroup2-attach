@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# Late boot pass: attach hostapd/dnsmasq/ntpd/uhttpd after their init scripts ran.
+
+START=99
+CGROUP2_INIT="${XR_CGROUP2_INIT:-/etc/init.d/xr-cgroup2}"
+
+start() {
+	[ -x "$CGROUP2_INIT" ] || return 0
+	"$CGROUP2_INIT" attach_services
+}
+
+reload() {
+	start
+}

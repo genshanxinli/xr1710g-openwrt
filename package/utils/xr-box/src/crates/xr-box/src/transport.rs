@@ -7,9 +7,11 @@ use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 
 use crate::abi::{
-    check_mib_read, check_mib_write, CtlHeader, NpuEvent, NpuInfo, RoDramWindow, WrDramWindow,
-    IOCTL_DRAM_READ, IOCTL_DRAM_WRITE, IOCTL_GET_INFO, IOCTL_GET_MIB, IOCTL_SEND_MSG,
-    IOCTL_SET_MIB, MAX_MBOX_PAYLOAD, MIB_READ_MASK, MIB_WRITE_MASK, NPU_CTL_DEVICE,
+    check_mib_read_abi, check_mib_write_abi, clamp_abi_version, CtlHeader, NpuEvent, NpuInfo,
+    RoDramWindow, WrDramWindow, CTL_ABI_VERSION_V1, CTL_ABI_VERSION_V2, IOCTL_DRAM_READ,
+    IOCTL_DRAM_WRITE, IOCTL_GET_INFO, IOCTL_GET_MIB, IOCTL_SEND_MSG, IOCTL_SET_MIB,
+    MAX_MBOX_PAYLOAD, MIB30_MASK, MIB_READ_MASK, MIB_READ_MASK_V2, MIB_WRITE_MASK,
+    MIB_WRITE_MASK_V2, NPU_CTL_DEVICE,
 };
 
 pub trait NpuTransport {
@@ -29,6 +31,8 @@ pub struct DeviceTransport {
     generation: u32,
     mcast_group_id: u32,
     netlink: Option<xr_sys::NetlinkSocket>,
+    abi_version: u16,
+    negotiated: bool,
 }
 
 impl DeviceTransport {
@@ -38,6 +42,8 @@ impl DeviceTransport {
             generation: 1,
             mcast_group_id,
             netlink: None,
+            abi_version: CTL_ABI_VERSION_V1,
+            negotiated: false,
         }
     }
 
@@ -56,7 +62,7 @@ impl DeviceTransport {
 
         self.generation = self.generation.wrapping_add(1);
         let payload = &buf[CtlHeader::SIZE..crc_end];
-        let hdr = CtlHeader::new(0, self.generation, payload);
+        let hdr = CtlHeader::new_versioned(self.abi_version, 0, self.generation, payload);
         buf[..CtlHeader::SIZE].copy_from_slice(&hdr.to_le_bytes());
 
         xr_sys::ioctl_mut(file.as_raw_fd(), req_code, buf)
@@ -76,6 +82,59 @@ impl DeviceTransport {
         rsp_hdr.validate(&buf[CtlHeader::SIZE..CtlHeader::SIZE + plen])?;
         Ok(Some(rsp_hdr))
     }
+
+    fn fetch_info(&mut self) -> Result<NpuInfo, String> {
+        // Fixed 36-byte CtlInfoRsp; probe with ABI v1 header so v1-only kernels
+        // never reject discovery, then latch the negotiated ABI version.
+        let saved_abi = self.abi_version;
+        self.abi_version = CTL_ABI_VERSION_V1;
+        let mut buf = [0u8; 36];
+        let res = self.exec_fixed_ioctl(IOCTL_GET_INFO, &mut buf, 36, true);
+        let hdr = match res {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                self.abi_version = saved_abi;
+                return Err("missing GET_INFO response header".to_string());
+            }
+            Err(e) => {
+                self.abi_version = saved_abi;
+                return Err(e);
+            }
+        };
+        let p = &buf[CtlHeader::SIZE..];
+        let abi_version = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        let capabilities = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+        let mib_read_mask = u32::from_le_bytes([p[8], p[9], p[10], p[11]]);
+        let mib_write_mask = u32::from_le_bytes([p[12], p[13], p[14], p[15]]);
+        // Negotiate v2 only when the kernel advertises abi >= 2 AND exposes
+        // MIB30 in both masks; any mismatch falls back safely to ABI v1.
+        let v2 = abi_version >= CTL_ABI_VERSION_V2 as u32
+            && (mib_read_mask & MIB30_MASK) != 0
+            && (mib_write_mask & MIB30_MASK) != 0;
+        self.abi_version = if v2 {
+            CTL_ABI_VERSION_V2
+        } else {
+            CTL_ABI_VERSION_V1
+        };
+        self.negotiated = true;
+        Ok(NpuInfo {
+            abi_version: self.abi_version as u32,
+            capabilities,
+            mib_read_mask,
+            mib_write_mask,
+            generation: hdr.generation,
+            healthy: (mib_read_mask & (1 << 13)) != 0,
+        })
+    }
+
+    /// One-time ABI negotiation against the kernel control plane.
+    fn ensure_negotiated(&mut self) -> Result<(), String> {
+        if !self.negotiated {
+            let _ = self.fetch_info()?;
+        }
+        Ok(())
+    }
+
 }
 
 fn build_send_msg_frame(generation: u32, func_id: u32, payload: &[u8]) -> Result<[u8; 288], String> {
@@ -122,28 +181,12 @@ fn build_dram_write_frame(generation: u32, win: WrDramWindow, off: u32, data: &[
 
 impl NpuTransport for DeviceTransport {
     fn get_info(&mut self) -> Result<NpuInfo, String> {
-        // Fixed 36-byte CtlInfoRsp
-        let mut buf = [0u8; 36];
-        let hdr = self
-            .exec_fixed_ioctl(IOCTL_GET_INFO, &mut buf, 36, true)?
-            .ok_or_else(|| "missing GET_INFO response header".to_string())?;
-        let p = &buf[CtlHeader::SIZE..];
-        let abi_version = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-        let capabilities = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
-        let mib_read_mask = u32::from_le_bytes([p[8], p[9], p[10], p[11]]);
-        let mib_write_mask = u32::from_le_bytes([p[12], p[13], p[14], p[15]]);
-        Ok(NpuInfo {
-            abi_version,
-            capabilities,
-            mib_read_mask,
-            mib_write_mask,
-            generation: hdr.generation,
-            healthy: abi_version >= 1 && (mib_read_mask & (1 << 13)) != 0,
-        })
+        self.fetch_info()
     }
 
     fn get_mib(&mut self, idx: u32) -> Result<u32, String> {
-        check_mib_read(idx)?;
+        self.ensure_negotiated()?;
+        check_mib_read_abi(idx, self.abi_version)?;
         // Fixed 28-byte CtlMibReq
         let mut buf = [0u8; 28];
         buf[20..24].copy_from_slice(&idx.to_le_bytes());
@@ -152,7 +195,8 @@ impl NpuTransport for DeviceTransport {
     }
 
     fn set_mib(&mut self, idx: u32, val: u32) -> Result<(), String> {
-        check_mib_write(idx, val)?;
+        self.ensure_negotiated()?;
+        check_mib_write_abi(idx, val, self.abi_version)?;
         // Fixed 28-byte CtlMibReq
         let mut buf = [0u8; 28];
         buf[20..24].copy_from_slice(&idx.to_le_bytes());
@@ -162,6 +206,7 @@ impl NpuTransport for DeviceTransport {
     }
 
     fn send_msg(&mut self, func_id: u32, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.ensure_negotiated()?;
         let mut buf = build_send_msg_frame(self.generation.wrapping_add(1), func_id, payload)?;
         let crc_end = 32 + payload.len();
         let _ = self.exec_fixed_ioctl(IOCTL_SEND_MSG, &mut buf, crc_end, true)?;
@@ -171,6 +216,7 @@ impl NpuTransport for DeviceTransport {
     }
 
     fn dram_read(&mut self, win: RoDramWindow, off: u32, len: usize) -> Result<Vec<u8>, String> {
+        self.ensure_negotiated()?;
         win.validate_range(off, len)?;
         let mut buf = build_dram_read_frame(self.generation.wrapping_add(1), win, off, len);
         let _ = self.exec_fixed_ioctl(IOCTL_DRAM_READ, &mut buf, 36, false)?;
@@ -178,7 +224,8 @@ impl NpuTransport for DeviceTransport {
     }
 
     fn dram_write(&mut self, win: WrDramWindow, off: u32, data: &[u8]) -> Result<(), String> {
-        win.validate_write(off, data.len(), false)?;
+        self.ensure_negotiated()?;
+        win.validate_write(off, data.len(), self.abi_version >= CTL_ABI_VERSION_V2)?;
         let mut buf = build_dram_write_frame(self.generation.wrapping_add(1), win, off, data);
         let crc_end = buf.len();
         let _ = self.exec_fixed_ioctl(IOCTL_DRAM_WRITE, &mut buf, crc_end, false)?;
@@ -287,6 +334,18 @@ impl MockTransport {
             abi_v2: false,
         }
     }
+
+    /// Mock a kernel/firmware pair that negotiated ABI v2 (MIB30 + DP_Arena).
+    #[allow(dead_code)]
+    pub fn with_abi_v2() -> Self {
+        let mut m = Self::new();
+        m.abi_v2 = true;
+        m.info.abi_version = CTL_ABI_VERSION_V2 as u32;
+        m.info.mib_read_mask = MIB_READ_MASK_V2;
+        m.info.mib_write_mask = MIB_WRITE_MASK_V2;
+        m.mibs.insert(30, 0x5632_0001);
+        m
+    }
 }
 
 impl Default for MockTransport {
@@ -310,12 +369,12 @@ impl NpuTransport for MockTransport {
     }
 
     fn get_mib(&mut self, idx: u32) -> Result<u32, String> {
-        check_mib_read(idx)?;
+        check_mib_read_abi(idx, clamp_abi_version(self.info.abi_version))?;
         Ok(*self.mibs.get(&idx).unwrap_or(&0))
     }
 
     fn set_mib(&mut self, idx: u32, val: u32) -> Result<(), String> {
-        check_mib_write(idx, val)?;
+        check_mib_write_abi(idx, val, clamp_abi_version(self.info.abi_version))?;
         self.mibs.insert(idx, val);
         self.info.generation = self.info.generation.wrapping_add(1);
         Ok(())
@@ -350,7 +409,8 @@ impl NpuTransport for MockTransport {
     }
 
     fn dram_write(&mut self, win: WrDramWindow, off: u32, data: &[u8]) -> Result<(), String> {
-        win.validate_write(off, data.len(), self.abi_v2)?;
+        let abi_v2 = self.abi_v2 || self.info.abi_version >= CTL_ABI_VERSION_V2 as u32;
+        win.validate_write(off, data.len(), abi_v2)?;
         let entry = self.wr_dram.entry(win as u32).or_default();
         let end = off as usize + data.len();
         if entry.len() < end {
@@ -395,5 +455,62 @@ mod tests {
         let whdr = CtlHeader::from_le_bytes(&wframe[..20]).unwrap();
         assert_eq!(whdr.payload_len, 16 + 64);
         assert!(whdr.validate(&wframe[20..]).is_ok());
+    }
+
+    #[test]
+    fn mock_abi_v1_v2_negotiation_mib30_and_dp_arena() {
+        // ABI v1 mock: MIB30 and DP_Arena stay rejected.
+        let mut v1 = MockTransport::new();
+        let info = v1.get_info().unwrap();
+        assert_eq!(info.abi_version, 1);
+        assert_eq!(info.mib_read_mask, MIB_READ_MASK);
+        assert!(v1.get_mib(30).is_err());
+        assert!(v1.set_mib(30, 0x5632_0001).is_err());
+        assert!(v1
+            .dram_write(WrDramWindow::DpArena, 0, &[0u8; 64])
+            .is_err());
+
+        // ABI v2 mock: MIB30 is open with magic/flag checks; DP_Arena accepts
+        // aligned in-range writes and rejects out-of-range / misaligned ones.
+        let mut v2 = MockTransport::with_abi_v2();
+        let info = v2.get_info().unwrap();
+        assert_eq!(info.abi_version, 2);
+        assert_eq!(info.mib_read_mask & MIB30_MASK, MIB30_MASK);
+        assert_eq!(info.mib_write_mask & MIB30_MASK, MIB30_MASK);
+        assert_eq!(v2.get_mib(30).unwrap(), 0x5632_0001);
+        v2.set_mib(30, 0x5632_0003).unwrap();
+        assert_eq!(v2.get_mib(30).unwrap(), 0x5632_0003);
+        v2.set_mib(30, 0x5632_0004).unwrap();
+        assert_eq!(v2.get_mib(30).unwrap(), 0x5632_0004);
+        v2.set_mib(30, 0x5632_0007).unwrap();
+        assert_eq!(v2.get_mib(30).unwrap(), 0x5632_0007);
+        assert!(v2.set_mib(30, 0xDEAD_0001).is_err());
+        assert!(v2.set_mib(30, 0x5632_0008).is_err());
+        assert!(v2.set_mib(30, 0).is_ok()); // explicit revoke to v1
+        // Blacklist and other MIBs stay denied under v2.
+        assert!(v2.get_mib(0).is_err());
+        assert!(v2.get_mib(14).is_err());
+        assert!(v2.get_mib(23).is_err());
+        assert!(v2.get_mib(31).is_err());
+        assert!(v2.set_mib(0, 0).is_err());
+        // DP_Arena 0x8404_0000..0x8414_0000, 64 B aligned.
+        assert!(v2
+            .dram_write(WrDramWindow::DpArena, 0, &[0u8; 64])
+            .is_ok());
+        assert!(v2
+            .dram_write(WrDramWindow::DpArena, 0x10_0000 - 64, &[0u8; 64])
+            .is_ok());
+        assert!(v2
+            .dram_write(WrDramWindow::DpArena, 0x10_0000, &[0u8; 64])
+            .is_err());
+        assert!(v2
+            .dram_write(WrDramWindow::DpArena, 8, &[0u8; 64])
+            .is_err());
+        assert!(v2
+            .dram_write(WrDramWindow::DpArena, 0, &[0u8; 32])
+            .is_err());
+        assert!(v2
+            .dram_write(WrDramWindow::DpArena, 0, &[0u8; 4096 + 64])
+            .is_err());
     }
 }

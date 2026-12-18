@@ -5,8 +5,8 @@
 //! and `npu-sram`.
 
 use npu_sram::{
-    align_up_32, BufferSramRegion, BUFFER_SRAM_BASE, BUFFER_SRAM_SIZE, BUFFER_SRAM_TAIL_140_OFF,
-    BUFFER_SRAM_TAIL_41_OFF, EAGLE_BUFFER_SRAM_BLOCKS,
+    align_up_32, buffer_sram_block_size, BufferSramRegion, BUFFER_SRAM_BASE, BUFFER_SRAM_SIZE,
+    BUFFER_SRAM_TAIL_140_OFF, BUFFER_SRAM_TAIL_41_OFF, EAGLE_BUFFER_SRAM_BLOCKS,
 };
 
 /// AN7581 PCIe 0/1/2 inbound window registers (`ClankerNPU/npu_regs.h:112-117`).
@@ -56,7 +56,13 @@ pub const EAGLE_TXDONE_MAX_ENTRIES: u32 = 512;
 pub const EAGLE_TXDONE_RING_BYTES: u32 = 0x2000;
 pub const EAGLE_TX_BUF_SLOT: u32 = 256;
 pub const EAGLE_TX_BUF_CLEAR_BYTES: u32 = 144;
-pub const EAGLE_TX_RING_ENTRIES: [u32; 2] = [512, 1_024];
+pub const EAGLE_TX_RING_ENTRIES: [u32; 2] = [1_024, 1_024];
+/// MT7996 `MT7996_HW_TOKEN_SIZE`: the NPU owns hardware TX tokens `0..8191`.
+/// Type 18 (token ring) and type 28 (token->WCID overlay) are sized to this
+/// exact slot count, and `npu_eagle_wifi::TX_TOKEN_COUNT` is shrunk to the
+/// same 8,192. Host SW tokens (`>= 8,192`, including jumbo ids 13,056..13,311)
+/// live outside NPU Buffer SRAM.
+pub const EAGLE_TX_TOKEN_SRAM_SLOTS: u32 = 8_192;
 pub const EAGLE_RRO_MAX_SESSION: u32 = 1_024;
 pub const EAGLE_RRO_PARTICULAR_SESSION: u32 = 1_024;
 pub const EAGLE_RRO_ADDR_ELEM_SLOTS: usize = 128;
@@ -67,17 +73,28 @@ pub const EAGLE_NPU_VERSION: u32 = (7u32 << 16) | 8;
 /// Maximum RX BufIDs fitting in Buffer SRAM Block 138 (`0x6000` B with 12 B header): `(0x6000 - 12) / 2 = 12_282`.
 pub const RX_BUFID_SRAM_CAPACITY: u32 = (0x6000 - 12) / 2;
 
-/// MT7996 Eagle PCIe window spans (`ClankerNPU/npu_wifi_eagle.c:1100-1101`).
-pub const EAGLE_RX0_WIN: u32 = 0x15020;
-pub const EAGLE_RX1_WIN: u32 = 0x0C020;
+/// MT7996 Eagle PCIe window spans. `EAGLE_RX0_WIN` is the offset of RX1
+/// (`RRO_BAND2`) inside type 1; it ends the PCIe0 window. `EAGLE_RX1_WIN`
+/// is the span of the PCIe2 window starting at RX1.
+///
+/// Plan 2 window reorder: PCIe0 owns rx0, tx0, tx1, pg0..2 and ind
+/// (`[0x00000, 0x1B020)`), while PCIe2 owns only rx1 (`[0x1B020, 0x1F040)`).
+/// The window sum is exactly the 0x1F040 type-1 PCIE_DESC_BLOCK, so the
+/// historical `EAGLE_RX1_WIN = 0x0C020` 16 KiB overrun is gone.
+pub const EAGLE_RX0_WIN: u32 = 0x1B020;
+pub const EAGLE_RX1_WIN: u32 = 0x04020;
 /// 29-bit physical/bus address mask used by AN7581 PCIe windows & `GET_WAIT_RXDESC_BASE`.
 pub const EAGLE_BUS_ADDR_MASK: u32 = 0x1FFF_FFFF;
 
 /// MT7996 tri-band descriptor offsets inside SRAM block type 1 (`ClankerNPU/npu_wifi_eagle.c:223-226`).
 /// Indexed by `ring_id - 1` for `ring_id` in `1..=9`:
 /// 1=rx0, 2=rx1, 3=tx0, 4=tx1, 5=pg0 alias, 6=ind, 7=pg0, 8=pg1, 9=pg2.
+///
+/// Plan 2 reorder: rx0, tx0, tx1, pg0..2 and ind are packed contiguously for
+/// the PCIe0 window; rx1 (`RRO_BAND2`) is isolated at the tail for PCIe2.
+/// tx0 and tx1 are both 1024 entries after the type-1 +8 KiB expansion.
 pub const MT7996_RING_DESC_OFFSETS: [u32; 9] = [
-    0x00000, 0x15020, 0x06020, 0x19040, 0x08020, 0x0F020, 0x08020, 0x09020, 0x0B020,
+    0x00000, 0x1B020, 0x06020, 0x0A020, 0x0E020, 0x15020, 0x0E020, 0x0F020, 0x11020,
 ];
 
 /// Well-known Buffer SRAM `addr_type` IDs from `npu-sram` and `ClankerNPU/npu_sram.c`.
@@ -169,10 +186,10 @@ pub struct EagleSramMap {
 impl EagleSramMap {
     /// Canonical AN7581 Buffer SRAM layout derived from `npu-sram`.
     pub const fn default_an7581() -> Self {
-        // TX token pool block (type 18, 0x6800 B = 26,624 B) holds 13,056 normal u16 slots
-        // (12 + 26,112 = 26,124 B = 0x660C B <= 0x6800 B). The isolated 128-pair jumbo stack
-        // + 128-bit double-free bitmap (4 + 256 + 16 = 276 B = 0x114 B) lives in dedicated
-        // block type 31 (0x620 B aligned) so there is zero overlap with normal tokens or type 22 ICV error table.
+        // TX token pool block (type 18, 0x4020 B = 16,416 B) holds the 8,192
+        // hardware slots owned by the NPU (`12 + 8,192 * 2 = 0x400C B`).
+        // The retired jumbo stack (type 31) has no SRAM block, so
+        // `tx_jumbo_stack_base == 0` disables `alloc_jumbo`/`init_jumbo`.
         let tx_token_pool_base = sram_block_addr(sram_type::TX_TOKEN_POOL);
         let tx_jumbo_stack_base = sram_block_addr(sram_type::JUMBO_STACK_POOL);
         Self {
@@ -221,7 +238,6 @@ const _: () = {
     assert!(m.tx_stage_base[0] >= BUFFER_SRAM_BASE && m.tx_stage_base[0] < end);
     assert!(m.tx_stage_base[1] >= BUFFER_SRAM_BASE && m.tx_stage_base[1] < end);
     assert!(m.tx_token_pool_base >= BUFFER_SRAM_BASE && m.tx_token_pool_base < end);
-    assert!(m.tx_jumbo_stack_base >= BUFFER_SRAM_BASE && m.tx_jumbo_stack_base < end);
     assert!(m.icv_err_table >= BUFFER_SRAM_BASE && m.icv_err_table < end);
     assert!(m.txdone_ids_base >= BUFFER_SRAM_BASE && m.txdone_ids_base < end);
     assert!(m.msdu_pg_bitmap_base >= BUFFER_SRAM_BASE && m.msdu_pg_bitmap_base < end);
@@ -233,18 +249,43 @@ const _: () = {
     assert!(TDMA_TX_RING0_DESCS * 32 == 0x10000);
     assert!(m.rx_bufid_pool_base >= BUFFER_SRAM_BASE && m.rx_bufid_pool_base < end);
     // Disjointness & L1 SER clear-span proofs:
-    // - normal token pool (0x660E B) does not touch ICV table,
-    // - 128-pair jumbo stack + 128-bit bitmap (0x114 B) fits strictly inside block type 31 (0x620 B),
+    // - normal token pool (12 B header + 8,192 x u16 = 0x400C B) fits block type 18 (0x4020 B)
+    //   and does not touch the ICV table,
+    // - type 31 jumbo stack is retired (`sram_block_addr(31) == 0`),
     // - TX staging rings (type 16/17) hold 512 x 16 B = 0x2000 B each without overlapping,
-    // - TX buf_state (type 28) holds TX_TOKEN_COUNT x u16 = 0x6800 B without touching MSDU PG bitmap.
-    assert!(m.tx_token_pool_base + 0x660E <= m.icv_err_table);
-    assert!(m.tx_jumbo_stack_base >= m.icv_err_table + 0x1020);
-    assert!(
-        m.tx_jumbo_stack_base + npu_eagle_wifi::TxTokenPool::JUMBO_REGION_BYTES
-            <= m.tx_jumbo_stack_base + align_up_32(0x601)
-    );
+    // - TX buf_state (type 28) holds 8,192 x u16 = 0x4000 B without touching MSDU PG bitmap.
+    assert!(m.tx_token_pool_base + 12 + EAGLE_TX_TOKEN_SRAM_SLOTS * 2 <= m.tx_token_pool_base + 0x4020);
+    assert!(m.tx_token_pool_base + 0x4020 <= m.icv_err_table);
+    assert!(m.tx_jumbo_stack_base == 0);
     assert!(m.tx_stage_base[0] + 512 * 16 <= m.tx_stage_base[1]);
     assert!(m.tx_stage_base[1] + 512 * 16 <= m.tx_token_pool_base);
-    assert!(m.tx_buf_state_base + npu_eagle_wifi::TX_TOKEN_COUNT * 2 <= m.msdu_pg_bitmap_base);
+    assert!(
+        m.tx_buf_state_base + EAGLE_TX_TOKEN_SRAM_SLOTS * 2 <= m.msdu_pg_bitmap_base
+    );
     assert!(m.rx_bufid_pool_base + 12 + RX_BUFID_SRAM_CAPACITY * 2 <= m.sta_q41_base);
+};
+
+const _: () = {
+    // Plan 2 PCIe descriptor-window proof: every ring fits the expanded
+    // 0x1F040 type-1 block, tx1 is inside the PCIe0 window and rx1 is the
+    // only ring in the PCIe2 window.
+    let o = MT7996_RING_DESC_OFFSETS;
+    let desc_block = match buffer_sram_block_size(sram_type::PCIE_DESC_BLOCK) {
+        Some(sz) => sz,
+        None => 0,
+    };
+    assert!(desc_block == 0x1F040);
+    assert!(EAGLE_RX0_WIN == o[1]);
+    assert!(EAGLE_RX0_WIN + EAGLE_RX1_WIN == desc_block);
+    assert!(o[0] == 0);
+    assert!(o[0] + EAGLE_RX0_MAX_ENTRIES * 16 <= o[2]);
+    assert!(o[2] + EAGLE_TX_RING_ENTRIES[0] * 16 == o[3]);
+    assert!(o[3] + EAGLE_TX_RING_ENTRIES[1] * 16 == o[6]);
+    assert!(o[6] + EAGLE_MSDU_PG_MAX_SIZES[0] * 16 == o[7]);
+    assert!(o[7] + EAGLE_MSDU_PG_MAX_SIZES[1] * 16 == o[8]);
+    assert!(o[8] + EAGLE_MSDU_PG_MAX_SIZES[2] * 16 == o[5]);
+    assert!(o[5] + EAGLE_RX0_MAX_ENTRIES * 16 == o[1]);
+    assert!(o[3] + EAGLE_TX_RING_ENTRIES[1] * 16 <= EAGLE_RX0_WIN);
+    assert!(o[1] + EAGLE_RX1_MAX_ENTRIES * 16 <= desc_block);
+    assert!(o[4] == o[6]);
 };

@@ -35,6 +35,8 @@ CHECK_FAIL=0
 CHECK_WARN=0
 BOARD=""
 FT_OUT=""
+DAE_OFFLOAD_MARK="0x40000000"
+DAE_OFFLOAD_MASK="0x40000000"
 
 usage() {
 	cat <<'EOF'
@@ -47,8 +49,9 @@ firewall UCI. No mtd/flash partition access is performed.
 Commands:
   check [--lan IFACE] [--wan IFACE] [--strict]
       Verify board, dae process, tc clsact ingress, UCI fw4 offload settings,
-      PPPoE hotplug include, fw4 flowtable membership/flags, PPE debugfs and
-      shaper/qdisc conflicts. --strict makes warnings fail the check.
+      PPPoE hotplug include, fw4 flowtable membership/flags, the dae ct/meta
+      mark gated offload rule, PPE debugfs and shaper/qdisc conflicts.
+      --strict makes warnings fail the check.
 
   hotplug [--lan IFACE] [--wan IFACE]
       Hotplug-safe guard. On relevant fw4/PPPoE events it verifies that the
@@ -56,9 +59,13 @@ Commands:
       the existing /etc/hotplug.d/firewall/54-pppoe-flowtable helper and logs.
       It never installs a second copy of that helper.
 
-  enable [--no-reload] [--persist]
+  enable [--no-reload] [--persist] [--l2-intercept] [--offload-mark HEX] [--offload-mask HEX]
       Idempotently enable firewall flow_offloading + flow_offloading_hw and
-      the fw4 PPPoE flowtable include, stage firewall UCI in RAM, reload fw4.
+      the fw4 PPPoE flowtable include, enable dae_guard mark-gated offload,
+      stage firewall UCI in RAM, reload fw4 and flush conntrack.
+      --l2-intercept sets dae_l2_intercept=1 and bridge_flow_offloading=0.
+      --offload-mark/--offload-mask set the positive direct-flow allow-list
+      (default 0x40000000/0x40000000, validated as 32-bit values).
       --persist commits firewall UCI to /etc/config/firewall (Flash-backed);
       without it the staged changes are runtime-only and vanish on reboot.
 
@@ -70,6 +77,13 @@ Commands:
   flush-conntrack [--source CIDR]
       Flush all conntrack entries, or only entries sourced from an IPv4 CIDR.
       This is the documented way to drop sticky DIRECT flowtable entries.
+
+  refresh
+      Flush conntrack and reload fw4 to refresh affected flowtable/PPE offload
+      entries after dae rules are reloaded.
+
+  reload-dae
+      Alias of refresh for dae rule reload hooks.
 
   status
       Print a concise key=value summary.
@@ -86,6 +100,26 @@ EOF
 
 uci_get() {
 	uci -q get "$1" 2>/dev/null || true
+}
+
+valid_mark_spec() {
+	local spec="$1" mark mask mv mk
+	[ -n "$spec" ] || return 1
+	case "$spec" in
+	!*) return 1 ;;
+	esac
+	mark="${spec%%/*}"
+	case "$spec" in
+	*/*) mask="${spec#*/}" ;;
+	*) mask="" ;;
+	esac
+	mv="$(npu_u32_value "$mark")" || return 1
+	if [ -n "$mask" ]; then
+		mk="$(npu_u32_value "$mask")" || return 1
+		[ "$mk" -ne 0 ] || return 1
+		[ $((mv & ~mk)) -eq 0 ] || return 1
+	fi
+	return 0
 }
 
 detect_board() {
@@ -206,16 +240,32 @@ check_uci() {
 	else
 		fail "firewall.@defaults[0].flow_offloading_hw is '${npu_hw:-unset}', expected 1"
 	fi
-	case "$BOARD" in
-	gemtek,xr1710g*)
-		npu_bridge=$(uci_get 'firewall.@defaults[0].bridge_flow_offloading')
-		if [ "$npu_bridge" = "1" ]; then
-			pass "firewall.@defaults[0].bridge_flow_offloading=1"
+	npu_bridge=$(uci_get 'firewall.@defaults[0].bridge_flow_offloading')
+	npu_l2=$(uci_get 'firewall.@defaults[0].dae_l2_intercept')
+	if [ "$npu_l2" = "1" ]; then
+		if [ "$npu_bridge" = "0" ]; then
+			pass "dae L2 intercept enabled with bridge_flow_offloading=0"
 		else
-			warn "bridge_flow_offloading is '${npu_bridge:-unset}', expected 1 on XR1710G"
+			fail "dae_l2_intercept=1 requires bridge_flow_offloading=0 (got '${npu_bridge:-unset}')"
 		fi
-		;;
-	esac
+	elif [ "$npu_bridge" = "1" ]; then
+		pass "firewall.@defaults[0].bridge_flow_offloading=1"
+	else
+		warn "bridge_flow_offloading is '${npu_bridge:-unset}', expected 1 on XR1710G"
+	fi
+	npu_dae_guard=$(uci_get 'firewall.@defaults[0].dae_guard')
+	if [ "$npu_dae_guard" = "1" ]; then
+		pass "dae mark-gated fw4 offload is enabled (firewall.@defaults[0].dae_guard=1)"
+		npu_mark=$(uci_get 'firewall.@defaults[0].dae_offload_mark')
+		npu_mask=$(uci_get 'firewall.@defaults[0].dae_offload_mask')
+		[ -n "$npu_mark" ] || npu_mark="$DAE_OFFLOAD_MARK"
+		[ -n "$npu_mask" ] || npu_mask="$DAE_OFFLOAD_MASK"
+		if valid_mark_spec "$npu_mark/$npu_mask"; then
+			pass "dae offload mark/mask spec is valid ($npu_mark/$npu_mask)"
+		else
+			fail "invalid dae offload mark/mask spec ($npu_mark/$npu_mask)"
+		fi
+	fi
 
 	npu_is_pppoe=0
 	case "$WAN_IFACE" in
@@ -286,6 +336,30 @@ check_flowtable() {
 		pass "flowtable ft includes WAN device $WAN_IFACE"
 	else
 		fail "flowtable ft does not include WAN device $WAN_IFACE"
+	fi
+	npu_dae_guard=$(uci_get 'firewall.@defaults[0].dae_guard')
+	if [ "$npu_dae_guard" = "1" ]; then
+		if npu_fw_forward=$(nft list chain inet fw4 forward 2>/dev/null) &&
+			printf '%s\n' "$npu_fw_forward" |
+			grep -Eq '(meta|ct) mark & [^;]*== [^;]*flow offload @ft' &&
+			! printf '%s\n' "$npu_fw_forward" |
+			grep -Eq '(meta|ct) mark & [^;]*!= [^;]*flow offload @ft'; then
+			pass "fw4 forward offload is gated by positive dae ct/meta mark allow-list"
+		else
+			fail "dae_guard=1 but fw4 forward lacks positive ct/meta mark allow-list gating"
+		fi
+		npu_bridge=$(uci_get 'firewall.@defaults[0].bridge_flow_offloading')
+		if [ "$npu_bridge" = "1" ]; then
+			if npu_fw_bridge=$(nft list chain bridge fw4_bridge forward 2>/dev/null) &&
+				printf '%s\n' "$npu_fw_bridge" |
+				grep -Eq '(meta|ct) mark & [^;]*== [^;]*flow offload @ft' &&
+				! printf '%s\n' "$npu_fw_bridge" |
+				grep -Eq '(meta|ct) mark & [^;]*!= [^;]*flow offload @ft'; then
+				pass "bridge fw4_bridge forward offload is gated by positive dae mark allow-list"
+			else
+				fail "dae_guard=1 with bridge_flow_offloading=1 but bridge chain lacks positive mark gating"
+			fi
+		fi
 	fi
 }
 
@@ -410,17 +484,50 @@ reload_firewall() {
 	fi
 }
 
+flush_conntrack_best_effort() {
+	[ -z "$NPU_SYSROOT" ] || return 0
+	if npu_have conntrack; then
+		conntrack -F 2>/dev/null || true
+		npu_info "conntrack table flushed after firewall reload"
+	fi
+}
+
 cmd_enable() {
 	NO_RELOAD=0
 	PERSIST=0
+	L2_INTERCEPT=0
+	OFFLOAD_MARK="$DAE_OFFLOAD_MARK"
+	OFFLOAD_MASK="$DAE_OFFLOAD_MASK"
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--no-reload) NO_RELOAD=1; shift ;;
 		--persist) PERSIST=1; shift ;;
+		--l2-intercept) L2_INTERCEPT=1; shift ;;
+		--offload-mark)
+			[ $# -ge 2 ] || npu_usage_error "--offload-mark requires a value"
+			OFFLOAD_MARK="$2"
+			shift 2
+			;;
+		--offload-mark=*)
+			OFFLOAD_MARK="${1#*=}"
+			shift
+			;;
+		--offload-mask)
+			[ $# -ge 2 ] || npu_usage_error "--offload-mask requires a value"
+			OFFLOAD_MASK="$2"
+			shift 2
+			;;
+		--offload-mask=*)
+			OFFLOAD_MASK="${1#*=}"
+			shift
+			;;
 		-h | --help) usage; exit 0 ;;
 		*) npu_usage_error "unknown option for enable: $1" ;;
 		esac
 	done
+	if ! valid_mark_spec "$OFFLOAD_MARK/$OFFLOAD_MASK"; then
+		npu_usage_error "invalid --offload-mark/--offload-mask spec (need 32-bit value and non-zero mask covering mark bits)"
+	fi
 	npu_require_root
 	npu_require_cmd uci
 	lock_runtime
@@ -432,9 +539,22 @@ cmd_enable() {
 	fi
 	uci set 'firewall.@defaults[0].flow_offloading=1'
 	uci set 'firewall.@defaults[0].flow_offloading_hw=1'
-	case "$BOARD" in
-	gemtek,xr1710g*) uci set 'firewall.@defaults[0].bridge_flow_offloading=1' ;;
-	esac
+	uci set 'firewall.@defaults[0].dae_guard=1'
+	uci set "firewall.@defaults[0].dae_offload_mark=$OFFLOAD_MARK"
+	uci set "firewall.@defaults[0].dae_offload_mask=$OFFLOAD_MASK"
+	npu_l2=$(uci_get 'firewall.@defaults[0].dae_l2_intercept')
+	if [ "$L2_INTERCEPT" = "1" ]; then
+		npu_l2=1
+	fi
+	if [ "$npu_l2" = "1" ]; then
+		uci set 'firewall.@defaults[0].dae_l2_intercept=1'
+		uci set 'firewall.@defaults[0].bridge_flow_offloading=0'
+	else
+		uci set 'firewall.@defaults[0].dae_l2_intercept=0'
+		case "$BOARD" in
+		gemtek,xr1710g*) uci set 'firewall.@defaults[0].bridge_flow_offloading=1' ;;
+		esac
+	fi
 	if [ -z "$npu_existing_path" ]; then
 		uci set 'firewall.pppoe_flowtable=include'
 		uci set 'firewall.pppoe_flowtable.type=script'
@@ -452,6 +572,7 @@ cmd_enable() {
 	fi
 	if [ "$NO_RELOAD" = "0" ]; then
 		reload_firewall
+		flush_conntrack_best_effort
 	fi
 	npu_info "Path A fw4 hardware offload configuration enabled"
 }
@@ -480,6 +601,21 @@ cmd_disable() {
 		reload_firewall
 	fi
 	npu_info "Path A hardware offload disabled; software flow offloading remains configured"
+}
+
+cmd_refresh() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-h | --help) usage; exit 0 ;;
+		*) npu_usage_error "unknown option for refresh: $1" ;;
+		esac
+	done
+	npu_require_root
+	npu_require_cmd conntrack
+	lock_runtime
+	conntrack -F
+	reload_firewall
+	npu_info "conntrack flushed and fw4 flowtable/PPE offload refreshed"
 }
 
 cmd_flush_conntrack() {
@@ -524,6 +660,16 @@ flowtable_has_wan() {
 cmd_hotplug() {
 	npu_want_iface="${NPU_DAE_GUARD_IFACE:-wan}"
 	case "${ACTION:-}" in
+	dae-reload)
+		if npu_have conntrack; then
+			conntrack -F >/dev/null 2>&1 || true
+		fi
+		if [ -z "$NPU_SYSROOT" ]; then
+			reload_firewall
+		fi
+		log_info "dae-reload: conntrack flushed and fw4 flowtable/PPE offload refreshed"
+		exit 0
+		;;
 	"" | includes | reload | start | restart) ;;
 	ifup | ifupdate)
 		if [ -n "${INTERFACE:-}" ] && [ "$INTERFACE" != "$npu_want_iface" ]; then
@@ -651,6 +797,12 @@ main() {
 		;;
 	disable)
 		cmd_disable "$@"
+		;;
+	refresh)
+		cmd_refresh "$@"
+		;;
+	reload-dae)
+		cmd_refresh "$@"
 		;;
 	flush-conntrack)
 		cmd_flush_conntrack "$@"

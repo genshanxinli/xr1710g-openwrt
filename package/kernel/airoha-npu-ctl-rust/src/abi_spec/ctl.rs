@@ -13,6 +13,20 @@ pub const CTL_HDR_MAGIC: u32 = 0x5852_4E50;
 /// Active ABI v1 protocol version.
 pub const CTL_ABI_VERSION_V1: u16 = 1;
 
+/// ABI v2 protocol version (backward compatible: v1 requests remain valid).
+///
+/// v2 opens exactly one additional MIB register (`MIB30` `NPU_MIB_V2_EXT`
+/// negotiation) and the 1 MiB `DP_ArenaV2` controlled write window.
+pub const CTL_ABI_VERSION_V2: u16 = 2;
+
+/// Highest ABI version implemented by this specification crate.
+pub const CTL_ABI_VERSION_MAX: u16 = CTL_ABI_VERSION_V2;
+
+/// Whether `version` is an ABI version known to this specification crate.
+pub const fn is_supported_abi_version(version: u16) -> bool {
+    version == CTL_ABI_VERSION_V1 || version == CTL_ABI_VERSION_V2
+}
+
 /// Maximum ioctl payload size for restricted mailbox commands.
 pub const CTL_MBOX_MAX_PAYLOAD: usize = 256;
 
@@ -182,10 +196,22 @@ impl CtlHeader {
     }
 
     /// Construct a valid header with computed CRC32 over 16-byte header + `payload`.
+    /// Defaults to ABI v1 so existing v1 clients keep their frozen wire image.
     pub const fn new(flags: u16, generation: u32, payload: &[u8]) -> Self {
+        Self::new_versioned(CTL_ABI_VERSION_V1, flags, generation, payload)
+    }
+
+    /// Construct a valid header carrying an explicit ABI version.
+    /// The version field is part of the CRC32 prefix, so it is fixed here.
+    pub const fn new_versioned(
+        version: u16,
+        flags: u16,
+        generation: u32,
+        payload: &[u8],
+    ) -> Self {
         let mut hdr = Self {
             magic: CTL_HDR_MAGIC,
-            version: CTL_ABI_VERSION_V1,
+            version,
             flags,
             generation,
             payload_len: payload.len() as u32,
@@ -195,12 +221,24 @@ impl CtlHeader {
         hdr
     }
 
-    /// Verify magic, version, payload length, and CRC32 over 16-byte header + `payload`.
+    /// Verify magic, payload length, and CRC32 over 16-byte header + `payload`
+    /// for ABI v1 (frozen default; v2 requires `validate_abi`).
     pub const fn validate(&self, payload: &[u8], max_payload: usize) -> Result<(), CtlError> {
+        self.validate_abi(payload, max_payload, CTL_ABI_VERSION_V1)
+    }
+
+    /// Verify magic, ABI version, payload length, and CRC32 over 16-byte
+    /// header + `payload` for the negotiated `abi_version` (1 or 2).
+    pub const fn validate_abi(
+        &self,
+        payload: &[u8],
+        max_payload: usize,
+        abi_version: u16,
+    ) -> Result<(), CtlError> {
         if self.magic != CTL_HDR_MAGIC {
             return Err(CtlError::BadMagic);
         }
-        if self.version != CTL_ABI_VERSION_V1 {
+        if !is_supported_abi_version(abi_version) || self.version != abi_version {
             return Err(CtlError::UnsupportedVersion);
         }
         if (self.payload_len as usize) > max_payload {
@@ -297,8 +335,30 @@ mod tests {
         bad_magic.magic = 0xDEAD_BEEF;
         assert_eq!(bad_magic.validate(&payload, 64), Err(CtlError::BadMagic));
 
+        // ABI v2 framing is validated only when the caller passes the
+        // negotiated version; the frozen v1 `validate` rejects it.
+        let v2 = CtlHeader::new_versioned(CTL_ABI_VERSION_V2, 0, 7, &payload);
+        assert_eq!(v2.version, 2);
+        assert_eq!(
+            v2.validate(&payload, 64),
+            Err(CtlError::UnsupportedVersion)
+        );
+        assert_eq!(v2.validate_abi(&payload, 64, CTL_ABI_VERSION_V2), Ok(()));
+        assert_eq!(
+            v2.validate_abi(&payload, 64, CTL_ABI_VERSION_V1),
+            Err(CtlError::UnsupportedVersion)
+        );
+        assert_ne!(v2.crc32, hdr.crc32);
+        // Editing a supported version without recomputing CRC must fail CRC32.
+        let mut tampered = v2;
+        tampered.version = CTL_ABI_VERSION_V1;
+        assert_eq!(
+            tampered.validate_abi(&payload, 64, CTL_ABI_VERSION_V1),
+            Err(CtlError::BadCrc32)
+        );
+
         let mut bad_ver = hdr;
-        bad_ver.version = 2;
+        bad_ver.version = 3;
         assert_eq!(
             bad_ver.validate(&payload, 64),
             Err(CtlError::UnsupportedVersion)

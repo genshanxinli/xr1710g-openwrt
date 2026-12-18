@@ -1,0 +1,111 @@
+From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Subject: [PATCH 992-55] net: netfilter: flowtable: propagate bidirectional DSCP to offloaded tuples
+
+Extend nft_flow_set_dscp() so both the triggering direction and the
+reverse tuple receive a valid DSCP and dscp_valid=1. The reverse tuple
+uses an optional DSCP carried in ct->mark (guarded by a configurable
+mask, read with READ_ONCE) or mirrors the triggering packet for
+symmetric rules, eliminating reverse-direction PPE FOE entries stuck at
+QID 0.
+
+Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+---
+--- a/net/netfilter/nft_flow_offload.c	2026-12-16 23:33:18.082699527 +0800
++++ b/net/netfilter/nft_flow_offload.c	2026-12-18 14:24:33.974495192 +0800
+@@ -24,27 +24,81 @@
+ 	struct nft_flowtable	*flowtable;
+ };
+ 
++static bool symmetric_dscp = true;
++module_param(symmetric_dscp, bool, 0644);
++MODULE_PARM_DESC(symmetric_dscp,
++		 "Propagate triggering packet DSCP to reverse flowtable tuple (default true)");
++
++#ifdef CONFIG_NF_CONNTRACK_MARK
++static unsigned int dscp_ctmark_mask;
++module_param(dscp_ctmark_mask, uint, 0644);
++MODULE_PARM_DESC(dscp_ctmark_mask,
++		 "Optional ct->mark bitmask carrying 6-bit DSCP for bidirectional flow offload (0 = disabled)");
++
++static unsigned int dscp_ctmark_valid_mask;
++module_param(dscp_ctmark_valid_mask, uint, 0644);
++MODULE_PARM_DESC(dscp_ctmark_valid_mask,
++		 "Optional ct->mark validity bitmask required to apply dscp_ctmark_mask");
++#endif
++
+ static void nft_flow_set_dscp(const struct nft_pktinfo *pkt,
++			      const struct nf_conn *ct,
+ 			      struct flow_offload *flow,
+ 			      enum ip_conntrack_dir dir)
+ {
+ 	struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
++	struct flow_offload_tuple *rev = &flow->tuplehash[!dir].tuple;
+ 	struct sk_buff *skb = pkt->skb;
++	u8 dscp = 0;
++	bool valid = false;
+ 
+ 	switch (skb->protocol) {
+ 	case htons(ETH_P_IP):
+-		tuple->dscp = FIELD_GET(INET_DSCP_MASK,
+-					ipv4_get_dsfield(ip_hdr(skb)));
+-		tuple->dscp_valid = 1;
++		dscp = FIELD_GET(INET_DSCP_MASK,
++				 ipv4_get_dsfield(ip_hdr(skb)));
++		valid = true;
+ 		break;
+ 	case htons(ETH_P_IPV6):
+-		tuple->dscp = FIELD_GET(INET_DSCP_MASK,
+-					ipv6_get_dsfield(ipv6_hdr(skb)));
+-		tuple->dscp_valid = 1;
++		dscp = FIELD_GET(INET_DSCP_MASK,
++				 ipv6_get_dsfield(ipv6_hdr(skb)));
++		valid = true;
+ 		break;
+ 	default:
+ 		break;
+ 	}
++
++#ifdef CONFIG_NF_CONNTRACK_MARK
++	{
++		unsigned int cmask = READ_ONCE(dscp_ctmark_mask);
++		unsigned int vmask = READ_ONCE(dscp_ctmark_valid_mask);
++
++		if (cmask && ct) {
++			u32 ctmark = READ_ONCE(ct->mark);
++
++			if (!vmask || (ctmark & vmask) == vmask) {
++				u8 mark_dscp = (u8)(((ctmark & cmask) >>
++						     __ffs(cmask)) & 0x3f);
++
++				tuple->dscp = valid && dscp ? dscp : mark_dscp;
++				tuple->dscp_valid = 1;
++				rev->dscp = mark_dscp;
++				rev->dscp_valid = 1;
++				return;
++			}
++		}
++	}
++#endif
++
++	if (!valid)
++		return;
++
++	tuple->dscp = dscp;
++	tuple->dscp_valid = 1;
++
++	if (READ_ONCE(symmetric_dscp)) {
++		rev->dscp = dscp;
++		rev->dscp_valid = 1;
++	}
+ }
+ 
+ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+@@ -278,7 +332,7 @@
+ 	if (!flow)
+ 		goto err_flow_alloc;
+ 
+-	nft_flow_set_dscp(pkt, flow, dir);
++	nft_flow_set_dscp(pkt, ct, flow, dir);
+ 
+ 	flow_offload_route_init(flow, &route);
+ 	if (tcph)

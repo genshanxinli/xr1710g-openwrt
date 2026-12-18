@@ -8,7 +8,21 @@ pub const NPU_EVT_MCAST_GROUP: &str = "airoha-npu-evt";
 
 pub const NPU_CTL_MAGIC: u32 = b'N' as u32;
 pub const CTL_HEADER_MAGIC: u32 = 0x5852_4E50; // "XRNP"
-pub const CTL_ABI_VERSION: u16 = 1;
+/// Frozen ABI v1 wire version (default for `CtlHeader::new`).
+pub const CTL_ABI_VERSION_V1: u16 = 1;
+/// ABI v2 wire version: adds MIB30 negotiation and DP_Arena writes.
+pub const CTL_ABI_VERSION_V2: u16 = 2;
+/// Highest ABI version supported by xr-box (printed by `--version`).
+pub const CTL_ABI_VERSION: u16 = CTL_ABI_VERSION_V2;
+
+/// Clamp a kernel-reported ABI version to the range xr-box can speak.
+pub fn clamp_abi_version(version: u32) -> u16 {
+    if version >= CTL_ABI_VERSION_V2 as u32 {
+        CTL_ABI_VERSION_V2
+    } else {
+        CTL_ABI_VERSION_V1
+    }
+}
 
 pub const IOCTL_NR_GET_MIB: u8 = 0x01;
 pub const IOCTL_NR_SET_MIB: u8 = 0x02;
@@ -63,10 +77,22 @@ impl CtlHeader {
     }
 
     /// Construct a valid header with computed CRC32 over 16-byte header + `payload`.
+    /// Defaults to ABI v1 so frozen v1 clients keep their wire image.
     pub fn new(flags: u16, generation: u32, payload: &[u8]) -> Self {
+        Self::new_versioned(CTL_ABI_VERSION_V1, flags, generation, payload)
+    }
+
+    /// Construct a valid header carrying an explicit ABI version (the version
+    /// field is covered by CRC32, so it must be fixed before computing it).
+    pub fn new_versioned(
+        version: u16,
+        flags: u16,
+        generation: u32,
+        payload: &[u8],
+    ) -> Self {
         let mut hdr = Self {
             magic: CTL_HEADER_MAGIC,
-            version: CTL_ABI_VERSION,
+            version,
             flags,
             generation,
             payload_len: payload.len() as u32,
@@ -105,7 +131,7 @@ impl CtlHeader {
         if self.magic != CTL_HEADER_MAGIC {
             return Err(format!("bad magic 0x{:08x}", self.magic));
         }
-        if self.version != CTL_ABI_VERSION {
+        if self.version != CTL_ABI_VERSION_V1 && self.version != CTL_ABI_VERSION_V2 {
             return Err(format!("unsupported version {}", self.version));
         }
         if self.payload_len as usize != payload.len() {
@@ -202,11 +228,14 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc32_update(0, data)
 }
 
-/// MIB access policy aligned with N0 `npu-abi-spec/src/mib.rs` (ABI v1).
+/// MIB access policy aligned with N0 `npu-abi-spec/src/mib.rs`.
 pub const MIB_RO_WHITELIST: &[u32] = &[13, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29];
 pub const MIB_WR_WHITELIST: &[u32] = &[13, 15, 18, 19, 22];
+/// ABI v2 adds exactly MIB30 (`NPU_MIB_V2_EXT` negotiation).
+pub const MIB_RO_WHITELIST_V2: &[u32] = &[13, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29, 30];
+pub const MIB_WR_WHITELIST_V2: &[u32] = &[13, 15, 18, 19, 22, 30];
 #[allow(dead_code)]
-pub const MIB_HARD_DENIED: &[u32] = &[0, 8, 9, 10, 11, 12, 14, 21, 23, 30];
+pub const MIB_HARD_DENIED: &[u32] = &[0, 8, 9, 10, 11, 12, 14, 21, 23];
 
 pub const MIB_READ_MASK: u32 = (1 << 13)
     | (1 << 15)
@@ -220,6 +249,43 @@ pub const MIB_READ_MASK: u32 = (1 << 13)
     | (1 << 28)
     | (1 << 29);
 pub const MIB_WRITE_MASK: u32 = (1 << 13) | (1 << 15) | (1 << 18) | (1 << 19) | (1 << 22);
+pub const MIB30_IDX: u32 = 30;
+pub const MIB30_MASK: u32 = 1 << MIB30_IDX;
+#[allow(dead_code)]
+pub const MIB_READ_MASK_V2: u32 = MIB_READ_MASK | MIB30_MASK;
+#[allow(dead_code)]
+pub const MIB_WRITE_MASK_V2: u32 = MIB_WRITE_MASK | MIB30_MASK;
+
+/// `MIB30` value layout: `[31:16]` magic `0x5632` ("V2"), `[15:0]` valid flags.
+pub const MIB30_V2_MAGIC: u32 = 0x5632;
+pub const MIB30_MAGIC_SHIFT: u32 = 16;
+pub const MIB30_MAGIC_MASK: u32 = 0xFFFF_0000;
+#[allow(dead_code)]
+pub const MIB30_FLAG_DP_ARENA_EN: u32 = 1 << 0;
+#[allow(dead_code)]
+pub const MIB30_FLAG_Q8_COALESCE_EN: u32 = 1 << 1;
+#[allow(dead_code)]
+pub const MIB30_FLAG_WIFI_RX_PPE_BYPASS: u32 = 1 << 2;
+pub const MIB30_VALID_FLAGS_MASK: u32 = 0x0000_0007;
+
+/// Validate a `MIB30` write value (`0` revokes ABI v2 and is allowed).
+pub fn validate_mib30_value(val: u32) -> Result<(), String> {
+    if val == 0 {
+        return Ok(());
+    }
+    if (val & MIB30_MAGIC_MASK) != (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT) {
+        return Err(format!(
+            "MIB30 write requires 0x5632xxxx magic, got 0x{val:08x}"
+        ));
+    }
+    let reserved = (val & 0x0000_FFFF) & !MIB30_VALID_FLAGS_MASK;
+    if reserved != 0 {
+        return Err(format!(
+            "MIB30 write has reserved flag bits: 0x{reserved:08x}"
+        ));
+    }
+    Ok(())
+}
 
 /// `MIB13` (NPU_MIB_AQM) bit layout matching N0 `npu-abi-spec/src/mib.rs`:
 ///   [31:24] magic = 0xA5
@@ -251,17 +317,39 @@ pub const fn decode_mib13_epoch(val: u32) -> u8 {
     ((val & AQM_MIB_EPOCH_MASK) >> AQM_MIB_EPOCH_SHIFT) as u8
 }
 
+#[allow(dead_code)]
 pub fn check_mib_read(idx: u32) -> Result<(), String> {
-    if MIB_RO_WHITELIST.contains(&idx) {
+    check_mib_read_abi(idx, CTL_ABI_VERSION_V1)
+}
+
+#[allow(dead_code)]
+pub fn check_mib_write(idx: u32, val: u32) -> Result<(), String> {
+    check_mib_write_abi(idx, val, CTL_ABI_VERSION_V1)
+}
+
+/// Read check for the negotiated ABI version (`MIB30` only under v2).
+pub fn check_mib_read_abi(idx: u32, abi_version: u16) -> Result<(), String> {
+    let v2 = abi_version >= CTL_ABI_VERSION_V2;
+    let list = if v2 { MIB_RO_WHITELIST_V2 } else { MIB_RO_WHITELIST };
+    if list.contains(&idx) {
         Ok(())
     } else {
-        Err(format!("MIB{idx} read denied by ABI v1 whitelist"))
+        Err(format!(
+            "MIB{idx} read denied by ABI v{} whitelist",
+            if v2 { 2 } else { 1 }
+        ))
     }
 }
 
-pub fn check_mib_write(idx: u32, val: u32) -> Result<(), String> {
-    if !MIB_WR_WHITELIST.contains(&idx) {
-        return Err(format!("MIB{idx} write denied by ABI v1 whitelist"));
+/// Write check for the negotiated ABI version (`MIB30` only under v2).
+pub fn check_mib_write_abi(idx: u32, val: u32, abi_version: u16) -> Result<(), String> {
+    let v2 = abi_version >= CTL_ABI_VERSION_V2;
+    let list = if v2 { MIB_WR_WHITELIST_V2 } else { MIB_WR_WHITELIST };
+    if !list.contains(&idx) {
+        return Err(format!(
+            "MIB{idx} write denied by ABI v{} whitelist",
+            if v2 { 2 } else { 1 }
+        ));
     }
     if idx == 13 {
         if (val & MIB13_MAGIC_MASK) != MIB13_MAGIC_VAL {
@@ -275,6 +363,9 @@ pub fn check_mib_write(idx: u32, val: u32) -> Result<(), String> {
                 "MIB13 write has non-zero reserved bits [15:6]: 0x{reserved:08x}"
             ));
         }
+    }
+    if idx == MIB30_IDX {
+        return validate_mib30_value(val);
     }
     Ok(())
 }
@@ -406,6 +497,16 @@ mod tests {
         let mut bad = dec;
         bad.crc32 ^= 1;
         assert!(bad.validate(&payload).is_err());
+
+        // ABI v2 header validates; flipping 2 -> 1 without recomputing CRC fails.
+        let mut v2 = CtlHeader::new_versioned(CTL_ABI_VERSION_V2, 0, 7, &payload);
+        assert_eq!(v2.version, 2);
+        assert!(v2.validate(&payload).is_ok());
+        v2.version = CTL_ABI_VERSION_V1;
+        assert!(v2.validate(&payload).is_err());
+        let mut v3 = CtlHeader::new(0, 7, &payload);
+        v3.version = 3;
+        assert!(v3.validate(&payload).is_err());
     }
 
     #[test]
@@ -428,6 +529,26 @@ mod tests {
         assert!(check_mib_write(13, 0xA500_0040).is_err()); // bit 6 reserved
         assert!(check_mib_write(13, 0xA500_00C0).is_err()); // bits 6..7 reserved
         assert!(check_mib_write(13, 0xA501_0101).is_err()); // bit 8 reserved
+
+        // ABI v2 opens exactly MIB30, with magic / flag validation.
+        assert_eq!(MIB_READ_MASK_V2, MIB_READ_MASK | MIB30_MASK);
+        assert_eq!(MIB_WRITE_MASK_V2, MIB_WRITE_MASK | MIB30_MASK);
+        assert!(check_mib_read_abi(30, CTL_ABI_VERSION_V1).is_err());
+        assert!(check_mib_write_abi(30, 0x5632_0001, CTL_ABI_VERSION_V1).is_err());
+        assert!(check_mib_read_abi(30, CTL_ABI_VERSION_V2).is_ok());
+        assert!(check_mib_write_abi(30, 0, CTL_ABI_VERSION_V2).is_ok());
+        assert!(check_mib_write_abi(30, 0x5632_0003, CTL_ABI_VERSION_V2).is_ok());
+        assert!(check_mib_write_abi(30, 0x5632_0004, CTL_ABI_VERSION_V2).is_ok());
+        assert!(check_mib_write_abi(30, 0x5632_0007, CTL_ABI_VERSION_V2).is_ok());
+        assert!(check_mib_write_abi(30, 0xDEAD_0001, CTL_ABI_VERSION_V2).is_err());
+        assert!(check_mib_write_abi(30, 0x5632_0008, CTL_ABI_VERSION_V2).is_err());
+        for idx in [0u32, 8, 9, 10, 11, 12, 14, 21, 23] {
+            assert!(check_mib_read_abi(idx, CTL_ABI_VERSION_V2).is_err());
+            assert!(check_mib_write_abi(idx, 0, CTL_ABI_VERSION_V2).is_err());
+        }
+        for idx in [13u32, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29] {
+            assert!(check_mib_read_abi(idx, CTL_ABI_VERSION_V2).is_ok());
+        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Deterministic, zero-fragmentation Buffer SRAM block allocator for AN7581.
 //!
-//! Grounded on `npu-sram`'s compile-time-verified 25-block / 5-region table
-//! (`487,008 B` used out of `491,520 B` total, with a strict 4 KiB top guard
-//! window `0x3E87_7000..0x3E87_8000` and `416 B` slack below the guard).
+//! Grounded on `npu-sram`'s compile-time-verified 24-block / 5-region table
+//! (`473,184 B` used out of `491,520 B` total, with a strict 4 KiB top guard
+//! window `0x3E87_7000..0x3E87_8000` and `14,240 B` slack below the guard).
 
 use npu_hal_iface::{CacheOps, HwMutexOps, MmioOps};
 use npu_sram::{
@@ -118,19 +118,19 @@ pub const fn verify_sram_layout(layout: &[SramBlockLayout]) -> bool {
     total_aligned == BUFFER_SRAM_EXPECTED_USED
 }
 const _: () = {
-    assert!(SRAM_BLOCK_COUNT == 25);
+    assert!(SRAM_BLOCK_COUNT == 24);
     assert!(SRAM_BLOCK_COUNT <= 32);
     assert!(BUFFER_SRAM_SIZE == 491_520);
     assert!(BUFFER_SRAM_GUARD == 4_096);
     assert!(BUFFER_SRAM_GUARD_BASE == 0x3E87_7000);
     assert!(verify_sram_layout(&SRAM_STATIC_LAYOUT));
-    assert!(SRAM_STATIC_LAYOUT[23].addr_type == 41);
-    assert!(SRAM_STATIC_LAYOUT[23].offset == BUFFER_SRAM_TAIL_41_OFF);
-    assert!(SRAM_STATIC_LAYOUT[23].offset == BUFFER_SRAM_TAIL_BASE_OFF);
-    assert!(SRAM_STATIC_LAYOUT[24].addr_type == 140);
-    assert!(SRAM_STATIC_LAYOUT[24].offset == BUFFER_SRAM_TAIL_140_OFF);
+    assert!(SRAM_STATIC_LAYOUT[22].addr_type == 41);
+    assert!(SRAM_STATIC_LAYOUT[22].offset == BUFFER_SRAM_TAIL_41_OFF);
+    assert!(SRAM_STATIC_LAYOUT[22].offset == BUFFER_SRAM_TAIL_BASE_OFF);
+    assert!(SRAM_STATIC_LAYOUT[23].addr_type == 140);
+    assert!(SRAM_STATIC_LAYOUT[23].offset == BUFFER_SRAM_TAIL_140_OFF);
 
-    let last_end = SRAM_STATIC_LAYOUT[24].offset + SRAM_STATIC_LAYOUT[24].aligned_size;
+    let last_end = SRAM_STATIC_LAYOUT[23].offset + SRAM_STATIC_LAYOUT[23].aligned_size;
     assert!(last_end == BUFFER_SRAM_EXPECTED_USED);
     assert!(BUFFER_SRAM_SIZE - last_end == BUFFER_SRAM_EXPECTED_FREE_BEFORE_GUARD);
     assert!(
@@ -429,17 +429,17 @@ mod tests {
             assert_eq!(alloc.alloc_or_lookup(block.addr_type), Ok(a));
         }
 
-        assert_eq!(alloc.allocated_count(), 25);
-        assert_eq!(alloc.allocated_bytes(), 487_008);
-        assert_eq!(alloc.free_bytes_before_guard(), 4_512);
-        assert_eq!(alloc.free_bytes_after_guard(), 416);
-        assert_eq!(alloc.lookup(41).unwrap().base_addr, BUFFER_SRAM_BASE + 0x6F060);
-        assert_eq!(alloc.lookup(140).unwrap().base_addr, BUFFER_SRAM_BASE + 0x75060);
+        assert_eq!(alloc.allocated_count(), 24);
+        assert_eq!(alloc.allocated_bytes(), 473_184);
+        assert_eq!(alloc.free_bytes_before_guard(), 18_336);
+        assert_eq!(alloc.free_bytes_after_guard(), 14_240);
+        assert_eq!(alloc.lookup(41).unwrap().base_addr, BUFFER_SRAM_BASE + 0x6BA60);
+        assert_eq!(alloc.lookup(140).unwrap().base_addr, BUFFER_SRAM_BASE + 0x71A60);
     }
     #[test]
     fn zero_fragmentation_free_and_realloc_cycle() {
         let mut alloc = BufferSramAllocator::new();
-        assert_eq!(alloc.alloc_all(), Ok(25));
+        assert_eq!(alloc.alloc_all(), Ok(24));
 
         let cycle = [1u16, 18, 129, 41, 140];
         let mut saved_bases = [0u32; 5];
@@ -449,14 +449,14 @@ mod tests {
             assert_eq!(alloc.lookup(t), None);
             assert_eq!(alloc.free(t), Err(SramAllocError::NotAllocated(t)));
         }
-        assert_eq!(alloc.allocated_count(), 20);
+        assert_eq!(alloc.allocated_count(), 19);
 
         for (i, &t) in cycle.iter().enumerate().rev() {
             let re = alloc.alloc(t).unwrap();
             assert_eq!(re.base_addr, saved_bases[i]);
         }
-        assert_eq!(alloc.allocated_count(), 25);
-        assert_eq!(alloc.allocated_bytes(), 487_008);
+        assert_eq!(alloc.allocated_count(), 24);
+        assert_eq!(alloc.allocated_bytes(), 473_184);
     }
     #[test]
     fn reject_invalid_unknown_oob_and_guard_violations() {

@@ -1,0 +1,409 @@
+From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Subject: [PATCH 992-53] net: airoha: fix dual-PPE setup, 6RD, HTB QoS teardown and PPE tuning
+
+Fix dual-PPE initialization/teardown and add PPE observability/tunables:
+
+- Program REG_UPDMEM_{DATA,CTRL} for every PPE instance and configure
+  REG_PPE_DFT_CPORT on all PPEs, including GDM4 in the gdm4_cdm1_qos path.
+- Add gdm4_ppe2 to optionally route the GDM4 LAN port through PPE2 for
+  dual-PPE 16K SRAM load balancing.
+- Add AIROHA_DEV_F_WAN_FROM_QOS so HTB teardown only undoes a QoS-owned
+  LAN->WAN promotion (or the temporary GDM4 CDM1 QoS mode) and never
+  downgrades a native WAN GDM3/GDM4 device. Refuse taking over a native
+  WAN role during HTB creation.
+- Call airoha_disable_qos_for_gdm34() under flow_offload_mutex from
+  airoha_tc_htb_destroy() only when it is safe to undo the QoS role.
+- Keep PPE_FLOW_CFG_IP6_6RD_MASK set in airoha_ppe_hw_init(), expose
+  ppe_bind_rate (0x1e) and ppe_bnd_age_tcp/udp (60 s) parameters while
+  keeping the non-L4 age fixed at 60, lower dual_window_ms to 3000 ms,
+  and expose refuse_shaper/refuse_vlan_v6/refuse_l2_dual/refuse_8021ad
+  counters in ppe/summary (including the CVLAN TPID rejection).
+
+Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-16 23:33:18.145840698 +0800
++++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-18 14:26:59.728435777 +0800
+@@ -32,11 +32,30 @@
+ MODULE_PARM_DESC(gdm4_cdm1_qos,
+ 		 "Attach GDM4 TX QoS to QDMA0/CDM1 without the GDM2 loopback");
+ 
++static bool gdm4_ppe2;
++module_param(gdm4_ppe2, bool, 0444);
++MODULE_PARM_DESC(gdm4_ppe2,
++		 "Route GDM4 (10G LAN) ingress traffic to PPE2 to balance dual-PPE SRAM");
++
+ bool airoha_gdm4_cdm1_qos_enabled(void)
+ {
+ 	return gdm4_cdm1_qos;
+ }
+ 
++static u32 airoha_gdm_default_ppe_port(struct airoha_gdm_dev *dev)
++{
++	struct airoha_eth *eth = dev->eth;
++
++	if (!airoha_ppe_is_enabled(eth, 1))
++		return FE_PSE_PORT_PPE1;
++
++	if (!airoha_is_lan_gdm_dev(dev) ||
++	    (dev->port->id == AIROHA_GDM4_IDX && gdm4_ppe2))
++		return FE_PSE_PORT_PPE2;
++
++	return FE_PSE_PORT_PPE1;
++}
++
+ static void airoha_update_tx_hash_key(struct airoha_eth *eth)
+ {
+ 	bool htb_active = false;
+@@ -2784,9 +2803,7 @@
+ 	airoha_dev_set_xmit_frame_size(netdev);
+ 	port->users++;
+ 
+-	if (!airoha_is_lan_gdm_dev(dev) &&
+-	    airoha_ppe_is_enabled(qdma->eth, 1))
+-		pse_port = FE_PSE_PORT_PPE2;
++	pse_port = airoha_gdm_default_ppe_port(dev);
+ 	airoha_set_gdm_port_fwd_cfg(qdma->eth, REG_GDM_FWD_CFG(port->id),
+ 				    pse_port);
+ 
+@@ -2975,7 +2992,7 @@
+ 	struct net_device *netdev = netdev_from_priv(dev);
+ 	struct airoha_qdma *cur_qdma, *qdma;
+ 	struct airoha_eth *eth = dev->eth;
+-	int i, ppe_id;
++	int i;
+ 
+ 	/* QDMA0 is used for lan ports while QDMA1 is used for WAN ports */
+ 	qdma = &eth->qdma[!airoha_is_lan_gdm_dev(dev)];
+@@ -2991,8 +3008,8 @@
+ 	qdma->users++;
+ 	synchronize_rcu();
+ 
+-	ppe_id = !airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1);
+-	airoha_ppe_set_cpu_port(dev, ppe_id, airoha_get_fe_port(dev));
++	for (i = 0; i < eth->soc->num_ppe; i++)
++		airoha_ppe_set_cpu_port(dev, i, airoha_get_fe_port(dev));
+ 
+ 	/* Seed qos_stats baselines with the new QDMA block's current
+ 	 * counter values to avoid a spurious spike on the first stats
+@@ -4393,16 +4410,26 @@
+ 		if (netif_running(netdev))
+ 			airoha_set_gdm_port_fwd_cfg(dev->eth,
+ 						    REG_GDM_FWD_CFG(port->id),
+-						    FE_PSE_PORT_PPE1);
++						    airoha_gdm_default_ppe_port(dev));
+ 		return;
+ 	}
+ 
++	if (airoha_is_lan_gdm_dev(dev))
++		return;
++
++	/* Only undo a WAN role that was created for QoS loopback; a
++	 * native WAN GDM3/GDM4 must keep its role across HTB teardown.
++	 */
++	if (!test_bit(AIROHA_DEV_F_WAN_FROM_QOS, &dev->flags))
++		return;
++
+ 	err = airoha_disable_gdm2_loopback(dev);
+ 	if (err)
+ 		netdev_warn(netdev,
+ 			    "failed disabling GDM2 loopback: %d\n", err);
+ 
+ 	clear_bit(AIROHA_DEV_F_WAN, &dev->flags);
++	clear_bit(AIROHA_DEV_F_WAN_FROM_QOS, &dev->flags);
+ 	airoha_dev_set_qdma(dev);
+ 	airoha_dev_set_xmit_frame_size(netdev);
+ 
+@@ -4411,7 +4438,7 @@
+ 	if (netif_running(netdev))
+ 		airoha_set_gdm_port_fwd_cfg(dev->eth,
+ 					    REG_GDM_FWD_CFG(port->id),
+-					    FE_PSE_PORT_PPE1);
++					    airoha_gdm_default_ppe_port(dev));
+ }
+ 
+ static int airoha_enable_qos_for_gdm34(struct net_device *netdev,
+@@ -4447,6 +4474,9 @@
+ 			goto cdm1_unlock;
+ 
+ 		airoha_dev_set_xmit_frame_size(netdev);
++		if (airoha_ppe_is_enabled(eth, 1))
++			airoha_ppe_set_cpu_port(dev, 1,
++						airoha_get_fe_port(dev));
+ 		if (netif_running(netdev)) {
+ 			pse_port = airoha_ppe_is_enabled(eth, 1) ?
+ 				   FE_PSE_PORT_PPE2 : FE_PSE_PORT_PPE1;
+@@ -4481,10 +4511,18 @@
+ 			err = -EBUSY;
+ 			goto error_unlock;
+ 		}
++		if (!test_bit(AIROHA_DEV_F_WAN_FROM_QOS,
++			      &wan_dev->flags)) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "WAN role is held by a native WAN device");
++			err = -EBUSY;
++			goto error_unlock;
++		}
+ 		airoha_disable_qos_for_gdm34(netdev_from_priv(wan_dev));
+ 	}
+ 
+ 	set_bit(AIROHA_DEV_F_WAN, &dev->flags);
++	set_bit(AIROHA_DEV_F_WAN_FROM_QOS, &dev->flags);
+ 	airoha_dev_set_qdma(dev);
+ 	err = airoha_enable_gdm2_loopback(dev);
+ 	if (err)
+@@ -4512,6 +4550,7 @@
+ 	airoha_disable_gdm2_loopback(dev);
+ error_disable_wan:
+ 	clear_bit(AIROHA_DEV_F_WAN, &dev->flags);
++	clear_bit(AIROHA_DEV_F_WAN_FROM_QOS, &dev->flags);
+ 	airoha_dev_set_qdma(dev);
+ error_unlock:
+ 	mutex_unlock(&flow_offload_mutex);
+@@ -4527,6 +4566,19 @@
+ 	for_each_set_bit(q, dev->qos_sq_bmap, AIROHA_NUM_QOS_CHANNELS)
+ 		airoha_tc_remove_htb_queue(netdev, q);
+ 
++	/* Only undo QoS-owned WAN promotion or the temporary GDM4 CDM1
++	 * QoS mode; never downgrade a native WAN GDM3/GDM4 device.
++	 */
++	if (test_bit(AIROHA_DEV_F_WAN_FROM_QOS, &dev->flags) ||
++	    (airoha_gdm4_cdm1_qos_enabled() &&
++	     dev->port->id == AIROHA_GDM4_IDX &&
++	     airoha_is_lan_gdm_dev(dev) &&
++	     test_bit(AIROHA_DEV_F_TX_QOS, &dev->flags))) {
++		mutex_lock(&flow_offload_mutex);
++		airoha_disable_qos_for_gdm34(netdev);
++		mutex_unlock(&flow_offload_mutex);
++	}
++
+ 	clear_bit(AIROHA_DEV_F_TX_QOS, &dev->flags);
+ 
+ 	return 0;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-16 23:33:18.143172338 +0800
++++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-18 12:41:11.682197126 +0800
+@@ -693,6 +693,7 @@
+ 
+ enum airoha_dev_flags {
+ 	AIROHA_DEV_F_WAN,
++	AIROHA_DEV_F_WAN_FROM_QOS,
+ 	AIROHA_DEV_F_TX_QOS,
+ 	/* Device holds an LRO reference on its QDMA. */
+ 	AIROHA_DEV_F_LRO,
+@@ -765,6 +766,10 @@
+ 	atomic_t bnd_l2;
+ 	atomic64_t commit_ok;
+ 	atomic64_t commit_fail;
++	atomic64_t refuse_shaper;
++	atomic64_t refuse_vlan_v6;
++	atomic64_t refuse_l2_dual;
++	atomic64_t refuse_8021ad;
+ 
+ 	struct dentry *debugfs_dir;
+ 	struct dentry *fe_debugfs_dir;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c	2026-12-16 23:33:18.143474803 +0800
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c	2026-12-18 12:41:11.690937227 +0800
+@@ -174,9 +174,27 @@
+ 			      __field_prep(FP_EGRESS_MTU_MASK(index), len));
+ }
+ 
++static unsigned int ppe_bind_rate = 0x1e;
++module_param(ppe_bind_rate, uint, 0444);
++MODULE_PARM_DESC(ppe_bind_rate,
++		 "PPE packet-per-second bind threshold (default 0x1e = 30 pps)");
++
++static unsigned int ppe_bnd_age_tcp = 60;
++module_param(ppe_bnd_age_tcp, uint, 0444);
++MODULE_PARM_DESC(ppe_bnd_age_tcp,
++		 "PPE bound TCP flow aging timeout in seconds (default 60)");
++
++static unsigned int ppe_bnd_age_udp = 60;
++module_param(ppe_bnd_age_udp, uint, 0444);
++MODULE_PARM_DESC(ppe_bnd_age_udp,
++		 "PPE bound UDP flow aging timeout in seconds (default 60)");
++
+ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ {
+ 	u32 sram_ppe_num_data_entries = airoha_ppe_get_sram_num_entries(ppe);
++	u32 bind_rate = clamp(ppe_bind_rate, 1U, 0xffffU);
++	u32 age_tcp = clamp(ppe_bnd_age_tcp, 1U, 0x7fffU);
++	u32 age_udp = clamp(ppe_bnd_age_udp, 1U, 0x7fffU);
+ 	struct airoha_eth *eth = ppe->eth;
+ 	int i, sram_num_stats_entries;
+ 
+@@ -195,12 +213,12 @@
+ 			      PPE_BIND_AGE0_DELTA_NON_L4 |
+ 			      PPE_BIND_AGE0_DELTA_UDP,
+ 			      FIELD_PREP(PPE_BIND_AGE0_DELTA_NON_L4, 60) |
+-			      FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP, 60));
++			      FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP, age_udp));
+ 		airoha_fe_rmw(eth, REG_PPE_BND_AGE1(i),
+ 			      PPE_BIND_AGE1_DELTA_TCP_FIN |
+ 			      PPE_BIND_AGE1_DELTA_TCP,
+ 			      FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP_FIN, 1) |
+-			      FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP, 60));
++			      FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP, age_tcp));
+ 
+ 		airoha_fe_rmw(eth, REG_PPE_TB_HASH_CFG(i),
+ 			      PPE_SRAM_TABLE_EN_MASK |
+@@ -231,12 +249,13 @@
+ 		airoha_fe_rmw(eth, REG_PPE_BIND_RATE(i),
+ 			      PPE_BIND_RATE_L2B_BIND_MASK |
+ 			      PPE_BIND_RATE_BIND_MASK,
+-			      FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK, 0x1e) |
+-			      FIELD_PREP(PPE_BIND_RATE_BIND_MASK, 0x1e));
++			      FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK,
++					 bind_rate) |
++			      FIELD_PREP(PPE_BIND_RATE_BIND_MASK, bind_rate));
+ 
+ 		airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
+-		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
+-				PPE_FLOW_CFG_IP6_6RD_MASK);
++		airoha_fe_set(eth, REG_PPE_PPE_FLOW_CFG(i),
++			      PPE_FLOW_CFG_IP6_6RD_MASK);
+ 	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+@@ -248,16 +267,15 @@
+ 
+ 		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
+ 			struct airoha_gdm_dev *dev = port->devs[j];
+-			int ppe_id;
++			int k;
+ 			u8 fport;
+ 
+ 			if (!dev)
+ 				continue;
+ 
+-			ppe_id = !airoha_is_lan_gdm_dev(dev) &&
+-				 airoha_ppe_is_enabled(eth, 1);
+ 			fport = airoha_get_fe_port(dev);
+-			airoha_ppe_set_cpu_port(dev, ppe_id, fport);
++			for (k = 0; k < eth->soc->num_ppe; k++)
++				airoha_ppe_set_cpu_port(dev, k, fport);
+ 			airoha_ppe_set_xmit_frame_size(dev);
+ 		}
+ 	}
+@@ -481,6 +499,7 @@
+ 				if ((type == PPE_PKT_TYPE_IPV4_DSLITE ||
+ 				     type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) &&
+ 				    data->vlan.num) {
++					atomic64_inc(&eth->ppe->refuse_vlan_v6);
+ 					dev_dbg_ratelimited(eth->dev,
+ 							    "ppe: refuse vlan-inserted uplink flow, type %d vlan %d\n",
+ 							    type, data->vlan.num);
+@@ -1257,7 +1276,7 @@
+ 
+ #define AIROHA_L2_DUAL_WINDOW_MIN_MS	1000U
+ #define AIROHA_L2_DUAL_WINDOW_MAX_MS	60000U
+-#define AIROHA_L2_DUAL_WINDOW_DEFAULT_MS	10000U
++#define AIROHA_L2_DUAL_WINDOW_DEFAULT_MS	3000U
+ 
+ static unsigned int dual_window_ms = AIROHA_L2_DUAL_WINDOW_DEFAULT_MS;
+ 
+@@ -1315,6 +1334,7 @@
+ 		ingress != e->ingress_dev_idx &&
+ 		time_before(now, e->ingress_stamp + window));
+ 	if (dual) {
++		atomic64_inc(&ppe->refuse_l2_dual);
+ 		hlist_for_each_entry_safe(f, n, &e->l2_flows,
+ 					  l2_subflow_node)
+ 			airoha_ppe_foe_remove_flow(ppe, f);
+@@ -1652,16 +1672,20 @@
+ 		struct flow_match_vlan match;
+ 
+ 		flow_rule_match_vlan(rule, &match);
+-		if (match.key->vlan_tpid == htons(ETH_P_8021AD))
++		if (match.key->vlan_tpid == htons(ETH_P_8021AD)) {
++			atomic64_inc(&eth->ppe->refuse_8021ad);
+ 			return -EOPNOTSUPP;
++		}
+ 	}
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
+ 		struct flow_match_vlan match;
+ 
+ 		flow_rule_match_cvlan(rule, &match);
+-		if (match.key->vlan_tpid != htons(ETH_P_8021Q))
++		if (match.key->vlan_tpid != htons(ETH_P_8021Q)) {
++			atomic64_inc(&eth->ppe->refuse_8021ad);
+ 			return -EOPNOTSUPP;
++		}
+ 	}
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
+@@ -1777,6 +1801,10 @@
+ 			/* Tunnel flows cannot push tags, and the entry has no
+ 			 * field for the 802.1ad outer TPID.
+ 			 */
++			if (act->vlan.proto == htons(ETH_P_8021AD)) {
++				atomic64_inc(&eth->ppe->refuse_8021ad);
++				return -EOPNOTSUPP;
++			}
+ 			if (data.vlan.num == 2 || tunnel ||
+ 			    act->vlan.proto != htons(ETH_P_8021Q))
+ 				return -EOPNOTSUPP;
+@@ -1812,9 +1840,12 @@
+ 	 * shaper (IFB/CAKE/police) is never exempted.
+ 	 */
+ 	if (airoha_ppe_cdm1_shaped_egress(eth, odev)) {
+-		if (airoha_ppe_ingress_is_shaped(odev, ingress_ifindex))
++		if (airoha_ppe_ingress_is_shaped(odev, ingress_ifindex)) {
++			atomic64_inc(&eth->ppe->refuse_shaper);
+ 			return -EOPNOTSUPP;
++		}
+ 	} else if (airoha_ppe_flow_is_shaped(odev, ingress_ifindex)) {
++		atomic64_inc(&eth->ppe->refuse_shaper);
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+@@ -2350,20 +2381,24 @@
+ {
+ 	struct airoha_gdm_port *port = dev->port;
+ 	struct airoha_eth *eth = dev->eth;
+-	u32 val;
++	u32 val_lo, val_hi;
++	int i;
++
++	val_lo = (addr[2] << 24) | (addr[3] << 16) | (addr[4] << 8) | addr[5];
++	val_hi = (addr[0] << 8) | addr[1];
+ 
+-	val = (addr[2] << 24) | (addr[3] << 16) | (addr[4] << 8) | addr[5];
+-	airoha_fe_wr(eth, REG_UPDMEM_DATA(0), val);
+-	airoha_fe_wr(eth, REG_UPDMEM_CTRL(0),
+-		     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
+-		     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
+-
+-	val = (addr[0] << 8) | addr[1];
+-	airoha_fe_wr(eth, REG_UPDMEM_DATA(0), val);
+-	airoha_fe_wr(eth, REG_UPDMEM_CTRL(0),
+-		     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
+-		     FIELD_PREP(PPE_UPDMEM_OFFSET_MASK, 1) |
+-		     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		airoha_fe_wr(eth, REG_UPDMEM_DATA(i), val_lo);
++		airoha_fe_wr(eth, REG_UPDMEM_CTRL(i),
++			     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
++			     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
++
++		airoha_fe_wr(eth, REG_UPDMEM_DATA(i), val_hi);
++		airoha_fe_wr(eth, REG_UPDMEM_CTRL(i),
++			     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
++			     FIELD_PREP(PPE_UPDMEM_OFFSET_MASK, 1) |
++			     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
++	}
+ }
+ 
+ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c	2026-12-16 23:33:18.114890297 +0800
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c	2026-12-18 12:37:09.490012966 +0800
+@@ -220,6 +220,10 @@
+ 	seq_printf(m, "ppe1_en: %d\n", airoha_ppe_is_enabled(eth, 1) ? 1 : 0);
+ 	seq_printf(m, "commit_ok: %lld\n", (long long)atomic64_read(&ppe->commit_ok));
+ 	seq_printf(m, "commit_fail: %lld\n", (long long)atomic64_read(&ppe->commit_fail));
++	seq_printf(m, "refuse_shaper: %lld\n", (long long)atomic64_read(&ppe->refuse_shaper));
++	seq_printf(m, "refuse_vlan_v6: %lld\n", (long long)atomic64_read(&ppe->refuse_vlan_v6));
++	seq_printf(m, "refuse_l2_dual: %lld\n", (long long)atomic64_read(&ppe->refuse_l2_dual));
++	seq_printf(m, "refuse_8021ad: %lld\n", (long long)atomic64_read(&ppe->refuse_8021ad));
+ 
+ 	return 0;
+ }

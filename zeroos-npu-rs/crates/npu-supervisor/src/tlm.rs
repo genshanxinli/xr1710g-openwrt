@@ -21,7 +21,8 @@ pub const TLM_HARTS: u32 = 8;
 pub const TLM_LANES: usize = 16;
 pub const TLM_BUCKETS: u32 = 16;
 pub const TLM_DROP_SLOTS: u32 = 24;
-pub const TLM_DEFAULT_CLOCK_HZ: u32 = 1_000_000_000;
+/// Default AN7581 NPU core clock frequency (800 MHz, matching `CycleCounter::cpu_clock_mhz()`).
+pub const TLM_DEFAULT_CLOCK_HZ: u32 = 800_000_000;
 pub const TLM_F_ENABLED: u32 = 1 << 0;
 pub const TLM_F_HIST_ENABLED: u32 = 1 << 1;
 pub const TLM_SLOTS_PER_LANE: usize = 64;

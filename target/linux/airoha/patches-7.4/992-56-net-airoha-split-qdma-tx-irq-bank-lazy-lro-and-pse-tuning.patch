@@ -1,0 +1,698 @@
+From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Subject: [PATCH 992-56] net: airoha: split QDMA TX IRQ bank, lazy LRO, and PSE tuning
+
+Frame Engine/QDMA concurrency and resource improvements:
+
+- Route QDMA TX completion interrupts (INT_TX_MASK and TX coherent masks)
+  to IRQ bank 1 by default, with qdma_tx_irq_bank1 fallback to bank 0.
+- Allocate the 8 LRO RX rings (qid 24..31) and their 16 KiB page pools
+  lazily when LRO is enabled, and free them on disable/teardown. Before
+  releasing descriptors or page pools, disable the hardware RX ring by
+  clearing REG_RX_RING_SIZE/REG_RX_RING_BASE with wmb() and MMIO readback,
+  then poll REG_RX_DMA_IDX until it is stable (with a bounded timeout)
+  before stopping IRQs/NAPI and draining software queues. Move LRO
+  teardown after phylink_stop() in ndo_stop() and keep wanted_features
+  consistent when LRO allocation fails. Clamp programmed RX coalescing
+  fields.
+- Raise AIROHA_PSE_NUM_PORTS to 11 and name CDM5 for pse_info. Explicitly
+  zero all CDM3 queues including q7. Allow CDM4 q0..1 reserve to be set via
+  pse_cdm4_rsv_pages (default 128, legacy 64, range 64..256) with a
+  shared-pool headroom clamp that falls back to 64 pages when the
+  headroom cannot cover 2 * PSE_QUEUE_RSV_PAGES.
+
+Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-18 15:35:16.195275815 +0800
++++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-18 15:35:16.196585334 +0800
+@@ -42,6 +42,21 @@
+ MODULE_PARM_DESC(gdm4_ppe2,
+ 		 "Route GDM4 (10G LAN) ingress traffic to PPE2 to balance dual-PPE SRAM");
+ 
++static bool qdma_tx_irq_bank1 = true;
++module_param(qdma_tx_irq_bank1, bool, 0444);
++MODULE_PARM_DESC(qdma_tx_irq_bank1,
++		 "Route QDMA TX completion IRQs to IRQ bank 1 instead of bank 0 (default: true)");
++
++static unsigned int pse_cdm4_rsv_pages = 128;
++module_param(pse_cdm4_rsv_pages, uint, 0444);
++MODULE_PARM_DESC(pse_cdm4_rsv_pages,
++		 "Static PSE OQ reserve pages for CDM4 q0..1 (default: 128, 64=legacy, range: 64..256)");
++
++static inline int airoha_qdma_tx_irq_bank_idx(void)
++{
++	return qdma_tx_irq_bank1 ? 1 : 0;
++}
++
+ bool airoha_gdm4_cdm1_qos_enabled(void)
+ {
+ 	return gdm4_cdm1_qos;
+@@ -458,23 +473,6 @@
+ 	return false;
+ }
+ 
+-static int airoha_count_lan_gdm_macs(struct airoha_eth *eth)
+-{
+-	struct device_node *np;
+-	int count = 0;
+-	u32 val;
+-
+-	for_each_available_child_of_node(eth->dev->of_node, np) {
+-		if (!of_device_is_compatible(np, "airoha,eth-mac"))
+-			continue;
+-		if (!of_property_read_u32(np, "reg", &val) &&
+-		    val != AIROHA_GDM2_IDX)
+-			count++;
+-	}
+-
+-	return count;
+-}
+-
+ static void airoha_fe_pse_ports_init(struct airoha_eth *eth)
+ {
+ 	int q;
+@@ -535,13 +533,36 @@
+ 	/* CDM2 */
+ 	airoha_pse_tune_port(eth, FE_PSE_PORT_CDM2,
+ 			     pse_port_weight[FE_PSE_PORT_CDM2]);
+-	/* CDM3 */
+-	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM3] - 1; q++)
++	/* CDM3 has no active consumer in this driver; clear all queues
++	 * explicitly, including q7, instead of relying on reset values.
++	 */
++	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM3]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM3, q, 0);
+-	/* CDM4 */
+-	for (q = 0; q < 2; q++)
+-		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+-					 pse_port_weight[FE_PSE_PORT_CDM4]);
++	/* CDM4: q0..1 carry 10G QDMA1 traffic; honor pse_cdm4_rsv_pages
++	 * capped against remaining PSE shared-pool headroom.
++	 */
++	{
++		u32 fq_limit = airoha_fe_get(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK);
++		u32 all_rsv = airoha_fe_get_pse_all_rsv(eth);
++		u32 orig_sum = 0, base_rsv, avail, weight;
++		u32 target = clamp_t(u32, pse_cdm4_rsv_pages,
++				     PSE_QUEUE_RSV_PAGES, 256);
++
++		for (q = 0; q < 2; q++)
++			orig_sum += airoha_fe_get_pse_queue_rsv_pages(eth,
++								      FE_PSE_PORT_CDM4,
++								      q);
++		base_rsv = all_rsv > orig_sum ? all_rsv - orig_sum : 0;
++		avail = fq_limit > base_rsv + 0x400 ?
++			fq_limit - base_rsv - 0x400 : 0;
++		if (avail < 2 * PSE_QUEUE_RSV_PAGES)
++			weight = PSE_QUEUE_RSV_PAGES;
++		else
++			weight = min_t(u32, target, avail / 2);
++		for (q = 0; q < 2; q++)
++			airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
++						 weight);
++	}
+ 	for (q = 4; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+ 					 pse_port_weight[FE_PSE_PORT_CDM4]);
+@@ -701,20 +722,31 @@
+ 	       (qdma->lro_users || (netdev->features & NETIF_F_LRO));
+ }
+ 
+-static void airoha_dev_lro_enable(struct airoha_gdm_dev *dev)
++static int airoha_qdma_lro_rings_alloc(struct airoha_qdma *qdma);
++static void airoha_qdma_lro_rings_free(struct airoha_qdma *qdma);
++
++static int airoha_dev_lro_enable(struct airoha_gdm_dev *dev)
+ {
+ 	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qdma_id = qdma - &eth->qdma[0];
+-	int i, lro_queue_index = 0;
++	int i, err, lro_queue_index = 0;
+ 
+ 	if (test_and_set_bit(AIROHA_DEV_F_LRO, &dev->flags))
+-		return;
++		return 0;
++
++	if (!qdma->lro_users) {
++		err = airoha_qdma_lro_rings_alloc(qdma);
++		if (err) {
++			clear_bit(AIROHA_DEV_F_LRO, &dev->flags);
++			return err;
++		}
++	}
+ 
+ 	qdma->lro_users++;
+ 
+ 	if (airoha_fe_lro_is_enabled(eth, qdma_id))
+-		return;
++		return 0;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		struct airoha_queue *q = &qdma->q_rx[i];
+@@ -723,7 +755,7 @@
+ 		if (!q->ndesc)
+ 			continue;
+ 
+-		if (!airoha_qdma_is_lro_queue(q))
++		if (!airoha_qdma_is_lro_qid(i))
+ 			continue;
+ 
+ 		size = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
+@@ -732,6 +764,8 @@
+ 					 size);
+ 		lro_queue_index++;
+ 	}
++
++	return 0;
+ }
+ 
+ static void airoha_dev_lro_disable(struct airoha_gdm_dev *dev)
+@@ -749,10 +783,10 @@
+ 	if (qdma->lro_users)
+ 		return;
+ 
+-	if (!airoha_fe_lro_is_enabled(eth, qdma_id))
+-		return;
++	if (airoha_fe_lro_is_enabled(eth, qdma_id))
++		airoha_fe_lro_disable(eth, qdma_id);
+ 
+-	airoha_fe_lro_disable(eth, qdma_id);
++	airoha_qdma_lro_rings_free(qdma);
+ }
+ 
+ static int airoha_fe_init(struct airoha_eth *eth)
+@@ -1445,50 +1479,62 @@
+ 	bool lro_q;
+ 
+ 	q->qdma = qdma;
+-	lro_q = airoha_qdma_is_lro_queue(q);
++	q->head = 0;
++	q->tail = 0;
++	q->queued = 0;
++	q->skb = NULL;
++	lro_q = airoha_qdma_is_lro_qid(qid);
+ 	/* XDP_TX hands page_pool buffers to the device with
+ 	 * DMA_BIDIRECTIONAL, keep the pool direction in sync on the queues
+ 	 * that may run XDP.  LRO queues never run XDP and stay RX-only.
+ 	 */
+ 	pp_params.dma_dir = lro_q ? DMA_FROM_DEVICE : DMA_BIDIRECTIONAL;
+ 
+-	q->entry = devm_kzalloc(eth->dev, ndesc * sizeof(*q->entry),
+-				GFP_KERNEL);
++	if (lro_q)
++		q->entry = kcalloc(ndesc, sizeof(*q->entry), GFP_KERNEL);
++	else
++		q->entry = devm_kzalloc(eth->dev, ndesc * sizeof(*q->entry),
++					GFP_KERNEL);
+ 	if (!q->entry)
+ 		return -ENOMEM;
+ 
+-	q->desc = dmam_alloc_coherent(eth->dev, ndesc * sizeof(*q->desc),
+-				      &dma_addr, GFP_KERNEL);
+-	if (!q->desc)
+-		return -ENOMEM;
++	if (lro_q)
++		q->desc = dma_alloc_coherent(eth->dev,
++					     ndesc * sizeof(*q->desc),
++					     &dma_addr, GFP_KERNEL);
++	else
++		q->desc = dmam_alloc_coherent(eth->dev,
++					      ndesc * sizeof(*q->desc),
++					      &dma_addr, GFP_KERNEL);
++	if (!q->desc) {
++		err = -ENOMEM;
++		goto err_free_entry;
++	}
++	q->desc_dma = dma_addr;
+ 
+ 	pp_params.order = lro_q ? AIROHA_LRO_PAGE_ORDER : 0;
+ 	pp_params.max_len = PAGE_SIZE << pp_params.order;
+ 
+ 	q->page_pool = page_pool_create(&pp_params);
+ 	if (IS_ERR(q->page_pool)) {
+-		int err = PTR_ERR(q->page_pool);
+-
++		err = PTR_ERR(q->page_pool);
+ 		q->page_pool = NULL;
+-		return err;
++		goto err_free_desc;
+ 	}
+ 
+ 	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
+-	q->ndesc = ndesc;
+ 	netif_napi_add_weight(qdma->napi_dev, &q->napi,
+ 			      airoha_qdma_rx_napi_poll, AIROHA_NAPI_WEIGHT);
+ 
+ 	err = xdp_rxq_info_reg(&q->xdp_rxq, qdma->napi_dev, qid,
+ 			       q->napi.napi_id);
+ 	if (err)
+-		return err;
++		goto err_del_napi;
+ 
+ 	err = xdp_rxq_info_reg_mem_model(&q->xdp_rxq, MEM_TYPE_PAGE_POOL,
+ 					 q->page_pool);
+-	if (err) {
+-		xdp_rxq_info_unreg(&q->xdp_rxq);
+-		return err;
+-	}
++	if (err)
++		goto err_unreg_xdp;
+ 
+ 	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
+ 	airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
+@@ -1507,9 +1553,33 @@
+ 		airoha_qdma_set(qdma, REG_RX_SCATTER_CFG(qid),
+ 				RX_RING_SG_EN_MASK);
+ 
++	/* Publish ndesc after queue state and HW registers are ready. */
++	WRITE_ONCE(q->ndesc, ndesc);
++	smp_wmb();
+ 	airoha_qdma_fill_rx_queue(q);
+ 
+ 	return 0;
++
++err_unreg_xdp:
++	xdp_rxq_info_unreg(&q->xdp_rxq);
++err_del_napi:
++	netif_napi_del(&q->napi);
++	page_pool_destroy(q->page_pool);
++	q->page_pool = NULL;
++err_free_desc:
++	if (lro_q) {
++		dma_free_coherent(eth->dev, ndesc * sizeof(*q->desc),
++				  q->desc, q->desc_dma);
++		q->desc = NULL;
++		q->desc_dma = 0;
++	}
++err_free_entry:
++	if (lro_q) {
++		kfree(q->entry);
++		q->entry = NULL;
++	}
++	q->buf_size = 0;
++	return err;
+ }
+ 
+ static void airoha_qdma_cleanup_rx_queue(struct airoha_queue *q)
+@@ -1557,8 +1627,6 @@
+ 
+ static int airoha_qdma_init_rx(struct airoha_qdma *qdma)
+ {
+-	int id = qdma - &qdma->eth->qdma[0];
+-	bool skip_lan_lro = !id && airoha_count_lan_gdm_macs(qdma->eth) > 1;
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+@@ -1569,7 +1637,8 @@
+ 			continue;
+ 		}
+ 
+-		if (skip_lan_lro && airoha_qdma_is_lro_queue(&qdma->q_rx[i]))
++		/* LRO rings are allocated lazily when LRO is enabled. */
++		if (airoha_qdma_is_lro_qid(i))
+ 			continue;
+ 
+ 		err = airoha_qdma_init_rx_queue(&qdma->q_rx[i], qdma,
+@@ -1581,6 +1650,183 @@
+ 	return 0;
+ }
+ 
++static bool airoha_qdma_lro_ring_dma_idle(struct airoha_qdma *qdma, int qid)
++{
++	u32 prev, cur;
++	int i;
++
++	prev = FIELD_GET(RX_RING_DMA_IDX_MASK,
++			 airoha_qdma_rr(qdma, REG_RX_DMA_IDX(qid)));
++	for (i = 0; i < 20; i++) {
++		usleep_range(100, 200);
++		cur = FIELD_GET(RX_RING_DMA_IDX_MASK,
++				airoha_qdma_rr(qdma, REG_RX_DMA_IDX(qid)));
++		if (cur == prev)
++			return true;
++		prev = cur;
++	}
++
++	return false;
++}
++
++static void airoha_qdma_lro_rings_free(struct airoha_qdma *qdma)
++{
++	struct airoha_eth *eth = qdma->eth;
++	bool active = false;
++	int i, bank;
++
++	/* Stop descriptor fetching in hardware before releasing anything the
++	 * DMA engine may still reference. Clear the ring size first, then the
++	 * base address, and flush/read back the posted MMIO writes.
++	 */
++	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
++		struct airoha_queue *q = &qdma->q_rx[i];
++
++		if (!airoha_qdma_is_lro_qid(i) || !q->ndesc)
++			continue;
++
++		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(i),
++				RX_RING_SIZE_MASK | RX_RING_THR_MASK, 0);
++		airoha_qdma_wr(qdma, REG_RX_RING_BASE(i), 0);
++		wmb();
++		(void)airoha_qdma_rr(qdma, REG_RX_RING_SIZE(i));
++		(void)airoha_qdma_rr(qdma, REG_RX_RING_BASE(i));
++		if (!airoha_qdma_lro_ring_dma_idle(qdma, i))
++			dev_warn_ratelimited(eth->dev,
++					     "LRO RX ring %d DMA did not stop\n",
++					     i);
++		active = true;
++	}
++
++	/* In-flight CDM->QDMA LRO frames have been drained by the ring
++	 * disable and stable REG_RX_DMA_IDX polling above.
++	 */
++	if (active)
++		cond_resched();
++
++	for (bank = 0; bank < ARRAY_SIZE(qdma->irq_banks); bank++) {
++		u32 qmask = RX_IRQ_BANK_PIN_MASK(bank) & AIROHA_RXQ_LRO_EN_MASK;
++
++		if (!qmask)
++			continue;
++
++		airoha_qdma_irq_disable(&qdma->irq_banks[bank],
++					QDMA_INT_REG_IDX0,
++					INT_RX0_MASK(qmask));
++		airoha_qdma_irq_disable(&qdma->irq_banks[bank],
++					QDMA_INT_REG_IDX1,
++					INT_RX1_MASK(qmask));
++		airoha_qdma_irq_disable(&qdma->irq_banks[bank],
++					QDMA_INT_REG_IDX2,
++					INT_RX2_MASK(qmask));
++		airoha_qdma_irq_disable(&qdma->irq_banks[bank],
++					QDMA_INT_REG_IDX3,
++					INT_RX3_MASK(qmask));
++		if (qdma->irq_banks[bank].irq > 0)
++			synchronize_irq(qdma->irq_banks[bank].irq);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
++		struct airoha_queue *q = &qdma->q_rx[i];
++		int ndesc;
++
++		if (!airoha_qdma_is_lro_qid(i) || !q->ndesc)
++			continue;
++
++		ndesc = q->ndesc;
++		napi_disable(&q->napi);
++		netif_napi_del(&q->napi);
++		airoha_qdma_cleanup_rx_queue(q);
++
++		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(i),
++				RX_RING_SIZE_MASK | RX_RING_THR_MASK, 0);
++		airoha_qdma_wr(qdma, REG_RX_RING_BASE(i), 0);
++
++		if (q->page_pool) {
++			xdp_rxq_info_unreg(&q->xdp_rxq);
++			page_pool_destroy(q->page_pool);
++			q->page_pool = NULL;
++		}
++		if (q->desc) {
++			dma_free_coherent(eth->dev, ndesc * sizeof(*q->desc),
++					  q->desc, q->desc_dma);
++			q->desc = NULL;
++			q->desc_dma = 0;
++		}
++		kfree(q->entry);
++		q->entry = NULL;
++		WRITE_ONCE(q->ndesc, 0);
++		q->head = 0;
++		q->tail = 0;
++		q->queued = 0;
++		q->buf_size = 0;
++	}
++}
++
++static int airoha_qdma_lro_rings_alloc(struct airoha_qdma *qdma)
++{
++	u32 rx_delay = 0, lro_mask = 0;
++	int i, bank, err;
++
++	if (qdma->rx_coalesce_usecs || qdma->rx_max_coalesced_frames) {
++		u32 ptime = DIV_ROUND_UP(qdma->rx_coalesce_usecs, 20);
++		u32 frames = qdma->rx_max_coalesced_frames;
++
++		ptime = min_t(u32, ptime, GENMASK(7, 0));
++		frames = min_t(u32, frames, GENMASK(14, 8) >> 8);
++		rx_delay = BIT(15) |
++			   FIELD_PREP(GENMASK(14, 8), frames) |
++			   FIELD_PREP(GENMASK(7, 0), ptime);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
++		struct airoha_queue *q = &qdma->q_rx[i];
++
++		if (!(RX_IRQ_ACTIVE_MASK & BIT(i)) ||
++		    !airoha_qdma_is_lro_qid(i))
++			continue;
++
++		if (q->ndesc)
++			continue;
++
++		err = airoha_qdma_init_rx_queue(q, qdma, RX_DSCP_NUM(i));
++		if (err) {
++			airoha_qdma_lro_rings_free(qdma);
++			return err;
++		}
++
++		airoha_qdma_rmw(qdma, REG_RX_DELAY_INT_IDX(i),
++				RX_DELAY_INT_MASK, rx_delay);
++		napi_enable(&q->napi);
++		lro_mask |= BIT(i);
++	}
++
++	if (!lro_mask)
++		return 0;
++
++	for (bank = 0; bank < ARRAY_SIZE(qdma->irq_banks); bank++) {
++		u32 qmask = RX_IRQ_BANK_PIN_MASK(bank) & lro_mask;
++
++		if (!qmask)
++			continue;
++
++		airoha_qdma_irq_enable(&qdma->irq_banks[bank],
++				       QDMA_INT_REG_IDX0,
++				       INT_RX0_MASK(qmask));
++		airoha_qdma_irq_enable(&qdma->irq_banks[bank],
++				       QDMA_INT_REG_IDX1,
++				       INT_RX1_MASK(qmask));
++		airoha_qdma_irq_enable(&qdma->irq_banks[bank],
++				       QDMA_INT_REG_IDX2,
++				       INT_RX2_MASK(qmask));
++		airoha_qdma_irq_enable(&qdma->irq_banks[bank],
++				       QDMA_INT_REG_IDX3,
++				       INT_RX3_MASK(qmask));
++	}
++
++	return 0;
++}
++
+ static void airoha_qdma_wake_netdev_txqs(struct airoha_queue *q)
+ {
+ 	struct airoha_qdma *qdma = q->qdma;
+@@ -1788,7 +2034,8 @@
+ 	}
+ 
+ 	if (done < budget && napi_complete_done(napi, done))
+-		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
++		airoha_qdma_irq_enable(&qdma->irq_banks[airoha_qdma_tx_irq_bank_idx()],
++				       QDMA_INT_REG_IDX0,
+ 				       TX_DONE_INT_MASK(id));
+ 
+ 	return done;
+@@ -2158,7 +2405,7 @@
+ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
+ {
+ 	u32 rx_active_mask = 0;
+-	int i, err;
++	int i, tx_bank, err;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++)
+ 		if (qdma->q_rx[i].ndesc)
+@@ -2180,9 +2427,10 @@
+ 				       INT_RX3_MASK(bank_mask));
+ 	}
+ 	/* setup tx irqs */
+-	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
++	tx_bank = airoha_qdma_tx_irq_bank_idx();
++	airoha_qdma_irq_enable(&qdma->irq_banks[tx_bank], QDMA_INT_REG_IDX0,
+ 			       TX_COHERENT_LOW_INT_MASK | INT_TX_MASK);
+-	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX4,
++	airoha_qdma_irq_enable(&qdma->irq_banks[tx_bank], QDMA_INT_REG_IDX4,
+ 			       TX_COHERENT_HIGH_INT_MASK);
+ 
+ 	/* setup irq binding */
+@@ -2453,7 +2701,9 @@
+ 	airoha_qdma_disable_irqs(qdma);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+-		if (!qdma->q_rx[i].ndesc)
++		int ndesc = qdma->q_rx[i].ndesc;
++
++		if (!ndesc)
+ 			continue;
+ 
+ 		netif_napi_del(&qdma->q_rx[i].napi);
+@@ -2463,6 +2713,19 @@
+ 			page_pool_destroy(qdma->q_rx[i].page_pool);
+ 			qdma->q_rx[i].page_pool = NULL;
+ 		}
++		if (airoha_qdma_is_lro_qid(i)) {
++			if (qdma->q_rx[i].desc) {
++				dma_free_coherent(eth->dev,
++						  ndesc * sizeof(*qdma->q_rx[i].desc),
++						  qdma->q_rx[i].desc,
++						  qdma->q_rx[i].desc_dma);
++				qdma->q_rx[i].desc = NULL;
++				qdma->q_rx[i].desc_dma = 0;
++			}
++			kfree(qdma->q_rx[i].entry);
++			qdma->q_rx[i].entry = NULL;
++			WRITE_ONCE(qdma->q_rx[i].ndesc, 0);
++		}
+ 	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
+@@ -2855,8 +3118,16 @@
+ 	airoha_set_gdm_port_fwd_cfg(qdma->eth, REG_GDM_FWD_CFG(port->id),
+ 				    pse_port);
+ 
+-	if (netdev->features & NETIF_F_LRO)
+-		airoha_dev_lro_enable(dev);
++	if (netdev->features & NETIF_F_LRO) {
++		err = airoha_dev_lro_enable(dev);
++		if (err) {
++			netdev_warn(netdev,
++				    "failed to allocate LRO rings (%d), disabling LRO\n",
++				    err);
++			netdev->features &= ~NETIF_F_LRO;
++			netdev->wanted_features &= ~NETIF_F_LRO;
++		}
++	}
+ 
+ 	netif_tx_start_all_queues(netdev);
+ 	phylink_start(dev->phylink);
+@@ -2879,12 +3150,12 @@
+ 					    REG_GDM_FWD_CFG(port->id),
+ 					    FE_PSE_PORT_DROP);
+ 
+-	if (netdev->features & NETIF_F_LRO)
+-		airoha_dev_lro_disable(dev);
+-
+ 	phylink_stop(dev->phylink);
+ 	phylink_disconnect_phy(dev->phylink);
+ 
++	if (netdev->features & NETIF_F_LRO)
++		airoha_dev_lro_disable(dev);
++
+ 	return 0;
+ }
+ 
+@@ -3077,8 +3348,17 @@
+ 
+ 	airoha_update_netdev_features(dev);
+ 	if (netif_running(netdev) && qdma->users == 1 &&
+-	    (netdev->features & NETIF_F_LRO))
+-		airoha_dev_lro_enable(dev);
++	    (netdev->features & NETIF_F_LRO)) {
++		int err = airoha_dev_lro_enable(dev);
++
++		if (err) {
++			netdev_warn(netdev,
++				    "failed to allocate LRO rings (%d), disabling LRO\n",
++				    err);
++			netdev->features &= ~NETIF_F_LRO;
++			netdev->wanted_features &= ~NETIF_F_LRO;
++		}
++	}
+ }
+ 
+ static int airoha_dev_init(struct net_device *netdev)
+@@ -3270,11 +3550,17 @@
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 
+-	if (netif_running(netdev) && (features & NETIF_F_LRO))
+-		airoha_dev_lro_enable(dev);
+-	else
+-		airoha_dev_lro_disable(dev);
++	if (netif_running(netdev) && (features & NETIF_F_LRO)) {
++		int err = airoha_dev_lro_enable(dev);
++
++		if (err) {
++			netdev->features &= ~NETIF_F_LRO;
++			netdev->wanted_features &= ~NETIF_F_LRO;
++		}
++		return err;
++	}
+ 
++	airoha_dev_lro_disable(dev);
+ 	return 0;
+ }
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-18 15:12:15.686639079 +0800
++++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-18 15:12:15.694342413 +0800
+@@ -241,6 +241,7 @@
+ 	spinlock_t lock;
+ 	struct airoha_queue_entry *entry;
+ 	struct airoha_qdma_desc *desc;
++	dma_addr_t desc_dma;
+ 	u16 head;
+ 	u16 tail;
+ 
+@@ -873,11 +874,8 @@
+ 	return eth->soc->version == 0x7583;
+ }
+ 
+-static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
++static inline bool airoha_qdma_is_lro_qid(int qid)
+ {
+-	struct airoha_qdma *qdma = q->qdma;
+-	int qid = q - &qdma->q_rx[0];
+-
+ 	/* EN7581 SoC supports at most 8 LRO rx queues */
+ 	BUILD_BUG_ON(hweight32(AIROHA_RXQ_LRO_EN_MASK) >
+ 		     AIROHA_MAX_NUM_LRO_QUEUES);
+@@ -885,6 +883,14 @@
+ 	return !!(AIROHA_RXQ_LRO_EN_MASK & BIT(qid));
+ }
+ 
++static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
++{
++	struct airoha_qdma *qdma = q->qdma;
++	int qid = q - &qdma->q_rx[0];
++
++	return airoha_qdma_is_lro_qid(qid);
++}
++
+ int airoha_get_fe_port(struct airoha_gdm_dev *dev);
+ void airoha_update_hw_stats(struct airoha_gdm_dev *dev);
+ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c	2026-12-18 12:37:09.500302173 +0800
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c	2026-12-18 12:37:09.509604514 +0800
+@@ -187,6 +187,7 @@
+ 	[FE_PSE_PORT_CDM4] = "cdm4",
+ 	[FE_PSE_PORT_PPE2] = "ppe2",
+ 	[FE_PSE_PORT_GDM4] = "gdm4",
++	[FE_PSE_PORT_CDM5] = "cdm5",
+ };
+ 
+ static int airoha_ppe_debugfs_summary_show(struct seq_file *m, void *private)
+--- a/drivers/net/ethernet/airoha/airoha_regs.h	2026-12-18 12:37:09.500758095 +0800
++++ b/drivers/net/ethernet/airoha/airoha_regs.h	2026-12-18 12:37:09.510755393 +0800
+@@ -106,7 +106,7 @@
+ #define PSE_IQ_RES2_P5_MASK		GENMASK(15, 8)
+ #define PSE_IQ_RES2_P4_MASK		GENMASK(7, 0)
+ 
+-#define AIROHA_PSE_NUM_PORTS		10
++#define AIROHA_PSE_NUM_PORTS		11
+ #define REG_PSE_PORT_DROP(_n)		(PSE_BASE + 0x20 + ((_n) << 2))
+ 
+ #define REG_PSE_PORT_QUEUE(_n)		(PSE_BASE + 0x50 + ((_n) << 2))

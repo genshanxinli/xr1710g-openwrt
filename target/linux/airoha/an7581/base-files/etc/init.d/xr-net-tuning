@@ -1,0 +1,89 @@
+#!/bin/sh /etc/rc.common
+# Wired/wireless network tuning after interfaces exist:
+#  - enable rx-udp-gro-forwarding on DSA user ports lan3/lan4
+#  - replace legacy mq/fq child qdiscs on the WAN CPU path with fq_codel
+#    (fq_codel is not in kernel patch 986's tc_sw_shaping_qdiscs deny-list).
+
+START=40
+SYS_NET="${XR_NET_TUNING_SYS_NET:-/sys/class/net}"
+ETHTOOL_BIN="${XR_ETHTOOL_BIN:-ethtool}"
+TC_BIN="${XR_TC_BIN:-tc}"
+WAN_DEV="${XR_WAN_DEV:-wan}"
+LOG_TAG="xr-net-tuning"
+
+log_info() {
+	logger -t "$LOG_TAG" "$@" 2>/dev/null || true
+}
+
+board_supported() {
+	case "${BOARD_NAME:-$(board_name 2>/dev/null || true)}" in
+	gemtek,xr1710g*|gemtek,w1700k*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+enable_udp_gro() {
+	local dev
+
+	command -v "$ETHTOOL_BIN" >/dev/null 2>&1 || return 0
+	for dev in lan3 lan4; do
+		[ -d "$SYS_NET/$dev" ] || continue
+		"$ETHTOOL_BIN" -K "$dev" rx-udp-gro-forwarding on >/dev/null 2>&1 || true
+	done
+}
+
+tune_wan_fq_codel() {
+	local out parents parent replaced=0
+
+	command -v "$TC_BIN" >/dev/null 2>&1 || return 0
+	[ -d "$SYS_NET/$WAN_DEV" ] || return 0
+	out="$("$TC_BIN" qdisc show dev "$WAN_DEV" 2>/dev/null || true)"
+	printf '%s\n' "$out" | awk '
+		$1 == "qdisc" && $2 == "mq" { found = 1 }
+		END { exit !found }
+	' || return 0
+	# Linux default auto-assigned root mq has handle 0:, which rejects child
+	# replace with ENOENT until an explicit non-zero handle is attached.
+	if printf '%s\n' "$out" | awk '
+		$1 == "qdisc" && $2 == "mq" && $3 == "0:" { found = 1 }
+		END { exit !found }
+	'; then
+		"$TC_BIN" qdisc replace dev "$WAN_DEV" root handle 8001: mq \
+			>/dev/null 2>&1 || return 0
+		out="$("$TC_BIN" qdisc show dev "$WAN_DEV" 2>/dev/null || true)"
+	fi
+	# Real tc output looks like:
+	#   qdisc mq 8001: root
+	#   qdisc fq 0: parent 8001:1 limit 10000p
+	# Accept parent :N, 0:N, or X:N.
+	parents="$(printf '%s\n' "$out" | awk '
+		$1 == "qdisc" && $2 == "fq" {
+			for (i = 1; i < NF; i++)
+				if ($i == "parent") { print $(i + 1); break }
+		}')"
+	[ -n "$parents" ] || return 0
+	for parent in $parents; do
+		[ -n "$parent" ] || continue
+		case "$parent" in
+		:*) parent="0$parent" ;;
+		esac
+		if "$TC_BIN" qdisc replace dev "$WAN_DEV" parent "$parent" fq_codel \
+			>/dev/null 2>&1; then
+			replaced=$((replaced + 1))
+		fi
+	done
+	if [ "$replaced" -gt 0 ]; then
+		log_info "tuned $WAN_DEV mq child queues from fq to fq_codel ($replaced replaced)"
+	fi
+	return 0
+}
+
+start() {
+	board_supported || return 0
+	enable_udp_gro
+	tune_wan_fq_codel
+}
+
+reload() {
+	start
+}

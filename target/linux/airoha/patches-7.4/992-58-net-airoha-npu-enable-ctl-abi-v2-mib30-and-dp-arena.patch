@@ -1,0 +1,121 @@
+From: XR1710G NPU Moonshot <npu-moonshot@local>
+Subject: [PATCH] net: airoha: npu: enable ctl ABI v2 MIB30 and DP_Arena writes
+
+Extend the controlled NPU channel (/dev/airoha-npu-ctl bridge) from ABI v1 to
+ABI v2 without relaxing any existing whitelist:
+
+- NPU_CTL_MIB_RD/WR_MASK gain exactly BIT(30) (MIB30 / NPU_MIB_V2_EXT), the
+  ABI v2 negotiation register. All ABI v1 bits, and the blacklist, are
+  unchanged. MIB30 writes accept 0 (revoke v2) or the 0x5632 "V2" magic with
+  only valid DP_Arena/Q8 coalescing/Wi-Fi RX PPE bypass flags (bits 0..2).
+- airoha_npu_ctl_dram_write_slot() now supports AIROHA_NPU_WR_DP_ARENA_V2
+  (0x84040000..0x84140000, 1 MiB) with the same strict 64-byte alignment,
+  chunk-size, overflow and range checks as the v1 windows, replacing the
+  unconditional -EOPNOTSUPP. The lower 0x84040000 access guard is kept.
+- airoha_npu_ctl_abi_version() reports the firmware NPU_BOOT_DATA.abi_version
+  so the Rust control plane can advertise ABI v2 dynamically and the bridge
+  can fail closed: it validates the "ZOS4" boot-data magic and returns ABI v1
+  on any mismatch, invalid value, missing mapping or reset in progress. MIB30
+  and DP_Arena are additionally rejected with -EACCES unless the running
+  firmware reports ABI v2.
+
+Only drivers/net/ethernet/airoha/airoha_npu.c is touched.
+
+Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -1846,9 +1846,20 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_npu_emlsr_update);
+ 
+-#define NPU_CTL_MIB_RD_MASK	0x3f13a000U
+-#define NPU_CTL_MIB_WR_MASK	0x004ca000U
++/* ABI v1 masks 0x3f13a000 / 0x004ca000 plus exactly BIT(30) (MIB30, ABI v2). */
++#define NPU_CTL_MIB_RD_MASK	0x7f13a000U
++#define NPU_CTL_MIB_WR_MASK	0x404ca000U
+ #define NPU_CTL_DRAM_MAX_CHUNK	4096U
++#define NPU_CTL_MIB30_IDX	30U
++#define NPU_CTL_MIB30_V2_MAGIC	0x5632U
++#define NPU_CTL_MIB30_FLAGS	0x7U
++/* NPU_BOOT_DATA layout at local SRAM offset 0 (firmware .data.npu_boot). */
++#define NPU_BOOT_DATA_MAGIC	0x5a4f5334U /* "ZOS4" */
++#define NPU_BOOT_DATA_MAGIC_OFF	0x004U
++#define NPU_BOOT_DATA_ABI_OFF	0x00cU
++#define NPU_CTL_ABI_V1		1U
++#define NPU_CTL_ABI_V2		2U
++u32 airoha_npu_ctl_abi_version(struct airoha_npu *npu);
+ static DEFINE_MUTEX(airoha_npu_ctl_lock);
+ static DECLARE_WAIT_QUEUE_HEAD(airoha_npu_ctl_wq);
+ static atomic_t airoha_npu_ctl_users = ATOMIC_INIT(0);
+@@ -1892,11 +1903,38 @@
+ 	if (!npu || !val) return -EINVAL;
+ 	if (mib_idx >= 32 || !(mask & BIT(mib_idx))) return -EACCES;
+ 	if (write && mib_idx == 13 && ((*val >> 24) != 0xa5U || (*val & 0x0000ffc0U))) return -EINVAL;
++	/* MIB30 (ABI v2): 0 revokes v2; non-zero requires 0x5632 magic and valid flags. */
++	if (write && mib_idx == NPU_CTL_MIB30_IDX && *val &&
++	    (((*val >> 16) != NPU_CTL_MIB30_V2_MAGIC) ||
++	     ((*val & 0xffffU) & ~NPU_CTL_MIB30_FLAGS)))
++		return -EINVAL;
+ 	if (atomic_read(&npu->resetting)) return -EBUSY;
++	/* MIB30 is reachable only on firmware that negotiates ABI v2. */
++	if (mib_idx == NPU_CTL_MIB30_IDX &&
++	    airoha_npu_ctl_abi_version(npu) < NPU_CTL_ABI_V2)
++		return -EACCES;
+ 	return write ? regmap_write(npu->regmap, REG_CR_NPU_MIB(mib_idx), *val)
+ 		     : regmap_read(npu->regmap, REG_CR_NPU_MIB(mib_idx), val);
+ }
+ EXPORT_SYMBOL_GPL(airoha_npu_ctl_mib_rw);
++u32 airoha_npu_ctl_abi_version(struct airoha_npu *npu)
++{
++	struct airoha_npu_priv *priv;
++	u32 abi;
++
++	if (!npu)
++		return NPU_CTL_ABI_V1;
++	priv = container_of(npu, struct airoha_npu_priv, npu);
++	if (!priv->base || atomic_read(&npu->resetting))
++		return NPU_CTL_ABI_V1;
++	if (readl(priv->base + NPU_BOOT_DATA_MAGIC_OFF) != NPU_BOOT_DATA_MAGIC)
++		return NPU_CTL_ABI_V1;
++	abi = readl(priv->base + NPU_BOOT_DATA_ABI_OFF);
++	if (abi < NPU_CTL_ABI_V1 || abi > NPU_CTL_ABI_V2)
++		return NPU_CTL_ABI_V1;
++	return abi;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_ctl_abi_version);
+ int airoha_npu_ctl_send_msg(struct airoha_npu *npu, int func_id, const void *req,
+ 			    u32 req_len, void *rsp, u32 rsp_len, gfp_t gfp)
+ {
+@@ -1932,14 +1970,27 @@
+ int airoha_npu_ctl_dram_write_slot(struct airoha_npu *npu, enum airoha_npu_wr_win win,
+ 				   u32 off, const void *src, size_t len)
+ {
+-	phys_addr_t phys = win == AIROHA_NPU_WR_FASTTAB_CMD ? 0x84140000ULL : 0x84180000ULL;
+-	size_t wsz = win == AIROHA_NPU_WR_FASTTAB_CMD ? 0x40000U : 0x20000U;
++	phys_addr_t phys;
++	size_t wsz;
+ 	struct airoha_npu_priv *priv;
+ 	void __iomem *ptr;
+ 	if (!npu || !src || !len || len > NPU_CTL_DRAM_MAX_CHUNK) return -EINVAL;
+ 	if (atomic_read(&npu->resetting)) return -EBUSY;
+-	if (win == AIROHA_NPU_WR_DP_ARENA_V2) return -EOPNOTSUPP;
+-	if (win != AIROHA_NPU_WR_FASTTAB_CMD && win != AIROHA_NPU_WR_AOT_SLOT) return -EINVAL;
++	/* DP_Arena is an ABI v2-only window: fail closed on ABI v1 firmware. */
++	if (win == AIROHA_NPU_WR_DP_ARENA_V2 &&
++	    airoha_npu_ctl_abi_version(npu) < NPU_CTL_ABI_V2)
++		return -EACCES;
++	switch (win) {
++	case AIROHA_NPU_WR_FASTTAB_CMD:
++		phys = 0x84140000ULL; wsz = 0x40000U; break;
++	case AIROHA_NPU_WR_AOT_SLOT:
++		phys = 0x84180000ULL; wsz = 0x20000U; break;
++	case AIROHA_NPU_WR_DP_ARENA_V2:
++		/* ABI v2 DP_Arena 0x84040000..0x84140000 (1 MiB), 64 B aligned. */
++		phys = 0x84040000ULL; wsz = 0x100000U; break;
++	default:
++		return -EINVAL;
++	}
+ 	if (phys < 0x84040000ULL) return -EACCES;
+ 	if ((off & 63U) || (len & 63U)) return -EINVAL;
+ 	if (off > wsz || len > wsz - off) return -ERANGE;

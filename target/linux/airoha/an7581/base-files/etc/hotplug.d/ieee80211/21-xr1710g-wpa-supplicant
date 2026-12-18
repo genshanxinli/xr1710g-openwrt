@@ -1,0 +1,10 @@
+#!/bin/sh
+# Re-evaluate the pure-AP supplicant suppression after wireless radio events.
+
+case "$ACTION" in
+add|remove) ;;
+*) exit 0 ;;
+esac
+[ -x /etc/init.d/wifi-supplicant-guard ] && /etc/init.d/wifi-supplicant-guard reload
+
+exit 0

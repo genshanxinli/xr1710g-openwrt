@@ -1,0 +1,84 @@
+#!/bin/sh /etc/rc.common
+# Pure AP mode can suppress the wpad wpa_supplicant instance because hostapd
+# handles all AP BSSes. STA/mesh interfaces keep the supplicant running.
+# UCI: network.@globals[0].wpa_supplicant_on_demand ('1' default, '0' disable).
+# Only the procd "supplicant" instance of wpad is removed; hostapd is untouched.
+
+START=20
+USE_PROCD=1
+
+board_supported() {
+	case "${BOARD_NAME:-$(board_name 2>/dev/null || true)}" in
+	gemtek,xr1710g*|gemtek,w1700k*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+wpa_on_demand() {
+	local opt
+	opt="$(uci -q get network.@globals[0].wpa_supplicant_on_demand 2>/dev/null || true)"
+	case "${opt:-1}" in
+	0|off|false|no) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+has_sta_interface() {
+	local sec mode
+	for sec in $(uci -q show wireless 2>/dev/null |
+		sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+		mode="$(uci -q get "wireless.$sec.mode" 2>/dev/null || true)"
+		case "$mode" in
+		sta|mesh|wds|adhoc) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+supplicant_running() {
+	local out
+	command -v ubus >/dev/null 2>&1 || return 1
+	out="$(ubus call service list '{"name":"wpad"}' 2>/dev/null || true)"
+	[ -n "$out" ] || return 1
+	if command -v jsonfilter >/dev/null 2>&1; then
+		[ "$(printf '%s\n' "$out" |
+			jsonfilter -e '@.wpad.instances.supplicant.running' 2>/dev/null || true)" = "true" ]
+		return $?
+	fi
+	printf '%s\n' "$out" | grep -Eq '"supplicant"[^}]*"running"[[:space:]]*:[[:space:]]*true'
+}
+
+stop_supplicant_instance() {
+	supplicant_running || return 1
+	ubus call service delete '{"name":"wpad","instance":"supplicant"}' \
+		>/dev/null 2>&1 || return 1
+	return 0
+}
+
+guard_apply() {
+	board_supported || return 0
+	if ! wpa_on_demand || has_sta_interface; then
+		if ! supplicant_running && [ -x /etc/init.d/wpad ]; then
+			/etc/init.d/wpad start >/dev/null 2>&1 || true
+			logger -t wifi-supplicant-guard "STA/on-demand disabled: restored wpad supplicant instance" 2>/dev/null || true
+		fi
+		return 0
+	fi
+	if stop_supplicant_instance; then
+		logger -t wifi-supplicant-guard "pure AP: wpad supplicant instance suppressed" 2>/dev/null || true
+	fi
+}
+
+start_service() {
+	guard_apply
+}
+
+reload_service() {
+	guard_apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger "wireless"
+	procd_add_raw_trigger "interface.*" 2500 /etc/init.d/wifi-supplicant-guard reload
+	procd_add_raw_trigger "instance.update" 1500 /etc/init.d/wifi-supplicant-guard reload
+}

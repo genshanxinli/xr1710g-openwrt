@@ -2,17 +2,21 @@
 //!
 //! Mirrors `ClankerNPU` exact pool capacities and hardware mutex IDs:
 //! - RX BufID pool: `12,288` entries (type 138), mutexes `12` (alloc) / `13` (free)
-//! - TX Token pool: `13,312` tokens (`0..13,056` normal ring + `256` jumbo stack at
-//!   `13,056..13,312`), mutexes `3` (alloc) / `4` (free)
+//! - TX Token pool: `8,192` hardware tokens (`0..8,191`, MT7996_HW_TOKEN_SIZE) for
+//!   the NPU Buffer SRAM-backed ring; jumbo tokens (`13,056..13,311`) belong to the
+//!   Host SW token space (`>= 8,192`) and are not NPU-owned. Mutexes `3` (alloc) / `4` (free).
 //! - MSDU PG pool: `8,192` × `128 B` pages (`256 × u32` bitmap), mutex `19`
 
 use npu_hal_iface::{hw_mutex_id, CacheOps, HwMutexOps, MmioOps};
 
 pub const RX_BUFID_COUNT: u32 = 12_288;
-pub const TX_TOKEN_COUNT: u32 = 13_312;
-pub const TX_JUMBO_PAIRS: u32 = 128;
-pub const TX_JUMBO_COUNT: u32 = TX_JUMBO_PAIRS * 2; // 256
-pub const TX_JUMBO_FIRST: u16 = 13_056;
+pub const TX_TOKEN_COUNT: u32 = 8_192;
+/// Retired: type-31 jumbo SRAM block is removed and NPU Buffer SRAM only backs
+/// 8,192 hardware tokens (`TX_TOKEN_COUNT`). Jumbo ids (13,056..13,311) are
+/// Host SW tokens and are forwarded to the host by Hart 3.
+pub const TX_JUMBO_PAIRS: u32 = 0;
+pub const TX_JUMBO_COUNT: u32 = TX_JUMBO_PAIRS * 2; // 0
+pub const TX_JUMBO_FIRST: u16 = 8_192;
 pub const TX_TOKEN_HOST_SW: u16 = 0x7FFE;
 pub const TX_TOKEN_TERM: u16 = 0x7FFF;
 
@@ -21,7 +25,7 @@ pub const MSDU_PG_SIZE: u32 = 128;
 pub const MSDU_PG_BITMAP_WORDS: u32 = MSDU_PG_COUNT / 32; // 256 words
 
 const _: () = {
-    assert!(TX_JUMBO_PAIRS == 128);
+    assert!(TX_JUMBO_PAIRS == 0);
     assert!(TX_JUMBO_PAIRS % 32 == 0);
     assert!(TX_JUMBO_FIRST as u32 + TX_JUMBO_COUNT == TX_TOKEN_COUNT);
     assert!(MSDU_PG_BITMAP_WORDS == 256);
@@ -260,6 +264,7 @@ impl RxBufIdPool {
     /// Batch-free RX BufIDs under HW mutex 13 with explicit acquire/release fences and
     /// out-of-range (`id >= self.capacity || id >= RX_BUFID_COUNT`) rejection counter.
     /// Only updates `TAIL_OFF` (never mutates `HEAD_OFF` or `COUNT_OFF`).
+    #[inline(never)]
     pub fn free_batch_fenced_checked<H: MmioOps + CacheOps + HwMutexOps>(
         &self,
         hal: &H,
@@ -372,9 +377,9 @@ impl RxBufIdPool {
     }
 }
 
-/// Ring-backed TX Token pool (`0..13,056` normal tokens) + isolated 4 KiB jumbo pair stack
-/// (`128` even pair-head tokens `13,056, 13,058, ..., 13,310`, matching
-/// `ClankerNPU/npu_wifi_bufid.c:164-165, 342-372`), HW mutexes `3` (alloc / jumbo) / `4` (free).
+/// Ring-backed TX Token pool (`0..8,191` normal tokens) with the legacy jumbo
+/// pair stack retired (type-31 SRAM block removed; `TX_JUMBO_PAIRS == 0`).
+/// HW mutexes `3` (alloc) / `4` (free).
 ///
 /// Normal ring layout at `ring_base`:
 /// - `ring_base + 0x00`: `head` (`u32`)
@@ -382,10 +387,8 @@ impl RxBufIdPool {
 /// - `ring_base + 0x08`: `count` (`u32`, `0..=capacity`)
 /// - `ring_base + 0x0C`: `entries[capacity]` (`u16`)
 ///
-/// Jumbo stack layout at `jumbo_stack_base` (optional; `0` disables):
-/// - `jumbo_stack_base + 0x000`: `top` (`u32`, `0..=128`)
-/// - `jumbo_stack_base + 0x004`: `entries[128]` (`u16`, even pair heads `13,056 + 2*i`)
-/// - `jumbo_stack_base + 0x104`: `free_bitmap[4]` (`u32`, 128-bit double-free guard; bit=1 => free)
+/// Retired jumbo stack layout at `jumbo_stack_base` (always `0` now; kept only
+/// for ABI/layout references): `top` (u32), `entries[0]`, `free_bitmap[0]`.
 #[derive(Copy, Clone, Debug)]
 pub struct TxTokenPool {
     pub ring_base: u32,
@@ -401,9 +404,9 @@ impl TxTokenPool {
 
     pub const JUMBO_TOP_OFF: u32 = 0x00;
     pub const JUMBO_ENTRIES_OFF: u32 = 0x04;
-    pub const JUMBO_BITMAP_OFF: u32 = Self::JUMBO_ENTRIES_OFF + (TX_JUMBO_PAIRS << 1); // 0x104
-    pub const JUMBO_BITMAP_WORDS: u32 = TX_JUMBO_PAIRS >> 5; // 4
-    pub const JUMBO_REGION_BYTES: u32 = Self::JUMBO_BITMAP_OFF + (Self::JUMBO_BITMAP_WORDS << 2); // 0x114
+    pub const JUMBO_BITMAP_OFF: u32 = Self::JUMBO_ENTRIES_OFF + (TX_JUMBO_PAIRS << 1); // 0x04
+    pub const JUMBO_BITMAP_WORDS: u32 = TX_JUMBO_PAIRS >> 5; // 0
+    pub const JUMBO_REGION_BYTES: u32 = Self::JUMBO_BITMAP_OFF + (Self::JUMBO_BITMAP_WORDS << 2); // 0x04
 
     #[inline(always)]
     pub const fn new(ring_base: u32, capacity: u32, jumbo_stack_base: u32) -> Self {
@@ -482,10 +485,8 @@ impl TxTokenPool {
         written
     }
 
-    /// Populate the isolated 4 KiB jumbo stack with `TX_JUMBO_PAIRS` (`128`) even pair-head
-    /// tokens (`13,056, 13,058, ..., 13,310`) and arm all 128 bits in `free_bitmap`,
-    /// 100% aligned with `ClankerNPU/npu_wifi_bufid.c:164-165, 342-372`.
-    /// Both `alloc_jumbo` and `free_jumbo` serialize on `hw_mutex_id::TX_TOKEN_ALLOC` (mutex 3).
+    /// Retired jumbo initializer: `TX_JUMBO_PAIRS == 0`, so it only clears
+    /// `top` when a legacy caller still passes a non-zero stack base.
     pub fn init_jumbo<H: MmioOps>(&self, hal: &H) {
         if self.jumbo_stack_base == 0 {
             return;
@@ -556,13 +557,14 @@ impl TxTokenPool {
         }
     }
 
-    /// Returns `true` if `tok` belongs to the jumbo pair range (`13,056..13,312`).
+    /// Returns `true` if `tok` belongs to the (retired) jumbo pair range; with
+    /// `TX_TOKEN_COUNT == 8,192` this is always false.
     #[inline(always)]
     pub const fn is_jumbo(tok: u16) -> bool {
         tok >= TX_JUMBO_FIRST && (tok as u32) < TX_TOKEN_COUNT
     }
 
-    /// Returns `true` if `tok` is a valid even 4 KiB jumbo pair head (`13,056, 13,058, ..., 13,310`).
+    /// Returns `true` if `tok` is a valid even jumbo pair head (always false with jumbo retired).
     #[inline(always)]
     pub const fn is_jumbo_pair_head(tok: u16) -> bool {
         Self::is_jumbo(tok) && ((tok.wrapping_sub(TX_JUMBO_FIRST)) & 1) == 0
@@ -1009,7 +1011,7 @@ impl MsduPgPool {
 mod tests {
     extern crate std;
     use std::cell::RefCell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use npu_hal_iface::{HwMutexGuard, HwMutexOps, MmioOps};
 
@@ -1080,72 +1082,44 @@ mod tests {
     }
 
     #[test]
-    fn test_jumbo_128_pair_even_tokens_double_free_and_isolation() {
+    fn test_jumbo_stack_retired_and_normal_pool_bounded_to_8192() {
         let hal = MockHal::new();
+        assert_eq!(TX_TOKEN_COUNT, 8_192);
+        assert_eq!(TX_JUMBO_PAIRS, 0);
+        assert_eq!(TX_JUMBO_COUNT, 0);
+        assert_eq!(TX_JUMBO_FIRST as u32, TX_TOKEN_COUNT);
+
         let pool = TxTokenPool::new(0x10_0000, 64, 0x20_0000);
         pool.init(&hal, 60);
         pool.init_jumbo(&hal);
-
-        assert_eq!(pool.jumbo_available(&hal), TX_JUMBO_PAIRS);
-        assert_eq!(TX_JUMBO_PAIRS, 128);
-
-        // Drain all 128 pairs: strictly unique even tokens in 13056..=13310.
-        let mut seen = BTreeSet::new();
-        for _ in 0..TX_JUMBO_PAIRS {
-            let tok = pool.alloc_jumbo(&hal).expect("expected jumbo pair head");
-            assert!(TxTokenPool::is_jumbo(tok));
-            assert!(TxTokenPool::is_jumbo_pair_head(tok));
-            assert_eq!((tok - TX_JUMBO_FIRST) & 1, 0);
-            assert!(seen.insert(tok), "duplicate jumbo token {tok}");
-        }
-        assert_eq!(seen.len(), 128);
-        assert_eq!(*seen.first().unwrap(), TX_JUMBO_FIRST);
-        assert_eq!(*seen.last().unwrap(), TX_JUMBO_FIRST + 254);
         assert_eq!(pool.jumbo_available(&hal), 0);
         assert_eq!(pool.alloc_jumbo(&hal), None);
-
-        // Reject odd jumbo tokens, normal tokens, and OOB/sentinel tokens.
-        assert!(!pool.free_jumbo(&hal, TX_JUMBO_FIRST + 1));
-        assert!(!pool.free_jumbo(&hal, TX_JUMBO_FIRST + 255));
-        assert!(!pool.free_jumbo(&hal, TX_JUMBO_FIRST - 1));
         assert!(!pool.free_jumbo(&hal, 0));
-        assert!(!pool.free_jumbo(&hal, TX_TOKEN_COUNT as u16));
-        assert!(!pool.free_jumbo(&hal, TX_TOKEN_HOST_SW));
-        assert!(!pool.free_jumbo(&hal, TX_TOKEN_TERM));
-        assert_eq!(pool.jumbo_available(&hal), 0);
-
-        // Free one valid pair head, then verify double-free is strictly rejected.
-        assert!(pool.free_jumbo(&hal, TX_JUMBO_FIRST));
-        assert_eq!(pool.jumbo_available(&hal), 1);
-        assert!(!pool.free_jumbo(&hal, TX_JUMBO_FIRST));
-        assert_eq!(pool.jumbo_available(&hal), 1);
-
-        // Return remaining 127 pairs, then verify overflow / double-free rejection.
-        for tok in seen.iter().copied().skip(1) {
-            assert!(pool.free_jumbo(&hal, tok));
+        assert!(!pool.free_jumbo(&hal, 8_191));
+        assert!(!pool.free_jumbo(&hal, 8_192));
+        assert!(!pool.free_jumbo(&hal, 13_056));
+        for tok in [0u16, 8_191, 8_192, 13_056, 13_311] {
+            assert!(!TxTokenPool::is_jumbo(tok), "jumbo must be retired for {tok}");
         }
-        assert_eq!(pool.jumbo_available(&hal), TX_JUMBO_PAIRS);
-        assert!(!pool.free_jumbo(&hal, TX_JUMBO_FIRST + 2));
 
-        // Normal ring free_batch strictly rejects both even and odd jumbo tokens.
-        let mut popped = [0u16; 2];
-        assert_eq!(pool.alloc_batch(&hal, &mut popped), 2);
-        let normal_before = pool.available(&hal);
+        let pool2 = TxTokenPool::new(0x30_0000, 8_193, 0);
+        pool2.init(&hal, 8_190);
+        assert_eq!(pool2.available(&hal), 8_190);
         assert_eq!(
-            pool.free_batch(&hal, &[TX_JUMBO_FIRST, TX_JUMBO_FIRST + 1, TX_TOKEN_HOST_SW, TX_TOKEN_TERM]),
+            pool2.free_batch(
+                &hal,
+                &[8_192, 13_056, 13_311, TX_TOKEN_HOST_SW, TX_TOKEN_TERM]
+            ),
             0
         );
-        assert_eq!(pool.available(&hal), normal_before);
+        assert_eq!(pool2.available(&hal), 8_190);
+        assert_eq!(pool2.free_batch(&hal, &[0, 8_191]), 2);
+        assert_eq!(pool2.available(&hal), 8_192);
 
-        // Verify all jumbo alloc/free calls serialized on unified HW mutex 3 (TX_TOKEN_ALLOC).
+        let pool3 = TxTokenPool::new(0x50_0000, 8_193, 0);
+        pool3.init(&hal, 9_000);
+        assert_eq!(pool3.available(&hal), 8_192);
         assert!(hal.locks.borrow().contains(&hw_mutex_id::TX_TOKEN_ALLOC));
-
-        // Corrupt top stack slot with odd jumbo token: alloc_jumbo skips bad head and returns next valid pair.
-        let top_slot = 0x20_0000 + TxTokenPool::JUMBO_ENTRIES_OFF + ((TX_JUMBO_PAIRS - 1) << 1);
-        hal.write16(top_slot, TX_JUMBO_FIRST + 1);
-        let recovered = pool.alloc_jumbo(&hal).expect("must skip corrupted head and allocate next valid pair");
-        assert!(TxTokenPool::is_jumbo_pair_head(recovered));
-        assert_eq!(pool.jumbo_available(&hal), TX_JUMBO_PAIRS - 2);
     }
 
     #[test]

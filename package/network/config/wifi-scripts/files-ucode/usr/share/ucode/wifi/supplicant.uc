@@ -378,6 +378,8 @@ export function generate(config_list, data, interface) {
 };
 
 export function setup(config, data) {
+	if (!length(config) && !global.ubus.list('wpa_supplicant'))
+		return;
 	if (!global.ubus.list('wpa_supplicant'))
 		system('ubus wait_for wpa_supplicant');
 	let ret = global.ubus.call('wpa_supplicant', 'config_set', {

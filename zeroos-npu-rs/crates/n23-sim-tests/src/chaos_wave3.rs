@@ -297,7 +297,7 @@ mod tests {
                 WlanSetCmd::WaitDesc => (1024, 0, 0),
                 WlanSetCmd::WaitBaWinSize => ((100 << 20) | (64 << 11) | (5 << 3) | 2, 0, 0),
                 WlanSetCmd::WaitBarInfo => ((250 << 11) | (6 << 3) | 1, 0, 0),
-                WlanSetCmd::WaitTokenIdSize => (0x3400, 0, 0),
+                WlanSetCmd::WaitTokenIdSize => (0x2000, 0, 0),
                 WlanSetCmd::WaitRatelimitCtrl => (1, 2, 0x00FF_0010),
                 WlanSetCmd::WaitInodeTxrxRegAddr => (0, 0x4700_0000, 0),
                 WlanSetCmd::WaitDramBaNodeAddr
@@ -401,7 +401,7 @@ mod tests {
             (0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000),
             (0, WlanSetCmd::WaitRxRingForTxdoneHwBase, 0x4580_0000),
             (0, WlanSetCmd::WaitTxPktBufAddr, 0x4600_0000),
-            (0, WlanSetCmd::WaitTokenIdSize, 0x3400),
+            (0, WlanSetCmd::WaitTokenIdSize, 0x2000),
         ] {
             let h = WlanMboxHeader::new(ifidx, NpuOpType::Set, cmd as u32);
             let mut w = [h.if_and_type, h.func_id, arg0, 0, 0];
@@ -819,7 +819,7 @@ mod tests {
             (0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000),
             (0, WlanSetCmd::WaitRxRingForTxdoneHwBase, 0x4580_0000),
             (0, WlanSetCmd::WaitTxPktBufAddr, 0x4600_0000),
-            (0, WlanSetCmd::WaitTokenIdSize, 0x3400),
+            (0, WlanSetCmd::WaitTokenIdSize, 0x2000),
             (0, WlanSetCmd::WaitNpuInitDone, 1),
         ] {
             let h = WlanMboxHeader::new(ifidx, NpuOpType::Set, cmd as u32);

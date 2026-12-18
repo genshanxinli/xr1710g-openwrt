@@ -164,7 +164,7 @@ fn to_hex(bytes: &[u8]) -> String {
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut use_mock = false;
     let mut once = false;
-    let mut desired_mib13 = MIB13_MAGIC_VAL | 0x0001_000B; // epoch=1, EN|BRIDGE_L4S|STA_ECN
+    let mut desired_mib13 = MIB13_MAGIC_VAL | 0x0001_0019; // epoch=1, EN|STA_ECN|CLASSIC_ECN (no fake BRIDGE_L4S)
     let mut blackbox_dir: Option<String> = None;
     let mut simulate_unhealthy = false;
     let mut mcast_group_id: u32 = 1;

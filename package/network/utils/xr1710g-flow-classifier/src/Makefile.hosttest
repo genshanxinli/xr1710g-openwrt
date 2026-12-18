@@ -1,0 +1,13 @@
+# Host-only unit-test helper, not installed by the OpenWrt package.
+CC ?= cc
+CFLAGS ?= -O2 -g -Wall -Wextra -Werror
+LDLIBS ?= -lbpf
+
+all: test_flowsense
+
+test_flowsense: test_flowsense.c xr1710g_flowsense_output.c
+	$(CC) $(CFLAGS) -I. -o $@ test_flowsense.c xr1710g_flowsense_output.c
+
+clean:
+	rm -f test_flowsense
+.PHONY: all clean

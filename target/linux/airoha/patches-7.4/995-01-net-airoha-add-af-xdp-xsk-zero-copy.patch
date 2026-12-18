@@ -1,0 +1,1303 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: add AF_XDP (XSK) zero-copy support
+
+Extend the native XDP datapath (992-41) in airoha_eth with AF_XDP (XSK)
+zero-copy support guarded under CONFIG_XDP_SOCKETS. Rebased on top of the
+SOE datapath (993-14/993-16) three-argument airoha_qdma_rx_process() and
+the extended struct airoha_queue.
+
+- Implement XDP_SETUP_XSK_POOL in airoha_netdev_bpf() with NAPI quiesce,
+  exclusive GDM check only on bind (unbind always allowed for the owning
+  netdev), QDMA RX/TX DMA quiesce/restart around buffer replacement, ring
+  index reset, in-flight XSK TX drain before xsk_pool_dma_unmap(),
+  MEM_TYPE_XSK_BUFF_POOL registration, RX scatter-gather disabled, and
+  rejection of DSA/LRO/SOE-coherent queues.
+- Bind path (pool != NULL): a DMA stop timeout rolls back the new pool,
+  restores DMA/NAPI and returns -EBUSY (xp_assign_dev() aborts the bind).
+  Unbind path (pool == NULL): a TX or RX DMA stop timeout pulls both RX
+  and TX DMA EN bits low after the failed handshake, marks q->xsk_halted,
+  clears q->xsk_pool/q->xsk_netdev and q->queued, keeps NAPI disabled and
+  returns -EBUSY.  It also isolates TX-ring entries matching the old pool
+  under txq->lock (xsk_pool = NULL, AIROHA_DMA_UNMAPPED) without touching
+  running HW descriptors or calling xsk_tx_completed(); TX NAPI and TX
+  cleanup safely skip UNMAPPED / null-pool XSK entries.  xsk_halted guards
+  cleanup_rx_queue (including freeing a pending q->skb), fill_rx_queue and
+  rejects rebind with -EIO (unbind is idempotent 0), preventing software
+  UAF from the pool destroyed by xp_disable_drv_zc() and page_pool
+  mis-free of old XSK entries.  The unbind halt pulls the QDMA-wide RX/TX
+  DMA EN bits, so other queues/ports on the same QDMA are also halted and
+  need a board/QDMA reset in the extreme hardware-hang case (DMA_BUSY not
+  clearing with EN=0; the AF_XDP core still destroys the UMEM).
+- Implement .ndo_xsk_wakeup to schedule the bound RX queue NAPI.
+- Add zero-copy RX ring refill and RX processing: XDP_REDIRECT hands
+  UMEM buffers to userspace, XDP_PASS rebuilds an skb with the hardware
+  hash and restores the conditional PPE re-insertion path
+  (PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED) and SOE packet-offload
+  resubmission, and XDP_TX converts the XSK buffer to a PAGE_ORDER0
+  xdp_frame (freeing the UMEM buffer on conversion failure) and transmits
+  it through the QDMA XDP TX path instead of silently dropping it.
+- Fix airoha_qdma_xdp_xmit_frame() to announce next_index in
+  REG_TX_CPU_IDX (matching airoha_dev_xmit), detach the allocated TX entry
+  from the free list (list_del_init), and map XDP_TX callers to the
+  matching TX queue while keeping .ndo_xdp_xmit on ring 0.
+- Zero-copy XSK TX draining uses the queue-number mapped TX ring (not
+  TX ring 0) and programs QUEUE/SP_TAG/NBOQ/METER descriptor fields.
+  Skipped zero-length descriptors are completed under txq->lock, and
+  need-wakeup is always set after a drain so TX can never stall when the
+  budget is exhausted (i40e_xmit_zc semantics).  On a TX drain timeout,
+  stop TX DMA and wait for TX_DMA_BUSY to clear; only then clear the HW
+  TX descriptors, retire the stuck XSK entries back to the free list
+  (list_empty guarded), complete them, unmap the old pool and restart TX
+  DMA.  TX completion NAPI skips UNMAPPED/already-linked XSK entries so
+  a stale completion IRQ cannot double-return or double-decrement.
+- Handle XSK buffers in TX/RX cleanup paths and SOE completions that
+  arrive on an XSK-enabled ring.
+- Advertise NETDEV_XDP_ACT_XSK_ZEROCOPY in netdev->xdp_features.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -18,6 +18,7 @@
+ #include <linux/soc/airoha/airoha_offload.h>
+ #include <net/dsa.h>
+ #include <net/xdp.h>
++#include <net/xdp_sock_drv.h>
+ 
+ #include "airoha_soe.h"
+ 
+@@ -217,16 +218,20 @@
+ 	AIROHA_DMA_MAP_XDP_NDO,
+ 	/* page_pool backed buffer handed to the TX ring by XDP_TX */
+ 	AIROHA_DMA_XDP_PAGE,
++	/* AF_XDP zero-copy UMEM TX descriptor */
++	AIROHA_DMA_XSK_TX,
+ };
+ 
+ struct airoha_queue_entry {
+ 	union {
+ 		void *buf;
++		struct xdp_buff *xsk_buff;
+ 		struct {
+ 			struct list_head list;
+ 			union {
+ 				struct sk_buff *skb;
+ 				struct xdp_frame *xdpf;
++				struct xsk_buff_pool *xsk_pool;
+ 			};
+ 			enum airoha_dma_map_type dma_type;
+ 		};
+@@ -269,6 +274,9 @@
+ 	u32 soe_rx_msg0;
+ 	u32 soe_rx_msg2;
+ 	struct xdp_rxq_info xdp_rxq;
++	struct xsk_buff_pool *xsk_pool;
++	struct net_device *xsk_netdev;
++	bool xsk_halted;
+ 	bool xdp_redirect;
+ 
+ 	struct list_head tx_list;
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -17,6 +17,7 @@
+ #include <net/page_pool/helpers.h>
+ #include <net/pkt_cls.h>
+ #include <net/tcp.h>
++#include <trace/events/xdp.h>
+ #include <uapi/linux/ppp_defs.h>
+ 
+ #include "airoha_regs.h"
+@@ -1109,12 +1110,84 @@
+ 	return airoha_fe_mc_vlan_clear(eth);
+ }
+ 
++
++#ifdef CONFIG_XDP_SOCKETS
++static int airoha_qdma_fill_rx_queue_xsk(struct airoha_queue *q)
++{
++	struct airoha_qdma *qdma = q->qdma;
++	struct xsk_buff_pool *pool = q->xsk_pool;
++	int qid = q - &qdma->q_rx[0];
++	u32 frame_len;
++	int nframes = 0;
++
++	if (unlikely(!pool))
++		return 0;
++
++	frame_len = xsk_pool_get_rx_frame_size(pool);
++	if (unlikely(!frame_len))
++		return 0;
++
++	while (q->queued < q->ndesc - 1) {
++		struct airoha_queue_entry *e = &q->entry[q->head];
++		struct airoha_qdma_desc *desc = &q->desc[q->head];
++		struct xdp_buff *xdp;
++		u32 val;
++
++		xdp = xsk_buff_alloc(pool);
++		if (!xdp)
++			break;
++
++		q->head = (q->head + 1) % q->ndesc;
++		q->queued++;
++		nframes++;
++
++		e->xsk_buff = xdp;
++		e->dma_addr = xsk_buff_xdp_get_dma(xdp);
++		e->headroom = xdp->data - xdp->data_hard_start;
++		e->frag_size = frame_len;
++		e->dma_len = frame_len;
++
++		WRITE_ONCE(desc->tcp_ts_reply, 0);
++		val = FIELD_PREP(QDMA_DESC_LEN_MASK, e->dma_len);
++		WRITE_ONCE(desc->ctrl, cpu_to_le32(val));
++		WRITE_ONCE(desc->addr, cpu_to_le32(e->dma_addr));
++		val = FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, q->head);
++		WRITE_ONCE(desc->data, cpu_to_le32(val));
++		WRITE_ONCE(desc->msg0, 0);
++		WRITE_ONCE(desc->msg1, 0);
++		WRITE_ONCE(desc->msg2, 0);
++		WRITE_ONCE(desc->msg3, 0);
++	}
++
++	if (nframes)
++		airoha_qdma_rmw(qdma, REG_RX_CPU_IDX(qid),
++				RX_RING_CPU_IDX_MASK,
++				FIELD_PREP(RX_RING_CPU_IDX_MASK, q->head));
++
++	if (xsk_uses_need_wakeup(pool)) {
++		if (q->queued < q->ndesc - 1)
++			xsk_set_rx_need_wakeup(pool);
++		else
++			xsk_clear_rx_need_wakeup(pool);
++	}
++
++	return nframes;
++}
++#endif
++
+ static int airoha_qdma_fill_rx_queue(struct airoha_queue *q)
+ {
+ 	struct airoha_qdma *qdma = q->qdma;
+ 	int qid = q - &qdma->q_rx[0];
+ 	int nframes = 0;
+ 
++#ifdef CONFIG_XDP_SOCKETS
++	if (unlikely(READ_ONCE(q->xsk_halted)))
++		return 0;
++	if (unlikely(q->xsk_pool))
++		return airoha_qdma_fill_rx_queue_xsk(q);
++#endif
++
+ 	while (q->queued < q->ndesc - 1) {
+ 		struct airoha_queue_entry *e = &q->entry[q->head];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->head];
+@@ -1366,7 +1439,8 @@
+ 
+ static int airoha_qdma_xdp_xmit_frame(struct airoha_qdma *qdma,
+ 				      struct net_device *netdev,
+-				      struct xdp_frame *xdpf, bool dma_map)
++				      struct xdp_frame *xdpf, bool dma_map,
++				      u16 txq_hint)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_queue_entry *e, *next;
+@@ -1380,10 +1454,11 @@
+ 	if (unlikely(!xdpf || xdp_frame_has_frags(xdpf)))
+ 		return -EOPNOTSUPP;
+ 
+-	/* XDP frames are not tied to a net_device TX queue, use the first
+-	 * hardware queue of the QDMA.
++	/* XDP_TX callers pass the RX queue number so the frame keeps the
++	 * matching QDMA QoS queue/ring; .ndo_xdp_xmit has no net_device TX
++	 * queue mapping and passes 0.
+ 	 */
+-	qid = airoha_qdma_get_txq(qdma, 0);
++	qid = airoha_qdma_get_txq(qdma, txq_hint);
+ 	q = &qdma->q_tx[qid];
+ 	if (unlikely(!q->ndesc))
+ 		return -ENODEV;
+@@ -1413,7 +1488,7 @@
+ 
+ 	e = list_first_entry(&q->tx_list, struct airoha_queue_entry, list);
+ 	index = e - q->entry;
+-	list_move_tail(&e->list, &q->tx_list);
++	list_del_init(&e->list);
+ 	next = list_first_entry(&q->tx_list, struct airoha_queue_entry, list);
+ 	next_index = next - q->entry;
+ 
+@@ -1440,10 +1515,15 @@
+ 	WRITE_ONCE(desc->msg0, cpu_to_le32(msg0));
+ 	WRITE_ONCE(desc->msg1, cpu_to_le32(msg1));
+ 	WRITE_ONCE(desc->msg2, cpu_to_le32(0xffff));
++	dma_wmb();
+ 	q->queued++;
+ 
++	/* REG_TX_CPU_IDX points at the next free descriptor slot, matching
++	 * airoha_dev_xmit(); announcing the just-filled slot itself makes
++	 * the hardware stop before consuming it.
++	 */
+ 	airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid), TX_RING_CPU_IDX_MASK,
+-			FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
++			FIELD_PREP(TX_RING_CPU_IDX_MASK, next_index));
+ 	spin_unlock_bh(&q->lock);
+ 
+ 	return 0;
+@@ -1485,7 +1565,8 @@
+ 	case XDP_TX:
+ 		if (!airoha_qdma_xdp_xmit_frame(q->qdma, netdev,
+ 						xdp_convert_buff_to_frame(xdp),
+-						false))
++						false,
++						q - &q->qdma->q_rx[0]))
+ 			return act;
+ 		break;
+ 	case XDP_DROP:
+@@ -1509,6 +1590,312 @@
+ static_assert(sizeof(struct airoha_qdma_rx_cb) <=
+ 	      sizeof_field(struct sk_buff, cb));
+ 
++
++#ifdef CONFIG_XDP_SOCKETS
++static int airoha_qdma_xsk_tx_drain(struct airoha_queue *q, int budget)
++{
++	struct xsk_buff_pool *pool = q->xsk_pool;
++	struct net_device *netdev = q->xsk_netdev;
++	struct airoha_qdma *qdma = q->qdma;
++	struct airoha_gdm_dev *dev;
++	struct airoha_queue *txq;
++	struct xdp_desc xdesc;
++	int rxqid = q - &qdma->q_rx[0];
++	int txqid, sent = 0, skipped = 0;
++
++	if (!pool || !netdev)
++		return 0;
++
++	dev = netdev_priv(netdev);
++	/* Map the XSK queue number onto the matching hardware TX queue instead
++	 * of funnelling every zero-copy transmit through TX ring 0.
++	 */
++	txqid = airoha_qdma_get_txq(qdma, rxqid);
++	txq = &qdma->q_tx[txqid];
++	if (unlikely(!txq->ndesc))
++		return 0;
++
++	spin_lock_bh(&txq->lock);
++	while (sent + skipped < budget && !txq->flushing &&
++	       txq->queued + 1 < txq->ndesc &&
++	       xsk_tx_peek_desc(pool, &xdesc)) {
++		struct airoha_queue_entry *e, *next;
++		struct airoha_qdma_desc *desc;
++		u16 index, next_index;
++		dma_addr_t addr;
++		u32 msg0, msg1;
++
++		if (unlikely(!xdesc.len)) {
++			skipped++;
++			continue;
++		}
++
++		addr = xsk_buff_raw_get_dma(pool, xdesc.addr);
++		xsk_buff_raw_dma_sync_for_device(pool, addr, xdesc.len);
++
++		e = list_first_entry(&txq->tx_list, struct airoha_queue_entry,
++				     list);
++		index = e - txq->entry;
++		list_del_init(&e->list);
++		next = list_first_entry(&txq->tx_list,
++					struct airoha_queue_entry, list);
++		next_index = next - txq->entry;
++
++		e->xsk_pool = pool;
++		e->dma_addr = addr;
++		e->dma_len = xdesc.len;
++		e->dma_type = AIROHA_DMA_XSK_TX;
++
++		/* XSK zero-copy is restricted to non-DSA GDM ports, so the
++		 * switch tag (SP_TAG) is always zero.  The channel/queue
++		 * selection mirrors airoha_dev_xmit() so that the TX queue
++		 * chosen above also selects the matching QDMA QoS queue.
++		 */
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
++				  txqid / AIROHA_NUM_QOS_QUEUES) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++				  txqid % AIROHA_NUM_QOS_QUEUES) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, 0);
++		msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK,
++				  airoha_get_fe_port(dev)) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
++
++		desc = &txq->desc[index];
++		WRITE_ONCE(desc->msg0, cpu_to_le32(msg0));
++		WRITE_ONCE(desc->msg1, cpu_to_le32(msg1));
++		WRITE_ONCE(desc->msg2, cpu_to_le32(0xffff));
++		WRITE_ONCE(desc->addr, cpu_to_le32(addr));
++		WRITE_ONCE(desc->data,
++			   cpu_to_le32(FIELD_PREP(QDMA_DESC_NEXT_ID_MASK,
++						  next_index)));
++		dma_wmb();
++		WRITE_ONCE(desc->ctrl,
++			   cpu_to_le32(FIELD_PREP(QDMA_DESC_LEN_MASK,
++						  xdesc.len)));
++
++		txq->queued++;
++		sent++;
++		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(txqid),
++				TX_RING_CPU_IDX_MASK,
++				FIELD_PREP(TX_RING_CPU_IDX_MASK, next_index));
++	}
++	if (skipped)
++		xsk_tx_completed(pool, skipped);
++	spin_unlock_bh(&txq->lock);
++
++	if (sent || skipped)
++		xsk_tx_release(pool);
++
++	/* TX completion NAPI does not drain XSK descriptors.  Always require
++	 * userspace to kick the socket again (i40e_xmit_zc semantics); never
++	 * clear need-wakeup just because this drain used its budget.
++	 */
++	if (xsk_uses_need_wakeup(pool))
++		xsk_set_tx_need_wakeup(pool);
++
++	return sent;
++}
++
++static int airoha_qdma_rx_process_xsk(struct airoha_queue *q, int budget)
++{
++	struct airoha_qdma *qdma = q->qdma;
++	struct airoha_eth *eth = qdma->eth;
++	int qid = q - &qdma->q_rx[0], done = 0;
++
++	while (q->queued > 0 && done < budget) {
++		struct airoha_queue_entry *e = &q->entry[q->tail];
++		struct airoha_qdma_desc *desc = &q->desc[q->tail];
++		struct xdp_buff *xdp = e->xsk_buff;
++		struct airoha_gdm_dev *dev;
++		struct net_device *netdev;
++		struct bpf_prog *prog;
++		u32 desc_ctrl, msg0, msg1, msg2;
++		u32 hash, reason, act = XDP_PASS;
++		int len;
++
++		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
++		if (!(desc_ctrl & QDMA_DESC_DONE_MASK))
++			break;
++
++		dma_rmb();
++
++		q->tail = (q->tail + 1) % q->ndesc;
++		q->queued--;
++
++		if (q->rx_drop_chain) {
++			if (!(desc_ctrl & QDMA_DESC_MORE_MASK)) {
++				q->rx_drop_chain = false;
++				done++;
++			}
++			xsk_buff_free(xdp);
++			continue;
++		}
++
++		if (desc_ctrl & (QDMA_DESC_DROP_MASK | QDMA_DESC_MORE_MASK)) {
++			q->rx_drop_chain = !!(desc_ctrl & QDMA_DESC_MORE_MASK);
++			xsk_buff_free(xdp);
++			if (!q->rx_drop_chain)
++				done++;
++			continue;
++		}
++
++		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
++		if (!len || len > e->dma_len) {
++			xsk_buff_free(xdp);
++			done++;
++			continue;
++		}
++
++		msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
++		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
++		msg2 = le32_to_cpu(READ_ONCE(desc->msg2));
++
++		xdp->data_end = xdp->data + len;
++		xsk_buff_dma_sync_for_cpu(xdp);
++
++#if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
++		/* SOE completions are not associated with a GDM port and must
++		 * be handed back to the SOE provider before any XDP processing.
++		 */
++		if (eth->soe_present &&
++		    airoha_soe_rx_is_completion(xdp->data, len, msg0)) {
++			u32 hop_flags = FIELD_GET(QDMA_ETH_RXMSG_HOP_FLAGS_MASK,
++						  msg0);
++			u32 completion_tag =
++				FIELD_GET(QDMA_ETH_RXMSG_SW_UDF_MASK, msg2);
++			struct sk_buff *soe_skb;
++
++			soe_skb = napi_alloc_skb(&q->napi, len);
++			if (likely(soe_skb)) {
++				skb_put_data(soe_skb, xdp->data, len);
++				soe_skb->dev = NULL;
++				soe_skb->ip_summed = CHECKSUM_NONE;
++				skb_record_rx_queue(soe_skb, qid);
++				if (!airoha_soe_rx_skb(eth->soe, soe_skb,
++						       completion_tag,
++						       hop_flags))
++					dev_kfree_skb(soe_skb);
++			} else {
++				airoha_soe_rx_drop(eth->soe, completion_tag);
++			}
++			xsk_buff_free(xdp);
++			done++;
++			continue;
++		}
++#endif
++
++		dev = airoha_qdma_get_gdm_dev(eth, desc);
++		if (IS_ERR(dev)) {
++			xsk_buff_free(xdp);
++			done++;
++			continue;
++		}
++
++		netdev = netdev_from_priv(dev);
++		hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
++		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
++
++		rcu_read_lock();
++		prog = rcu_dereference(dev->port->xdp_prog);
++		/* Only execute the XDP program (and XSK redirect) for frames
++		 * belonging to the netdev that owns this XSK queue; frames
++		 * from other GDM netdevs sharing the QDMA fall back to XDP_PASS.
++		 */
++		if (prog && (!q->xsk_netdev || netdev == q->xsk_netdev))
++			act = bpf_prog_run_xdp(prog, xdp);
++		switch (act) {
++		case XDP_PASS: {
++			struct sk_buff *skb;
++			unsigned int pkt_len = xdp->data_end - xdp->data;
++
++			skb = napi_alloc_skb(&q->napi, pkt_len);
++			if (likely(skb)) {
++				skb_put_data(skb, xdp->data, pkt_len);
++				skb->dev = netdev;
++				skb->ip_summed = CHECKSUM_UNNECESSARY;
++				skb_record_rx_queue(skb, qid);
++				skb->protocol = eth_type_trans(skb, netdev);
++
++				if (hash != AIROHA_RXD4_FOE_ENTRY)
++					skb_set_hash(skb, jhash_1word(hash, 0),
++						     PKT_HASH_TYPE_L4);
++				if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
++					airoha_ppe_check_skb(&eth->ppe->dev, skb,
++							     hash, false);
++
++#if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
++				/* Mirror the native RX path: an inbound ESP/NAT-T
++				 * packet that matches a packet-offload SA is
++				 * resubmitted to SOE before GRO.
++				 */
++				if (airoha_soe_rx_plain_skb(dev, skb, netdev,
++							    hash,
++							    hash != AIROHA_RXD4_FOE_ENTRY,
++							    reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED))
++					skb = NULL;
++#endif
++				if (skb)
++					napi_gro_receive(&q->napi, skb);
++			} else {
++				dev_core_stats_rx_dropped_inc(netdev);
++			}
++			xsk_buff_free(xdp);
++			break;
++		}
++		case XDP_REDIRECT:
++			if (xdp_do_redirect(netdev, xdp, prog)) {
++				xsk_buff_free(xdp);
++				dev_core_stats_rx_dropped_inc(netdev);
++			} else {
++				q->xdp_redirect = true;
++			}
++			break;
++		case XDP_TX: {
++			/* xdp_convert_buff_to_frame() clones an XSK buffer
++			 * into a PAGE_ORDER0 xdp_frame and frees the UMEM
++			 * buffer.  Submit the clone with a DMA mapping so it
++			 * is transmitted instead of being silently dropped.
++			 */
++			struct xdp_frame *xdpf =
++				xdp_convert_buff_to_frame(xdp);
++
++			if (unlikely(!xdpf)) {
++				xsk_buff_free(xdp);
++				dev_core_stats_rx_dropped_inc(netdev);
++				break;
++			}
++			if (airoha_qdma_xdp_xmit_frame(qdma, netdev, xdpf,
++						       true, qid)) {
++				xdp_return_frame(xdpf);
++				dev_core_stats_rx_dropped_inc(netdev);
++			}
++			break;
++		}
++		case XDP_ABORTED:
++			trace_xdp_exception(netdev, prog, act);
++			fallthrough;
++		case XDP_DROP:
++			xsk_buff_free(xdp);
++			break;
++		default:
++			bpf_warn_invalid_xdp_action(netdev, prog, act);
++			trace_xdp_exception(netdev, prog, act);
++			xsk_buff_free(xdp);
++			break;
++		}
++		rcu_read_unlock();
++
++		done++;
++	}
++
++	airoha_qdma_xsk_tx_drain(q, budget);
++	airoha_qdma_fill_rx_queue_xsk(q);
++
++	return done;
++}
++#endif
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget,
+ 				  int *desc_budget)
+ {
+@@ -1851,7 +2238,13 @@
+ 	int cur, done = 0;
+ 
+ 	do {
+-		cur = airoha_qdma_rx_process(q, budget - done, &desc_budget);
++#ifdef CONFIG_XDP_SOCKETS
++		if (unlikely(q->xsk_pool))
++			cur = airoha_qdma_rx_process_xsk(q, budget - done);
++		else
++#endif
++			cur = airoha_qdma_rx_process(q, budget - done,
++						     &desc_budget);
+ 		done += cur;
+ 	} while (cur && done < budget && desc_budget);
+ 
+@@ -1992,6 +2385,19 @@
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qid = q - &qdma->q_rx[0];
+ 
++#ifdef CONFIG_XDP_SOCKETS
++	/* xsk_halted means RX/TX DMA could not be confirmed idle on unbind
++	 * and the old XSK entries may still be referenced by hardware.  Do
++	 * not interpret their e->buf as page_pool pages or free UMEM.
++	 */
++	if (READ_ONCE(q->xsk_halted)) {
++		dev_kfree_skb(q->skb);
++		q->skb = NULL;
++		q->queued = 0;
++		return;
++	}
++#endif
++
+ 	dev_kfree_skb(q->skb);
+ 	q->skb = NULL;
+ 	q->rx_drop_chain = false;
+@@ -2001,6 +2407,14 @@
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+ 
++#ifdef CONFIG_XDP_SOCKETS
++		if (q->xsk_pool) {
++			if (e->xsk_buff) {
++				xsk_buff_free(e->xsk_buff);
++				e->xsk_buff = NULL;
++			}
++		} else
++#endif
+ 		if (!q->rx_coherent) {
+ 			struct page *page = virt_to_head_page(e->buf);
+ 
+@@ -2113,6 +2527,9 @@
+ 	case AIROHA_DMA_XDP_PAGE:
+ 		/* the buffer stays mapped by the page_pool */
+ 		break;
++	case AIROHA_DMA_XSK_TX:
++		/* the buffer stays mapped by the XSK UMEM pool */
++		break;
+ 	case AIROHA_DMA_UNMAPPED:
+ 	default:
+ 		break;
+@@ -2145,6 +2562,9 @@
+ 	struct airoha_eth *eth;
+ 	struct sk_buff *skb;
+ 	struct xdp_frame *xdpf;
++#ifdef CONFIG_XDP_SOCKETS
++	struct xsk_buff_pool *xsk_pool;
++#endif
+ 	u16 bql_qidx = 0;
+ 	u32 status, head;
+ 
+@@ -2168,6 +2588,9 @@
+ 
+ 		skb = NULL;
+ 		xdpf = NULL;
++#ifdef CONFIG_XDP_SOCKETS
++		xsk_pool = NULL;
++#endif
+ 
+ 		if (val == 0xff)
+ 			break;
+@@ -2202,13 +2625,35 @@
+ 			goto unlock;
+ 
+ 		e = &q->entry[index];
+-		skb = e->skb;
+-		if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
+-		    e->dma_type == AIROHA_DMA_XDP_PAGE)
+-			xdpf = e->xdpf;
+-		e->skb = NULL;
++		/* An already-completed/retired entry is returned to the free
++		 * list with dma_type == UNMAPPED.  A stale completion IRQ
++		 * racing with the timeout retire path must not add it a second
++		 * time or decrement q->queued twice.  XSK entries additionally
++		 * use list_empty() to catch an entry that is already linked on
++		 * the free list.  Normal skb/XDP transmissions temporarily keep
++		 * their in-flight entries on a local tx_list, so those are not
++		 * skipped by list_empty() alone.
++		 */
++		if (e->dma_type == AIROHA_DMA_UNMAPPED ||
++		    (e->dma_type == AIROHA_DMA_XSK_TX &&
++		     (!e->xsk_pool || !list_empty(&e->list))))
++			goto unlock;
++#ifdef CONFIG_XDP_SOCKETS
++		if (e->dma_type == AIROHA_DMA_XSK_TX) {
++			xsk_pool = e->xsk_pool;
++			e->xsk_pool = NULL;
++			e->dma_type = AIROHA_DMA_UNMAPPED;
++		} else
++#endif
++		{
++			skb = e->skb;
++			if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
++			    e->dma_type == AIROHA_DMA_XDP_PAGE)
++				xdpf = e->xdpf;
++			e->skb = NULL;
+ 
+-		airoha_unmap_xmit_buf(eth, e);
++			airoha_unmap_xmit_buf(eth, e);
++		}
+ 		list_add_tail(&e->list, &q->tx_list);
+ 
+ 		WRITE_ONCE(desc->msg0, 0);
+@@ -2227,6 +2672,10 @@
+ 			airoha_qdma_wake_netdev_txqs(q);
+ 		}
+ 
++#ifdef CONFIG_XDP_SOCKETS
++		if (xsk_pool)
++			xsk_tx_completed(xsk_pool, 1);
++#endif
+ unlock:
+ 		spin_unlock_bh(&q->lock);
+ 
+@@ -2414,17 +2863,32 @@
+ 		for (j = 0; j < q->ndesc; j++) {
+ 			struct airoha_queue_entry *e = &q->entry[j];
+ 			struct airoha_qdma_desc *desc = &q->desc[j];
+-			struct sk_buff *skb = e->skb;
+ 			struct xdp_frame *xdpf = NULL;
++			struct sk_buff *skb = NULL;
++#ifdef CONFIG_XDP_SOCKETS
++			struct xsk_buff_pool *xsk_pool = NULL;
++#endif
+ 
+ 			if (e->dma_type == AIROHA_DMA_UNMAPPED)
+ 				continue;
+ 
+-			if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
+-			    e->dma_type == AIROHA_DMA_XDP_PAGE)
+-				xdpf = e->xdpf;
++#ifdef CONFIG_XDP_SOCKETS
++			if (e->dma_type == AIROHA_DMA_XSK_TX) {
++				if (!e->xsk_pool)
++					continue;
++				xsk_pool = e->xsk_pool;
++				e->xsk_pool = NULL;
++				e->dma_type = AIROHA_DMA_UNMAPPED;
++			} else
++#endif
++			{
++				skb = e->skb;
++				if (e->dma_type == AIROHA_DMA_MAP_XDP_NDO ||
++				    e->dma_type == AIROHA_DMA_XDP_PAGE)
++					xdpf = e->xdpf;
+ 
+-			airoha_unmap_xmit_buf(qdma->eth, e);
++				airoha_unmap_xmit_buf(qdma->eth, e);
++			}
+ 			list_add_tail(&e->list, &q->tx_list);
+ 
+ 			WRITE_ONCE(desc->ctrl, 0);
+@@ -2434,6 +2898,12 @@
+ 			WRITE_ONCE(desc->msg1, 0);
+ 			WRITE_ONCE(desc->msg2, 0);
+ 
++#ifdef CONFIG_XDP_SOCKETS
++			if (xsk_pool) {
++				xsk_tx_completed(xsk_pool, 1);
++				e->xsk_pool = NULL;
++			} else
++#endif
+ 			if (xdpf) {
+ 				xdp_return_frame(xdpf);
+ 				e->xdpf = NULL;
+@@ -2894,6 +3364,78 @@
+ 		dev_warn(qdma->eth->dev, "QDMA DMA busy timeout\n");
+ }
+ 
++#ifdef CONFIG_XDP_SOCKETS
++/* The QDMA exposes no per-RX-ring enable bit: REG_RX_RING_SIZE only carries
++ * the ring size/threshold and REG_RX_RING_BASE the descriptor base.  The only
++ * documented stop/disable control is GLOBAL_CFG_RX_DMA_EN (BIT(2)) with the
++ * GLOBAL_CFG_RX_DMA_BUSY (BIT(3)) handshake in REG_QDMA_GLOBAL_CFG (the same
++ * sequence used by airoha_qdma_stop_dma()).  Callers that replace RX buffers
++ * therefore quiesce the affected QDMA's RX engine first, then reset the ring
++ * indices and restart RX DMA after the new pool has been installed.
++ */
++static int airoha_qdma_rx_dma_stop(struct airoha_qdma *qdma)
++{
++	u32 status;
++
++	if (IS_ERR_OR_NULL(qdma->regs))
++		return -EINVAL;
++
++	airoha_qdma_clear(qdma, REG_QDMA_GLOBAL_CFG,
++			  GLOBAL_CFG_RX_DMA_EN_MASK);
++	if (read_poll_timeout(airoha_qdma_rr, status,
++			      !(status & GLOBAL_CFG_RX_DMA_BUSY_MASK),
++			      USEC_PER_MSEC, 50 * USEC_PER_MSEC, true,
++			      qdma, REG_QDMA_GLOBAL_CFG)) {
++		dev_err(qdma->eth->dev, "QDMA RX DMA busy timeout\n");
++		return -ETIMEDOUT;
++	}
++
++	return 0;
++}
++
++static void airoha_qdma_rx_dma_start(struct airoha_qdma *qdma)
++{
++	if (IS_ERR_OR_NULL(qdma->regs))
++		return;
++
++	airoha_qdma_set(qdma, REG_QDMA_GLOBAL_CFG,
++			GLOBAL_CFG_RX_DMA_EN_MASK);
++}
++
++/* Symmetric TX DMA quiesce used only when a pending XSK TX drain times out
++ * and the in-flight UMEM pool must be retired before unmapping.  Same
++ * GLOBAL_CFG_TX_DMA_EN/BUSY handshake as airoha_qdma_stop_dma().
++ */
++static int airoha_qdma_tx_dma_stop(struct airoha_qdma *qdma)
++{
++	u32 status;
++
++	if (IS_ERR_OR_NULL(qdma->regs))
++		return -EINVAL;
++
++	airoha_qdma_clear(qdma, REG_QDMA_GLOBAL_CFG,
++			  GLOBAL_CFG_TX_DMA_EN_MASK);
++	if (read_poll_timeout(airoha_qdma_rr, status,
++			      !(status & GLOBAL_CFG_TX_DMA_BUSY_MASK),
++			      USEC_PER_MSEC, 50 * USEC_PER_MSEC, true,
++			      qdma, REG_QDMA_GLOBAL_CFG)) {
++		dev_err(qdma->eth->dev, "QDMA TX DMA busy timeout\n");
++		return -ETIMEDOUT;
++	}
++
++	return 0;
++}
++
++static void airoha_qdma_tx_dma_start(struct airoha_qdma *qdma)
++{
++	if (IS_ERR_OR_NULL(qdma->regs))
++		return;
++
++	airoha_qdma_set(qdma, REG_QDMA_GLOBAL_CFG,
++			GLOBAL_CFG_TX_DMA_EN_MASK);
++}
++#endif
++
+ static void airoha_qdma_cleanup(struct airoha_eth *eth,
+ 				struct airoha_qdma *qdma)
+ {
+@@ -5272,7 +5814,10 @@
+ 		goto out;
+ 
+ 	for (i = 0; i < num_frame; i++) {
+-		if (airoha_qdma_xdp_xmit_frame(qdma, netdev, frames[i], true))
++		/* .ndo_xdp_xmit has no net_device TX queue context; keep using
++		 * the first QDMA TX ring for this redirect path.
++		 */
++		if (airoha_qdma_xdp_xmit_frame(qdma, netdev, frames[i], true, 0))
+ 			break;
+ 
+ 		nxmit++;
+@@ -5355,7 +5900,7 @@
+ 					airoha_qdma_clear(qdma,
+ 							  REG_RX_SCATTER_CFG(i),
+ 							  RX_RING_SG_EN_MASK);
+-				else
++				else if (!READ_ONCE(q->xsk_pool))
+ 					airoha_qdma_set(qdma,
+ 							REG_RX_SCATTER_CFG(i),
+ 							RX_RING_SG_EN_MASK);
+@@ -5369,11 +5914,430 @@
+ 	return 0;
+ }
+ 
++
++#ifdef CONFIG_XDP_SOCKETS
++/* Unbind halt: isolate residual XSK TX entries that still point at the
++ * old pool being destroyed by the AF_XDP core.  Do not touch the running
++ * hardware descriptors and do not call xsk_tx_completed() (DMA may still
++ * own them); clearing the software reference keeps TX NAPI/cleanup away
++ * from the freed pool.
++ */
++static void airoha_qdma_xsk_tx_isolate(struct airoha_queue *q,
++				       struct xsk_buff_pool *old_pool,
++				       u16 queue_id)
++{
++	struct airoha_qdma *qdma = q->qdma;
++	struct airoha_queue *txq;
++	int txqid, i;
++
++	if (!old_pool)
++		return;
++
++	txqid = airoha_qdma_get_txq(qdma, queue_id);
++	txq = &qdma->q_tx[txqid];
++	if (!txq->ndesc)
++		return;
++
++	spin_lock_bh(&txq->lock);
++	for (i = 0; i < txq->ndesc; i++) {
++		struct airoha_queue_entry *te = &txq->entry[i];
++
++		if (te->dma_type != AIROHA_DMA_XSK_TX ||
++		    te->xsk_pool != old_pool)
++			continue;
++		te->xsk_pool = NULL;
++		te->dma_type = AIROHA_DMA_UNMAPPED;
++	}
++	spin_unlock_bh(&txq->lock);
++}
++
++static int airoha_netdev_xsk_pool_setup(struct net_device *netdev,
++					struct xsk_buff_pool *pool,
++					u16 queue_id)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_gdm_port *port = dev->port;
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++	struct airoha_eth *eth = qdma->eth;
++	struct airoha_queue *q;
++	bool rx_dma_enabled, tx_dma_enabled, tx_dma_stopped;
++	int err, i;
++
++	tx_dma_enabled = false;
++	tx_dma_stopped = false;
++
++	if (unlikely(netdev_uses_dsa(netdev)))
++		return -EOPNOTSUPP;
++
++	if (queue_id >= ARRAY_SIZE(qdma->q_rx))
++		return -EINVAL;
++
++	q = &qdma->q_rx[queue_id];
++	if (READ_ONCE(q->xsk_halted))
++		return pool ? -EIO : 0;
++
++	if (!q->ndesc || airoha_qdma_is_lro_queue(q) || q->rx_coherent)
++		return -EOPNOTSUPP;
++
++	if (!pool && !q->xsk_pool)
++		return 0;
++
++	/* Enforce exclusive ownership of the shared QDMA RX ring across all
++	 * netdevs for both bind and unbind; the exclusive-GDM-port check only
++	 * applies when binding a new pool.
++	 */
++	if (q->xsk_netdev && q->xsk_netdev != netdev)
++		return -EBUSY;
++
++	if (pool) {
++		for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
++			struct airoha_gdm_dev *iter = port->devs[i];
++
++			if (!iter || iter == dev)
++				continue;
++			if (netdev_from_priv(iter)->reg_state == NETREG_REGISTERED)
++				return -EBUSY;
++		}
++	}
++
++	if (pool && pool->umem &&
++	    (pool->umem->flags & XDP_UMEM_SG_FLAG))
++		return -EOPNOTSUPP;
++
++	if (pool) {
++		err = xsk_pool_dma_map(pool, eth->dev, DMA_ATTR_SKIP_CPU_SYNC);
++		if (err)
++			return err;
++	}
++
++	napi_disable(&q->napi);
++
++	/* Drain in-flight XSK TX descriptors before unmapping the old pool.
++	 * This runs while RX DMA still owns the RX buffers, so a timeout can
++	 * return -EBUSY without leaving the RX ring half torn down.
++	 */
++	if (q->xsk_pool) {
++		struct airoha_queue *txq;
++		int txqid = airoha_qdma_get_txq(qdma, queue_id);
++		unsigned long deadline = jiffies + msecs_to_jiffies(500);
++		bool pending = false;
++
++		txq = &qdma->q_tx[txqid];
++		if (txq->ndesc) {
++			do {
++				int j;
++
++				pending = false;
++				spin_lock_bh(&txq->lock);
++				for (j = 0; j < txq->ndesc; j++) {
++					struct airoha_queue_entry *te =
++						&txq->entry[j];
++
++					if (te->dma_type == AIROHA_DMA_XSK_TX &&
++					    te->xsk_pool == q->xsk_pool) {
++						pending = true;
++						break;
++					}
++				}
++				spin_unlock_bh(&txq->lock);
++				if (!pending)
++					break;
++				msleep(1);
++			} while (time_before(jiffies, deadline));
++		}
++
++		if (pending) {
++			/* TX DMA is still touching UMEM descriptors.  Quiesce
++			 * the TX engine and wait for TX_DMA_BUSY to clear before
++			 * retiring any entry or unmapping the old pool.
++			 */
++			tx_dma_enabled = !!(airoha_qdma_rr(qdma,
++							    REG_QDMA_GLOBAL_CFG) &
++					    GLOBAL_CFG_TX_DMA_EN_MASK);
++			err = airoha_qdma_tx_dma_stop(qdma);
++			if (err) {
++				if (pool) {
++					netdev_err(netdev,
++						   "xsk queue %u: bind TX drain timeout and TX DMA stop timed out (%d); aborting bind\n",
++						   queue_id, err);
++					xsk_pool_dma_unmap(pool,
++							   DMA_ATTR_SKIP_CPU_SYNC);
++					if (tx_dma_enabled)
++						airoha_qdma_tx_dma_start(qdma);
++					napi_enable(&q->napi);
++					return -EBUSY;
++				}
++				/* Unbind: xp_disable_drv_zc() only WARNs on a
++				 * failed ndo_bpf and still destroys the pool.
++				 * Pull RX DMA EN down as well, mark the queue
++				 * halted, clear our references and keep NAPI
++				 * disabled as a dead-man switch; do not restart
++				 * the DMA engines, unmap the active pool or free
++				 * buffers that DMA may still reference.
++				 */
++				netdev_err(netdev,
++					   "xsk queue %u: unbind TX DMA stop timed out (%d); halting queue and stopping RX DMA\n",
++					   queue_id, err);
++				airoha_qdma_xsk_tx_isolate(q, q->xsk_pool,
++							   queue_id);
++				WRITE_ONCE(q->xsk_halted, true);
++				WRITE_ONCE(q->xsk_pool, NULL);
++				WRITE_ONCE(q->xsk_netdev, NULL);
++				q->queued = 0;
++				if (airoha_qdma_rx_dma_stop(qdma))
++					netdev_err(netdev,
++						   "xsk queue %u: unbind RX DMA stop also timed out\n",
++						   queue_id);
++				return -EBUSY;
++			}
++
++			tx_dma_stopped = tx_dma_enabled;
++			/* Make sure TX completion NAPI is no longer running
++			 * before touching entries that DMA has now released.
++			 */
++			for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++				napi_synchronize(&qdma->q_tx_irq[i].napi);
++
++			spin_lock_bh(&txq->lock);
++			for (i = 0; i < txq->ndesc; i++) {
++				struct airoha_queue_entry *te =
++					&txq->entry[i];
++				struct airoha_qdma_desc *desc;
++
++				if (te->dma_type != AIROHA_DMA_XSK_TX ||
++				    te->xsk_pool != q->xsk_pool)
++					continue;
++
++				/* TX DMA is idle, but on restart the device
++				 * must never fetch this retired UMEM address
++				 * again: clear and mark the descriptor done
++				 * before returning the entry to the free list.
++				 */
++				desc = &txq->desc[i];
++				WRITE_ONCE(desc->addr, 0);
++				WRITE_ONCE(desc->msg0, 0);
++				WRITE_ONCE(desc->msg1, 0);
++				WRITE_ONCE(desc->msg2, 0);
++				WRITE_ONCE(desc->ctrl,
++					   cpu_to_le32(QDMA_DESC_DONE_MASK));
++				dma_wmb();
++
++				te->xsk_pool = NULL;
++				te->dma_type = AIROHA_DMA_UNMAPPED;
++				if (list_empty(&te->list)) {
++					if (txq->queued)
++						txq->queued--;
++					list_add_tail(&te->list,
++						      &txq->tx_list);
++				}
++				xsk_tx_completed(q->xsk_pool, 1);
++			}
++			spin_unlock_bh(&txq->lock);
++			netdev_warn(netdev,
++				    "xsk queue %u: TX drain timeout, retired in-flight XSK entries after TX DMA idle\n",
++				    queue_id);
++		}
++
++		for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++			napi_synchronize(&qdma->q_tx_irq[i].napi);
++	}
++
++	/* Stop RX DMA on this QDMA and wait until it is idle before freeing
++	 * or recycling any descriptor that the hardware might still write.
++	 */
++	rx_dma_enabled = !!(airoha_qdma_rr(qdma, REG_QDMA_GLOBAL_CFG) &
++			    GLOBAL_CFG_RX_DMA_EN_MASK);
++	if (rx_dma_enabled) {
++		err = airoha_qdma_rx_dma_stop(qdma);
++		if (err) {
++			if (pool) {
++				netdev_err(netdev,
++					   "xsk queue %u: bind RX DMA stop timed out (%d); aborting bind\n",
++					   queue_id, err);
++				xsk_pool_dma_unmap(pool,
++						   DMA_ATTR_SKIP_CPU_SYNC);
++				airoha_qdma_rx_dma_start(qdma);
++				if (tx_dma_stopped)
++					airoha_qdma_tx_dma_start(qdma);
++				napi_enable(&q->napi);
++				return -EBUSY;
++			}
++			/* Unbind: RX_DMA_BUSY did not clear, hardware may
++			 * still write into q->queued buffers.  Also stop TX
++			 * DMA if it is still running, mark the queue halted,
++			 * clear the old pool references, leave NAPI disabled
++			 * and do not restart the DMA engines, unmap the active
++			 * pool or free the RX/TX buffers.
++			 */
++			netdev_err(netdev,
++				   "xsk queue %u: unbind RX DMA stop timed out (%d); halting queue and stopping TX DMA\n",
++				   queue_id, err);
++			airoha_qdma_xsk_tx_isolate(q, q->xsk_pool, queue_id);
++			WRITE_ONCE(q->xsk_halted, true);
++			WRITE_ONCE(q->xsk_pool, NULL);
++			WRITE_ONCE(q->xsk_netdev, NULL);
++			q->queued = 0;
++			if (!tx_dma_stopped &&
++			    airoha_qdma_tx_dma_stop(qdma))
++				netdev_err(netdev,
++					   "xsk queue %u: unbind TX DMA stop also timed out\n",
++					   queue_id);
++			return -EBUSY;
++		}
++	}
++
++	dev_kfree_skb(q->skb);
++	q->skb = NULL;
++	q->rx_drop_chain = false;
++	q->rx_frame_descs = 0;
++
++	while (q->queued) {
++		struct airoha_queue_entry *e = &q->entry[q->tail];
++
++		q->tail = (q->tail + 1) % q->ndesc;
++		q->queued--;
++		if (q->xsk_pool) {
++			if (e->xsk_buff) {
++				xsk_buff_free(e->xsk_buff);
++				e->xsk_buff = NULL;
++			}
++		} else if (e->buf) {
++			page_pool_put_full_page(q->page_pool,
++						virt_to_head_page(e->buf),
++						false);
++			e->buf = NULL;
++		}
++	}
++
++	/* Reset both ring positions and hardware indices to slot 0; the
++	 * refill below re-posts descriptors and advances CPU_IDX.
++	 */
++	q->head = 0;
++	q->tail = 0;
++	q->queued = 0;
++	airoha_qdma_rmw(qdma, REG_RX_CPU_IDX(queue_id), RX_RING_CPU_IDX_MASK,
++			FIELD_PREP(RX_RING_CPU_IDX_MASK, 0));
++	airoha_qdma_rmw(qdma, REG_RX_DMA_IDX(queue_id), RX_RING_DMA_IDX_MASK,
++			FIELD_PREP(RX_RING_DMA_IDX_MASK, 0));
++
++	if (q->xsk_pool) {
++		xdp_rxq_info_unreg(&q->xdp_rxq);
++		xsk_pool_dma_unmap(q->xsk_pool, DMA_ATTR_SKIP_CPU_SYNC);
++		q->xsk_pool = NULL;
++		q->xsk_netdev = NULL;
++		if (tx_dma_stopped) {
++			airoha_qdma_tx_dma_start(qdma);
++			tx_dma_stopped = false;
++		}
++	} else if (pool) {
++		xdp_rxq_info_unreg(&q->xdp_rxq);
++	}
++
++	if (pool) {
++		/* Register xdp_rxq_info against the bound real netdev (not
++		 * qdma->napi_dev) so xsk_rcv() matches info->dev == xs->dev.
++		 */
++		err = xdp_rxq_info_reg(&q->xdp_rxq, netdev, queue_id,
++				       q->napi.napi_id);
++		if (!err)
++			err = xdp_rxq_info_reg_mem_model(&q->xdp_rxq,
++							 MEM_TYPE_XSK_BUFF_POOL,
++							 NULL);
++		if (err) {
++			if (xdp_rxq_info_is_reg(&q->xdp_rxq))
++				xdp_rxq_info_unreg(&q->xdp_rxq);
++			xsk_pool_dma_unmap(pool, DMA_ATTR_SKIP_CPU_SYNC);
++			if (!xdp_rxq_info_reg(&q->xdp_rxq, qdma->napi_dev,
++					      queue_id, q->napi.napi_id))
++				xdp_rxq_info_reg_mem_model(&q->xdp_rxq,
++							   MEM_TYPE_PAGE_POOL,
++							   q->page_pool);
++			airoha_qdma_fill_rx_queue(q);
++			if (rx_dma_enabled)
++				airoha_qdma_rx_dma_start(qdma);
++			if (tx_dma_stopped)
++				airoha_qdma_tx_dma_start(qdma);
++			napi_enable(&q->napi);
++			return err;
++		}
++		xsk_pool_set_rxq_info(pool, &q->xdp_rxq);
++		q->xsk_pool = pool;
++		q->xsk_netdev = netdev;
++		/* A zero-copy ring must never split a frame over two
++		 * descriptors; keep scatter-gather disabled while bound.
++		 */
++		airoha_qdma_clear(qdma, REG_RX_SCATTER_CFG(queue_id),
++				  RX_RING_SG_EN_MASK);
++	} else {
++		if (!xdp_rxq_info_reg(&q->xdp_rxq, qdma->napi_dev, queue_id,
++				      q->napi.napi_id))
++			xdp_rxq_info_reg_mem_model(&q->xdp_rxq,
++						   MEM_TYPE_PAGE_POOL,
++						   q->page_pool);
++		if (!READ_ONCE(qdma->xdp_users))
++			airoha_qdma_set(qdma, REG_RX_SCATTER_CFG(queue_id),
++					RX_RING_SG_EN_MASK);
++	}
++
++	airoha_qdma_fill_rx_queue(q);
++	if (rx_dma_enabled)
++		airoha_qdma_rx_dma_start(qdma);
++	napi_enable(&q->napi);
++
++	return 0;
++}
++
++static int airoha_netdev_xsk_wakeup(struct net_device *netdev, u32 queue_id,
++				    u32 flags)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma;
++	struct airoha_queue *q;
++
++	if (!netif_running(netdev))
++		return -ENETDOWN;
++
++	if (!(flags & (XDP_WAKEUP_RX | XDP_WAKEUP_TX)))
++		return 0;
++
++	rcu_read_lock();
++	qdma = rcu_dereference(dev->qdma);
++	if (!qdma || queue_id >= ARRAY_SIZE(qdma->q_rx)) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++
++	q = &qdma->q_rx[queue_id];
++	if (!READ_ONCE(q->xsk_pool) || READ_ONCE(q->xsk_netdev) != netdev) {
++		rcu_read_unlock();
++		return -EINVAL;
++	}
++
++	/* Both XSK RX refill and XSK TX draining run in q->napi. */
++	if (napi_if_scheduled_mark_missed(&q->napi)) {
++		rcu_read_unlock();
++		return 0;
++	}
++
++	local_bh_disable();
++	napi_schedule(&q->napi);
++	local_bh_enable();
++	rcu_read_unlock();
++
++	return 0;
++}
++#endif
++
+ static int airoha_netdev_bpf(struct net_device *netdev, struct netdev_bpf *bpf)
+ {
+ 	switch (bpf->command) {
+ 	case XDP_SETUP_PROG:
+ 		return airoha_netdev_xdp_setup(netdev, bpf->prog, bpf->extack);
++#ifdef CONFIG_XDP_SOCKETS
++	case XDP_SETUP_XSK_POOL:
++		return airoha_netdev_xsk_pool_setup(netdev, bpf->xsk.pool,
++						    bpf->xsk.queue_id);
++#endif
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -5393,6 +6357,9 @@
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ 	.ndo_bpf		= airoha_netdev_bpf,
+ 	.ndo_xdp_xmit		= airoha_netdev_xdp_xmit,
++#ifdef CONFIG_XDP_SOCKETS
++	.ndo_xsk_wakeup		= airoha_netdev_xsk_wakeup,
++#endif
+ };
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {
+@@ -5655,6 +6622,9 @@
+ 	/* Multi-frag frames are rejected by the XDP TX path. */
+ 	netdev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+ 			       NETDEV_XDP_ACT_NDO_XMIT;
++#ifdef CONFIG_XDP_SOCKETS
++	netdev->xdp_features |= NETDEV_XDP_ACT_XSK_ZEROCOPY;
++#endif
+ 	netdev->vlan_features = AIROHA_HW_FEATURES;
+ 	SET_NETDEV_DEV(netdev, eth->dev);
+ 

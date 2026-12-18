@@ -49,8 +49,19 @@
 };
 
 &scuclk {
-	/* Keep unpopulated eMMC and USB0 in reset; release EIP-93 crypto on XR1710G. */
-	airoha,assert-resets = <EN7581_EMMC_RST EN7581_USB_HOST_P0_RST>;
+	/*
+	 * Keep unpopulated eMMC and USB0 in reset; hold EIP-93 crypto in reset
+	 * now that SOE handles IPsec hardware offload on XR1710G.
+	 *
+	 * Batch 1 (audio, unused on XR1710G): hold PCM1, PCM2 ZSI/ISI and I2S in
+	 * reset. Batch 2 (serial: UART2/UART4/UART5, HSUART, I2C2) is intentionally
+	 * left out here and will be enabled only after bench validation.
+	 * HL-07: never assert EN7581_USB_HOST_P1_U3_PHY_RST (usb1_phy is the
+	 * PCIe2 PHY).
+	 */
+	airoha,assert-resets = <EN7581_EMMC_RST EN7581_USB_HOST_P0_RST>,
+			       <EN7581_PCM1_RST EN7581_PCM2_ZSI_ISI_RST EN7581_I2S_RST>,
+			       <EN7581_CRYPTO_RST>;
 };
 
 &{/soc/crypto@1fb70000} {
@@ -58,7 +69,12 @@
 	clock-names = "crypto";
 	resets = <&scuclk EN7581_CRYPTO_RST>;
 	reset-names = "crypto";
-	status = "okay";
+	/*
+	 * EIP-93 is disabled once SOE handles IPsec (M2): it only accelerates
+	 * legacy CBC/DES authenc and otherwise keeps the 540 MHz crypto clock
+	 * and its single-PE ring powered. Keep the block held in reset.
+	 */
+	status = "disabled";
 };
 
 &cpu_thermal {
@@ -194,4 +210,9 @@
 	function = LED_FUNCTION_LAN;
 	function-enumerator = <4>;
 	active-low;
+};
+
+&spi_nand {
+	/* 100 MHz Dual-RX with SIDLY phase calibration and automatic 66.67 MHz fallback (HL-05: quad stays disabled). */
+	spi-max-frequency = <100000000>;
 };

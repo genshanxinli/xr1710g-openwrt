@@ -1,0 +1,63 @@
+# XR1710G Rust-NPU v4 defconfig fragment (Wave 8 Agent 5)
+#
+# Purpose: make the experimental `xr1710g-npu-moonshot` package selection
+# reproducible on top of the main `xr1710g-openwrt` tree so a build from that
+# tree can never silently fall back to the closed-source NPU firmware.
+#
+# Usage (from the OpenWrt/moonshot tree root):
+#   cat docs/npu-moonshot/rust-v4/xr1710g-rust-v4.defconfig.fragment >> .config
+#   make defconfig
+#   bash docs/npu-moonshot/rust-v4/verify-xr1710g-dotconfig.sh
+#
+# The fragment only contains package/toolchain selections. The kernel-level
+# cleanup (MMC off, CE off, SWIOTLB 2 MiB, UCLAMP_TASK, BPF_JIT_ALWAYS_ON,
+# WIREGUARD/XFRM_INTERFACE/NFT_XFRM=m) lives in
+# target/linux/airoha/an7581/config-7.4.
+
+# --- Rust toolchain (required by xr-box / xr-cgroup2 / kmod-airoha-npu-ctl-rust) ---
+CONFIG_RUST_TOOLCHAINOPTS=y
+# CONFIG_RUST_TOOLCHAIN_NONE is not set
+# CONFIG_RUST_TOOLCHAIN_BUILD is not set
+# CONFIG_RUST_TOOLCHAIN_PREBUILT is not set
+CONFIG_RUST_TOOLCHAIN_HOST=y
+CONFIG_RUST_TOOLCHAIN_HOST_PATH=""
+CONFIG_RUST_PREFER_DYNAMIC=y
+CONFIG_RUST_PANIC_IMMEDIATE_ABORT=y
+CONFIG_KERNEL_RUST=y
+CONFIG_BUILD_BINDGEN=y
+CONFIG_USE_CBINDGEN=y
+CONFIG_USE_CORROSION=y
+CONFIG_USE_RUST_HOST=y
+CONFIG_USE_RUST_TOOLCHAIN=y
+
+# --- NPU firmware: ZeroOS-NPU-rs provider, never the closed blobs ---
+# `airoha-en7581-mt7996-zeroos-npu-firmware` PROVIDES the device-package name
+# `airoha-en7581-mt7996-npu-firmware`, which is what an7581.mk references.
+CONFIG_PACKAGE_airoha-en7581-mt7996-zeroos-npu-firmware=y
+# CONFIG_PACKAGE_airoha-en7581-mt7996-npu-firmware is not set
+# CONFIG_PACKAGE_airoha-en7581-mt7996-clanker-npu-firmware is not set
+# CONFIG_ZEROOS_NPU_NPUTX0 is not set
+
+# --- Rust control plane / userspace stack ---
+CONFIG_PACKAGE_kmod-airoha-npu=y
+CONFIG_PACKAGE_kmod-airoha-npu-ctl-rust=y
+CONFIG_PACKAGE_xr-box=y
+CONFIG_PACKAGE_xr-cgroup2=y
+
+# --- Wave 8-B hardware offload invariants (SOE IPsec + AF_XDP zero-copy) ---
+# kmod-airoha-eth depends on +kmod-ipsec4-offload; keep all five =y so
+# `make defconfig` never silently demotes Ethernet/DSA drivers to =m.
+CONFIG_KERNEL_XDP_SOCKETS=y
+CONFIG_PACKAGE_kmod-airoha-eth=y
+CONFIG_PACKAGE_kmod-dsa-mt7530-mmio=y
+CONFIG_PACKAGE_kmod-ipsec=y
+CONFIG_PACKAGE_kmod-ipsec4=y
+CONFIG_PACKAGE_kmod-ipsec4-offload=y
+
+# --- Recommended optional modules (built as modules, not loaded until used) ---
+# Kernel symbols CONFIG_WIREGUARD / CONFIG_XFRM_INTERFACE / CONFIG_NFT_XFRM are
+# enabled as =m in target/linux/airoha/an7581/config-7.4; these package
+# selections make the .ko files available in the image without autoloading them.
+CONFIG_PACKAGE_kmod-wireguard=m
+CONFIG_PACKAGE_kmod-xfrm-interface=m
+CONFIG_PACKAGE_kmod-nft-xfrm=m

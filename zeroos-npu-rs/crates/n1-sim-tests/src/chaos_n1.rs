@@ -481,9 +481,9 @@ mod tests {
             let tx_start = tx_end.wrapping_sub(sent) & 0xFFF;
             for k in 0..sent {
                 let slot = (tx_start + k) & 0xFFF;
-                let d_addr = DRAM_TX_RING0 + (slot << 4);
-                let w3 = bus.read32_uncounted(d_addr + 12);
-                allocated_tokens.push(((w3 >> 16) & 0x7FFF) as u16);
+                let txd_addr = DRAM_TXD_POOL0 + (slot << 8);
+                let w8 = bus.read32_uncounted(txd_addr + 32);
+                allocated_tokens.push(((w8 >> 16) & 0x7FFF) as u16);
             }
             assert_eq!(token_pool.available(&hal2), avail_before - sent);
 
@@ -558,7 +558,8 @@ mod tests {
         assert!(total_sent >= 8_000, "total_sent={total_sent}");
         assert_eq!(total_reclaimed, total_sent + ec3l.stats.jumbo_tokens);
         assert_eq!(ec3l.stats.host_sw_tokens, 320);
-        assert_eq!(ec3l.stats.jumbo_tokens, 20);
+        // Jumbo stack is retired (TX_TOKEN_COUNT == 8192): no NPU jumbo reclaims.
+        assert_eq!(ec3l.stats.jumbo_tokens, 0);
         assert_eq!(token_pool.available(&hal3), init_toks);
         assert_eq!(token_pool.jumbo_available(&hal3), init_jumbo);
         assert!(!bus.any_mutex_held());
@@ -709,13 +710,15 @@ mod tests {
 
             for ring in 0..2usize {
                 let tdma_base = if ring == 0 { DRAM_TDMA_RX0 } else { DRAM_TDMA_RX1 };
-                let tx_ring_base = if ring == 0 { DRAM_TX_RING0 } else { DRAM_TX_RING1 };
                 for k in 0..batch {
                     let idx = (tdma_wr[ring] + k) & 0x3FF;
                     let td = tdma_base + (idx << 5);
                     bus.write32_uncounted(td + 4, (1 << 31) | 1024);
                     bus.write32_uncounted(td + 8, DRAM_PKT_MEM + ((k & 15) * 2048));
-                    bus.write32_uncounted(td + 16, ((ring as u32 + 1) * 4) << 14);
+                    bus.write32_uncounted(
+                        td + 16,
+                        ((ring as u32) << 25) | (((ring as u32 + 1) * 4) << 14),
+                    );
                     bus.write32_uncounted(td + 24, 0x0000_0055);
                 }
                 tdma_wr[ring] = (tdma_wr[ring] + batch) & 0x3FF;
@@ -730,11 +733,17 @@ mod tests {
                     assert_eq!(bus.read32_uncounted(hif1_tx_ring_reg + 0x08), etxf.tx_cidx[1]);
                     bus.write32_uncounted(hif1_tx_ring_reg + 0x0C, etxf.tx_cidx[1]);
                 }
-                let tx_start = etxf.tx_cidx[ring].wrapping_sub(sent) & 0xFFF;
+                let txd_pool = if ring == 0 { DRAM_TXD_POOL0 } else { DRAM_TXD_POOL1 };
+                let tx_mask = if ring == 0 {
+                    npu_eagle_wifi::hart2_etxf::EAGLE_TX_RING0_MASK
+                } else {
+                    npu_eagle_wifi::hart2_etxf::EAGLE_TX_RING1_MASK
+                };
+                let tx_start = etxf.tx_cidx[ring].wrapping_sub(sent) & tx_mask;
                 for k in 0..sent {
-                    let slot = (tx_start + k) & 0xFFF;
-                    let w3 = bus.read32_uncounted(tx_ring_base + (slot << 4) + 12);
-                    allocated_tokens.push(((w3 >> 16) & 0x7FFF) as u16);
+                    let slot = (tx_start + k) & tx_mask;
+                    let w8 = bus.read32_uncounted(txd_pool + (slot << 8) + 32);
+                    allocated_tokens.push(((w8 >> 16) & 0x7FFF) as u16);
                 }
             }
 

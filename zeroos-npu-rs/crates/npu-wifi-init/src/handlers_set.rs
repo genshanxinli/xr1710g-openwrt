@@ -19,9 +19,9 @@ use crate::sram_layout::{
     EAGLE_RING_MSDU_PG2, EAGLE_RING_RX0, EAGLE_RING_RX1, EAGLE_RING_RX2, EAGLE_RING_TXDONE0,
     EAGLE_RRO_PARTICULAR_SESSION, EAGLE_RX0_MAX_ENTRIES, EAGLE_RX0_WIN, EAGLE_RX1_MAX_ENTRIES,
     EAGLE_RX1_WIN, EAGLE_TOKEN_ID_MAX, EAGLE_TOKEN_ID_MIN, EAGLE_TXDONE_MAX_ENTRIES,
-    EAGLE_TX_BUF_CLEAR_BYTES, EAGLE_TX_BUF_SLOT, EAGLE_TX_RING_ENTRIES, PCIE0_WIN_BASE,
-    PCIE0_WIN_END, PCIE1_WIN_BASE, PCIE1_WIN_END, PCIE2_WIN_BASE, PCIE2_WIN_END, TDMA_FC_CFG2,
-    TDMA_RX_RING_DESCS,
+    EAGLE_TX_BUF_CLEAR_BYTES, EAGLE_TX_BUF_SLOT, EAGLE_TX_RING_ENTRIES,
+    EAGLE_TX_TOKEN_SRAM_SLOTS, PCIE0_WIN_BASE, PCIE0_WIN_END, PCIE1_WIN_BASE, PCIE1_WIN_END,
+    PCIE2_WIN_BASE, PCIE2_WIN_END, TDMA_FC_CFG2, TDMA_RX_RING_DESCS,
 };
 
 #[inline]
@@ -216,7 +216,7 @@ impl WifiInitContext {
                 self.handle_set_rx_ring_for_txdone_hw_base(ifindex, arg0)
             }
             WlanSetCmd::WaitTxPktBufAddr => {
-                if !eagle_dma_addr_range_ok(arg0, npu_eagle_wifi::TX_TOKEN_COUNT * 2048) {
+                if !eagle_dma_addr_range_ok(arg0, EAGLE_TX_TOKEN_SRAM_SLOTS * 2048) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 self.tx_pkt_buf_base = arg0;
@@ -312,15 +312,14 @@ impl WifiInitContext {
                 if !self.hw_stopped && self.init_done {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
-                if arg0 < EAGLE_TOKEN_ID_MIN || arg0 > EAGLE_TOKEN_ID_MAX {
+                if arg0 < EAGLE_TOKEN_ID_MIN
+                    || arg0 > EAGLE_TOKEN_ID_MAX
+                    || arg0 > EAGLE_TX_TOKEN_SRAM_SLOTS
+                {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 self.token_id_size = arg0;
-                let normal_tokens = if arg0 > npu_eagle_wifi::TX_JUMBO_FIRST as u32 {
-                    npu_eagle_wifi::TX_JUMBO_FIRST as u32
-                } else {
-                    arg0
-                };
+                let normal_tokens = arg0;
                 if self.tdma_rx_initialized && self.tx_pkt_buf_base != 0 {
                     let _ = self.rebuild_tx_token_pool_excluding_tdma_rx(hal, normal_tokens);
                 } else {
@@ -719,8 +718,10 @@ impl WifiInitContext {
             return Err(MboxError::BadRing(ring as u32));
         }
         let span = match ring {
-            0 | 5 | 10 | 11 | 12 => 512 * EAGLE_TX_BUF_SLOT,
-            1 | 2 | 6 | 7 => 1024 * EAGLE_TX_BUF_SLOT,
+            0 | 5 => EAGLE_TX_RING_ENTRIES[0] * EAGLE_TX_BUF_SLOT,
+            1 | 2 | 6 | 7 => EAGLE_TX_RING_ENTRIES[1] * EAGLE_TX_BUF_SLOT,
+            // Rings 10/11/12 use the fixed 512-entry SRAM TX staging rings.
+            10 | 11 | 12 => 512 * EAGLE_TX_BUF_SLOT,
             _ => 4,
         };
         if !eagle_dma_addr_range_ok(addr, span) {
@@ -965,7 +966,7 @@ impl WifiInitContext {
                     band += 1;
                 }
                 if self.sram.tx_buf_state_base != 0 {
-                    let words = npu_eagle_wifi::TX_TOKEN_COUNT >> 1;
+                    let words = EAGLE_TX_TOKEN_SRAM_SLOTS >> 1;
                     let mut i = 0u32;
                     while i < words {
                         hal.write32(self.sram.tx_buf_state_base.wrapping_add(i << 2), 0);

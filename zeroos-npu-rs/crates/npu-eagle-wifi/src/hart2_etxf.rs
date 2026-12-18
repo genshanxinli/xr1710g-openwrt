@@ -26,8 +26,8 @@ use crate::emlsr::{
 };
 
 /// MT7996 TX ring sizes (power of 2) and masks.
-pub const EAGLE_TX_RING0_SIZE: u32 = 512;
-pub const EAGLE_TX_RING0_MASK: u32 = EAGLE_TX_RING0_SIZE - 1; // 0x1FF
+pub const EAGLE_TX_RING0_SIZE: u32 = 1_024;
+pub const EAGLE_TX_RING0_MASK: u32 = EAGLE_TX_RING0_SIZE - 1; // 0x3FF
 pub const EAGLE_TX_RING1_SIZE: u32 = 1_024;
 pub const EAGLE_TX_RING1_MASK: u32 = EAGLE_TX_RING1_SIZE - 1; // 0x3FF
 
@@ -853,10 +853,13 @@ impl EtxfState {
     /// - When `cfg.mode == NpuTxMode::RxOnly` (`NPUTX=0`, `-DEAGLE_NO_TX_PUSH`): returns `0`
     ///   immediately without touching Wi-Fi TX rings or kicking TX doorbells.
     /// - When `cfg.mode == NpuTxMode::FullOffload` (`NPUTX=1`): snapshots `MIB13` **once**
-    ///   for the entire batch (register-only 4 B `AqmCtl`), drains host-staged TX, then polls
-    ///   TDMA RX ring `tdma_ring & 1` via 64 B-line-aware cached DRAM reads (`0xfc2` inv),
-    ///   evaluates eMLSR + STA-QLimit/AQM, allocates TX tokens in batches of 8, fills 256 B TXD
-    ///   + 16 B TX ring descriptors, and kicks once per touched band.
+    ///   for the entire batch (register-only 4 B `AqmCtl`), drains host-staged TX once per
+    ///   Hart 2 iteration when `(tdma_ring & 1) == 0` (caller invariant: Hart 2 polls both
+    ///   TDMA RX rings `0` and `1` each loop; do not add a ring-1-only caller without
+    ///   invoking `drain_host_staged` explicitly), then polls TDMA RX ring `tdma_ring & 1` via
+    ///   64 B-line-aware cached DRAM reads (`0xfc2` inv), evaluates eMLSR + STA-QLimit/AQM,
+    ///   allocates TX tokens in batches of 8, fills 256 B TXD + 16 B TX ring descriptors, and
+    ///   kicks once per touched band.
     #[inline(always)]
     pub fn poll_batch<H: MmioOps + CacheOps + CycleCounter + HwMutexOps + DmaRingOps>(
         &mut self,
@@ -872,7 +875,13 @@ impl EtxfState {
 
         // Single status read per batch (`MIB13` 4 B register snapshot -> 0 stack, 0 per-frame MMIO).
         let sta_ctl = StaQEngine::snapshot_ctl(hal);
-        let mut total_sent = self.drain_host_staged(hal, cfg);
+        // Drain SRAM host-staged rings once per Hart 2 iteration (on ring 0) rather than
+        // scanning both bands twice when polling TDMA RX rings 0 and 1 back-to-back.
+        let mut total_sent = if (tdma_ring & 1) == 0 {
+            self.drain_host_staged(hal, cfg)
+        } else {
+            0
+        };
 
         let r = (tdma_ring & 1) as usize;
         let desc_base = cfg.tdma_rx_desc_base[r];
@@ -1121,15 +1130,14 @@ mod tests {
     }
 
     #[test]
-    fn test_jumbo_alloc_and_free_share_single_mutex3() {
+    fn test_jumbo_stack_retired_on_hart2() {
         let hal = MockHal::new();
         let pool = TxTokenPool::new(0x10_0000, 64, 0x11_0000);
         pool.init_jumbo(&hal);
-        let tok = pool.alloc_jumbo(&hal).unwrap();
-        assert!(TxTokenPool::is_jumbo(tok));
-        assert!(pool.free_jumbo(&hal, tok));
-        assert!(!pool.free_jumbo(&hal, 100));
-        assert!(!pool.free_jumbo(&hal, tok));
+        assert_eq!(pool.jumbo_available(&hal), 0);
+        assert_eq!(pool.alloc_jumbo(&hal), None);
+        assert!(!pool.free_jumbo(&hal, 0));
+        assert!(!pool.free_jumbo(&hal, 8_191));
         let locks = hal.locked_mutexes.borrow();
         assert!(!locks.is_empty());
         assert!(locks.iter().all(|&m| m == hw_mutex_id::TX_TOKEN_ALLOC));
@@ -1159,7 +1167,7 @@ mod tests {
         cfg.token_pool.init(&hal, 0);
 
         let mut st = EtxfState::new(1);
-        st.tx_cidx[0] = 508;
+        st.tx_cidx[0] = EAGLE_TX_RING0_SIZE - 4;
         st.tx_dma_cached[0] = 0;
         hal.didx_override.set(Some(0xFFFF_FFFF));
         hal.write32(0x26_0000 + 4, (1u32 << 31) | 128);
@@ -1414,15 +1422,15 @@ mod tests {
         };
 
         let mut st = EtxfState::new(1);
-        // 1. Out-of-range `(raw_didx & 0xFFFF) >= 512` (`0x0200`) on band 0 must be rejected.
-        st.tx_cidx[0] = 508;
+        // 1. Out-of-range `(raw_didx & 0xFFFF) >= EAGLE_TX_RING0_SIZE` on band 0 must be rejected.
+        st.tx_cidx[0] = EAGLE_TX_RING0_SIZE - 4;
         st.tx_dma_cached[0] = 0;
-        hal.didx_override.set(Some(0x0200));
+        hal.didx_override.set(Some(EAGLE_TX_RING0_SIZE));
         assert!(!st.ensure_tx_room(&hal, &cfg, 0, 1));
         assert_eq!(st.tx_dma_cached[0], 0);
         assert_eq!(st.stats.didx_refreshes, 0);
 
-        // 2. Valid 16-bit DIDX with high wrap bits above bit 15 (`0x0001_0010` -> 16 < 512) succeeds.
+        // 2. Valid 16-bit DIDX with high wrap bits above bit 15 (`0x0001_0010` -> 16 < 1024) succeeds.
         hal.didx_override.set(Some(0x0001_0010));
         assert!(st.ensure_tx_room(&hal, &cfg, 0, 1));
         assert_eq!(st.tx_dma_cached[0], 16);

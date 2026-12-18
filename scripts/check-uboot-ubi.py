@@ -18,7 +18,7 @@ INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"', re.MULTILINE)
 BUILD_CFG_RE = re.compile(r"^define Build/Configure\n(.*?)^endef$", re.MULTILINE | re.DOTALL)
 MAKE_VAR_RE = re.compile(r"\$(?:\([^()$]+\)|\{[^{}$]+\})")
 HUSH_PREFIX = frozenset({"if", "elif", "then", "else", "do", "!"})
-RUNTIME_UBI_VOLUMES = frozenset({"rootfs_data"})
+RUNTIME_UBI_VOLUMES = frozenset({"rootfs_data", "fit_backup"})
 EXPECTED_PARTS = [
     ("vendor", 0x0, 0x600000, True),
     ("chainloader", 0x600000, 0x100000, True),
@@ -398,6 +398,13 @@ def main(argv: list[str]) -> int:
         ("CONFIG_CMD_HTTPD", "y", cfg_kv),
         ("CONFIG_CMD_BUTTON", "y", cfg_kv),
         ("CONFIG_LWIP_TCP_WND", "65535", cfg_kv),
+        ("CONFIG_BOOTCOUNT_LIMIT", "y", cfg_kv),
+        ("CONFIG_BOOTCOUNT_ENV", "y", cfg_kv),
+        ("bootlimit", "3", env_kv),
+        ("upgrade_available", "0", env_kv),
+        ("ab_slot", "fit", env_kv),
+        ("ab_backup", "fit_backup", env_kv),
+        ("altbootcmd", "run boot_ab_fallback", env_kv),
     ):
         if src.get(k, "").lower() != want:
             fails.append(f"{k}={src.get(k)!r} != {want!r}")
@@ -433,6 +440,9 @@ def main(argv: list[str]) -> int:
         fails.append(f"defenv bootcmd={env_kv.get('bootcmd')!r} != 'run boot_ubi'")
     if "run bootcmd" not in env_kv.get("bootmenu_0", ""):
         fails.append(f"defenv bootmenu_0={env_kv.get('bootmenu_0')!r} does not invoke 'run bootcmd'")
+    ab_fb = env_kv.get("boot_ab_fallback", "")
+    if "ubi check fit_backup" not in ab_fb or "ubi read $loadaddr fit_backup" not in ab_fb:
+        fails.append("defenv boot_ab_fallback missing fit_backup rollback logic")
     if "# CONFIG_MMC is not set" not in defcfg:
         fails.append("defconfig missing '# CONFIG_MMC is not set'")
     fails.extend(
@@ -563,7 +573,7 @@ def main(argv: list[str]) -> int:
     print(
         f"OK: U-Boot hunks (118/403/404/405/406), fixed-partitions ({', '.join(p[0] for p in uboot_parts)}), "
         f"UBI volumes ({', '.join(sorted({v for _, v in refs}))}), env 0x4000, loadaddr 0x85000000, "
-        f"RAM-only HTTP recovery, and KASLR guards verified"
+        f"RAM-only HTTP recovery, BOOTCOUNT A/B, and KASLR guards verified"
     )
     return 0
 

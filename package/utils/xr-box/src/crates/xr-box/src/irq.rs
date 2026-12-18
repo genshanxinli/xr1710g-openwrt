@@ -1,14 +1,30 @@
-//! `xr-box irq` — pure-Rust replacement for `etc/init.d/qdma-irq-affinity` (273 LOC).
+//! `xr-box irq` — pure-Rust replacement for `etc/init.d/qdma-irq-affinity`.
 //!
-//! Pins QDMA bank0 IRQs to dedicated CPUs (CPU0/CPU1) and spreads remaining
-//! QDMA / `mt76-npu` / `mt7996e` / `1fb70000.crypto` IRQs deterministically.
+//! Unified 4×A53 IRQ topology:
+//!   CPU0: airoha_eth.0 (QDMA0 RX bank0), airoha_eth.2, airoha_eth.6
+//!   CPU1: airoha_eth.4 (QDMA1 RX bank0), airoha_eth.1/.5 (TX bank1), mt76-npu.0
+//!   CPU2: 1fc00000.pcie exclusively (carries mt7996e MSI)
+//!   CPU3: mt76-npu.1, 1fc40000.pcie, 1fb70000.crypto, airoha_eth.3/.7
+//!
+//! PCIe MSI domains marked `MSI_FLAG_NO_AFFINITY` cannot be pinned directly;
+//! mirroring kernel patch 992-35, their parent PCIe host IRQ is pinned instead
+//! so an `mt7996e` MSI never silently stays on CPU0.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
 
 use crate::common::sysroot_path;
 
 const QDMA_IRQ_NAME: &str = "airoha_eth";
-const OTHER_IRQ_NAMES: &[&str] = &["mt76-npu", "mt7996e-hif", "mt7996e", "1fb70000.crypto"];
+const OTHER_IRQ_NAMES: &[&str] = &[
+    "mt76-npu",
+    "mt7996e-hif",
+    "mt7996e",
+    "1fb70000.crypto",
+    "1fc00000.pcie",
+    "1fc40000.pcie",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchedIrq {
@@ -22,6 +38,17 @@ pub struct IrqPinAction {
     pub irq: u32,
     pub cpu: u32,
     pub mask_hex: String,
+}
+
+/// PCIe MSI topology collected from sysfs/procfs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MsiTopology {
+    /// MSI IRQ number -> PCI device name (e.g. `0000:01:00.0`).
+    pub devices_by_msi_irq: BTreeMap<u32, String>,
+    /// PCI device names whose MSI IRQ affinity write is rejected.
+    pub unmovable_devs: BTreeSet<String>,
+    /// PCI device name -> parent PCIe host IRQ number.
+    pub parent_irq_by_dev: BTreeMap<String, u32>,
 }
 
 pub fn parse_online_cpus(spec: &str) -> Vec<u32> {
@@ -44,6 +71,7 @@ pub fn parse_online_cpus(spec: &str) -> Vec<u32> {
     out
 }
 
+#[allow(dead_code)]
 pub fn qdma_bank0(suffix: &str) -> Option<u32> {
     let clean = suffix.trim_start_matches('.');
     let idx: u32 = clean.parse().ok()?;
@@ -51,6 +79,20 @@ pub fn qdma_bank0(suffix: &str) -> Option<u32> {
         Some(idx / 4)
     } else {
         None
+    }
+}
+
+fn qdma_target_index(suffix: &str) -> Option<usize> {
+    match suffix.trim_start_matches('.') {
+        "0" => Some(0),
+        "1" => Some(1),
+        "2" => Some(0),
+        "3" => Some(3),
+        "4" => Some(1),
+        "5" => Some(1),
+        "6" => Some(0),
+        "7" => Some(3),
+        _ => None,
     }
 }
 
@@ -95,66 +137,219 @@ pub fn parse_matching_irqs(interrupts_text: &str) -> Vec<MatchedIrq> {
     out
 }
 
-pub fn plan_irq_affinity(cpus: &[u32], irqs: &[MatchedIrq]) -> Vec<IrqPinAction> {
+/// Enumerate `/sys/bus/pci/devices/*/msi_irqs/*` into `irq -> device name`.
+pub fn msi_functions(sysroot: &str) -> BTreeMap<u32, String> {
+    let base = sysroot_path(sysroot, "/sys/bus/pci/devices");
+    let mut map = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(&base) else {
+        return map;
+    };
+    let mut devices: Vec<_> = entries.flatten().collect();
+    devices.sort_by_key(|e| e.file_name());
+    for entry in devices {
+        let dev = entry.file_name().to_string_lossy().into_owned();
+        let msi_dir = entry.path().join("msi_irqs");
+        let Ok(irqs) = fs::read_dir(&msi_dir) else {
+            continue;
+        };
+        let mut irq_numbers: Vec<u32> = irqs
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+            .collect();
+        irq_numbers.sort_unstable();
+        for irq in irq_numbers {
+            map.entry(irq).or_insert_with(|| dev.clone());
+        }
+    }
+    map
+}
+
+/// Read-only classification of PCIe MSI functions whose affinity must be
+/// redirected to the parent PCIe host IRQ (kernel patch 992-35 keeps the MSI
+/// domain NO_AFFINITY and exposes the parent host SPI for pinning).
+///
+/// This only inspects sysfs/procfs and never writes `smp_affinity`, so it is
+/// safe for `--dry-run` and does not require root-only chmod tricks in tests.
+pub fn unmovable_msi_functions(sysroot: &str) -> Vec<String> {
+    let msi = msi_functions(sysroot);
+    let mut first_irq_by_dev: BTreeMap<String, u32> = BTreeMap::new();
+    for (irq, dev) in &msi {
+        first_irq_by_dev.entry(dev.clone()).or_insert(*irq);
+    }
+    let mut unmovable = Vec::new();
+    for (dev, irq) in first_irq_by_dev {
+        let aff = sysroot_path(sysroot, &format!("/proc/irq/{irq}/smp_affinity"));
+        if !aff.exists() {
+            continue;
+        }
+        if parent_pcie_irq(sysroot, &dev).is_some() {
+            unmovable.push(dev);
+        }
+    }
+    unmovable
+}
+
+/// Extract the PCIe host bridge name from a resolved sysfs PCI device path,
+/// e.g. `.../1fc00000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0`.
+pub fn parent_pcie_bridge_name(real_path: &str) -> Option<String> {
+    let comps: Vec<&str> = Path::new(real_path)
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        if comp.starts_with("pci") && comp.contains(':') && idx > 0 {
+            return Some(comps[idx - 1].to_string());
+        }
+    }
+    None
+}
+
+/// Parse the parent PCIe host IRQ from `/proc/interrupts` text.
+pub fn parse_parent_pcie_irq(interrupts_text: &str, bridge: &str) -> Option<u32> {
+    for line in interrupts_text.lines() {
+        let trimmed = line.trim_start();
+        let Some((irq_part, _)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let Ok(irq) = irq_part.trim().parse::<u32>() else {
+            continue;
+        };
+        let last = trimmed.split_whitespace().last().unwrap_or("");
+        if last.eq_ignore_ascii_case(bridge) {
+            return Some(irq);
+        }
+    }
+    None
+}
+
+/// Resolve the parent PCIe host IRQ for a PCI device (name or sysfs path).
+pub fn parent_pcie_irq(sysroot: &str, dev: &str) -> Option<u32> {
+    let dev_path = if dev.contains('/') {
+        Path::new(dev).to_path_buf()
+    } else {
+        sysroot_path(sysroot, &format!("/sys/bus/pci/devices/{dev}"))
+    };
+    let real = fs::canonicalize(&dev_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| dev_path.to_string_lossy().into_owned());
+    let bridge = parent_pcie_bridge_name(&real)?;
+    let interrupts = fs::read_to_string(sysroot_path(sysroot, "/proc/interrupts")).ok()?;
+    parse_parent_pcie_irq(&interrupts, &bridge)
+}
+
+fn cpu_at(cpus: &[u32], idx: usize) -> Option<u32> {
+    cpus.get(idx).copied()
+}
+
+enum Decision {
+    Pin { target_irq: u32, cpu: u32 },
+    Skip,
+    Fallback,
+}
+
+fn decision_for(
+    cpus: &[u32],
+    item: &MatchedIrq,
+    topology: &MsiTopology,
+) -> Decision {
+    let pin_idx = |idx: usize| -> Decision {
+        match cpu_at(cpus, idx) {
+            Some(cpu) => Decision::Pin {
+                target_irq: item.irq,
+                cpu,
+            },
+            None => Decision::Fallback,
+        }
+    };
+
+    match item.name.as_str() {
+        "airoha_eth" => match qdma_target_index(&item.suffix) {
+            Some(idx) => pin_idx(idx),
+            None => Decision::Fallback,
+        },
+        "mt76-npu" => match item.suffix.trim_start_matches('.') {
+            "0" => pin_idx(1),
+            "1" => pin_idx(3),
+            _ => Decision::Fallback,
+        },
+        "1fb70000.crypto" => pin_idx(3),
+        "1fc00000.pcie" => pin_idx(2),
+        "1fc40000.pcie" => pin_idx(3),
+        "mt7996e" | "mt7996e-hif" => {
+            let dev = topology.devices_by_msi_irq.get(&item.irq).cloned();
+            let target_idx = match dev.as_deref() {
+                Some(d) if d.starts_with("0001:") => return Decision::Skip,
+                Some(d) if d.starts_with("0002:") => 3,
+                Some(d) if d.starts_with("0000:") => 2,
+                _ if item.name == "mt7996e-hif" => 3,
+                _ => 2,
+            };
+            let Some(cpu) = cpu_at(cpus, target_idx) else {
+                return Decision::Fallback;
+            };
+            if let Some(d) = dev {
+                if topology.unmovable_devs.contains(&d) {
+                    let Some(parent) = topology.parent_irq_by_dev.get(&d).copied() else {
+                        return Decision::Skip;
+                    };
+                    return Decision::Pin {
+                        target_irq: parent,
+                        cpu,
+                    };
+                }
+            }
+            Decision::Pin {
+                target_irq: item.irq,
+                cpu,
+            }
+        }
+        _ => Decision::Fallback,
+    }
+}
+
+pub fn plan_irq_affinity(
+    cpus: &[u32],
+    irqs: &[MatchedIrq],
+    topology: &MsiTopology,
+) -> Vec<IrqPinAction> {
     if cpus.is_empty() {
         return Vec::new();
     }
     let ncpu = cpus.len();
-    let first_shared = ncpu.min(2);
-    let spare = if ncpu > first_shared {
-        ncpu - first_shared
-    } else {
-        ncpu
-    };
-    let mut actions = Vec::new();
-
-    // Pass 1: QDMA bank0 -> dedicated CPUs [0..first_shared)
-    for item in irqs {
-        if item.name == QDMA_IRQ_NAME {
-            if let Some(qdma) = qdma_bank0(&item.suffix) {
-                if (qdma as usize) < first_shared {
-                    let cpu = cpus[qdma as usize];
-                    actions.push(IrqPinAction {
-                        irq: item.irq,
-                        cpu,
-                        mask_hex: format!("{:08x}", 1u64 << cpu),
-                    });
-                }
-            }
-        }
-    }
-
-    // Pass 2: deterministic Wi-Fi/NPU/crypto + round-robin remaining
+    // CPU2 is reserved exclusively for 1fc00000.pcie; keep round-robin fallback
+    // off it whenever at least three CPUs are online.
+    let fallback: Vec<u32> = cpus
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| ncpu < 3 || *idx != 2)
+        .map(|(_, cpu)| *cpu)
+        .collect();
+    let mut actions: Vec<IrqPinAction> = Vec::new();
     let mut extra = 0usize;
+
     for item in irqs {
-        if item.name == QDMA_IRQ_NAME {
-            if let Some(qdma) = qdma_bank0(&item.suffix) {
-                if (qdma as usize) < first_shared {
+        let decision = decision_for(cpus, item, topology);
+        let cpu = match decision {
+            Decision::Pin { target_irq, cpu } => {
+                if actions.iter().any(|a| a.irq == target_irq) {
                     continue;
                 }
+                actions.push(IrqPinAction {
+                    irq: target_irq,
+                    cpu,
+                    mask_hex: format!("{:08x}", 1u64 << cpu),
+                });
+                continue;
             }
-        }
-        let det_cpu = match item.name.as_str() {
-            "mt76-npu" => match item.suffix.trim_start_matches('.') {
-                "0" if ncpu >= 3 => Some(cpus[2]),
-                "1" if ncpu >= 4 => Some(cpus[3]),
-                _ => None,
-            },
-            "1fb70000.crypto" if ncpu >= 4 => Some(cpus[3]),
-            "mt7996e" if ncpu >= 3 => Some(cpus[2]),
-            "mt7996e-hif" if ncpu >= 4 => Some(cpus[3]),
-            _ => None,
-        };
-        let cpu = match det_cpu {
-            Some(c) => c,
-            None => {
-                let slot = if ncpu > first_shared {
-                    first_shared + (extra % spare)
+            Decision::Skip => continue,
+            Decision::Fallback => {
+                if fallback.is_empty() {
+                    cpus[extra % ncpu]
                 } else {
-                    extra % ncpu
-                };
-                extra += 1;
-                cpus[slot % ncpu]
+                    let cpu = fallback[extra % fallback.len()];
+                    extra += 1;
+                    cpu
+                }
             }
         };
         actions.push(IrqPinAction {
@@ -192,16 +387,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let intr_str = fs::read_to_string(sysroot_path(&sysroot, "/proc/interrupts"))
         .map_err(|e| format!("read /proc/interrupts: {e}"))?;
 
+    let mut topology = MsiTopology {
+        devices_by_msi_irq: msi_functions(&sysroot),
+        ..Default::default()
+    };
+    for dev in unmovable_msi_functions(&sysroot) {
+        if let Some(parent) = parent_pcie_irq(&sysroot, &dev) {
+            topology.parent_irq_by_dev.insert(dev.clone(), parent);
+        }
+        topology.unmovable_devs.insert(dev);
+    }
+
     let cpus = parse_online_cpus(&online_str);
     let irqs = parse_matching_irqs(&intr_str);
-    let actions = plan_irq_affinity(&cpus, &irqs);
+    let actions = plan_irq_affinity(&cpus, &irqs, &topology);
 
     for act in &actions {
         let aff_path = sysroot_path(&sysroot, &format!("/proc/irq/{}/smp_affinity", act.irq));
         if dry_run {
             println!("dry-run: irq {} -> cpu{} (mask {})", act.irq, act.cpu, act.mask_hex);
         } else if aff_path.exists() {
-            let _ = fs::write(&aff_path, format!("{}\n", act.mask_hex));
+            fs::write(&aff_path, format!("{}\n", act.mask_hex))
+                .map_err(|e| format!("write {}: {e}", aff_path.display()))?;
             println!("irq {} pinned to cpu{}", act.irq, act.cpu);
         }
     }
@@ -211,25 +418,189 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn cpus_0_3() -> Vec<u32> {
+        vec![0, 1, 2, 3]
+    }
+
+    fn plan_map(plan: &[IrqPinAction]) -> BTreeMap<u32, u32> {
+        plan.iter().map(|a| (a.irq, a.cpu)).collect()
+    }
 
     #[test]
-    fn qdma_and_wifi_irq_planning() {
+    fn qdma_and_wifi_irq_planning_matches_unified_topology() {
         let cpus = parse_online_cpus("0-3");
-        assert_eq!(cpus, vec![0, 1, 2, 3]);
+        assert_eq!(cpus, cpus_0_3());
         let intr = "\
- 41:   100  0  0  0  GICv3  airoha_eth.0
- 42:   100  0  0  0  GICv3  airoha_eth.4
- 50:     5  0  0  0  GICv3  mt76-npu.0
- 51:     5  0  0  0  GICv3  mt76-npu.1
- 60:     2  0  0  0  GICv3  1fb70000.crypto
+ 15:   686  0  801631  0  GICv3  1fc00000.pcie
+ 16:     0  0       0  0  GICv3  1fc40000.pcie
+ 40:  7087  0       0  0  GICv3  airoha_eth.0
+ 41:     0  0       0  0  GICv3  airoha_eth.1
+ 42:     0  0       0  0  GICv3  airoha_eth.2
+ 43:     0  0       0  0  GICv3  airoha_eth.3
+ 44: 34219  0       0  0  GICv3  airoha_eth.4
+ 45:     0  0       0  0  GICv3  airoha_eth.5
+ 46:     0  0       0  0  GICv3  airoha_eth.6
+ 47:     0  0       0  0  GICv3  airoha_eth.7
+ 50:     0  0       0  0  GICv3  mt76-npu.0
+ 51:     0  0       0  0  GICv3  mt76-npu.1
+ 60:     0  0       0  0  GICv3  1fb70000.crypto
 ";
         let matched = parse_matching_irqs(intr);
-        let plan = plan_irq_affinity(&cpus, &matched);
-        assert_eq!(plan.len(), 5);
-        assert_eq!((plan[0].irq, plan[0].cpu), (41, 0));
-        assert_eq!((plan[1].irq, plan[1].cpu), (42, 1));
-        assert_eq!((plan[2].irq, plan[2].cpu), (50, 2));
-        assert_eq!((plan[3].irq, plan[3].cpu), (51, 3));
-        assert_eq!((plan[4].irq, plan[4].cpu), (60, 3));
+        let plan = plan_irq_affinity(&cpus, &matched, &MsiTopology::default());
+        let m = plan_map(&plan);
+        assert_eq!(m.get(&40), Some(&0));
+        assert_eq!(m.get(&41), Some(&1));
+        assert_eq!(m.get(&42), Some(&0));
+        assert_eq!(m.get(&43), Some(&3));
+        assert_eq!(m.get(&44), Some(&1));
+        assert_eq!(m.get(&45), Some(&1));
+        assert_eq!(m.get(&46), Some(&0));
+        assert_eq!(m.get(&47), Some(&3));
+        assert_eq!(m.get(&15), Some(&2));
+        assert_eq!(m.get(&16), Some(&3));
+        assert_eq!(m.get(&50), Some(&1));
+        assert_eq!(m.get(&51), Some(&3));
+        assert_eq!(m.get(&60), Some(&3));
+        for (irq, cpu) in m {
+            if cpu == 2 {
+                assert_eq!(irq, 15, "CPU2 must be exclusive to 1fc00000.pcie");
+            }
+        }
+    }
+
+    #[test]
+    fn mt7996e_msi_migrates_parent_pcie_irq_and_never_stays_on_cpu0() {
+        let cpus = cpus_0_3();
+        let intr = "\
+ 15:   686  0  801631  0  GICv3  1fc00000.pcie
+ 55:   672  0  799458  0  GICv3  mt7996e
+";
+        let mut topology = MsiTopology::default();
+        topology
+            .devices_by_msi_irq
+            .insert(55, "0000:01:00.0".to_string());
+        topology.unmovable_devs.insert("0000:01:00.0".to_string());
+        topology.parent_irq_by_dev.insert("0000:01:00.0".to_string(), 15);
+        let matched = parse_matching_irqs(intr);
+        let plan = plan_irq_affinity(&cpus, &matched, &topology);
+        let m = plan_map(&plan);
+        assert_eq!(m.get(&15), Some(&2));
+        assert!(!m.contains_key(&55), "unmovable MSI must not be pinned directly");
+        assert_ne!(m.get(&15), Some(&0));
+    }
+
+    #[test]
+    fn mt7996e_parent_is_pinned_even_without_parent_line_in_interrupts() {
+        let cpus = cpus_0_3();
+        let intr = " 55:   672  0  799458  0  GICv3  mt7996e\n";
+        let mut topology = MsiTopology::default();
+        topology
+            .devices_by_msi_irq
+            .insert(55, "0000:01:00.0".to_string());
+        topology.unmovable_devs.insert("0000:01:00.0".to_string());
+        topology.parent_irq_by_dev.insert("0000:01:00.0".to_string(), 15);
+        let matched = parse_matching_irqs(intr);
+        let plan = plan_irq_affinity(&cpus, &matched, &topology);
+        assert_eq!(plan_map(&plan).get(&15), Some(&2));
+    }
+
+    #[test]
+    fn bridge_name_and_parent_irq_parsing() {
+        let path = "/sys/devices/platform/soc/1fc00000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0";
+        assert_eq!(parent_pcie_bridge_name(path).as_deref(), Some("1fc00000.pcie"));
+        let intr = "\
+ 15:   686  0  801631  0  GICv3  1fc00000.pcie
+ 55:   672  0  799458  0  GICv3  mt7996e
+";
+        assert_eq!(parse_parent_pcie_irq(intr, "1fc00000.pcie"), Some(15));
+        assert_eq!(parse_parent_pcie_irq(intr, "1fc40000.pcie"), None);
+    }
+
+    #[test]
+    fn parent_pcie_irq_resolves_from_sysroot_fixture() {
+        let tmp = std::env::temp_dir().join(format!("xr-irq-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let real_dev = tmp.join("sys/devices/platform/soc/1fc00000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0");
+        fs::create_dir_all(&real_dev).unwrap();
+        let dev_link = tmp.join("sys/bus/pci/devices/0000:01:00.0");
+        fs::create_dir_all(dev_link.parent().unwrap()).unwrap();
+        symlink(&real_dev, &dev_link).unwrap();
+        fs::create_dir_all(tmp.join("proc")).unwrap();
+        fs::write(
+            tmp.join("proc/interrupts"),
+            " 15:   686  0  801631  0  GICv3  1fc00000.pcie\n 55:   672  0  799458  0  GICv3  mt7996e\n",
+        )
+        .unwrap();
+        let sr = tmp.to_str().unwrap();
+        assert_eq!(parent_pcie_irq(sr, "0000:01:00.0"), Some(15));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn msi_functions_enumerates_devices() {
+        let tmp = std::env::temp_dir().join(format!("xr-msi-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sys/bus/pci/devices/0000:01:00.0/msi_irqs")).unwrap();
+        fs::write(tmp.join("sys/bus/pci/devices/0000:01:00.0/msi_irqs/55"), "").unwrap();
+        let map = msi_functions(tmp.to_str().unwrap());
+        assert_eq!(map.get(&55).map(String::as_str), Some("0000:01:00.0"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_irq_fixture(tmp: &std::path::Path) {
+        fs::create_dir_all(tmp.join("sys/devices/system/cpu")).unwrap();
+        fs::write(tmp.join("sys/devices/system/cpu/online"), "0-3\n").unwrap();
+        let real_dev = tmp.join(
+            "sys/devices/platform/soc/1fc00000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0",
+        );
+        fs::create_dir_all(&real_dev).unwrap();
+        let dev_link = tmp.join("sys/bus/pci/devices/0000:01:00.0");
+        fs::create_dir_all(dev_link.parent().unwrap()).unwrap();
+        symlink(&real_dev, &dev_link).unwrap();
+        fs::create_dir_all(real_dev.join("msi_irqs")).unwrap();
+        fs::write(real_dev.join("msi_irqs/55"), "").unwrap();
+        fs::create_dir_all(tmp.join("proc/irq/15")).unwrap();
+        fs::write(tmp.join("proc/irq/15/smp_affinity"), "0000000f\n").unwrap();
+        fs::create_dir_all(tmp.join("proc/irq/55")).unwrap();
+        fs::write(tmp.join("proc/irq/55/smp_affinity"), "0000000f\n").unwrap();
+        fs::write(
+            tmp.join("proc/interrupts"),
+            " 15:   686  0  801631  0  GICv3  1fc00000.pcie\n 55:   672  0  799458  0  GICv3  mt7996e\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unmovable_msi_detection_is_read_only() {
+        let tmp = std::env::temp_dir().join(format!("xr-irq-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        build_irq_fixture(&tmp);
+        let sr = tmp.to_str().unwrap();
+        let before = fs::read_to_string(tmp.join("proc/irq/55/smp_affinity")).unwrap();
+        let devs = unmovable_msi_functions(sr);
+        assert_eq!(devs, vec!["0000:01:00.0".to_string()]);
+        let after = fs::read_to_string(tmp.join("proc/irq/55/smp_affinity")).unwrap();
+        assert_eq!(before, after, "read-only detection must not rewrite smp_affinity");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dry_run_does_not_modify_affinity_files() {
+        let tmp = std::env::temp_dir().join(format!("xr-irq-dry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        build_irq_fixture(&tmp);
+        let before15 = fs::read_to_string(tmp.join("proc/irq/15/smp_affinity")).unwrap();
+        let before55 = fs::read_to_string(tmp.join("proc/irq/55/smp_affinity")).unwrap();
+        run(&[
+            "--sysroot".into(),
+            tmp.to_str().unwrap().into(),
+            "--dry-run".into(),
+        ])
+        .unwrap();
+        assert_eq!(fs::read_to_string(tmp.join("proc/irq/15/smp_affinity")).unwrap(), before15);
+        assert_eq!(fs::read_to_string(tmp.join("proc/irq/55/smp_affinity")).unwrap(), before55);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

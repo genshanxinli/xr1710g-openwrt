@@ -16,12 +16,12 @@ pub const BUFFER_SRAM_ALIGN: u32 = 32;
 /// Static envelope ceiling matching `ClankerNPU/npu_sram.c` (`SRAM_ENVELOPE_MAX`).
 pub const BUFFER_SRAM_ENVELOPE_MAX: u32 = 0x0007_6EA0; // 487,072 B
 
-pub const BUFFER_SRAM_TAIL_BASE_OFF: u32 = 0x0006_F060;
-pub const BUFFER_SRAM_TAIL_41_OFF: u32 = 0x0006_F060;
-pub const BUFFER_SRAM_TAIL_140_OFF: u32 = 0x0007_5060;
-pub const BUFFER_SRAM_EXPECTED_USED: u32 = 487_008; // 0x76E60
-pub const BUFFER_SRAM_EXPECTED_FREE_BEFORE_GUARD: u32 = 4_512; // 0x11A0
-pub const BUFFER_SRAM_EXPECTED_FREE_AFTER_GUARD: u32 = 416; // 0x1A0
+pub const BUFFER_SRAM_TAIL_BASE_OFF: u32 = 0x0006_BA60;
+pub const BUFFER_SRAM_TAIL_41_OFF: u32 = 0x0006_BA60;
+pub const BUFFER_SRAM_TAIL_140_OFF: u32 = 0x0007_1A60;
+pub const BUFFER_SRAM_EXPECTED_USED: u32 = 473_184; // 0x73860
+pub const BUFFER_SRAM_EXPECTED_FREE_BEFORE_GUARD: u32 = 18_336; // 0x47A0
+pub const BUFFER_SRAM_EXPECTED_FREE_AFTER_GUARD: u32 = 14_240; // 0x37A0
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BufferSramRegion {
@@ -44,11 +44,14 @@ pub const fn align_up_32(size: u32) -> u32 {
     (size + (BUFFER_SRAM_ALIGN - 1)) & !(BUFFER_SRAM_ALIGN - 1)
 }
 
-/// Exact 25 active Eagle Buffer SRAM blocks grouped into 5 regions.
+/// Exact 24 active Eagle Buffer SRAM blocks grouped into 5 regions.
 /// Zero new large tables may be added here; new buffers must live in DRAM or ABI v2 `DP_Arena`.
-pub const EAGLE_BUFFER_SRAM_BLOCKS: [SramBlockSpec; 25] = [
+/// Type 31 (JUMBO_STACK_POOL) is retired: HW tokens are capped at 8192, so the
+/// 128-pair jumbo stack (13,056..13,312) can never be armed and its 0x620 B
+/// aligned block is reclaimed (see Wave 8 M3 plan2/plan1-fallback patches).
+pub const EAGLE_BUFFER_SRAM_BLOCKS: [SramBlockSpec; 24] = [
     // Region 1: Wi-Fi RRO & Ring Metadata (8 blocks)
-    SramBlockSpec { addr_type: 1, raw_size: 0x1D040, region: BufferSramRegion::WifiRroMeta },
+    SramBlockSpec { addr_type: 1, raw_size: 0x1F040, region: BufferSramRegion::WifiRroMeta },
     SramBlockSpec { addr_type: 2, raw_size: 0x01800, region: BufferSramRegion::WifiRroMeta },
     SramBlockSpec { addr_type: 3, raw_size: 0x01800, region: BufferSramRegion::WifiRroMeta },
     SramBlockSpec { addr_type: 9, raw_size: 0x003E8, region: BufferSramRegion::WifiRroMeta },
@@ -56,18 +59,17 @@ pub const EAGLE_BUFFER_SRAM_BLOCKS: [SramBlockSpec; 25] = [
     SramBlockSpec { addr_type: 11, raw_size: 0x00078, region: BufferSramRegion::WifiRroMeta },
     SramBlockSpec { addr_type: 14, raw_size: 0x00600, region: BufferSramRegion::WifiRroMeta },
     SramBlockSpec { addr_type: 15, raw_size: 0x00600, region: BufferSramRegion::WifiRroMeta },
-    // Region 2: Eagle TX/RX Queues & Token/BufID Pools (11 blocks)
+    // Region 2: Eagle TX/RX Queues & Token/BufID Pools (10 blocks)
     SramBlockSpec { addr_type: 16, raw_size: 0x02000, region: BufferSramRegion::EagleQueuesPools },
     SramBlockSpec { addr_type: 17, raw_size: 0x02000, region: BufferSramRegion::EagleQueuesPools },
-    SramBlockSpec { addr_type: 18, raw_size: 0x06800, region: BufferSramRegion::EagleQueuesPools },
+    SramBlockSpec { addr_type: 18, raw_size: 0x04020, region: BufferSramRegion::EagleQueuesPools },
     SramBlockSpec { addr_type: 22, raw_size: 0x01008, region: BufferSramRegion::EagleQueuesPools },
     SramBlockSpec { addr_type: 23, raw_size: 0x00400, region: BufferSramRegion::EagleQueuesPools },
     SramBlockSpec { addr_type: 25, raw_size: 0x00040, region: BufferSramRegion::EagleQueuesPools },
     SramBlockSpec { addr_type: 26, raw_size: 0x00010, region: BufferSramRegion::EagleQueuesPools },
-    SramBlockSpec { addr_type: 28, raw_size: 0x06800, region: BufferSramRegion::EagleQueuesPools },
+    SramBlockSpec { addr_type: 28, raw_size: 0x04000, region: BufferSramRegion::EagleQueuesPools },
     SramBlockSpec { addr_type: 29, raw_size: 0x01000, region: BufferSramRegion::EagleQueuesPools },
     SramBlockSpec { addr_type: 30, raw_size: 0x00100, region: BufferSramRegion::EagleQueuesPools },
-    SramBlockSpec { addr_type: 31, raw_size: 0x00601, region: BufferSramRegion::EagleQueuesPools },
     // Region 3: Bridge & TDMA/PPE Buffers (4 blocks)
     SramBlockSpec { addr_type: 129, raw_size: 0x13FFF, region: BufferSramRegion::BridgeTdmaPpe },
     SramBlockSpec { addr_type: 132, raw_size: 0x10000, region: BufferSramRegion::BridgeTdmaPpe },
@@ -101,7 +103,7 @@ pub const fn buffer_sram_region_bytes(region: BufferSramRegion) -> u32 {
     sum
 }
 
-/// Returns `true` iff `addr_type` is one of the 25 frozen Eagle Buffer SRAM blocks.
+/// Returns `true` iff `addr_type` is one of the 24 frozen Eagle Buffer SRAM blocks.
 pub const fn is_approved_buffer_sram_type(addr_type: u16) -> bool {
     buffer_sram_block_size(addr_type).is_some()
 }
@@ -276,8 +278,8 @@ pub const fn dram_phys_to_uncached(phys: u32) -> Option<u32> {
 // ============================================================================
 
 const _: () = {
-    // Buffer SRAM exact 25-block / 5-region proof
-    assert!(EAGLE_BUFFER_SRAM_BLOCKS.len() == 25);
+    // Buffer SRAM exact 24-block / 5-region proof
+    assert!(EAGLE_BUFFER_SRAM_BLOCKS.len() == 24);
     let r1 = buffer_sram_region_bytes(BufferSramRegion::WifiRroMeta);
     let r2 = buffer_sram_region_bytes(BufferSramRegion::EagleQueuesPools);
     let r3 = buffer_sram_region_bytes(BufferSramRegion::BridgeTdmaPpe);
@@ -289,14 +291,14 @@ const _: () = {
 
     let total_used = buffer_sram_total_aligned(&EAGLE_BUFFER_SRAM_BLOCKS);
     assert!(total_used == r1 + r2 + r3 + r4 + r5);
-    assert!(total_used == BUFFER_SRAM_EXPECTED_USED); // 487,008 B
+    assert!(total_used == BUFFER_SRAM_EXPECTED_USED); // 473,184 B
     assert!(total_used <= BUFFER_SRAM_ENVELOPE_MAX); // <= 0x76EA0
     assert!(BUFFER_SRAM_ENVELOPE_MAX + BUFFER_SRAM_GUARD <= BUFFER_SRAM_SIZE);
     assert!(BUFFER_SRAM_SIZE == 491_520);
-    assert!(BUFFER_SRAM_SIZE - total_used == BUFFER_SRAM_EXPECTED_FREE_BEFORE_GUARD); // 4,512 B
+    assert!(BUFFER_SRAM_SIZE - total_used == BUFFER_SRAM_EXPECTED_FREE_BEFORE_GUARD); // 18,336 B
     assert!(
         BUFFER_SRAM_SIZE - total_used - BUFFER_SRAM_GUARD == BUFFER_SRAM_EXPECTED_FREE_AFTER_GUARD
-    ); // 416 B
+    ); // 14,240 B
 
     // Ensure no duplicate addr_type in Buffer SRAM block table
     let mut i = 0usize;
@@ -343,10 +345,10 @@ mod tests {
     #[test]
     fn buffer_sram_exact_accounting_and_allowlist() {
         let used = buffer_sram_total_aligned(&EAGLE_BUFFER_SRAM_BLOCKS);
-        assert_eq!(used, 487_008);
+        assert_eq!(used, 473_184);
         assert!(used <= BUFFER_SRAM_ENVELOPE_MAX);
-        assert_eq!(BUFFER_SRAM_SIZE - used, 4_512);
-        assert_eq!(BUFFER_SRAM_SIZE - used - BUFFER_SRAM_GUARD, 416);
+        assert_eq!(BUFFER_SRAM_SIZE - used, 18_336);
+        assert_eq!(BUFFER_SRAM_SIZE - used - BUFFER_SRAM_GUARD, 14_240);
 
         for blk in EAGLE_BUFFER_SRAM_BLOCKS.iter() {
             assert!(is_approved_buffer_sram_type(blk.addr_type));
@@ -356,7 +358,7 @@ mod tests {
             );
         }
         // Unapproved types must be rejected (zero new Buffer SRAM tables allowed)
-        for bad in [0u16, 4, 42, 139, 141, 255, 65535] {
+        for bad in [0u16, 4, 31, 42, 139, 141, 255, 65535] {
             assert!(!is_approved_buffer_sram_type(bad));
             assert_eq!(buffer_sram_block_size(bad), None);
         }

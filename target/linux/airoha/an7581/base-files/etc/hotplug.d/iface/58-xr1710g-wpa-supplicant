@@ -1,0 +1,10 @@
+#!/bin/sh
+# Re-evaluate the pure-AP wpad supplicant suppression after interface events.
+
+case "$ACTION" in
+ifup|ifupdate) ;;
+*) exit 0 ;;
+esac
+[ -x /etc/init.d/wifi-supplicant-guard ] && /etc/init.d/wifi-supplicant-guard reload
+
+exit 0

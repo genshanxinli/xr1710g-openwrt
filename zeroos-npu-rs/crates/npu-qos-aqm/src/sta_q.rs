@@ -1,7 +1,7 @@
 //! AN7581 Compact 24 KiB STA-QLimit / AQM (`type 41`) engine.
 //!
 //! Mirrors `ClankerNPU`: `npu_sta_q.c` (`0x6000 = 24,576 B` layout) and `type 28`
-//! token-to-WCID overlay (`13,312 × u16`).
+//! token-to-WCID overlay (`8,192 × u16`, matching `MT7996_HW_TOKEN_SIZE`).
 //!
 //! Memory map relative to `sta_q41_base`:
 //! - `0x0000..0x0800`: `sent[1024]` (`u16`, 2,048 B)
@@ -21,17 +21,17 @@ use crate::mib::{aqm_pi2_step, aqm_rand16, read_aqm_ctl, AqmCtl};
 pub const STA_Q_STAS: u32 = 1024;
 pub const STA_Q_WCID_MASK: u32 = STA_Q_STAS - 1;
 
-/// Maximum Eagle TX tokens tracked in type 28 overlay.
-pub const STA_Q_TOKENS: u32 = 13_312;
+/// Maximum Eagle TX tokens tracked in type 28 overlay (`MT7996_HW_TOKEN_SIZE`).
+pub const STA_Q_TOKENS: u32 = 8_192;
 
 /// Sentinel value indicating no active delay probe token.
 pub const STA_Q_NONE: u16 = 0xFFFF;
 
-/// Right-shift on `mcycle` to obtain STA-Q tick (`mcycle >> 16`, ~91 us @ 720 MHz).
+/// Right-shift on `mcycle` to obtain STA-Q tick (`mcycle >> 16`, 81.92 us @ 800 MHz).
 pub const STA_Q_TICK_SHIFT: u32 = 16;
 
-/// Probe timeout in ticks (~1.0 s @ 91 us/tick) before declaring probe lost.
-pub const STA_Q_PROBE_LOST: u16 = 11_000;
+/// Probe timeout in ticks (~1.0 s @ 81.92 us/tick) before declaring probe lost.
+pub const STA_Q_PROBE_LOST: u16 = 12_207;
 
 /// Compact 24 KiB (`type 41`) section offsets.
 pub const STA_Q41_SENT_OFF: u32 = 0x0000;
@@ -55,26 +55,39 @@ pub const STA_Q_FLAG_ABOVE: u8 = 1 << 0;
 pub const STA_Q_FLAG_DROPPING: u8 = 1 << 1;
 
 /// Per-STA delay probe record size (8 B) and field offsets.
+///
+/// Lock-free single-writer split-slot protocol (0 RV32A, 0 `unsafe`):
+/// - `+0` (`tokts: u32`): written ONLY by Hart 2 (`probe_id | (sent_tick << 16)`), where
+///   `probe_id = (tok & 0x3FFF) | (gen << 14)` (bit 15 is 0 for all valid probes, vs `0xFFFF` = NONE).
+/// - `+4` (`delay: u16`): written ONLY by Hart 3 (latest completed sojourn delay in ticks).
+/// - `+6` (`done_id: u16`): written ONLY by Hart 3 (`probe_id` echoed after writing `delay`).
 pub const STA_Q_PROBE_STRIDE: u32 = 8;
 pub const STA_Q_PROBE_TOKTS_OFF: u32 = 0;
 pub const STA_Q_PROBE_DELAY_OFF: u32 = 4;
+pub const STA_Q_PROBE_DONE_TOK_OFF: u32 = 6;
+/// Mask for the 14-bit TX token ID inside `probe_id` (`STA_Q_TOKENS = 8,192 < 16,384`).
+pub const STA_Q_PROBE_TOK_MASK: u16 = 0x3FFF;
+/// 1-bit generation toggle in `probe_id[14]` to prevent ABA when the same token is immediately reused.
+pub const STA_Q_PROBE_GEN_BIT: u16 = 1 << 14;
+/// Mask for `probe_id` (token + 1-bit generation, bit 15 = 0).
+pub const STA_Q_PROBE_ID_MASK: u16 = 0x7FFF;
 
-/// Type 28 `tx_buf_state` overlay bitfields (`13,312 × u16`).
+/// Type 28 `tx_buf_state` overlay bitfields (`8,192 × u16`).
 pub const TX_BUF_STATE_MASK: u16 = 0x0003;
 pub const TX_BUF_WCID_SHIFT: u32 = 2;
 pub const TX_BUF_WCID_MASK: u16 = 0x3FFF;
 pub const TX_BUF_WCID_INVALID: u16 = 0x3FFF;
 
-/// Default tuning constants matching `npu_sta_q.c`.
-pub const STA_Q_DEFAULT_LIMIT: u16 = 8192;
+/// Default tuning constants calibrated for AN7581 800 MHz (`65536 / 800 MHz = 81.92 us/tick`).
+pub const STA_Q_DEFAULT_LIMIT: u16 = 512;
 pub const STA_Q_DEFAULT_MIN_Q: u16 = 64;
 pub const STA_Q_DEFAULT_SMALL: u32 = 256;
-/// ~10 ms in 91 us ticks (`10 ms / 91 us ≈ 110`).
-pub const STA_Q_DEFAULT_DELAY_TICKS: u16 = 110;
-/// ~100 ms CoDel standing-queue interval (`100 ms / 91 us ≈ 1100`).
-pub const STA_Q_DEFAULT_INTERVAL_TICKS: u16 = 1100;
-/// ~1 ms L4S step in 91 us ticks (`1 ms / 91 us ≈ 11`).
-pub const STA_Q_DEFAULT_L4S_STEP_TICKS: u16 = 11;
+/// ~10 ms in 81.92 us ticks (`10 ms / 81.92 us ≈ 122`).
+pub const STA_Q_DEFAULT_DELAY_TICKS: u16 = 122;
+/// ~100 ms CoDel standing-queue interval (`100 ms / 81.92 us ≈ 1220`).
+pub const STA_Q_DEFAULT_INTERVAL_TICKS: u16 = 1220;
+/// ~1 ms L4S step in 81.92 us ticks (`1 ms / 81.92 us ≈ 12`).
+pub const STA_Q_DEFAULT_L4S_STEP_TICKS: u16 = 12;
 
 const _: () = {
     assert!(STA_Q_STAS.is_power_of_two());
@@ -242,25 +255,31 @@ impl StaQEngine {
         }
     }
 
-    /// Read effective sojourn delay in ticks (~91 us/tick): `max(last_delay, active_probe_age)`.
+    /// Read effective sojourn delay in ticks (81.92 us/tick @ 800 MHz):
+    /// `max(last_delay, active_probe_age)`.
+    ///
+    /// Lock-free single-writer split-slot protocol: Hart 2 owns `+0 (tokts)`,
+    /// Hart 3 owns `+4 (delay)` and `+6 (done_id)`.
     #[inline(always)]
     pub fn delay_ticks<H: MmioOps + CycleCounter>(hal: &H, base: u32, wcid: u16) -> u16 {
         if base == 0 || (wcid as u32) >= STA_Q_STAS {
             return 0;
         }
         let p_addr = Self::probe_addr(base, wcid);
-        let last_delay = hal.read16(p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF));
         let tokts = hal.read32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF));
-        let cur_tok = (tokts & 0xFFFF) as u16;
-        if cur_tok == STA_Q_NONE {
+        let cur_id = (tokts & 0xFFFF) as u16;
+        // Read `done_id` (+6) before `delay` (+4) to pair with Hart 3's `delay` -> `done_id` write order.
+        let done_id = hal.read16(p_addr.wrapping_add(STA_Q_PROBE_DONE_TOK_OFF));
+        let last_delay = hal.read16(p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF));
+        if cur_id == STA_Q_NONE || cur_id == done_id {
             return last_delay;
         }
         let now_tick = (hal.mcycle() >> STA_Q_TICK_SHIFT) as u16;
         let sent_tick = (tokts >> 16) as u16;
         let age = now_tick.wrapping_sub(sent_tick);
         if age >= STA_Q_PROBE_LOST {
-            // Clear stale lost probe so subsequent packets do not keep reading mcycle
-            // (`ClankerNPU/npu_sta_q.c:338`).
+            // Sole writer (Hart 2) clears stale lost probe so subsequent packets do not keep
+            // reading mcycle (`ClankerNPU/npu_sta_q.c:338`).
             hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
             last_delay
         } else if age > last_delay {
@@ -581,16 +600,24 @@ impl StaQEngine {
 
         let p_addr = Self::probe_addr(sta_q41_base, wcid);
         let tokts = hal.read32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF));
-        let cur_tok = (tokts & 0xFFFF) as u16;
+        let cur_id = (tokts & 0xFFFF) as u16;
+        let done_id = hal.read16(p_addr.wrapping_add(STA_Q_PROBE_DONE_TOK_OFF));
         let now_tick = (hal.mcycle() >> STA_Q_TICK_SHIFT) as u16;
-        let armed = if cur_tok == STA_Q_NONE {
+        let armed = if cur_id == STA_Q_NONE || cur_id == done_id {
             false
         } else {
             let old_tick = (tokts >> 16) as u16;
             now_tick.wrapping_sub(old_tick) < STA_Q_PROBE_LOST
         };
         if !armed {
-            let new_tokts = (tok as u32) | ((now_tick as u32) << 16);
+            let tok_masked = tok & STA_Q_PROBE_TOK_MASK;
+            let gen_bit = if (done_id & STA_Q_PROBE_TOK_MASK) == tok_masked {
+                (done_id ^ STA_Q_PROBE_GEN_BIT) & STA_Q_PROBE_GEN_BIT
+            } else {
+                0
+            };
+            let probe_id = tok_masked | gen_bit;
+            let new_tokts = (probe_id as u32) | ((now_tick as u32) << 16);
             hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), new_tokts);
         }
     }
@@ -633,12 +660,18 @@ impl StaQEngine {
 
         let p_addr = Self::probe_addr(sta_q41_base, wcid);
         let tokts = hal.read32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF));
-        if (tokts & 0xFFFF) as u16 == tok {
+        let cur_id = (tokts & 0xFFFF) as u16;
+        if cur_id != STA_Q_NONE && (cur_id & STA_Q_PROBE_TOK_MASK) == (tok & STA_Q_PROBE_TOK_MASK) {
             let now_tick = (hal.mcycle() >> STA_Q_TICK_SHIFT) as u16;
             let sent_tick = (tokts >> 16) as u16;
             let delay = now_tick.wrapping_sub(sent_tick);
+            // Single-writer split-slot: Hart 3 ONLY writes `+4 (delay)` then `+6 (done_id)`,
+            // NEVER touching `+0 (tokts)` owned by Hart 2.
             hal.write16(p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF), delay);
-            hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
+            hal.write16(
+                p_addr.wrapping_add(STA_Q_PROBE_DONE_TOK_OFF),
+                cur_id & STA_Q_PROBE_ID_MASK,
+            );
         }
 
         Some(wcid)
@@ -647,8 +680,7 @@ impl StaQEngine {
     /// Initialize the entire 24 KiB (`0x6000` B) `sta_q41` Buffer SRAM table:
     /// zeroes `sent[1024]`, `done[1024]`, and `aqm[1024]` (`0x0000..0x4000`), and
     /// initializes all 1,024 `probe` entries (`0x4000..0x6000`) with
-    /// `tokts = STA_Q_NONE (0xFFFF)` and `delay = 0` (`pad = 0`), matching
-    /// `ClankerNPU/npu_sta_q.c:40-76`.
+    /// `tokts = STA_Q_NONE (0xFFFF)`, `delay = 0`, and `done_id = STA_Q_NONE (0xFFFF)`.
     pub fn init_all<H: MmioOps>(hal: &H, sta_q41_base: u32) {
         if sta_q41_base == 0 {
             return;
@@ -665,7 +697,10 @@ impl StaQEngine {
                 .wrapping_add(STA_Q41_PROBE_OFF)
                 .wrapping_add(wcid.wrapping_mul(STA_Q_PROBE_STRIDE));
             hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
-            hal.write32(p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF), 0);
+            hal.write32(
+                p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF),
+                (STA_Q_NONE as u32) << 16,
+            );
             wcid += 1;
         }
     }
@@ -683,7 +718,10 @@ impl StaQEngine {
         hal.write32(aqm_base.wrapping_add(8), 0);
         let p_addr = Self::probe_addr(sta_q41_base, wcid);
         hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
-        hal.write32(p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF), 0);
+        hal.write32(
+            p_addr.wrapping_add(STA_Q_PROBE_DELAY_OFF),
+            (STA_Q_NONE as u32) << 16,
+        );
     }
 }
 

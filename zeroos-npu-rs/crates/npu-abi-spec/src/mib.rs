@@ -27,6 +27,26 @@ pub const MIB_READ_MASK: u32 = (1u32 << 13)
 pub const MIB_WRITE_MASK: u32 =
     (1u32 << 13) | (1u32 << 15) | (1u32 << 18) | (1u32 << 19) | (1u32 << 22);
 
+/// `MIB30` (`NPU_MIB_V2_EXT`): ABI v2 negotiation register (`DP_Arena` + Q8 coalescing + Wi-Fi RX PPE bypass).
+pub const MIB30_IDX: u32 = 30;
+pub const MIB30_MASK: u32 = 1u32 << MIB30_IDX;
+
+/// ABI v2 MIB read whitelist: the ABI v1 whitelist plus **exactly** `MIB30`.
+pub const MIB_READ_MASK_V2: u32 = MIB_READ_MASK | MIB30_MASK;
+
+/// ABI v2 MIB write whitelist: the ABI v1 whitelist plus **exactly** `MIB30`.
+pub const MIB_WRITE_MASK_V2: u32 = MIB_WRITE_MASK | MIB30_MASK;
+
+/// `MIB30` value layout: `[31:16]` magic `0x5632` ("V2"), `[15:0]` valid flags.
+pub const MIB30_V2_MAGIC: u32 = 0x5632;
+pub const MIB30_MAGIC_SHIFT: u32 = 16;
+pub const MIB30_MAGIC_MASK: u32 = 0xFFFF_0000;
+pub const MIB30_FLAG_DP_ARENA_EN: u32 = 1 << 0;
+pub const MIB30_FLAG_Q8_COALESCE_EN: u32 = 1 << 1;
+pub const MIB30_FLAG_WIFI_RX_PPE_BYPASS: u32 = 1 << 2;
+pub const MIB30_VALID_FLAGS_MASK: u32 =
+    MIB30_FLAG_DP_ARENA_EN | MIB30_FLAG_Q8_COALESCE_EN | MIB30_FLAG_WIFI_RX_PPE_BYPASS;
+
 /// Explicit blacklist: `{0, 8, 9, 10, 11, 12, 14, 21, 23}` MUST never appear
 /// in any read or write whitelist.
 pub const MIB_BLACKLIST_MASK: u32 = (1u32 << 0)
@@ -39,7 +59,7 @@ pub const MIB_BLACKLIST_MASK: u32 = (1u32 << 0)
     | (1u32 << 21)
     | (1u32 << 23);
 
-/// `MIB30` is reserved for ABI v2 (`DP_Arena` / extended control); rejected under v1.
+/// `MIB30` is reserved under ABI v1; it is opened only under ABI v2.
 pub const MIB_ABI_V2_RESERVED_IDX: u32 = 30;
 pub const MIB_ABI_V2_RESERVED_MASK: u32 = 1u32 << MIB_ABI_V2_RESERVED_IDX;
 
@@ -70,6 +90,14 @@ const _: () = {
     assert!((MIB_WRITE_MASK & MIB_BLACKLIST_MASK) == 0);
     assert!((MIB_READ_MASK & MIB_ABI_V2_RESERVED_MASK) == 0);
     assert!((MIB_WRITE_MASK & MIB_ABI_V2_RESERVED_MASK) == 0);
+    assert!(MIB30_MASK == MIB_ABI_V2_RESERVED_MASK);
+    assert!(MIB_READ_MASK_V2 == (MIB_READ_MASK | MIB30_MASK));
+    assert!(MIB_WRITE_MASK_V2 == (MIB_WRITE_MASK | MIB30_MASK));
+    assert!((MIB_READ_MASK_V2 & MIB_BLACKLIST_MASK) == 0);
+    assert!((MIB_WRITE_MASK_V2 & MIB_BLACKLIST_MASK) == 0);
+    assert!((MIB_READ_MASK_V2 & !MIB_READ_MASK) == MIB30_MASK);
+    assert!((MIB_WRITE_MASK_V2 & !MIB_WRITE_MASK) == MIB30_MASK);
+    assert!((MIB30_VALID_FLAGS_MASK & !0xFFFF) == 0);
     assert!(
         (AQM_MIB_MAGIC_MASK | AQM_MIB_EPOCH_MASK | AQM_MIB_RESERVED_MASK | AQM_MIB_VALID_FLAGS_MASK)
             == 0xFFFF_FFFF
@@ -86,10 +114,11 @@ pub enum MibError {
     NotWritable,
     BadMib13Magic,
     BadMib13ReservedBits,
+    BadMib30Magic,
+    BadMib30ReservedBits,
 }
 
-/// Check whether `mib_idx` is permitted for read under ABI v1.
-pub const fn check_mib_read(mib_idx: u32) -> Result<(), MibError> {
+const fn check_mib_read_mask(mib_idx: u32, mask: u32) -> Result<(), MibError> {
     if mib_idx >= 32 {
         return Err(MibError::OutOfRange);
     }
@@ -97,13 +126,28 @@ pub const fn check_mib_read(mib_idx: u32) -> Result<(), MibError> {
     if (bit & MIB_BLACKLIST_MASK) != 0 {
         return Err(MibError::Blacklisted);
     }
-    if (bit & MIB_ABI_V2_RESERVED_MASK) != 0 {
+    if (bit & MIB_ABI_V2_RESERVED_MASK) != 0 && (mask & MIB30_MASK) == 0 {
         return Err(MibError::AbiV2Reserved);
     }
-    if (bit & MIB_READ_MASK) == 0 {
+    if (bit & mask) == 0 {
         return Err(MibError::NotReadable);
     }
     Ok(())
+}
+
+/// Check whether `mib_idx` is permitted for read under ABI v1.
+pub const fn check_mib_read(mib_idx: u32) -> Result<(), MibError> {
+    check_mib_read_mask(mib_idx, MIB_READ_MASK)
+}
+
+/// Check whether `mib_idx` is permitted for read under ABI v2 (`MIB30` opened).
+pub const fn check_mib_read_v2(mib_idx: u32) -> Result<(), MibError> {
+    check_mib_read_mask(mib_idx, MIB_READ_MASK_V2)
+}
+
+/// Check whether `mib_idx` is permitted for read for the negotiated ABI.
+pub const fn check_mib_read_abi(mib_idx: u32, abi_v2: bool) -> Result<(), MibError> {
+    check_mib_read_mask(mib_idx, if abi_v2 { MIB_READ_MASK_V2 } else { MIB_READ_MASK })
 }
 
 /// Validate a `MIB13` write value: high byte `0xA5`, reserved bits `[15:6]` = 0.
@@ -117,8 +161,25 @@ pub const fn validate_mib13_value(val: u32) -> Result<(), MibError> {
     Ok(())
 }
 
-/// Check whether writing `val` to `mib_idx` is permitted under ABI v1.
-pub const fn check_mib_write(mib_idx: u32, val: u32) -> Result<(), MibError> {
+/// Validate a `MIB30` write value.
+///
+/// `0` is an explicit revocation back to ABI v1 (firmware `poll_mib30` clears
+/// `DP_Arena`/Q8 state when it reads zero). Any non-zero value must carry the
+/// `0x5632` ("V2") magic in `[31:16]` and must not set reserved flag bits.
+pub const fn validate_mib30_value(val: u32) -> Result<(), MibError> {
+    if val == 0 {
+        return Ok(());
+    }
+    if (val >> MIB30_MAGIC_SHIFT) != MIB30_V2_MAGIC {
+        return Err(MibError::BadMib30Magic);
+    }
+    if (val & !MIB30_MAGIC_MASK & !MIB30_VALID_FLAGS_MASK) != 0 {
+        return Err(MibError::BadMib30ReservedBits);
+    }
+    Ok(())
+}
+
+const fn check_mib_write_mask(mib_idx: u32, val: u32, mask: u32) -> Result<(), MibError> {
     if mib_idx >= 32 {
         return Err(MibError::OutOfRange);
     }
@@ -126,16 +187,34 @@ pub const fn check_mib_write(mib_idx: u32, val: u32) -> Result<(), MibError> {
     if (bit & MIB_BLACKLIST_MASK) != 0 {
         return Err(MibError::Blacklisted);
     }
-    if (bit & MIB_ABI_V2_RESERVED_MASK) != 0 {
+    if (bit & MIB_ABI_V2_RESERVED_MASK) != 0 && (mask & MIB30_MASK) == 0 {
         return Err(MibError::AbiV2Reserved);
     }
-    if (bit & MIB_WRITE_MASK) == 0 {
+    if (bit & mask) == 0 {
         return Err(MibError::NotWritable);
     }
     if mib_idx == MIB13_IDX {
         return validate_mib13_value(val);
     }
+    if mib_idx == MIB30_IDX {
+        return validate_mib30_value(val);
+    }
     Ok(())
+}
+
+/// Check whether writing `val` to `mib_idx` is permitted under ABI v1.
+pub const fn check_mib_write(mib_idx: u32, val: u32) -> Result<(), MibError> {
+    check_mib_write_mask(mib_idx, val, MIB_WRITE_MASK)
+}
+
+/// Check whether writing `val` to `mib_idx` is permitted under ABI v2 (`MIB30` opened).
+pub const fn check_mib_write_v2(mib_idx: u32, val: u32) -> Result<(), MibError> {
+    check_mib_write_mask(mib_idx, val, MIB_WRITE_MASK_V2)
+}
+
+/// Check whether writing `val` to `mib_idx` is permitted for the negotiated ABI.
+pub const fn check_mib_write_abi(mib_idx: u32, val: u32, abi_v2: bool) -> Result<(), MibError> {
+    check_mib_write_mask(mib_idx, val, if abi_v2 { MIB_WRITE_MASK_V2 } else { MIB_WRITE_MASK })
 }
 
 /// Build a valid `MIB13` register word.
@@ -160,6 +239,68 @@ mod tests {
         }
         assert_eq!(check_mib_read(30), Err(MibError::AbiV2Reserved));
         assert_eq!(check_mib_write(30, 0), Err(MibError::AbiV2Reserved));
+    }
+
+    #[test]
+    fn v2_mib30_only_extension_and_validation() {
+        // v1 whitelists and v2 whitelists differ by exactly BIT(30).
+        assert_eq!(MIB_READ_MASK_V2 ^ MIB_READ_MASK, MIB30_MASK);
+        assert_eq!(MIB_WRITE_MASK_V2 ^ MIB_WRITE_MASK, MIB30_MASK);
+        assert_eq!(MIB_READ_MASK_V2 & MIB_BLACKLIST_MASK, 0);
+        assert_eq!(MIB_WRITE_MASK_V2 & MIB_BLACKLIST_MASK, 0);
+
+        // Blacklisted MIBs stay rejected under v2 (read and write).
+        for idx in [0u32, 8, 9, 10, 11, 12, 14, 21, 23] {
+            assert_eq!(check_mib_read_v2(idx), Err(MibError::Blacklisted));
+            assert_eq!(check_mib_read_abi(idx, true), Err(MibError::Blacklisted));
+            assert_eq!(check_mib_write_v2(idx, 0), Err(MibError::Blacklisted));
+            assert_eq!(check_mib_write_abi(idx, 0, true), Err(MibError::Blacklisted));
+        }
+
+        // No other MIB is opened under v2.
+        for idx in [1u32, 2, 3, 4, 5, 6, 7, 31] {
+            assert_eq!(check_mib_read_v2(idx), Err(MibError::NotReadable));
+            assert_eq!(check_mib_write_v2(idx, 0), Err(MibError::NotWritable));
+        }
+
+        // MIB30 is readable and writable only once ABI v2 is negotiated.
+        assert_eq!(check_mib_read(30), Err(MibError::AbiV2Reserved));
+        assert_eq!(check_mib_write(30, 0), Err(MibError::AbiV2Reserved));
+        assert_eq!(check_mib_read_v2(30), Ok(()));
+        assert_eq!(check_mib_read_abi(30, true), Ok(()));
+        assert_eq!(check_mib_write_v2(30, 0), Ok(()));
+        assert_eq!(
+            check_mib_write_v2(
+                30,
+                (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT)
+                    | MIB30_FLAG_DP_ARENA_EN
+                    | MIB30_FLAG_Q8_COALESCE_EN
+                    | MIB30_FLAG_WIFI_RX_PPE_BYPASS
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_mib_write_v2(
+                30,
+                (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT) | MIB30_FLAG_WIFI_RX_PPE_BYPASS
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_mib_write_v2(30, (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT) | 0x8),
+            Err(MibError::BadMib30ReservedBits)
+        );
+        assert_eq!(check_mib_write_v2(30, 0xDEAD_0001), Err(MibError::BadMib30Magic));
+        assert_eq!(check_mib_write_v2(30, 0x5632_8000), Err(MibError::BadMib30ReservedBits));
+
+        // All v1 whitelisted MIBs remain accessible under v2.
+        for idx in [13u32, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29] {
+            assert_eq!(check_mib_read_v2(idx), Ok(()));
+        }
+        for idx in [13u32, 15, 18, 19, 22] {
+            let val = if idx == 13 { 0xA501_0001 } else { 0x1234 };
+            assert_eq!(check_mib_write_v2(idx, val), Ok(()));
+        }
     }
 
     #[test]

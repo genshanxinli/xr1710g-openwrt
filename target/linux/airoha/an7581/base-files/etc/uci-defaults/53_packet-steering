@@ -1,5 +1,7 @@
 #!/bin/sh
-# Spread RX packet steering across all CPUs (mode 2) with 128 RFS flows/queue on Gemtek AN7581 boards.
+# Spread RX packet steering across all CPUs (mode 2) with 128 RFS flows/queue,
+# then converge to wired (CPU0-1) / wireless (CPU2-3) RPS domains by default.
+# Set network.@globals[0].rps_domain='0' to restore the legacy all-core mask.
 
 . /lib/functions.sh
 
@@ -17,6 +19,13 @@ gemtek,xr1710g-ubi|gemtek,w1700k-ubi)
 	flows=$(uci -q get network.@globals[0].steering_flows)
 	if [ -z "$flows" ]; then
 		uci -q set network.@globals[0].steering_flows='128'
+		changed=1
+	fi
+
+	rps_domain=$(uci -q get network.@globals[0].rps_domain)
+	rps_domain_split=$(uci -q get network.@globals[0].rps_domain_split)
+	if [ -z "$rps_domain" ] && [ -z "$rps_domain_split" ]; then
+		uci -q set network.@globals[0].rps_domain='1'
 		changed=1
 	fi
 

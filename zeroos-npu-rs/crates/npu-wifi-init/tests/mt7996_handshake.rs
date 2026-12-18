@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 use npu_abi_spec::wifi::{NpuOpType, WlanGetCmd, WlanMboxHeader, WlanSetCmd};
 use npu_eagle_wifi::{
-    emlsr::WCID_SLOT_INVALID, NpuTxMode, TxTokenPool, TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
-    TX_JUMBO_FIRST, TX_JUMBO_PAIRS,
+    emlsr::WCID_SLOT_INVALID, NpuTxMode, TxTokenPool, EAGLE_TX_RING0_SIZE, EAGLE_TX_RING1_SIZE,
+    TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
 };
 use npu_hal_iface::{HwMutexGuard, HwMutexOps, MmioOps};
 use npu_mbox_abi::{encode_wifi_v1, DecodedWifiMsg, MboxError, MboxState};
@@ -23,8 +23,9 @@ use npu_wifi_init::{
     EAGLE_NPU_SUPPORT_MAP, EAGLE_NPU_VERSION, EAGLE_RING_ALL, EAGLE_RING_IND_CMD0,
     EAGLE_RING_MSDU_PG0, EAGLE_RING_MSDU_PG1, EAGLE_RING_MSDU_PG2, EAGLE_RING_RX0,
     EAGLE_RING_RX2, EAGLE_RING_TXDONE0, EAGLE_RX0_WIN, EAGLE_RX1_WIN, EAGLE_TX_BUF_CLEAR_BYTES,
-    EAGLE_TX_BUF_SLOT, PCIE0_WIN_BASE, PCIE0_WIN_END, PCIE1_WIN_BASE, PCIE1_WIN_END,
-    PCIE2_WIN_BASE, PCIE2_WIN_END, RX_BUFID_SRAM_CAPACITY, TDMA_FC_CFG0, TDMA_FC_CFG2,
+    EAGLE_TX_BUF_SLOT, EAGLE_TX_TOKEN_SRAM_SLOTS, PCIE0_WIN_BASE, PCIE0_WIN_END,
+    PCIE1_WIN_BASE, PCIE1_WIN_END, PCIE2_WIN_BASE, PCIE2_WIN_END, RX_BUFID_SRAM_CAPACITY,
+    TDMA_FC_CFG0, TDMA_FC_CFG2,
     TDMA_GLB_CFG, TDMA_RX_CFG, TDMA_RX_RING_DESCS, TDMA_TX_RING0_BASE, TDMA_TX_RING0_CFG,
     TDMA_TX_RING0_IDX, TDMA_WIFI_BUF_CFG,
 };
@@ -211,7 +212,7 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     assert_eq!(hal.read32(PCIE0_WIN_END), rx0_bus + EAGLE_RX0_WIN + EAGLE_RX1_WIN);
 
     // 4. WaitTokenIdSize
-    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 0x3400), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 0x2000), Ok(1));
 
     // 5. mt7996_npu_rxd_init & txd_init: verify EXACT 29-bit masked GET_WAIT_RXDESC_BASE addresses!
     let base = ctrl.ctx.sram.pcie_desc_base;
@@ -293,7 +294,7 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     // Verify TX token pool tail (last 6 normal entries) and ICV word 0 are untouched BEFORE sub_id=2!
     assert_eq!(hal.read32(ctrl.ctx.sram.icv_err_table), 0xA5A5_5A5A);
     let entries_base = ctrl.ctx.sram.tx_token_pool_base + TxTokenPool::ENTRIES_OFF;
-    for i in (TX_JUMBO_FIRST as u32 - 6)..(TX_JUMBO_FIRST as u32) {
+    for i in (EAGLE_TX_TOKEN_SRAM_SLOTS - 6)..EAGLE_TX_TOKEN_SRAM_SLOTS {
         assert_eq!(hal.read16(entries_base + (i << 1)), i as u16);
     }
 
@@ -323,15 +324,15 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
 
     // Verify hardware pools are live (lock-free ring usable capacity = capacity - 1)
     assert_eq!(cfgs.erfl.rx_bufid_pool.available(&hal), RX_BUFID_SRAM_CAPACITY - 1 - 512);
-    assert_eq!(cfgs.etxf.token_pool.available(&hal), TX_JUMBO_FIRST as u32);
-    assert_eq!(cfgs.etxf.token_pool.jumbo_available(&hal), TX_JUMBO_PAIRS);
+    assert_eq!(cfgs.etxf.token_pool.available(&hal), EAGLE_TX_TOKEN_SRAM_SLOTS);
+    assert_eq!(cfgs.etxf.token_pool.jumbo_available(&hal), 0);
     // Verify WaitTokenIdSize(8192) is REJECTED while active (init_done && !hw_stopped),
     // and succeeds cleanly once datapath is stopped (`WaitInodeStopAction(1)`).
     assert_eq!(
         send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192),
         Err(MboxError::BadHifAddr(8192))
     );
-    assert_eq!(cfgs.etxf.token_pool.available(&hal), TX_JUMBO_FIRST as u32);
+    assert_eq!(cfgs.etxf.token_pool.available(&hal), EAGLE_TX_TOKEN_SRAM_SLOTS);
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 1), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
     assert_eq!(cfgs.etxf.token_pool.available(&hal), 8192);
@@ -401,7 +402,7 @@ fn test_exhaustive_all_34_set_and_11_get_commands() {
         (0, WlanSetCmd::WaitHwnatInit, 1, 0),
         (0, WlanSetCmd::WaitArhtChipInfo, 0x7996, 0),
         (0, WlanSetCmd::WaitTxBufCheckAddr, 0x4800_0000, 0),
-        (0, WlanSetCmd::WaitTokenIdSize, 0x3400, 0),
+        (0, WlanSetCmd::WaitTokenIdSize, 0x2000, 0),
         (0, WlanSetCmd::WaitNpuInitDone, 1, 0),
     ];
     for &(ifidx, cmd, arg0, arg1) in set_seq {
@@ -817,7 +818,7 @@ fn test_wave4_dual_hif_etxf_and_l1_ser_repeated_idempotency() {
     hal.write32(stage1 + 8, (128 << 16) | 8);
     hal.write32(stage1 + 12, 1);
     hal.write32(ctrl.ctx.sram.tx_buf_state_base, 0x1234_5678);
-    let buf_state_tail = ctrl.ctx.sram.tx_buf_state_base + (npu_eagle_wifi::TX_TOKEN_COUNT * 2 - 4);
+    let buf_state_tail = ctrl.ctx.sram.tx_buf_state_base + (EAGLE_TX_TOKEN_SRAM_SLOTS * 2 - 4);
     hal.write32(buf_state_tail, 0xDEAD_BEEF);
     // Corrupt TDMA RX desc 0 ptr to 0 and desc 1 ptr to misaligned +0x100 (neither should exclude a token!).
     hal.write32(ctrl.ctx.tdma_rx_desc_base[0] + 8, 0);
@@ -848,11 +849,11 @@ fn test_wave4_dual_hif_etxf_and_l1_ser_repeated_idempotency() {
         assert_eq!(hal.read32(stage1 + 12), 0);
         assert_eq!(hal.read32(ctrl.ctx.sram.tx_buf_state_base), 0);
         assert_eq!(hal.read32(buf_state_tail), 0);
-        // 128-pair jumbo pool fully restored, normal pool excludes only 2046 valid aligned TDMA RX tokens.
-        assert_eq!(ctrl.ctx.tx_token_pool.jumbo_available(&hal), TX_JUMBO_PAIRS);
+        // Type-31 jumbo stack is retired; normal pool excludes only 2046 valid aligned TDMA RX tokens.
+        assert_eq!(ctrl.ctx.tx_token_pool.jumbo_available(&hal), 0);
         assert_eq!(
             ctrl.ctx.tx_token_pool.available(&hal),
-            (TX_JUMBO_FIRST as u32) - (TDMA_RX_RING_DESCS * 2 - 2)
+            EAGLE_TX_TOKEN_SRAM_SLOTS - (TDMA_RX_RING_DESCS * 2 - 2)
         );
 
         let gen_before_resume = ctrl.ctx.cfg_gen;
@@ -1040,7 +1041,7 @@ fn test_wave5_p0_dma_whitelist_ring11_sta_q41_reinit_gen_and_abi_alignment() {
 
 
 #[test]
-fn test_nputx0_init_tdma_tx_hw_runs_and_jumbo_gated_by_token_id_size() {
+fn test_nputx0_init_tdma_tx_hw_runs_and_jumbo_stack_retired() {
     let hal = MockHal::new();
     let mut ctrl = WifiMboxController::new();
     ctrl.ctx.set_tx_mode(NpuTxMode::RxOnly);
@@ -1086,24 +1087,20 @@ fn test_nputx0_init_tdma_tx_hw_runs_and_jumbo_gated_by_token_id_size() {
         (0xFFFF_FFFFu32 & 0xFFF3_00FF) | 0x0019_0100
     );
 
-    // Jumbo stack gating: token_id_size == 8192 (<= TX_JUMBO_FIRST) clears top + bitmap;
-    // token_id_size == 13312 (> TX_JUMBO_FIRST) initializes the 128-pair jumbo stack.
+    // Type-31 jumbo stack is retired: no SRAM block, so it can never be armed.
+    // WaitTokenIdSize accepts only the 8,192 NPU hardware tokens (MT7996_HW_TOKEN_SIZE).
     let hal2 = MockHal::new();
     let mut ctrl2 = WifiMboxController::new();
-    let jumbo = ctrl2.ctx.sram.tx_jumbo_stack_base;
-    let top_off = TxTokenPool::JUMBO_TOP_OFF;
-    let bitmap_off = TxTokenPool::JUMBO_BITMAP_OFF;
-    hal2.write32(jumbo + top_off, 128);
-    hal2.write32(jumbo + bitmap_off, 0xFFFF_FFFF);
+    assert_eq!(ctrl2.ctx.sram.tx_jumbo_stack_base, 0);
     assert_eq!(send_set(&mut ctrl2, &hal2, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
-    assert_eq!(hal2.read32(jumbo + top_off), 0);
-    assert_eq!(hal2.read32(jumbo + bitmap_off), 0);
+    assert_eq!(ctrl2.ctx.tx_token_pool.available(&hal2), EAGLE_TX_TOKEN_SRAM_SLOTS);
     assert_eq!(ctrl2.ctx.tx_token_pool.jumbo_available(&hal2), 0);
-
-    assert_eq!(send_set(&mut ctrl2, &hal2, 0, WlanSetCmd::WaitTokenIdSize, 13312), Ok(1));
-    assert_eq!(hal2.read32(jumbo + top_off), TX_JUMBO_PAIRS);
-    assert_eq!(hal2.read32(jumbo + bitmap_off), 0xFFFF_FFFF);
-    assert_eq!(ctrl2.ctx.tx_token_pool.jumbo_available(&hal2), TX_JUMBO_PAIRS);
+    assert_eq!(
+        send_set(&mut ctrl2, &hal2, 0, WlanSetCmd::WaitTokenIdSize, 13312),
+        Err(MboxError::BadHifAddr(13312))
+    );
+    assert_eq!(ctrl2.ctx.tx_token_pool.available(&hal2), EAGLE_TX_TOKEN_SRAM_SLOTS);
+    assert_eq!(ctrl2.ctx.tx_token_pool.jumbo_available(&hal2), 0);
 }
 
 #[test]
@@ -1136,4 +1133,89 @@ fn test_wait_rxdesc_base_tx_rings_clear_descriptors() {
             assert_eq!(hal.read32(d + 12), 0);
         }
     }
+}
+
+#[test]
+fn test_wave8_plan2_pcie_window_and_ring_layout() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+    let base = ctrl.ctx.sram.pcie_desc_base;
+
+    // Plan 2: PCIe0 owns rx0, tx0, tx1, pg0..2, ind; PCIe2 owns only rx1.
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitPciePortType, 2), Ok(1));
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4310), Ok(1));
+    let rx0 = base & EAGLE_BUS_ADDR_MASK;
+    let rx1 = rx0 + EAGLE_RX0_WIN;
+    assert_eq!(hal.read32(PCIE0_WIN_BASE), rx0);
+    assert_eq!(hal.read32(PCIE0_WIN_END), rx1);
+    assert_eq!(hal.read32(PCIE2_WIN_BASE), rx1);
+    assert_eq!(hal.read32(PCIE2_WIN_END), rx0 + EAGLE_RX0_WIN + EAGLE_RX1_WIN);
+
+    // Descriptor ids: 1=rx0, 2=rx1, 3=tx0, 4=tx1, 5=pg0 alias, 6=ind, 7=pg0, 8=pg1, 9=pg2.
+    for desc_id in [1u32, 3, 4, 5, 6, 7, 8, 9] {
+        let p = eagle_ring_desc_base(base, desc_id) & EAGLE_BUS_ADDR_MASK;
+        assert!(p >= rx0 && p < rx1, "desc {desc_id} must be inside PCIe0 window");
+    }
+    assert_eq!(eagle_ring_desc_base(base, 2) & EAGLE_BUS_ADDR_MASK, rx1, "rx1 must start the PCIe2 window");
+    assert_eq!(rx0 + EAGLE_RX0_WIN + EAGLE_RX1_WIN, rx0 + 0x1F040);
+    assert_eq!(EAGLE_RX0_WIN + EAGLE_RX1_WIN, 0x1F040);
+
+    // TX0/TX1 both 1024 entries in NPU and firmware.
+    assert_eq!(EAGLE_TX_RING_ENTRIES, [1_024, 1_024]);
+    assert_eq!(EAGLE_TX_RING0_SIZE, EAGLE_TX_RING_ENTRIES[0]);
+    assert_eq!(EAGLE_TX_RING1_SIZE, EAGLE_TX_RING_ENTRIES[1]);
+
+    // Buffer SRAM reclamation: type 18 = 0x4020, type 28 = 0x4000, type 31 retired.
+    let sram = ctrl.ctx.sram;
+    assert_eq!(EAGLE_TX_TOKEN_SRAM_SLOTS, 8_192);
+    assert_eq!(sram.tx_jumbo_stack_base, 0);
+    assert!(sram.tx_token_pool_base + 0x4020 <= sram.icv_err_table);
+    assert!(sram.tx_buf_state_base + EAGLE_TX_TOKEN_SRAM_SLOTS * 2 <= sram.msdu_pg_bitmap_base);
+}
+
+#[test]
+fn test_wave8_fix2_token_size_bounds_and_txbuf_space_span() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+
+    // M1: NPU SRAM-backed token boundary is exactly 8192 (MT7996_HW_TOKEN_SIZE).
+    assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
+    assert_eq!(ctrl.ctx.token_id_size, 8192);
+    assert_eq!(ctrl.ctx.tx_token_pool.available(&hal), 8192);
+    assert_eq!(ctrl.ctx.tx_token_pool.jumbo_available(&hal), 0);
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8193),
+        Err(MboxError::BadHifAddr(8193))
+    );
+    assert_eq!(ctrl.ctx.token_id_size, 8192);
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 13312),
+        Err(MboxError::BadHifAddr(13312))
+    );
+    assert_eq!(ctrl.ctx.token_id_size, 8192);
+
+    // M2: WaitTxBufSpaceHwBase ring 0/5 span must be 1024 * 256 = 0x40000,
+    // not the stale 512 * 256. The last 4-byte-aligned base that fits below
+    // the NPU-reserved window [0x4400_0000, ...) is 0x43FC_0000.
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 5, WlanSetCmd::WaitTxBufSpaceHwBase, 0x43FE_0000),
+        Err(MboxError::BadHifAddr(0x43FE_0000))
+    );
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x43FE_0000),
+        Err(MboxError::BadHifAddr(0x43FE_0000))
+    );
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 5, WlanSetCmd::WaitTxBufSpaceHwBase, 0x43FC_0000),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x43FC_0000),
+        Ok(1)
+    );
+    // Ring 10/11/12 keep the 512-entry staging span (0x20000).
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 10, WlanSetCmd::WaitTxBufSpaceHwBase, 0x43FE_0000),
+        Ok(1)
+    );
 }

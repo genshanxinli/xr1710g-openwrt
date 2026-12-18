@@ -634,7 +634,7 @@ mod tests {
         EAGLE_TXD_WORDS, EAGLE_TX_DESC_CTRL, EAGLE_TX_RING0_SIZE,
         EAGLE_TX_RING1_SIZE, EMLSR_TABLE_BASE, IND_CMD_RING_SIZE, RING_MASK_RX_TXDONE_HW,
         RING_MASK_SET_PCIE_ADDR, RING_MASK_TX_RING_PCIE, TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
-        TX_JUMBO_FIRST, TX_JUMBO_PAIRS, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW, TX_TOKEN_TERM,
+        TX_JUMBO_FIRST, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW, TX_TOKEN_TERM,
         WCID_SLOT_BASE, WCID_SLOT_INVALID,
     };
     use npu_hal_iface::{
@@ -950,7 +950,9 @@ mod tests {
         let mut total_sent = 0u32;
         let mut total_reclaimed = 0u32;
 
-        for batch in 0..80u32 {
+        // 1024-entry rings (Wave 8 M3) need >1024 frames per band before the
+        // cached DIDX is exhausted and a hardware refresh is forced.
+        for batch in 0..160u32 {
             let band = batch & 1;
             let base_slot = (batch * 16) & 0x3FF;
             for i in 0..16u32 {
@@ -1010,8 +1012,8 @@ mod tests {
             total_reclaimed = ec3l.stats.tokens_reclaimed;
         }
 
-        assert_eq!(total_sent, 1280);
-        assert_eq!(total_reclaimed, 1280);
+        assert_eq!(total_sent, 2560);
+        assert_eq!(total_reclaimed, 2560);
         assert_eq!(StaQEngine::inflight(&hal2, STA_Q41_BASE, 5), 0);
         assert!(etxf.stats.didx_refreshes > 0);
         assert!(!bus.any_mutex_held());
@@ -1373,9 +1375,11 @@ mod tests {
         let pool = TxTokenPool::new(TX_TOKEN_POOL_BASE, 128, TX_JUMBO_STACK_BASE);
         pool.init(&hal3, 0);
         pool.init_jumbo(&hal3);
-        let jtok = pool.alloc_jumbo(&hal3).unwrap();
-        assert!(TxTokenPool::is_jumbo(jtok));
-        assert_eq!(pool.jumbo_available(&hal3), TX_JUMBO_PAIRS - 1);
+        // Jumbo stack is retired with TX_TOKEN_COUNT == 8192; the old jumbo id
+        // 13,056 is now in the Host SW token space and must be forwarded.
+        assert_eq!(pool.jumbo_available(&hal3), 0);
+        assert_eq!(pool.alloc_jumbo(&hal3), None);
+        let jtok = TX_JUMBO_FIRST;
 
         let cfg = Ec3lConfig {
             hif_base,
@@ -1414,12 +1418,12 @@ mod tests {
         bus.reset_stats();
         let mut ec3l = Ec3lState::new();
         assert_eq!(ec3l.poll_txdone(&hal3, &cfg, 4), 1);
-        assert_eq!(ec3l.stats.tokens_reclaimed, 2);
-        assert_eq!(ec3l.stats.host_sw_tokens, 1);
-        assert_eq!(ec3l.stats.jumbo_tokens, 1);
-        // C2: normal ring got only tok 10; jumbo token returned to isolated jumbo stack.
+        assert_eq!(ec3l.stats.tokens_reclaimed, 1);
+        assert_eq!(ec3l.stats.host_sw_tokens, 2);
+        assert_eq!(ec3l.stats.jumbo_tokens, 0);
+        // C2: normal ring gets only tok 10; the 8192+ id is Host SW.
         assert_eq!(pool.available(&hal3), 1);
-        assert_eq!(pool.jumbo_available(&hal3), TX_JUMBO_PAIRS);
+        assert_eq!(pool.jumbo_available(&hal3), 0);
     }
 
     #[test]
@@ -1511,9 +1515,8 @@ mod tests {
             0
         );
         assert_eq!(tx_pool.available(&hal), 0);
-        let j = tx_pool.alloc_jumbo(&hal).unwrap();
-        assert!(TxTokenPool::is_jumbo(j));
-        assert!(tx_pool.free_jumbo(&hal, j));
+        assert_eq!(tx_pool.alloc_jumbo(&hal), None);
+        assert!(!tx_pool.free_jumbo(&hal, TX_JUMBO_FIRST));
         assert!(!tx_pool.free_jumbo(&hal, 5)); // non-jumbo rejected
 
         // m6: MsduPgPool double-free returns false.
@@ -2351,5 +2354,495 @@ mod tests {
                     }),
             "Cross-64B-line cached write must mark second cache line dirty"
         );
+    }
+
+    /// Helper: stage one RRO v3 `ind_cmd` + `addr_elem` + 128 B MSDU page containing 1..=5 RXDs.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_rro_v3_cmd(
+        hal: &SimHal<1>,
+        ind_ring_base: u32,
+        ind_idx: u32,
+        gen: u8,
+        session_tbl_base: u32,
+        seq_num: u32,
+        ind_reason: u32,
+        page_phys: u32,
+        rxds: &[(u16, u16, u32, u32, bool)], // (buf_id, pkt_len, rxd2, rxd3, is_last_seg)
+        hdr_trans: bool,
+        hdr_off_words: u32,
+    ) {
+        let page_u = (page_phys & 0x3FFF_FFFF) | 0x4000_0000;
+        hal.write32(page_u + 120, 0); // next_page = 0
+        hal.write32(page_u + 124, 0); // owner bit 31 = 0 (SW ready)
+        for (i, &(buf_id, pkt_len, rxd2, rxd3, is_last)) in rxds.iter().enumerate() {
+            let rxd_addr = page_u + (i as u32) * 24;
+            let mut rxd1 = ((pkt_len as u32) << 16) | ((hdr_off_words & 0x7F) << 4);
+            if is_last {
+                rxd1 |= 1 << 30; // LS0 = 1 (last segment)
+            }
+            if hdr_trans {
+                rxd1 |= 1 << 14; // 802.3 header translated
+            }
+            hal.write32(rxd_addr, 0x8200_0000);
+            hal.write32(rxd_addr + 4, rxd1);
+            hal.write32(rxd_addr + 8, rxd2);
+            hal.write32(rxd_addr + 12, rxd3);
+            hal.write32(rxd_addr + 16, buf_id as u32);
+        }
+        // Session table entry for `seq_id == RRO_SESSION_COUNT (1024)`.
+        let elem = session_tbl_base + ((seq_num & 0x03FF) << 3);
+        let sig = (seq_num >> 10) & 0xFF;
+        let edata = (sig << 24) | ((rxds.len() as u32) << 4);
+        hal.write32(elem, page_phys);
+        hal.write32(elem + 4, edata);
+
+        // `ind_cmd` entry at `ind_idx`.
+        let cmd_addr = ind_ring_base + (ind_idx << 3);
+        let data0 = (ind_reason << 28) | ((seq_num & 0x0FFF) << 16) | 1024;
+        let data1 = ((gen as u32) << 29) | 1;
+        hal.write32(cmd_addr, data0);
+        hal.write32(cmd_addr + 4, data1);
+    }
+
+    /// Test-only HAL wrapper over `SimHal<3>` that models AN7581's hardware-popping
+    /// `PPE_WIFI_BUF_CNT` / `PPE_WIFI_BUF_ID` / `PPE_WIFI_BUF_INFO` FIFO register semantics.
+    struct PpeFifoHal<'a> {
+        inner: &'a SimHal<3>,
+        fifo: RefCell<std::collections::VecDeque<(u32, u32)>>,
+    }
+
+    impl<'a> PpeFifoHal<'a> {
+        fn new(inner: &'a SimHal<3>) -> Self {
+            Self {
+                inner,
+                fifo: RefCell::new(std::collections::VecDeque::new()),
+            }
+        }
+        fn push(&self, id_word: u32, info_word: u32) {
+            self.fifo.borrow_mut().push_back((id_word, info_word));
+        }
+    }
+
+    impl<'a> MmioOps for PpeFifoHal<'a> {
+        fn read8(&self, addr: u32) -> u8 { self.inner.read8(addr) }
+        fn read16(&self, addr: u32) -> u16 { self.inner.read16(addr) }
+        fn read32(&self, addr: u32) -> u32 {
+            use npu_hal_iface::regs;
+            if addr == regs::PPE_WIFI_BUF_CNT {
+                return self.fifo.borrow().len() as u32;
+            }
+            if addr == regs::PPE_WIFI_BUF_ID {
+                return self.fifo.borrow().front().map(|e| e.0).unwrap_or(0x8000_0000);
+            }
+            if addr == regs::PPE_WIFI_BUF_INFO {
+                return self.fifo.borrow().front().map(|e| e.1).unwrap_or(0);
+            }
+            self.inner.read32(addr)
+        }
+        fn write8(&self, addr: u32, val: u8) { self.inner.write8(addr, val) }
+        fn write16(&self, addr: u32, val: u16) { self.inner.write16(addr, val) }
+        fn write32(&self, addr: u32, val: u32) {
+            use npu_hal_iface::regs;
+            if addr == regs::PPE_WIFI_BUF_ID && (val & regs::PPE_WIFI_BUF_POP) != 0 {
+                self.fifo.borrow_mut().pop_front();
+                return;
+            }
+            self.inner.write32(addr, val);
+        }
+    }
+
+    impl<'a> CacheOps for PpeFifoHal<'a> {
+        fn dcache_wb_inv_line_0xfc0(&self, addr: u32) { self.inner.dcache_wb_inv_line_0xfc0(addr) }
+        fn dcache_inv_line_0xfc2(&self, addr: u32) { self.inner.dcache_inv_line_0xfc2(addr) }
+        fn fence_rw(&self) { self.inner.fence_rw() }
+        fn rmb(&self) { self.inner.rmb() }
+        fn wmb(&self) { self.inner.wmb() }
+    }
+
+    impl<'a> CycleCounter for PpeFifoHal<'a> {
+        fn mcycle(&self) -> u32 { self.inner.mcycle() }
+    }
+
+    impl<'a> HwMutexOps for PpeFifoHal<'a> {
+        type Guard<'b> = SimMutexGuard where Self: 'b;
+        fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
+            self.inner.try_lock(id)
+        }
+    }
+
+    impl<'a> DmaRingOps for PpeFifoHal<'a> {
+        fn ring_read_didx(&self, base: u32) -> u32 { self.inner.ring_read_didx(base) }
+        fn ring_read_cidx(&self, base: u32) -> u32 { self.inner.ring_read_cidx(base) }
+        fn ring_write_cidx(&self, base: u32, cidx: u32) { self.inner.ring_write_cidx(base, cidx) }
+        fn ring_kick_reg(&self, reg_addr: u32, idx: u32) { self.inner.ring_kick_reg(reg_addr, idx) }
+        fn dma_copy(&self, ch: u32, src: u32, dst: u32, len: u32) -> bool {
+            self.inner.dma_copy(ch, src, dst, len)
+        }
+    }
+
+    #[test]
+    fn test_wave8_m1_wifi_rx_ppe_hit_zero_cpu_direct_path() {
+        use npu_eagle_wifi::bufid::{MsduPgPool, RxBufIdPool};
+        use npu_eagle_wifi::hart1_erxd::{
+            ErxdConfig, ErxdState, TDMA_TX_CIDX0_REG, TDMA_TX_DESC_BUF_OWNER_BIT,
+            TDMA_TX_DESC_DDONE_BIT, TDMA_TX_DIDX0_REG,
+        };
+        use npu_eagle_wifi::hart3_ec3l::{Ec3lConfig, Ec3lState};
+        use npu_hal_iface::{regs, HifMmioBase, EAGLE_HIF0_LO};
+
+        let bus = SimBus::new();
+        bus.disable_dcache_coherency_for_test();
+        let h1 = bus.hal::<1>();
+        let h3 = bus.hal::<3>();
+
+        let ind_ring_base = 0x4500_0000;
+        let session_tbl_base = 0x4501_0000;
+        let rx_pkt_buf_base = 0x8510_0000;
+        let txq0_base = 0x4502_0000;
+        let txq1_base = 0x4502_8000;
+        let mseg1_base = 0x4503_0000;
+        let tdma_tx_ring_base = 0x4504_0000;
+        let host_out0_base = 0x4505_0000;
+        let page_phys = 0x8506_0000;
+        let rx_pool = RxBufIdPool::new(0x4507_0000, 64);
+        rx_pool.init(&h1, 16);
+        let pg_pool = MsduPgPool::new(0x4507_4000, 0x8506_0000, 32);
+        pg_pool.init(&h1);
+
+        // Pre-initialize TDMA_TX_RING0 slot 0: DDONE = 1, desc[5] = 0x7F40_87FF.
+        h1.write32(tdma_tx_ring_base + 4, TDMA_TX_DESC_DDONE_BIT);
+        h1.write32(tdma_tx_ring_base + 20, 0x7F40_87FF);
+        h1.write32(TDMA_TX_DIDX0_REG, 0);
+        h1.write32(TDMA_TX_CIDX0_REG, 0);
+
+        // Stage one 802.3 single-seg Wi-Fi RX frame (buf_id = 5, raw_len = 128, hdr_off = 4).
+        // Mark next ind_cmd slot with gen = 7 (!= expected_gen 0) to terminate the batch cleanly.
+        let buf_id = 5u16;
+        stage_rro_v3_cmd(
+            &h1,
+            ind_ring_base,
+            0,
+            0,
+            session_tbl_base,
+            10,
+            0,
+            page_phys,
+            &[(buf_id, 128, 0, 0, true)],
+            true,
+            2, // hdr_off = 2 * 2 = 4 B
+        );
+        h1.write32(ind_ring_base + 8 + 4, 7 << 29);
+
+        let erxd_cfg = ErxdConfig {
+            hif_base: HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap(),
+            ind_cmd_ring_base: ind_ring_base,
+            ind_cmd_kick_off: 0x0010,
+            ack_sn_off: 0x0020,
+            session_tbl_base,
+            txq_base: [txq0_base, txq1_base],
+            mseg_base: [0, mseg1_base],
+            rx_pkt_buf_base,
+        };
+        let mut erxd = ErxdState::new();
+        erxd.set_tdma_tx_ring_base(tdma_tx_ring_base);
+        let addr_elem_bases = [0u32; 128];
+
+        let cmds = erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 8);
+        assert_eq!(cmds, 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(erxd.stats.ppe_tx_kicks, 1);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 0);
+        assert_eq!(erxd.stats.single_seg_enqueued, 0);
+
+        // Verify TDMA_TX_RING0 descriptor & CIDX kick using canonical `RX_PKT_DATA_OFF == EAGLE_PKT_HEADROOM (192)`.
+        assert_eq!(
+            npu_eagle_wifi::hart1_erxd::RX_PKT_DATA_OFF,
+            npu_eagle_wifi::EAGLE_PKT_HEADROOM
+        );
+        let expected_pkt_phys = ((rx_pkt_buf_base
+            + (buf_id as u32) * 2048
+            + npu_eagle_wifi::hart1_erxd::RX_PKT_DATA_OFF
+            + 4)
+            & 0x3FFF_FFFF)
+            | 0x8000_0000;
+        assert_eq!(h1.read32(tdma_tx_ring_base + 16), TDMA_TX_DESC_BUF_OWNER_BIT | ((buf_id as u32) << 14));
+        assert_eq!(h1.read32(tdma_tx_ring_base + 8), expected_pkt_phys);
+        assert_eq!(h1.read32(tdma_tx_ring_base + 4), 124); // 128 - 4 = 124 B, DDONE cleared
+        assert_eq!(h1.read32(tdma_tx_ring_base + 20), 0x7F40_87FF); // desc[5] preserved
+        assert_eq!(h1.read32(TDMA_TX_CIDX0_REG), 1);
+
+        // Simulated PPE HIT: PPE hardware forwards packet directly to wire and returns
+        // `buf_id | PPE_WIFI_BUF_FREE` in `PPE_WIFI_BUF_ID` (zero CPU path).
+        let avail_before = rx_pool.available(&h3);
+        let h3_ppe = PpeFifoHal::new(&h3);
+        h3_ppe.push(regs::PPE_WIFI_BUF_FREE | (buf_id as u32), 0);
+
+        let ec3l_cfg = Ec3lConfig {
+            hif_base: HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap(),
+            txdone_reg_off: 0,
+            txdone_desc_base: 0,
+            txdone_ring_size: 512,
+            txdone_ids_base: 0,
+            npu_token_limit: 0,
+            rx_pkt_buf_base,
+            tx_pkt_buf_base: 0,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: npu_eagle_wifi::emlsr::EmlsrTable::new(0, 0),
+            token_pool: npu_eagle_wifi::bufid::TxTokenPool::new(0, 0, 0),
+            rx_bufid_pool: rx_pool,
+            txq_base: [txq0_base, txq1_base],
+            mseg_base: [0, mseg1_base],
+            tx_stage_base: [0, 0],
+        };
+
+        let mut ec3l = Ec3lState::new();
+        ec3l.hostadpt_out_ready = true;
+        ec3l.out_ring_base = [host_out0_base, 0];
+        let drained = ec3l.drain_out_queues(&h3_ppe, &ec3l_cfg);
+        assert_eq!(drained, 1);
+        // BufID freed directly back to rx_bufid_pool; ZERO Host-Out submissions / ZERO host IRQ!
+        assert_eq!(rx_pool.available(&h3), avail_before + 1);
+        assert_eq!(ec3l.stats.out_txq_drained, 0);
+        assert_eq!(h3.read32(txq0_base + 8), 0);
+    }
+
+    #[test]
+    fn test_wave8_m1_wifi_rx_ppe_miss_forwards_foe_id_and_crsn_to_host_out() {
+        use npu_eagle_wifi::bufid::{MsduPgPool, RxBufIdPool};
+        use npu_eagle_wifi::hart1_erxd::{
+            ErxdConfig, ErxdState, TDMA_TX_DESC_DDONE_BIT, TDMA_TX_DIDX0_REG,
+        };
+        use npu_eagle_wifi::hart3_ec3l::{Ec3lConfig, Ec3lState};
+        use npu_hal_iface::{regs, HifMmioBase, EAGLE_HIF0_LO};
+
+        let bus = SimBus::new();
+        bus.disable_dcache_coherency_for_test();
+        let h1 = bus.hal::<1>();
+        let h3 = bus.hal::<3>();
+
+        let ind_ring_base = 0x4510_0000;
+        let session_tbl_base = 0x4511_0000;
+        let rx_pkt_buf_base = 0x8520_0000;
+        let txq0_base = 0x4512_0000;
+        let txq1_base = 0x4512_8000;
+        let tdma_tx_ring_base = 0x4514_0000;
+        let host_out0_base = 0x4515_0000;
+        let page_phys = 0x8516_0000;
+        let rx_pool = RxBufIdPool::new(0x4517_0000, 64);
+        rx_pool.init(&h1, 16);
+        let pg_pool = MsduPgPool::new(0x4517_4000, 0x8516_0000, 32);
+        pg_pool.init(&h1);
+
+        h1.write32(tdma_tx_ring_base + 4, TDMA_TX_DESC_DDONE_BIT);
+        h1.write32(tdma_tx_ring_base + 20, 0x7F40_87FF);
+        h1.write32(TDMA_TX_DIDX0_REG, 0);
+
+        let buf_id = 7u16;
+        stage_rro_v3_cmd(
+            &h1,
+            ind_ring_base,
+            0,
+            0,
+            session_tbl_base,
+            20,
+            0,
+            page_phys,
+            &[(buf_id, 200, 0, 0, true)],
+            true,
+            0,
+        );
+        h1.write32(ind_ring_base + 8 + 4, 7 << 29);
+
+        let erxd_cfg = ErxdConfig {
+            hif_base: HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap(),
+            ind_cmd_ring_base: ind_ring_base,
+            ind_cmd_kick_off: 0x0010,
+            ack_sn_off: 0x0020,
+            session_tbl_base,
+            txq_base: [txq0_base, txq1_base],
+            mseg_base: [0, 0],
+            rx_pkt_buf_base,
+        };
+        let mut erxd = ErxdState::new();
+        erxd.set_tdma_tx_ring_base(tdma_tx_ring_base);
+        let addr_elem_bases = [0u32; 128];
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 8), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+
+        // Simulated PPE MISS: returns `buf_id` (without FREE bit) + `PPE_WIFI_BUF_INFO` with foe_id & crsn.
+        let foe_id = 0x1234u32;
+        let crsn = 0x15u32; // 5-bit CRSN
+        let h3_ppe = PpeFifoHal::new(&h3);
+        h3_ppe.push(buf_id as u32, (crsn << 16) | foe_id);
+
+        // Prepare HostAdaptor OUT ring 0 slot 0 (owned by NPU: done = 0, dst_buf at +12).
+        h3.write32(regs::hostadpt_rx_dma_idx(0), 0);
+        h3.write32(host_out0_base, 0);
+        h3.write32(host_out0_base + 4, 0);
+        h3.write32(host_out0_base + 12, 0x8530_0000); // host RX buffer DMA addr
+
+        let ec3l_cfg = Ec3lConfig {
+            hif_base: HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap(),
+            txdone_reg_off: 0,
+            txdone_desc_base: 0,
+            txdone_ring_size: 512,
+            txdone_ids_base: 0,
+            npu_token_limit: 0,
+            rx_pkt_buf_base,
+            tx_pkt_buf_base: 0,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: npu_eagle_wifi::emlsr::EmlsrTable::new(0, 0),
+            token_pool: npu_eagle_wifi::bufid::TxTokenPool::new(0, 0, 0),
+            rx_bufid_pool: rx_pool,
+            txq_base: [txq0_base, txq1_base],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
+        };
+
+        let mut ec3l = Ec3lState::new();
+        ec3l.hostadpt_out_ready = true;
+        ec3l.out_ring_base = [host_out0_base, 0];
+        let drained = ec3l.drain_out_queues(&h3_ppe, &ec3l_cfg);
+        assert_eq!(drained, 2);
+        assert_eq!(ec3l.stats.out_txq_drained, 1);
+
+        // Verify Host-Out descriptor w1 carries exact `foe_id` + `crsn` + `fwd_type = 0` (Wi-Fi RX).
+        let w1 = h3.read32(host_out0_base + 4);
+        assert_eq!(w1 & 0xFFFF, foe_id);
+        assert_eq!((w1 >> 16) & 0x1F, crsn);
+        assert_eq!((w1 >> 26) & 0x3F, 0);
+    }
+
+    #[test]
+    fn test_wave8_m1_wifi_rx_ppe_short_pad_fallbacks_and_mib30_bypass() {
+        use npu_eagle_wifi::bufid::{MsduPgPool, RxBufIdPool};
+        use npu_eagle_wifi::hart1_erxd::{
+            ErxdConfig, ErxdState, MIB30_FLAG_WIFI_RX_PPE_BYPASS, MIB30_V2_MAGIC,
+            NPU_MIB_V2_EXT_REG, TDMA_TX_DESC_DDONE_BIT, TDMA_TX_DIDX0_REG,
+        };
+        use npu_hal_iface::{HifMmioBase, EAGLE_HIF0_LO};
+
+        let bus = SimBus::new();
+        bus.disable_dcache_coherency_for_test();
+        let h1 = bus.hal::<1>();
+
+        let ind_ring_base = 0x4520_0000;
+        let session_tbl_base = 0x4521_0000;
+        let rx_pkt_buf_base = 0x8540_0000;
+        let txq1_base = 0x4522_8000;
+        let mseg1_base = 0x4523_0000;
+        let tdma_tx_ring_base = 0x4524_0000;
+        let page_phys = 0x8526_0000;
+        let rx_pool = RxBufIdPool::new(0x4527_0000, 64);
+        rx_pool.init(&h1, 32);
+        let pg_pool = MsduPgPool::new(0x4527_4000, 0x8526_0000, 32);
+        pg_pool.init(&h1);
+
+        // Pre-init 16 TDMA_TX_RING0 descriptors with DDONE = 1 and desc[5] = 0x7F40_87FF.
+        for s in 0..16u32 {
+            h1.write32(tdma_tx_ring_base + (s << 5) + 4, TDMA_TX_DESC_DDONE_BIT);
+            h1.write32(tdma_tx_ring_base + (s << 5) + 20, 0x7F40_87FF);
+        }
+        h1.write32(TDMA_TX_DIDX0_REG, 0);
+
+        let erxd_cfg = ErxdConfig {
+            hif_base: HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap(),
+            ind_cmd_ring_base: ind_ring_base,
+            ind_cmd_kick_off: 0x0010,
+            ack_sn_off: 0x0020,
+            session_tbl_base,
+            txq_base: [0, txq1_base],
+            mseg_base: [0, mseg1_base],
+            rx_pkt_buf_base,
+        };
+        let mut erxd = ErxdState::new();
+        erxd.set_tdma_tx_ring_base(tdma_tx_ring_base);
+        let addr_elem_bases = [0u32; 128];
+
+        // 1. Short frame (< 60 B): eth_len = 42, hdr_off = 4 (raw_len = 46).
+        // Pre-fill tail bytes [42..60] at `RX_PKT_DATA_OFF (192) + hdr_off` with 0xAA to verify zero-padding.
+        let data_off = npu_eagle_wifi::hart1_erxd::RX_PKT_DATA_OFF;
+        assert_eq!(data_off, npu_eagle_wifi::EAGLE_PKT_HEADROOM);
+        let pkt0_u = ((rx_pkt_buf_base + 1 * 2048) & 0x3FFF_FFFF) | 0x4000_0000;
+        for b in 42..60u32 {
+            h1.write8(pkt0_u + data_off + 4 + b, 0xAA);
+        }
+        stage_rro_v3_cmd(&h1, ind_ring_base, 0, 0, session_tbl_base, 0, 0, page_phys, &[(1, 46, 0, 0, true)], true, 2);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(h1.read32(tdma_tx_ring_base + 4), 60); // padded to 60 B
+        for b in 42..60u32 {
+            assert_eq!(h1.read8(pkt0_u + data_off + 4 + b), 0, "short frame tail byte {b} must be zero-padded");
+        }
+
+        // 2. Non-802.3 (hdr_trans = false) -> fallback to txq[1].
+        stage_rro_v3_cmd(&h1, ind_ring_base, 1, 0, session_tbl_base, 1, 0, page_phys, &[(2, 128, 0, 0, true)], false, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 1);
+        assert_eq!(erxd.stats.single_seg_enqueued, 1);
+
+        // 3. Multi-segment (LS0 = 0 then LS0 = 1) -> mseg[1], never PPE.
+        stage_rro_v3_cmd(&h1, ind_ring_base, 2, 0, session_tbl_base, 2, 0, page_phys, &[(3, 100, 0, 0, false), (4, 100, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(erxd.stats.multi_seg_enqueued, 2);
+
+        // 4. RXD3 error bit 25 + RXD2 force-to-CPU (0x80) -> fallback to txq[1].
+        stage_rro_v3_cmd(&h1, ind_ring_base, 3, 0, session_tbl_base, 3, 0, page_phys, &[(5, 128, 0, 1 << 25, true), (6, 128, 0x80, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 3);
+
+        // 5. `force_to_cpu = true` (local) AND lock-free runtime `set_wifi_force_to_cpu(true)` -> fallback; `false` resumes PPE.
+        erxd.set_force_to_cpu(true);
+        stage_rro_v3_cmd(&h1, ind_ring_base, 4, 0, session_tbl_base, 4, 0, page_phys, &[(7, 128, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 4);
+        erxd.set_force_to_cpu(false);
+
+        npu_eagle_wifi::set_wifi_force_to_cpu(true);
+        stage_rro_v3_cmd(&h1, ind_ring_base, 5, 0, session_tbl_base, 5, 0, page_phys, &[(8, 128, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 5);
+        npu_eagle_wifi::set_wifi_force_to_cpu(false);
+
+        // 6. Runtime MIB30 bit 2 one-click bypass ON -> fallback; OFF -> resumes PPE!
+        h1.write32(NPU_MIB_V2_EXT_REG, (MIB30_V2_MAGIC << 16) | MIB30_FLAG_WIFI_RX_PPE_BYPASS);
+        stage_rro_v3_cmd(&h1, ind_ring_base, 6, 0, session_tbl_base, 6, 0, page_phys, &[(9, 128, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 6);
+
+        h1.write32(NPU_MIB_V2_EXT_REG, MIB30_V2_MAGIC << 16);
+        stage_rro_v3_cmd(&h1, ind_ring_base, 7, 0, session_tbl_base, 7, 0, page_phys, &[(10, 128, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 2);
+
+        // 7. Exact `free_slots == 10` succeeds, while `free_slots == 9` safely falls back to `txq[1]` (0 drops).
+        // `tdma_tx_widx` is now 2: set `DIDX = 13` => `free_slots = (13 - 2 - 1) & 0x7FF = 10` (PASS).
+        h1.write32(TDMA_TX_DIDX0_REG, 13);
+        stage_rro_v3_cmd(&h1, ind_ring_base, 8, 0, session_tbl_base, 8, 0, page_phys, &[(11, 128, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 3);
+
+        // `tdma_tx_widx` is now 3: `DIDX = 13` => `free_slots = (13 - 3 - 1) & 0x7FF = 9` (FALLBACK).
+        stage_rro_v3_cmd(&h1, ind_ring_base, 9, 0, session_tbl_base, 9, 0, page_phys, &[(12, 128, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 3);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 7);
+
+        // 8. `desc[1]` `DDONE == 0` (HW still owns slot 3) -> safe fallback to `txq[1]` (0 drops).
+        h1.write32(TDMA_TX_DIDX0_REG, 0);
+        h1.write32(tdma_tx_ring_base + (3 << 5) + 4, 0); // DDONE = 0
+        stage_rro_v3_cmd(&h1, ind_ring_base, 10, 0, session_tbl_base, 10, 0, page_phys, &[(13, 128, 0, 0, true)], true, 0);
+        assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 3);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 8);
+        assert_eq!(erxd.stats.txq_full_drops, 0);
     }
 }

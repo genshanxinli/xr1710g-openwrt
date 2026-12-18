@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+#
+# Optional procd service for the FlowSense RingBuf consumer.
+# Run /etc/init.d/xr1710g-flowsense enable to start it at boot.  It only
+# starts once the classifier has pinned /sys/fs/bpf/tc/globals/xr_flow_events
+# (xr1710g-flow-cls runs at START=95, this service at START=96).
+
+START=96
+
+USE_PROCD=1
+
+PROG=/usr/libexec/xr1710g-flowsense-ringbuf
+MAP=/sys/fs/bpf/tc/globals/xr_flow_events
+
+start_service() {
+	[ -x "$PROG" ] || return 0
+	if [ ! -e "$MAP" ]; then
+		logger -t xr1710g-flowsense "ringbuf map $MAP not pinned; enable xr1710g-flow-cls first"
+		return 0
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG" --map "$MAP"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

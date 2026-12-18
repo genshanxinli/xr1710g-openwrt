@@ -4,7 +4,7 @@
 
 START=50
 
-CPUFREQ_DIR="/sys/devices/system/cpu/cpufreq"
+CPUFREQ_DIR="${CPUFREQ_DIR:-/sys/devices/system/cpu/cpufreq}"
 CPUFREQ_POLICY0="$CPUFREQ_DIR/policy0"
 ONDEMAND_DIR="$CPUFREQ_DIR/ondemand"
 NOMINAL_MAX_KHZ=1200000
@@ -18,13 +18,28 @@ write_attr() {
 
 freq_available() {
 	local target="$1"
+	local boost="${2:-0}"
 	local avail=""
+	local file
 	local f
 
-	[ -r "$CPUFREQ_POLICY0/scaling_available_frequencies" ] || return 1
-	read -r avail < "$CPUFREQ_POLICY0/scaling_available_frequencies" 2>/dev/null || return 1
-	for f in $avail; do
-		[ "$f" = "$target" ] && return 0
+	for file in \
+		"$CPUFREQ_POLICY0/scaling_available_frequencies" \
+		"$CPUFREQ_POLICY0/scaling_boost_frequencies"; do
+		case "$file" in
+		*scaling_boost_frequencies)
+			case "$boost" in
+			1|true|yes|on) ;;
+			*) continue ;;
+			esac
+			;;
+		esac
+		[ -r "$file" ] || continue
+		avail=""
+		read -r avail < "$file" 2>/dev/null || continue
+		for f in $avail; do
+			[ "$f" = "$target" ] && return 0
+		done
 	done
 	return 1
 }
@@ -50,9 +65,9 @@ apply_boost() {
 		[ "$max_freq" -gt "$ABSOLUTE_MAX_KHZ" ] && max_freq="$ABSOLUTE_MAX_KHZ"
 
 		write_attr "$CPUFREQ_DIR/boost" 1
-		if freq_available "$max_freq"; then
+		if freq_available "$max_freq" 1; then
 			target="$max_freq"
-		elif freq_available "$DEFAULT_BOOST_MAX_KHZ"; then
+		elif freq_available "$DEFAULT_BOOST_MAX_KHZ" 1; then
 			target="$DEFAULT_BOOST_MAX_KHZ"
 		else
 			target="$NOMINAL_MAX_KHZ"
@@ -67,7 +82,10 @@ apply_boost() {
 }
 
 start() {
-	case "$(board_name)" in
+	local _board
+	_board="${BOARD_NAME:-}"
+	[ -n "$_board" ] || _board="$(board_name 2>/dev/null || true)"
+	case "$_board" in
 	gemtek,xr1710g*) ;;
 	*) return 0 ;;
 	esac

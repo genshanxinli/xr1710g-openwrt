@@ -209,9 +209,7 @@ fn cmd_aqm(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> 
     match args.first().map(|s| s.as_str()).unwrap_or("status") {
         "status" => {
             let v = transport.get_mib(13)?;
-            let epoch = decode_mib13_epoch(v);
-            let names = decode_aqm_flags(v);
-            println!("mib13=0x{v:08X} epoch={epoch} flags={}", names.join(","));
+            println!("{}", format_aqm_status(v));
             Ok(())
         }
         "set" => {
@@ -234,6 +232,22 @@ fn cmd_aqm(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> 
         }
         other => Err(format!("unknown aqm subcommand: {other}")),
     }
+}
+
+/// Render `aqm status` honestly: `MIB13.BRIDGE_L4S` is a legacy flag with no
+/// wired NPU-bridge L4S datapath behind it (firmware is not linked to
+/// `npu-qos-aqm`, and PPE never steers wired flows to CDM3/CDM5), so when the
+/// bit is set we must label it `unlinked` instead of implying it is active.
+pub fn format_aqm_status(v: u32) -> String {
+    let epoch = decode_mib13_epoch(v);
+    let names = decode_aqm_flags(v);
+    let mut out = format!("mib13=0x{v:08X} epoch={epoch} flags={}", names.join(","));
+    if v & AQM_MIB_FLAG_BRIDGE_L4S != 0 {
+        out.push_str(
+            "\nbridge-l4s: unlinked (MIB13 bit1 set, but wired NPU-bridge L4S has no firmware/PPE datapath; use QDMA HW HTB/ETS)",
+        );
+    }
+    out
 }
 
 fn cmd_ft(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> Result<(), String> {
@@ -514,6 +528,35 @@ mod tests {
         let after = mock.get_mib(13).unwrap();
         assert_eq!(decode_mib13_epoch(after), before_epoch.wrapping_add(1));
         assert_eq!(decode_aqm_flags(after), vec!["en", "sta-ecn"]);
+    }
+
+    #[test]
+    fn aqm_status_marks_bridge_l4s_unlinked_only_when_bit_set() {
+        let with_bridge = format_aqm_status(0xA501_0003); // EN | BRIDGE_L4S
+        assert!(with_bridge.contains("flags=en,bridge-l4s"));
+        assert!(with_bridge.contains("bridge-l4s: unlinked"));
+        assert!(with_bridge.contains("epoch=1"));
+
+        let without_bridge = format_aqm_status(0xA501_0009); // EN | STA_ECN
+        assert!(!without_bridge.contains("unlinked"));
+        assert!(without_bridge.contains("flags=en,sta-ecn"));
+
+        let mut mock = MockTransport::new();
+        assert!(cmd_mib(
+            &mut mock,
+            &["get".to_string(), "30".to_string()],
+            false
+        )
+        .is_err());
+        let mut mock_v2 = MockTransport::with_abi_v2();
+        assert_eq!(mock_v2.get_mib(30).unwrap(), 0x5632_0001);
+        assert!(cmd_mib(
+            &mut mock_v2,
+            &["set".to_string(), "30".to_string(), "0x56320003".to_string()],
+            false
+        )
+        .is_ok());
+        assert_eq!(mock_v2.get_mib(30).unwrap(), 0x5632_0003);
     }
 
     #[test]

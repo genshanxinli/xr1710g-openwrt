@@ -1,0 +1,10 @@
+#!/bin/sh
+# Move control-plane daemons into wifi-ctl/sys-ctl slices after interface events.
+
+case "$ACTION" in
+ifup|ifupdate) ;;
+*) exit 0 ;;
+esac
+[ -x /etc/init.d/xr-cgroup2 ] && /etc/init.d/xr-cgroup2 attach_services >/dev/null 2>&1
+
+exit 0

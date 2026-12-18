@@ -17,7 +17,9 @@ mod tests {
     use crate::crc32::crc32_ieee;
     use crate::ctl::*;
     use crate::ctl_core::*;
-    use crate::mib::{MIB_READ_MASK, MIB_WRITE_MASK};
+    use crate::mib::{
+        MIB30_MASK, MIB_READ_MASK, MIB_READ_MASK_V2, MIB_WRITE_MASK, MIB_WRITE_MASK_V2,
+    };
 
     #[test]
     fn k2_g1_a4_single_source_byte_parity_with_n0() {
@@ -30,8 +32,20 @@ mod tests {
 
     #[test]
     fn k2_g1_frozen_abi_layout_and_constants() {
-        assert_eq!((NPU_CTL_MAGIC, CTL_HDR_MAGIC, CTL_ABI_VERSION_V1), (b'N' as u32, 0x5852_4E50, 1));
+        assert_eq!(
+            (
+                NPU_CTL_MAGIC,
+                CTL_HDR_MAGIC,
+                CTL_ABI_VERSION_V1,
+                CTL_ABI_VERSION_V2,
+                CTL_ABI_VERSION_MAX
+            ),
+            (b'N' as u32, 0x5852_4E50, 1, 2, 2)
+        );
         assert_eq!((MIB_READ_MASK, MIB_WRITE_MASK), (0x3F13_A000, 0x004C_A000));
+        assert_eq!((MIB_READ_MASK_V2, MIB_WRITE_MASK_V2), (0x7F13_A000, 0x404C_A000));
+        assert_eq!(MIB_READ_MASK_V2 ^ MIB_READ_MASK, MIB30_MASK);
+        assert_eq!(MIB_WRITE_MASK_V2 ^ MIB_WRITE_MASK, MIB30_MASK);
         assert_eq!(size_of::<CtlHeader>(), 20);
         assert_eq!(size_of::<CtlMibReq>(), 28);
         assert_eq!(size_of::<CtlDramReq>(), 36);
@@ -53,8 +67,15 @@ mod tests {
     fn k2_g1_mib_read_write_whitelist_blacklist_and_mib30_reject() {
         let rd = [13u32, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29];
         let wr = [13u32, 15, 18, 19, 22];
+        let rd_v2 = [13u32, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29, 30];
+        let wr_v2 = [13u32, 15, 18, 19, 22, 30];
         for idx in 0..32u32 {
-            let val = if idx == 13 { 0xA501_0001 } else { 0x1234_5678 };
+            let val = match idx {
+                13 => 0xA501_0001,
+                30 => 0x5632_0001,
+                _ => 0x1234_5678,
+            };
+            // ABI v1: MIB30 is still rejected as ABI-v2 reserved.
             if idx == 30 {
                 assert_eq!(validate_mib_read(30), Err(CoreError::NotSupported));
                 assert_eq!(validate_mib_write(30, val), Err(CoreError::NotSupported));
@@ -62,9 +83,27 @@ mod tests {
                 assert_eq!(validate_mib_read(idx).is_ok(), rd.contains(&idx));
                 assert_eq!(validate_mib_write(idx, val).is_ok(), wr.contains(&idx));
             }
+            // ABI v2: exactly MIB30 is added; blacklist still denied.
+            assert_eq!(validate_mib_read_abi(idx, true).is_ok(), rd_v2.contains(&idx));
+            assert_eq!(validate_mib_write_abi(idx, val, true).is_ok(), wr_v2.contains(&idx));
+            if [0u32, 8, 9, 10, 11, 12, 14, 21, 23].contains(&idx) {
+                assert_eq!(validate_mib_read_abi(idx, true), Err(CoreError::AccessDenied));
+                assert_eq!(validate_mib_write_abi(idx, val, true), Err(CoreError::AccessDenied));
+            }
         }
         assert_eq!(validate_mib_read(32), Err(CoreError::AccessDenied));
         assert_eq!(validate_mib_write(32, 0), Err(CoreError::AccessDenied));
+        assert_eq!(validate_mib_read_abi(32, true), Err(CoreError::AccessDenied));
+        assert_eq!(validate_mib_write_abi(32, 0, true), Err(CoreError::AccessDenied));
+        // MIB30 magic / reserved flag validation under ABI v2 (bits 0..=2 valid: DP_Arena, Q8, Wi-Fi RX PPE bypass).
+        assert_eq!(validate_mib_write_abi(30, 0, true), Ok(()));
+        assert_eq!(validate_mib_write_abi(30, 0x5632_0003, true), Ok(()));
+        assert_eq!(validate_mib_write_abi(30, 0x5632_0004, true), Ok(()));
+        assert_eq!(validate_mib_write_abi(30, 0x5632_0007, true), Ok(()));
+        assert_eq!(validate_mib_write_abi(30, 0xDEAD_0001, true), Err(CoreError::InvalidArg));
+        assert_eq!(validate_mib_write_abi(30, 0x5632_0008, true), Err(CoreError::InvalidArg));
+        // v1 stays rejected even for a well-formed MIB30 value.
+        assert_eq!(validate_mib_write_abi(30, 0x5632_0001, false), Err(CoreError::NotSupported));
     }
 
     #[test]
@@ -90,9 +129,25 @@ mod tests {
         let mut bad_crc = gen0;
         bad_crc.crc32 ^= 1;
         assert_eq!(validate_header(&bad_crc, &p, 64), Err(CoreError::BadCrc));
-        let mut v2 = gen0;
-        v2.version = 2;
+        // Frozen v1 `validate_header` still rejects v2; the explicit ABI-aware
+        // validator accepts it only once v2 has been negotiated.
+        let v2 = CtlHeader::new_versioned(CTL_ABI_VERSION_V2, 0, 0, &p);
         assert_eq!(validate_header(&v2, &p, 64), Err(CoreError::NotSupported));
+        assert_eq!(validate_header_abi(&v2, &p, 64, 1), Err(CoreError::NotSupported));
+        assert_eq!(validate_header_abi(&v2, &p, 64, 2), Ok(()));
+        // v1 requests remain valid after negotiating v2 (backward compatibility).
+        assert_eq!(validate_header_abi(&gen0, &p, 64, 2), Ok(()));
+        assert_eq!(validate_header_abi(&gen0, &p, 64, 1), Ok(()));
+        assert_eq!(validate_header_abi(&gen0, &p, 64, 0), Err(CoreError::NotSupported));
+        assert_eq!(validate_header_abi(&gen0, &p, 64, 3), Err(CoreError::NotSupported));
+        // Version field is covered by CRC32: flipping 2 -> 1 must fail CRC.
+        let mut v2_downgraded = v2;
+        v2_downgraded.version = CTL_ABI_VERSION_V1;
+        assert_eq!(validate_header_abi(&v2_downgraded, &p, 64, 1), Err(CoreError::BadCrc));
+        assert_eq!(validate_header_abi(&v2_downgraded, &p, 64, 2), Err(CoreError::BadCrc));
+        let mut v3 = gen0;
+        v3.version = 3;
+        assert_eq!(validate_header(&v3, &p, 64), Err(CoreError::NotSupported));
         let mut big = gen0;
         big.payload_len = 65;
         assert_eq!(validate_header(&big, &p, 64), Err(CoreError::PayloadTooLarge));
@@ -130,5 +185,15 @@ mod tests {
         assert_eq!(validate_dram_write(1, 0, 32, false), Err(CoreError::InvalidArg));
         assert_eq!(validate_dram_write(2, 0, 64, false), Err(CoreError::NotSupported));
         assert_eq!(validate_dram_write(2, 0, 64, true), Ok(WrWindow::DpArenaV2));
+        assert_eq!(validate_dram_write(2, 0x10_0000 - 64, 64, true), Ok(WrWindow::DpArenaV2));
+        assert_eq!(validate_dram_write(2, 0x10_0000, 64, true), Err(CoreError::OutOfRange));
+        assert_eq!(validate_dram_write(2, 0x10_0000 - 64, 128, true), Err(CoreError::OutOfRange));
+        assert_eq!(validate_dram_write(2, 0x8, 64, true), Err(CoreError::InvalidArg));
+        assert_eq!(validate_dram_write(2, 0, 0, true), Err(CoreError::InvalidArg));
+        assert_eq!(validate_dram_write(2, 0, 32, true), Err(CoreError::InvalidArg));
+        assert_eq!(validate_dram_write(2, 0, 0x2000, true), Err(CoreError::PayloadTooLarge));
+        assert_eq!(validate_dram_write(2, 0xFFFF_FFC0, 64, true), Err(CoreError::OutOfRange));
+        // DP_Arena physical base is exactly FW_FORBIDDEN_END and never below it.
+        assert_eq!(WrWindow::DpArenaV2.bounds(), (0x8404_0000, 0x10_0000, 64));
     }
 }

@@ -105,6 +105,23 @@ pub fn wifi_is_stopping() -> bool {
     WIFI_STOPPING.load(Ordering::Relaxed) != 0
 }
 
+/// Live runtime `force_to_cpu` flag mirroring `WlanSetCmd::WaitIsForceToCpu`:
+/// published by Hart 0 after every mailbox dispatch (even when `cfg_gen` does not bump)
+/// and observed lock-free by Hart 1 (`ERXD`) without cross-hart aliasing of `ErxdState`.
+static WIFI_FORCE_TO_CPU: AtomicU32 = AtomicU32::new(0);
+
+#[inline(always)]
+pub fn set_wifi_force_to_cpu(force: bool) {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    WIFI_FORCE_TO_CPU.store(if force { 1 } else { 0 }, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+#[inline(always)]
+pub fn wifi_is_force_to_cpu() -> bool {
+    WIFI_FORCE_TO_CPU.load(Ordering::Relaxed) != 0
+}
+
 #[inline(always)]
 pub(crate) const fn to_uncached_addr(addr: u32) -> u32 {
     if addr >= 0x4000_0000 {
@@ -123,20 +140,25 @@ pub(crate) const fn to_dma_phys_addr(addr: u32) -> u32 {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) const fn eagle_buf_uncached(rx_pkt_buf_base: u32, buf_id: u32) -> u32 {
     to_uncached_addr(rx_pkt_buf_base).wrapping_add(buf_id << EAGLE_PKT_BUF_SHIFT)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) const fn eagle_buf_phys(rx_pkt_buf_base: u32, buf_id: u32) -> u32 {
     to_dma_phys_addr(rx_pkt_buf_base.wrapping_add(buf_id << EAGLE_PKT_BUF_SHIFT))
         .wrapping_add(EAGLE_PKT_HEADROOM)
 }
 
-#[cold]
+/// Resolve a ring MMIO register offset relative to `base`, or fall back to a
+/// validated absolute HIF0/HIF1 MMIO address for dual-HIF topologies (MT7996E
+/// PCIe0 + PCIe2 where Band 2 rings live in `HIF1 = 0x2800_xxxx`).
 #[inline(never)]
-const fn resolve_hif_reg_slow(reg_off: u32) -> Option<u32> {
+pub(crate) const fn resolve_hif_reg(base: npu_hal_iface::HifMmioBase, reg_off: u32) -> Option<u32> {
+    if let Some(a) = base.offset(reg_off) {
+        return Some(a);
+    }
     if let Some(b) = npu_hal_iface::HifMmioBase::new(0, reg_off) {
         return Some(b.addr());
     }
@@ -144,15 +166,4 @@ const fn resolve_hif_reg_slow(reg_off: u32) -> Option<u32> {
         return Some(b.addr());
     }
     None
-}
-
-/// Resolve a ring MMIO register offset relative to `base`, or fall back to a
-/// validated absolute HIF0/HIF1 MMIO address for dual-HIF topologies (MT7996E
-/// PCIe0 + PCIe2 where Band 2 rings live in `HIF1 = 0x2800_xxxx`).
-#[inline(always)]
-pub(crate) const fn resolve_hif_reg(base: npu_hal_iface::HifMmioBase, reg_off: u32) -> Option<u32> {
-    if let Some(a) = base.offset(reg_off) {
-        return Some(a);
-    }
-    resolve_hif_reg_slow(reg_off)
 }

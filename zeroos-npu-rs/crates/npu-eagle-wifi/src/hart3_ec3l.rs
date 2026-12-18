@@ -1890,8 +1890,10 @@ mod tests {
         tx_pool.init_jumbo(&hal);
         let mut popped = [0u16; 40];
         assert_eq!(tx_pool.alloc_batch(&hal, &mut popped), 40);
-        let jumbo_tok = tx_pool.alloc_jumbo(&hal).unwrap();
-        assert!(TxTokenPool::is_jumbo_pair_head(jumbo_tok));
+        // Jumbo stack is retired (TX_TOKEN_COUNT == 8192); use one more normal
+        // NPU token to keep the mixed tok_count == 4 parsing coverage.
+        let extra_tok = tx_pool.alloc_one_unlocked(&hal).unwrap();
+        assert!(!TxTokenPool::is_jumbo(extra_tok));
 
         let rx_pool = RxBufIdPool::new(0x61_0000, 32);
         rx_pool.init(&hal, 24);
@@ -1931,7 +1933,7 @@ mod tests {
         assert_eq!(ec3l.stats.tokens_reclaimed, 0);
         assert_eq!(ec3l.stats.txdone_host_forwarded, 0);
 
-        // 2. tok_count == 4 with TX_TOKEN_TERM odd-slot padding + jumbo even token + 0xFFFF_FFFF word skipped (`continue`).
+        // 2. tok_count == 4 with TX_TOKEN_TERM odd-slot padding + extra NPU token + 0xFFFF_FFFF word skipped (`continue`).
         let idx1 = ec3l.txdone_idx;
         let rep1 = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, 2)
             .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM);
@@ -1940,13 +1942,13 @@ mod tests {
         hal.write32(rep1, (TXDONE_HDR_TYPE_6 << 27) | (4u32 << 16) | 36);
         hal.write32(rep1 + 12, (popped[0] as u32) | ((TX_TOKEN_TERM as u32) << 15));
         hal.write32(rep1 + 16, 0x8000_0000); // metadata word skipped
-        hal.write32(rep1 + 20, (jumbo_tok as u32) | ((popped[1] as u32) << 15));
+        hal.write32(rep1 + 20, (extra_tok as u32) | ((popped[1] as u32) << 15));
         hal.write32(rep1 + 24, 0xFFFF_FFFF); // skipped via `continue` (C `npu_wifi_eagle_dp.c:1855`)
         hal.write32(rep1 + 28, (popped[2] as u32) | ((TX_TOKEN_TERM as u32) << 15));
         let jumbo_before = tx_pool.jumbo_available(&hal);
         assert_eq!(ec3l.poll_txdone(&hal, &cfg, 1), 1);
-        assert_eq!(tx_pool.available(&hal), avail0 + 3);
-        assert_eq!(tx_pool.jumbo_available(&hal), jumbo_before + 1);
+        assert_eq!(tx_pool.available(&hal), avail0 + 4);
+        assert_eq!(tx_pool.jumbo_available(&hal), jumbo_before);
 
         // 3. Large mixed report (tok_count = 35 > 16) hits cold two-pass path; when txq[0]
         //    is full the host forward is dropped but NPU tokens are still reclaimed and

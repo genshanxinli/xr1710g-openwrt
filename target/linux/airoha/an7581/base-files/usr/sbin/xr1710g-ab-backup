@@ -1,0 +1,112 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Manage independent mtd2 (ubi) A/B FIT backup slot (fit / fit_backup) on Gemtek XR1710G.
+# Strictly operates on ubi0 (mtd2); never touches mtd0 (vendor), mtd1 (chainloader),
+# mtd3 (reserved_bmt), or rootfs_data.
+
+set -eu
+
+UBI_DEV="/dev/ubi0"
+SYS_UBI="/sys/class/ubi/ubi0"
+MIN_FREE_BYTES=$((32 * 1024 * 1024))
+
+die() {
+	echo "xr1710g-ab-backup: ERROR: $*" >&2
+	exit 1
+}
+
+check_board_and_ubi() {
+	local mtd_num mtd_name
+	[ -d "$SYS_UBI" ] || die "$SYS_UBI not found"
+	mtd_num="$(cat "$SYS_UBI/mtd_num")"
+	mtd_name="$(cat "/sys/class/mtd/mtd${mtd_num}/name")"
+	[ "$mtd_name" = "ubi" ] || die "ubi0 is attached to '$mtd_name', expected 'ubi'"
+}
+
+find_vol_dev() {
+	local target="$1" d name
+	for d in "$SYS_UBI"/ubi0_*; do
+		[ -f "$d/name" ] || continue
+		name="$(cat "$d/name")"
+		if [ "$name" = "$target" ]; then
+			echo "/dev/$(basename "$d")"
+			return 0
+		fi
+	done
+	return 1
+}
+
+cmd_status() {
+	local slot cnt lim upg fit_dev bak_dev
+	check_board_and_ubi
+	slot="$(fw_printenv -n ab_slot 2>/dev/null || echo fit)"
+	cnt="$(fw_printenv -n bootcount 2>/dev/null || echo 0)"
+	lim="$(fw_printenv -n bootlimit 2>/dev/null || echo 3)"
+	upg="$(fw_printenv -n upgrade_available 2>/dev/null || echo 0)"
+	fit_dev="$(find_vol_dev fit || echo absent)"
+	bak_dev="$(find_vol_dev fit_backup || echo absent)"
+	echo "ab_slot=$slot"
+	echo "bootcount=$cnt"
+	echo "bootlimit=$lim"
+	echo "upgrade_available=$upg"
+	echo "vol_fit=$fit_dev"
+	echo "vol_fit_backup=$bak_dev"
+}
+
+cmd_snapshot() {
+	local fit_dev fit_sys fit_bytes leb_size avail_lebs avail_bytes bak_dev tmp_hash_a tmp_hash_b
+	check_board_and_ubi
+	command -v ubimkvol >/dev/null 2>&1 || die "ubimkvol not found"
+	command -v ubiupdatevol >/dev/null 2>&1 || die "ubiupdatevol not found"
+
+	fit_dev="$(find_vol_dev fit)" || die "UBI volume 'fit' not found"
+	fit_sys="$SYS_UBI/$(basename "$fit_dev")"
+	fit_bytes="$(cat "$fit_sys/data_bytes")"
+	[ "$fit_bytes" -gt 0 ] || die "volume 'fit' has 0 data_bytes"
+
+	bak_dev="$(find_vol_dev fit_backup || true)"
+	if [ -z "$bak_dev" ]; then
+		leb_size="$(cat "$SYS_UBI/eraseblock_size")"
+		avail_lebs="$(cat "$SYS_UBI/avail_eraseblocks")"
+		avail_bytes=$((avail_lebs * leb_size))
+		if [ $((avail_bytes - fit_bytes)) -lt "$MIN_FREE_BYTES" ]; then
+			die "insufficient free UBI space (${avail_bytes} bytes free; need ${fit_bytes} + ${MIN_FREE_BYTES})"
+		fi
+		ubimkvol "$UBI_DEV" -N fit_backup -s "$fit_bytes"
+		bak_dev="$(find_vol_dev fit_backup)" || die "failed to locate newly created fit_backup"
+	fi
+
+	ubiupdatevol "$bak_dev" -s "$fit_bytes" - < "$fit_dev"
+	tmp_hash_a="$(dd if="$fit_dev" bs=65536 2>/dev/null | head -c "$fit_bytes" | sha256sum | awk '{print $1}')"
+	tmp_hash_b="$(dd if="$bak_dev" bs=65536 2>/dev/null | head -c "$fit_bytes" | sha256sum | awk '{print $1}')"
+	[ "$tmp_hash_a" = "$tmp_hash_b" ] || die "sha256 mismatch after snapshot ($tmp_hash_a != $tmp_hash_b)"
+	echo "OK: snapshotted fit ($fit_bytes bytes, sha256=$tmp_hash_a) -> fit_backup ($bak_dev)"
+}
+
+cmd_arm() {
+	check_board_and_ubi
+	find_vol_dev fit_backup >/dev/null 2>&1 || die "fit_backup volume missing; run 'snapshot' first"
+	fw_setenv ab_slot fit
+	fw_setenv bootcount 0
+	fw_setenv upgrade_available 1
+	echo "OK: armed bootcount rollback (bootlimit=3 -> fit_backup)"
+}
+
+cmd_reset_slot() {
+	check_board_and_ubi
+	fw_setenv ab_slot fit
+	fw_setenv bootcount 0
+	fw_setenv upgrade_available 0
+	echo "OK: reset ab_slot=fit bootcount=0 upgrade_available=0"
+}
+
+case "${1:-status}" in
+status) cmd_status ;;
+snapshot) cmd_snapshot ;;
+arm) cmd_arm ;;
+reset-slot) cmd_reset_slot ;;
+*)
+	echo "Usage: $0 {status|snapshot|arm|reset-slot}" >&2
+	exit 2
+	;;
+esac

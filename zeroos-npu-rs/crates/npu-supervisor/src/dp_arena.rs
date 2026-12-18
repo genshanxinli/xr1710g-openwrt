@@ -16,7 +16,11 @@ pub const DP_ARENA_MAX_REGIONS: usize = 16;
 pub const MIB30_V2_MAGIC: u32 = 0x5632; // "V2"
 pub const MIB30_FLAG_DP_ARENA_EN: u32 = 1 << 0;
 pub const MIB30_FLAG_Q8_COALESCE_EN: u32 = 1 << 1;
-pub const MIB30_VALID_FLAGS_MASK: u32 = MIB30_FLAG_DP_ARENA_EN | MIB30_FLAG_Q8_COALESCE_EN;
+/// Runtime one-click bypass for Hart 1 Wi-Fi RX -> TDMA_TX_RING0 -> PPE direct offload.
+/// When set (with `MIB30_V2_MAGIC`), Hart 1 falls back to legacy `txq[1]` -> Host-Out path.
+pub const MIB30_FLAG_WIFI_RX_PPE_BYPASS: u32 = 1 << 2;
+pub const MIB30_VALID_FLAGS_MASK: u32 =
+    MIB30_FLAG_DP_ARENA_EN | MIB30_FLAG_Q8_COALESCE_EN | MIB30_FLAG_WIFI_RX_PPE_BYPASS;
 
 const _: () = {
     assert!(DP_ARENA_BASE == 0x8404_0000);

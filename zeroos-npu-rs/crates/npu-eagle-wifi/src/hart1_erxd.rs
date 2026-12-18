@@ -54,6 +54,40 @@ pub const MSEG_MAX_SEGS: u8 = 7;
 pub const ERXD_ACK_SN_BATCH: u32 = 4;
 pub const ERXD_KICK_BATCH: u32 = 16;
 
+/// AN7581 `TDMA_TX_RING0` (`0x1FB5_0800`): Hart 1 Wi-Fi RX -> PPE zero-CPU direct offload.
+///
+/// Mirrors `ClankerNPU/npu_wifi_eagle_dp.c` M1 direct uplink path:
+/// - 2048 × 32 B descriptors in Buffer SRAM (`type 132`, `tdma_tx_ring_base`).
+/// - Pre-initialized `desc[5] (+0x14) = 0x7F40_87FF` (PSE/PPE port routing) MUST be preserved.
+/// - Write order: `desc[4] (+0x10)` -> `desc[2] (+0x08)` -> `fence_rw()` -> `desc[1] (+0x04)`
+///   (clears bit 31 `DDONE`) -> `fence_rw()` -> batch kick `TDMA_TX_CIDX0 (0x1FB5_0808)`.
+pub const TDMA_TX_RING0_BASE: u32 = 0x1FB5_0800;
+pub const TDMA_TX_CIDX0_REG: u32 = 0x1FB5_0808;
+pub const TDMA_TX_DIDX0_REG: u32 = 0x1FB5_080C;
+pub const TDMA_TX_RING_SIZE: u32 = 2_048;
+pub const TDMA_TX_RING_MASK: u32 = TDMA_TX_RING_SIZE - 1;
+/// Minimum free slots required before pushing: `(didx - cidx - 1) & 0x7FF > 9`.
+pub const TDMA_TX_MIN_FREE_SLOTS: u32 = 10;
+pub const TDMA_TX_DESC_DDONE_BIT: u32 = 1 << 31;
+pub const TDMA_TX_DESC_BUF_OWNER_BIT: u32 = 1 << 31;
+pub const TDMA_TX_KICK_BATCH: u32 = 8;
+/// Data start offset inside each 2 KiB RX packet buffer: MUST match `EAGLE_PKT_HEADROOM` (`192 B`)
+/// used by `eagle_buf_phys`, `npu-wifi-init` RX refill, `hart3_ec3l` Host-Out, and `ClankerNPU`.
+pub const RX_PKT_DATA_OFF: u32 = crate::EAGLE_PKT_HEADROOM;
+pub const RX_PKT_BUF_STRIDE: u32 = 2_048;
+pub const ETH_MIN_FRAME_LEN: u32 = 60;
+
+const _: () = {
+    assert!(RX_PKT_DATA_OFF == crate::EAGLE_PKT_HEADROOM);
+    assert!(RX_PKT_DATA_OFF == 192);
+    assert!(RX_PKT_BUF_STRIDE > RX_PKT_DATA_OFF + ETH_MIN_FRAME_LEN);
+};
+
+/// Runtime one-click MIB30 (`0x1EC0_C1B8`) bypass bit for Wi-Fi RX -> PPE direct offload.
+pub const NPU_MIB_V2_EXT_REG: u32 = 0x1EC0_C1B8;
+pub const MIB30_V2_MAGIC: u32 = 0x5632;
+pub const MIB30_FLAG_WIFI_RX_PPE_BYPASS: u32 = 1 << 2;
+
 /// Hard safety budgets for a single `process_rro_v3_cmd` invocation (anti-cycle / anti-WDT).
 ///
 /// `RRO_V3_MAX_IND_WALK = 8192` and `RRO_V3_MAX_PAGE_HOPS = 1024` (MT7996 max `msdu_pg_cnt`)
@@ -101,6 +135,9 @@ pub struct ErxdStats {
     pub dma_addr_rejects: u32,
     pub invalid_bufid_drops: u32,
     pub rro_budget_breaks: u32,
+    pub ppe_tx_enqueued: u32,
+    pub ppe_tx_kicks: u32,
+    pub ppe_fallback_txq: u32,
 }
 
 /// Hart1 `ERXD` runtime state.
@@ -119,6 +156,17 @@ pub struct ErxdState {
     v3_txq_buf: [u16; 8],
     v3_txq_len: [u16; 8],
     v3_txq_cnt: u8,
+    /// `TDMA_TX_RING0` descriptor ring base in Buffer SRAM (`type 132`, 2048 × 32 B; 0 = disabled).
+    pub tdma_tx_ring_base: u32,
+    /// Producer index (`CIDX`) for `TDMA_TX_RING0` (`0..2047`).
+    pub tdma_tx_widx: u32,
+    tdma_tx_pending: u32,
+    /// Master enable for Wi-Fi RX -> `TDMA_TX_RING0` -> PPE direct offload (default: `true`).
+    pub ppe_offload_enabled: bool,
+    /// Mirrors `wifi_init.force_to_cpu != 0`: bypasses PPE direct offload when set.
+    pub force_to_cpu: bool,
+    /// Per-batch snapshot of `MIB30` bit 2 (`MIB30_FLAG_WIFI_RX_PPE_BYPASS`).
+    mib30_ppe_bypass: bool,
     /// Test-only override for the page-hop safety bound (0 = use `RRO_V3_MAX_PAGE_HOPS`).
     #[cfg(test)]
     page_hop_limit_override: u32,
@@ -143,6 +191,12 @@ impl ErxdState {
             v3_txq_buf: [0; 8],
             v3_txq_len: [0; 8],
             v3_txq_cnt: 0,
+            tdma_tx_ring_base: 0,
+            tdma_tx_widx: 0,
+            tdma_tx_pending: 0,
+            ppe_offload_enabled: true,
+            force_to_cpu: false,
+            mib30_ppe_bypass: false,
             #[cfg(test)]
             page_hop_limit_override: 0,
             stats: ErxdStats {
@@ -157,8 +211,145 @@ impl ErxdState {
                 dma_addr_rejects: 0,
                 invalid_bufid_drops: 0,
                 rro_budget_breaks: 0,
+                ppe_tx_enqueued: 0,
+                ppe_tx_kicks: 0,
+                ppe_fallback_txq: 0,
             },
         }
+    }
+
+    /// Configure `TDMA_TX_RING0` Buffer SRAM descriptor base (`type 132`, 2048 × 32 B).
+    /// Setting a new base resets the local `tdma_tx_widx` producer cursor.
+    #[inline]
+    pub fn set_tdma_tx_ring_base(&mut self, base: u32) {
+        if self.tdma_tx_ring_base != base {
+            self.tdma_tx_ring_base = base;
+            self.tdma_tx_widx = 0;
+            self.tdma_tx_pending = 0;
+        }
+    }
+
+    /// Enable or disable Wi-Fi RX -> `TDMA_TX_RING0` -> PPE direct offload (default: enabled).
+    #[inline]
+    pub fn set_ppe_offload_enabled(&mut self, enabled: bool) {
+        self.ppe_offload_enabled = enabled;
+    }
+
+    /// Sync `wifi_init.force_to_cpu != 0` flag to bypass PPE direct offload.
+    #[inline]
+    pub fn set_force_to_cpu(&mut self, force: bool) {
+        self.force_to_cpu = force;
+    }
+
+    /// Snapshot `MIB30` (`0x1EC0_C1B8`) bit 2 once per poll batch (zero per-frame MMIO).
+    #[inline(always)]
+    fn read_mib30_ppe_bypass<H: MmioOps>(hal: &H) -> bool {
+        let v = hal.read32(NPU_MIB_V2_EXT_REG);
+        (v >> 16) == MIB30_V2_MAGIC && (v & MIB30_FLAG_WIFI_RX_PPE_BYPASS) != 0
+    }
+
+    /// Batch-kick `TDMA_TX_CIDX0` (`0x1FB5_0808`) after writing one or more `TDMA_TX_RING0` descriptors.
+    #[inline(never)]
+    fn kick_tdma_tx_ring0<H: MmioOps + CacheOps>(&mut self, hal: &H) {
+        if self.tdma_tx_pending == 0 {
+            return;
+        }
+        hal.fence_rw();
+        hal.write32(TDMA_TX_CIDX0_REG, self.tdma_tx_widx & TDMA_TX_RING_MASK);
+        self.tdma_tx_pending = 0;
+        self.stats.ppe_tx_kicks = self.stats.ppe_tx_kicks.wrapping_add(1);
+    }
+
+    /// Attempt M1 zero-CPU Wi-Fi Uplink -> `TDMA_TX_RING0 (0x1FB5_0800)` -> PPE submission for a
+    /// single-segment 802.3 RXD frame. Returns `true` if submitted to PPE, or `false` to safely
+    /// fall back to `txq[1]` -> Hart 3 -> Host-Out without dropping or stalling.
+    #[inline(never)]
+    fn try_push_tdma_tx_ppe<H: MmioOps + CacheOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErxdConfig,
+        buf_id: u16,
+        info: u32,
+        ppe_eligible: bool,
+    ) -> bool {
+        if !ppe_eligible
+            || !self.ppe_offload_enabled
+            || self.mib30_ppe_bypass
+            || self.force_to_cpu
+            || crate::wifi_is_force_to_cpu()
+            || self.tdma_tx_ring_base == 0
+            || cfg.rx_pkt_buf_base == 0
+        {
+            return false;
+        }
+        // Require single-seg (`info & 1 == 0`), 802.3 header-translated (`info & 2 != 0`),
+        // no RXD error (`info & 4 == 0`), and normal `ind_reason == 0` (`info >> 28 == 0`).
+        if (info & 0xF000_0007) != 2 {
+            return false;
+        }
+
+        let raw_len = (info >> 3) & 0x3FFF;
+        let hdr_off = (info >> 16) & 0xFE;
+        if raw_len <= hdr_off {
+            return false;
+        }
+        let eth_len = raw_len - hdr_off;
+        let tx_len = if eth_len < ETH_MIN_FRAME_LEN {
+            ETH_MIN_FRAME_LEN
+        } else {
+            eth_len
+        };
+        if hdr_off.wrapping_add(tx_len) > RX_PKT_BUF_STRIDE - RX_PKT_DATA_OFF {
+            return false;
+        }
+
+        let didx = hal.read32(TDMA_TX_DIDX0_REG) & TDMA_TX_RING_MASK;
+        let cidx = self.tdma_tx_widx & TDMA_TX_RING_MASK;
+        let free_slots = didx.wrapping_sub(cidx).wrapping_sub(1) & TDMA_TX_RING_MASK;
+        if free_slots < TDMA_TX_MIN_FREE_SLOTS {
+            return false;
+        }
+
+        let desc = self.tdma_tx_ring_base.wrapping_add(cidx << 5);
+        let desc_w1 = hal.read32(desc.wrapping_add(4));
+        if desc_w1 == u32::MAX || (desc_w1 & TDMA_TX_DESC_DDONE_BIT) == 0 {
+            return false;
+        }
+
+        let pkt_addr = crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, buf_id as u32)
+            .wrapping_add(RX_PKT_DATA_OFF)
+            .wrapping_add(hdr_off);
+        if eth_len < ETH_MIN_FRAME_LEN {
+            let mut pad = eth_len;
+            while pad < ETH_MIN_FRAME_LEN {
+                hal.write8(pkt_addr.wrapping_add(pad), 0);
+                pad += 1;
+            }
+        }
+
+        // Strict descriptor publish order (preserving pre-initialized `desc[5] = 0x7F40_87FF`):
+        // 1. `desc[4] (+0x10)` = owner bit + `buf_id << 14`
+        // 2. `desc[2] (+0x08)` = physical DMA address (`(pkt_addr & 0x3FFF_FFFF) | 0x8000_0000`)
+        // 3. `fence_rw()`
+        // 4. `desc[1] (+0x04)` = `tx_len & 0xFFFF` (clears bit 31 `DDONE` to hand off to HW)
+        hal.write32(
+            desc.wrapping_add(16),
+            TDMA_TX_DESC_BUF_OWNER_BIT | ((buf_id as u32) << 14),
+        );
+        hal.write32(
+            desc.wrapping_add(8),
+            (pkt_addr & 0x3FFF_FFFF) | 0x8000_0000,
+        );
+        hal.fence_rw();
+        hal.write32(desc.wrapping_add(4), tx_len & 0xFFFF);
+
+        self.tdma_tx_widx = cidx.wrapping_add(1) & TDMA_TX_RING_MASK;
+        self.tdma_tx_pending = self.tdma_tx_pending.wrapping_add(1);
+        self.stats.ppe_tx_enqueued = self.stats.ppe_tx_enqueued.wrapping_add(1);
+        if self.tdma_tx_pending >= TDMA_TX_KICK_BATCH {
+            self.kick_tdma_tx_ring0(hal);
+        }
+        true
     }
 
     /// Flush up to `ERXD_BRIDGE_BATCH` (8) single-segment RRO v3 frames into `txq[1]`
@@ -340,8 +531,9 @@ impl ErxdState {
         }
     }
 
-    /// Feed one RRO v3 RXD into `txq[1]` (single-seg) or `mseg[1]` (multi-seg chain),
-    /// mirroring `ClankerNPU/npu_wifi_eagle_dp.c:1074-1144` (`eagle_v3_rxd_frame`).
+    /// Feed one RRO v3 RXD into `TDMA_TX_RING0` -> PPE (M1 zero-CPU fast path) or fall back
+    /// to `txq[1]` (single-seg) / `mseg[1]` (multi-seg chain), mirroring
+    /// `ClankerNPU/npu_wifi_eagle_dp.c:1074-1144` (`eagle_v3_rxd_frame`).
     #[inline(never)]
     fn v3_rxd_frame<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
@@ -351,10 +543,19 @@ impl ErxdState {
         buf_id: u16,
         seg_len: u16,
         info: u32,
+        ppe_eligible: bool,
     ) {
         if (info & 1) == 0 && !self.chaining {
+            // Always stamp `+0` metadata header in the 128 B headroom before PPE/txq handoff
+            // so Hart 3 `drain_ppe_wifi_buf` recovers `seg_len` and `info` on PPE miss.
             if cfg.rx_pkt_buf_base != 0 {
                 hal.write32(crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, buf_id as u32), info);
+            }
+            if self.try_push_tdma_tx_ppe(hal, cfg, buf_id, info, ppe_eligible) {
+                return;
+            }
+            if self.tdma_tx_ring_base != 0 {
+                self.stats.ppe_fallback_txq = self.stats.ppe_fallback_txq.wrapping_add(1);
             }
             let pos = (self.v3_txq_cnt as usize) & (Self::ERXD_BRIDGE_BATCH - 1);
             self.v3_txq_buf[pos] = buf_id;
@@ -366,16 +567,18 @@ impl ErxdState {
             return;
         }
 
-        if (info & 1) == 0 && self.mseg_abort {
+        if self.chaining && self.mseg_abort {
             let _ = rx_bufid_pool.free_batch_fenced_checked(
                 hal,
                 &[buf_id],
                 &mut self.stats.invalid_bufid_drops,
             );
-            self.chaining = false;
-            self.mseg_abort = false;
-            self.mseg_segs = 0;
-            self.mseg_seglen = 0;
+            if (info & 1) == 0 {
+                self.chaining = false;
+                self.mseg_abort = false;
+                self.mseg_segs = 0;
+                self.mseg_seglen = 0;
+            }
             return;
         }
 
@@ -387,15 +590,6 @@ impl ErxdState {
             if cfg.rx_pkt_buf_base != 0 {
                 hal.write32(crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, buf_id as u32), info);
             }
-        }
-
-        if self.mseg_abort {
-            let _ = rx_bufid_pool.free_batch_fenced_checked(
-                hal,
-                &[buf_id],
-                &mut self.stats.invalid_bufid_drops,
-            );
-            return;
         }
 
         let sidx = (self.mseg_segs as usize).min((MSEG_MAX_SEGS as usize) - 1);
@@ -451,6 +645,8 @@ impl ErxdState {
     /// Flush batched single-seg (`txq[1]`) and multi-seg (`mseg[1]`) bridge entries under
     /// a single `EAGLE_TXQ` HW-mutex acquisition and a single `fence_rw()` before publishing
     /// owner bits, preserving exact FIFO order.
+    /// Legacy v3.0 helper (excluded from RV32 firmware builds; retained for host unit/sim tests).
+    #[cfg(any(test, not(target_arch = "riscv32")))]
     #[inline(never)]
     fn flush_bridge_batch<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
@@ -535,6 +731,7 @@ impl ErxdState {
     ///   per page, decrementing across chained pages).
     /// - 24 B RXD: `+0` `buf_addr`, `+4` `rxd1` (`len = (rxd1 >> 16) & 0x3FFF`, bit 30 = LS0),
     ///   `+16` `rxd4` (`buf_id = rxd4 & 0xFFFF`).
+    #[cfg(any(test, not(target_arch = "riscv32")))]
     #[inline(always)]
     fn process_msdu_page<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
@@ -616,6 +813,9 @@ impl ErxdState {
     /// S0 hot path: poll up to `budget` RRO v3 `ind_cmd` entries, walk 8 B `addr_elem` slots
     /// and 128 B MSDU pages, enqueue to `txq`/`mseg`, update `ack_sn` every 4 + tail, and kick
     /// every 16 + tail.
+    /// Legacy v3.0 `poll_batch` (excluded from RV32 firmware builds; retained for host unit/sim
+    /// tests — production Hart 1 exclusively calls `poll_batch_rro_v3`).
+    #[cfg(any(test, not(target_arch = "riscv32")))]
     #[inline(always)]
     pub fn poll_batch<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
         &mut self,
@@ -764,7 +964,7 @@ impl ErxdState {
         processed
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn write_ack_sn<H: MmioOps + CacheOps>(&mut self, hal: &H, cfg: &ErxdConfig, seq_id: u32, seq_num: u32) {
         if let Some(ack_reg) = crate::resolve_hif_reg(cfg.hif_base, cfg.ack_sn_off) {
             hal.wmb();
@@ -981,13 +1181,15 @@ impl ErxdState {
             let rxd_addr =
                 cur_page.wrapping_add((slot_in_page << 4).wrapping_add(slot_in_page << 3));
             let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
+            let rxd2 = hal.read32(rxd_addr.wrapping_add(8));
             let rxd3 = hal.read32(rxd_addr.wrapping_add(12));
             let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
 
             let buf_id = rxd4 & 0xFFFF;
             let pkt_len = (rxd1 >> 16) & 0x3FFF;
             let mut info = (((rxd1 >> 30) & 1) ^ 1) | (pkt_len << 3);
-            if ((rxd3 >> 25) & 1) != 0 {
+            let rxd3_err = ((rxd3 >> 25) & 1) != 0;
+            if rxd3_err {
                 info |= 4;
             }
             if ((rxd1 >> 14) & 3) == 1 {
@@ -997,6 +1199,12 @@ impl ErxdState {
             if ind_reason == 1 || ind_reason == 2 {
                 info = (info & 0x0FFF_FFFF) | (ind_reason << 28);
             }
+            // Reject PPE offload on `dw2 & 0x80` (force-to-CPU), `dw2` error tags, `rxd3` error,
+            // or non-zero `ind_reason` (exception/flush) — falls back cleanly to `txq[1]`.
+            let dw2_err_or_force = (rxd2 & 0x80) != 0
+                || (rxd2 & 0xF000) == 0x1000
+                || (rxd2 & 0xF000) == 0x2000;
+            let ppe_eligible = !dw2_err_or_force && !rxd3_err && ind_reason == 0;
 
             if buf_id < crate::bufid::RX_BUFID_COUNT {
                 self.v3_rxd_frame(
@@ -1006,6 +1214,7 @@ impl ErxdState {
                     buf_id as u16,
                     pkt_len as u16,
                     info,
+                    ppe_eligible,
                 );
                 self.stats.rxds_processed = self.stats.rxds_processed.wrapping_add(1);
             } else {
@@ -1074,6 +1283,8 @@ impl ErxdState {
         };
         let mut total_rxds_budget = RRO_V3_MAX_RXD_PER_CMD;
 
+        self.mib30_ppe_bypass = Self::read_mib30_ppe_bypass(hal);
+
         let mut i = 0u32;
         while i < walk_ind {
             if crate::wifi_is_stopping() {
@@ -1102,7 +1313,7 @@ impl ErxdState {
 
             if elem != 0 {
                 let packed = (ind_reason << 16) | seq_num;
-                if self.process_rro_v3_elem(
+                let _ = self.process_rro_v3_elem(
                     hal,
                     cfg,
                     msdu_pg_pool,
@@ -1110,19 +1321,7 @@ impl ErxdState {
                     elem,
                     packed,
                     &mut total_rxds_budget,
-                ) {
-                    if ((i.wrapping_add(1)) & 3) == 0 {
-                        if self.v3_txq_cnt > 0 {
-                            self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
-                        }
-                        self.write_ack_sn(hal, cfg, seq_id, seq_num);
-                    }
-                    i += 1;
-                    if total_rxds_budget == 0 {
-                        break;
-                    }
-                    continue;
-                }
+                );
             }
 
             if ((i.wrapping_add(1)) & 3) == 0 {
@@ -1137,6 +1336,9 @@ impl ErxdState {
             }
         }
 
+        if self.tdma_tx_pending > 0 {
+            self.kick_tdma_tx_ring0(hal);
+        }
         if self.v3_txq_cnt > 0 {
             self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
         }

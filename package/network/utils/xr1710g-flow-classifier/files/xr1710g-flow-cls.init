@@ -17,6 +17,7 @@ BPF_OBJ=/usr/lib/bpf/xr1710g_flow_cls.o
 BPF_SEC=classifier
 STATE_FILE=/var/run/xr1710g-flow-cls.state
 STATE_TMP=$STATE_FILE.tmp
+BPF_PIN_DIR=/sys/fs/bpf/tc/globals
 
 record() {
 	printf '%s %s %s\n' "$1" "$2" "$3" >> "$STATE_TMP"
@@ -31,16 +32,30 @@ detach_one() {
 	tc filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
 }
 
+cleanup_pins() {
+	local pin
+
+	for pin in "$BPF_PIN_DIR/xr_flow_stats" "$BPF_PIN_DIR/xr_flow_events"; do
+		[ -e "$pin" ] || continue
+		rm -f "$pin" 2>/dev/null
+	done
+}
+
 detach_state() {
 	local dev dir prio
 
-	[ -r "$STATE_FILE" ] || return 0
-	while read -r dev dir prio; do
-		[ -n "$dev" ] || continue
-		[ -n "$dir" ] || continue
-		detach_one "$dev" "$dir" "$prio"
-	done < "$STATE_FILE"
-	rm -f "$STATE_FILE"
+	if [ -r "$STATE_FILE" ]; then
+		while read -r dev dir prio; do
+			[ -n "$dev" ] || continue
+			[ -n "$dir" ] || continue
+			detach_one "$dev" "$dir" "$prio"
+		done < "$STATE_FILE"
+		rm -f "$STATE_FILE"
+	fi
+	# Remove the maps this package pinned under /sys/fs/bpf/tc/globals so
+	# a disabled/restarted classifier never reuses stale flow state.  A
+	# running flow consumer must be restarted after the classifier.
+	cleanup_pins
 }
 
 attach_one() {

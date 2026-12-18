@@ -37,7 +37,13 @@
 
 		npu_binary: npu-binary@84000000 {
 			no-map;
-			reg = <0x0 0x84000000 0x0 0xa00000>;
+			/*
+			 * 4 MiB covers the 2 MiB firmware load limit, the 8x16 KiB
+			 * stacks, DP_Arena (0x84040000..0x84140000), FastTable
+			 * command slots and AOT slots, and ends at 0x84400000.
+			 * Was 10 MiB; 6 MiB reclaimed (Wave 8 dts-01).
+			 */
+			reg = <0x0 0x84000000 0x0 0x400000>;
 		};
 
 		/* 64 KiB reserved for ramoops/pstore */
@@ -1006,6 +1012,12 @@
 			reset-names = "npu";
 
 			status = "disabled";
+		};
+
+		soe: soe@1fbfa000 {
+			compatible = "airoha,en7581-soe";
+			reg = <0x0 0x1fbfa000 0x0 0x268>;
+			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		eth: ethernet@1fb50000 {

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Move restarted hostapd back into wifi-ctl.slice after wireless radio events.
+
+case "$ACTION" in
+add|remove) ;;
+*) exit 0 ;;
+esac
+[ -x /etc/init.d/xr-cgroup2 ] && /etc/init.d/xr-cgroup2 attach_services >/dev/null 2>&1
+
+exit 0

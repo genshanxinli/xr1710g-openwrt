@@ -7,9 +7,9 @@
 
 use crate::ctl::{
     CtlCmd, CtlDramReq, CtlError, CtlHeader, CtlInfoRsp, CtlMibReq, CtlSendMsgReq, RoWindow,
-    WrWindow, CTL_DRAM_MAX_CHUNK, CTL_MBOX_MAX_PAYLOAD,
+    WrWindow, CTL_ABI_VERSION_MAX, CTL_DRAM_MAX_CHUNK, CTL_MBOX_MAX_PAYLOAD,
 };
-use crate::mib::{check_mib_read, check_mib_write, MibError};
+use crate::mib::{check_mib_read_abi, check_mib_write_abi, MibError};
 
 pub const FW_FORBIDDEN_END: u32 = 0x8404_0000;
 pub const CTL_HDR_SIZE: usize = 20;
@@ -51,7 +51,8 @@ impl From<MibError> for CoreError {
             MibError::OutOfRange | MibError::Blacklisted | MibError::NotReadable
             | MibError::NotWritable => Self::AccessDenied,
             MibError::AbiV2Reserved => Self::NotSupported,
-            MibError::BadMib13Magic | MibError::BadMib13ReservedBits => Self::InvalidArg,
+            MibError::BadMib13Magic | MibError::BadMib13ReservedBits | MibError::BadMib30Magic
+            | MibError::BadMib30ReservedBits => Self::InvalidArg,
         }
     }
 }
@@ -69,15 +70,47 @@ pub fn validate_header(
     payload: &[u8],
     max_payload: usize,
 ) -> Result<(), CoreError> {
+    // Frozen ABI v1 framing check (kept for v1 callers/models).
     hdr.validate(payload, max_payload).map_err(CoreError::from)
 }
 
+/// Validate framing and require the request's ABI version to be within the
+/// negotiated ceiling (`1` or `2`). A v2 request is rejected with
+/// `NotSupported` while the firmware only negotiated ABI v1; v1 requests stay
+/// valid after negotiating v2 (backward compatibility).
+pub fn validate_header_abi(
+    hdr: &CtlHeader,
+    payload: &[u8],
+    max_payload: usize,
+    negotiated_abi: u16,
+) -> Result<(), CoreError> {
+    if negotiated_abi == 0
+        || negotiated_abi > CTL_ABI_VERSION_MAX
+        || hdr.version > negotiated_abi
+    {
+        return Err(CoreError::NotSupported);
+    }
+    hdr.validate_abi(payload, max_payload, hdr.version)
+        .map_err(CoreError::from)
+}
+
 pub fn validate_mib_read(mib_idx: u32) -> Result<(), CoreError> {
-    check_mib_read(mib_idx).map_err(CoreError::from)
+    validate_mib_read_abi(mib_idx, false)
 }
 
 pub fn validate_mib_write(mib_idx: u32, value: u32) -> Result<(), CoreError> {
-    check_mib_write(mib_idx, value).map_err(CoreError::from)
+    validate_mib_write_abi(mib_idx, value, false)
+}
+
+/// Validate a MIB read for the request's ABI version (`MIB30` only under v2).
+pub fn validate_mib_read_abi(mib_idx: u32, abi_v2: bool) -> Result<(), CoreError> {
+    check_mib_read_abi(mib_idx, abi_v2).map_err(CoreError::from)
+}
+
+/// Validate a MIB write for the request's ABI version (`MIB30` only under v2,
+/// including its magic / reserved-flag checks).
+pub fn validate_mib_write_abi(mib_idx: u32, value: u32, abi_v2: bool) -> Result<(), CoreError> {
+    check_mib_write_abi(mib_idx, value, abi_v2).map_err(CoreError::from)
 }
 
 pub fn validate_mbox_req(req_len: u32, rsp_len: u32) -> Result<(), CoreError> {

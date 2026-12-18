@@ -1,0 +1,25 @@
+From: Jihong Min <hurryman2212@gmail.com>
+Date: Tue, 4 Aug 2026 16:29:39 +0900
+Subject: [PATCH] MAINTAINERS: cover Airoha EN7581 SOE binding
+
+Add the EN7581 SOE binding to the Airoha Ethernet driver entry.
+
+Assisted-by: Codex:gpt-5.6
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+---
+ MAINTAINERS | 1 +
+ 1 file changed, 1 insertion(+)
+Origin: backport, https://github.com/hurryman2212/OpenW1700k-test/commit/5a81eab57c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 3af6acecf..3e8d81679 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -778,6 +778,7 @@ L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
+ L:	netdev@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/net/airoha,en7581-eth.yaml
++F:	Documentation/devicetree/bindings/net/airoha,en7581-soe.yaml
+ F:	drivers/net/ethernet/airoha/
+ 
+ AIROHA PCIE PHY DRIVER

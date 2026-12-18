@@ -228,7 +228,10 @@ mod tests {
         };
         let mut cfg = StaQCfg::new(q41, bstate, ctl, StaQMode::Hybrid);
         cfg.min_q = 4;
-        assert_eq!(cfg.pi2_target_ticks, 110);
+        assert_eq!(cfg.frame_limit, 512);
+        assert_eq!(cfg.delay_target_ticks, 12);
+        assert_eq!(cfg.pi2_target_ticks, 122);
+        assert_eq!(cfg.interval_ticks, 1220);
 
         // Enqueue 4 packets (inflight == min_q == 4) at tick 0.
         hal.cycles.set(0);
@@ -236,8 +239,8 @@ mod tests {
             StaQEngine::record_sent(&hal, q41, bstate, wcid, t);
         }
 
-        // At delay = 20 ticks (~1.8 ms: >= 1 ms L4S step, < 10 ms PI2 target):
-        // ECT(1) MUST be step-marked CE, while PI2 err = 20 - 110 < 0 keeps prob == 0.
+        // At delay = 20 ticks (~1.64 ms @ 800 MHz: >= 1 ms L4S step, < 10 ms PI2 target):
+        // ECT(1) MUST be step-marked CE, while PI2 err = 20 - 122 < 0 keeps prob == 0.
         hal.cycles.set(20u32 << STA_Q_TICK_SHIFT);
         let mut eng = StaQEngine::new(0xBEEF);
         write_ipv4_pkt(&hal, pkt, 0x01, 0);
@@ -342,7 +345,63 @@ mod tests {
         for wcid in [0u32, 1, 511, 1023] {
             let p = q41 + STA_Q41_PROBE_OFF + wcid * 8;
             assert_eq!(hal.read32(p), STA_Q_NONE as u32, "probe[{wcid}].tokts");
-            assert_eq!(hal.read32(p + 4), 0, "probe[{wcid}].delay/pad");
+            assert_eq!(
+                hal.read32(p + 4),
+                (STA_Q_NONE as u32) << 16,
+                "probe[{wcid}].delay/done_id"
+            );
         }
+    }
+
+    #[test]
+    fn sta_q_probe_single_writer_split_slot_and_same_token_aba_free() {
+        let hal = MockHal::new();
+        let q41 = 0x3E86_8000;
+        let bstate = 0x3E87_0000;
+        let wcid = 9u16;
+        StaQEngine::init_all(&hal, q41);
+
+        // Round 1: Hart 2 arms tok=42 at tick 10.
+        hal.cycles.set(10u32 << STA_Q_TICK_SHIFT);
+        StaQEngine::record_sent(&hal, q41, bstate, wcid, 42);
+        let p = q41 + STA_Q41_PROBE_OFF + (wcid as u32) * 8;
+        let tokts1 = hal.read32(p);
+        assert_eq!((tokts1 & 0x3FFF) as u16, 42);
+
+        // Hart 3 completes tok=42 at tick 25 -> delay=15; MUST NOT touch +0 (tokts).
+        hal.cycles.set(25u32 << STA_Q_TICK_SHIFT);
+        assert_eq!(StaQEngine::record_done_tok(&hal, q41, bstate, 42), Some(wcid));
+        assert_eq!(hal.read32(p), tokts1, "Hart 3 must never write +0 (tokts)");
+        assert_eq!(hal.read16(p + 4), 15);
+        assert_eq!(hal.read16(p + 6), (tokts1 & 0x7FFF) as u16);
+        assert_eq!(StaQEngine::delay_ticks(&hal, q41, wcid), 15);
+
+        // Round 2: Hart 2 immediately reuses the SAME tok=42 at tick 30 -> bit 14 toggles,
+        // preventing ABA collision with done_id so the new probe stays active.
+        hal.cycles.set(30u32 << STA_Q_TICK_SHIFT);
+        StaQEngine::record_sent(&hal, q41, bstate, wcid, 42);
+        let tokts2 = hal.read32(p);
+        assert_ne!(tokts2 & 0x7FFF, tokts1 & 0x7FFF, "generation bit must toggle");
+        assert_eq!((tokts2 & 0x3FFF) as u16, 42);
+
+        // While in-flight at tick 60, active probe age = 30 > last_delay (15).
+        hal.cycles.set(60u32 << STA_Q_TICK_SHIFT);
+        assert_eq!(StaQEngine::delay_ticks(&hal, q41, wcid), 30);
+
+        // Hart 3 completes tok=42 at tick 65 -> delay=35.
+        hal.cycles.set(65u32 << STA_Q_TICK_SHIFT);
+        assert_eq!(StaQEngine::record_done_tok(&hal, q41, bstate, 42), Some(wcid));
+        assert_eq!(hal.read16(p + 4), 35);
+        assert_eq!(StaQEngine::delay_ticks(&hal, q41, wcid), 35);
+    }
+
+    #[test]
+    fn aqm_default_mib13_enables_sta_and_classic_ecn_without_bridge_l4s() {
+        let ctl = mib::parse_aqm_ctl(mib::AQM_DEFAULT_MIB13);
+        assert!(ctl.enabled());
+        assert!(ctl.sta_ecn());
+        assert!(ctl.classic_ecn());
+        assert!(!ctl.bridge_l4s(), "fake BRIDGE_L4S must stay cleared");
+        assert!(!ctl.sta_drop(), "STA_DROP remains opt-in");
     }
 }

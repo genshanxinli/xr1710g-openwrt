@@ -1,0 +1,57 @@
+#!/bin/sh /etc/rc.common
+# Watch procd instance updates and automatically refresh conntrack/fw4 when
+# dae starts or restarts (pid/config mtime change), so stale DIRECT PPE FOE
+# entries do not survive a dae rule reload.
+# Runtime hook: procd instance.update trigger; manual/daemon hook:
+#   /usr/sbin/npu-moonshot-dae-guard hotplug (ACTION=dae-reload) or refresh.
+
+START=99
+USE_PROCD=1
+DAE_GUARD_BIN="${XR_DAE_GUARD_BIN:-/usr/sbin/npu-moonshot-dae-guard}"
+STATE_DIR="${XR_DAE_STATE_DIR:-/var/run/xr-dae-guard}"
+DAE_CONFIG="${XR_DAE_CONFIG:-/etc/dae/config.dae}"
+LOG_TAG="xr-dae-guard"
+
+dae_guard_enabled() {
+	command -v uci >/dev/null 2>&1 || return 1
+	[ "$(uci -q get firewall.@defaults[0].dae_guard 2>/dev/null || true)" = "1" ]
+}
+
+refresh_if_needed() {
+	local pids mtime sig last now last_run
+
+	[ -x "$DAE_GUARD_BIN" ] || return 0
+	dae_guard_enabled || return 0
+	pids="$(pidof dae 2>/dev/null || true)"
+	[ -n "$pids" ] || return 0
+	# Use the first pid to avoid changing signature on thread/children order.
+	pids="${pids%% *}"
+	mtime="$(stat -c %Y "$DAE_CONFIG" 2>/dev/null || echo 0)"
+	sig="$pids:$mtime"
+	last="$(cat "$STATE_DIR/signature" 2>/dev/null || true)"
+	[ "$sig" != "$last" ] || return 0
+	now="$(date +%s 2>/dev/null || echo 0)"
+	last_run="$(cat "$STATE_DIR/last_run" 2>/dev/null || echo 0)"
+	if [ "$now" -gt 0 ] && [ "$last_run" -gt 0 ] && \
+		[ $((now - last_run)) -lt 2 ]; then
+		return 0
+	fi
+	mkdir -p "$STATE_DIR" 2>/dev/null || true
+	printf '%s\n' "$sig" > "$STATE_DIR/signature" 2>/dev/null || true
+	printf '%s\n' "$now" > "$STATE_DIR/last_run" 2>/dev/null || true
+	"$DAE_GUARD_BIN" refresh >/dev/null 2>&1 || true
+	logger -t "$LOG_TAG" "dae start/reload detected; conntrack flushed and fw4 refreshed" 2>/dev/null || true
+}
+
+start_service() {
+	refresh_if_needed
+}
+
+reload_service() {
+	refresh_if_needed
+}
+
+service_triggers() {
+	procd_add_raw_trigger "instance.update" 2500 /etc/init.d/xr-dae-guard reload
+	procd_add_raw_trigger "interface.*" 2500 /etc/init.d/xr-dae-guard reload
+}

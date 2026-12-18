@@ -1,0 +1,118 @@
+#!/bin/sh /etc/rc.common
+# Enforce wired (CPU0-1 = 3) / wireless (CPU2-3 = c) RPS domains after packet
+# steering. UCI network.@globals[0].rps_domain=0 (legacy alias
+# rps_domain_split=0) restores the packet-steering all-core mask (f).
+
+START=27
+USE_PROCD=1
+SYS_NET="${XR_RPS_SYS_NET:-/sys/class/net}"
+LOG_TAG="xr-rps-domain"
+
+log_info() {
+	logger -t "$LOG_TAG" "$@" 2>/dev/null || true
+}
+
+board_supported() {
+	case "${BOARD_NAME:-$(board_name 2>/dev/null || true)}" in
+	gemtek,xr1710g*|gemtek,w1700k*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+rps_domain_enabled() {
+	local alias="" primary="" mode=""
+	if command -v uci >/dev/null 2>&1; then
+		alias="$(uci -q get network.@globals[0].rps_domain_split 2>/dev/null || true)"
+		primary="$(uci -q get network.@globals[0].rps_domain 2>/dev/null || true)"
+		if [ -n "$alias" ]; then
+			mode="$alias"
+		else
+			mode="$primary"
+		fi
+	fi
+	[ -n "$mode" ] || mode="${XR_RPS_DOMAIN:-1}"
+	case "$mode" in
+	0|off|false|no|full|all) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+fallback_full_mask() {
+	local ps=""
+	if command -v uci >/dev/null 2>&1; then
+		ps="$(uci -q get network.@globals[0].packet_steering 2>/dev/null || true)"
+	fi
+	if [ "$ps" = "0" ]; then
+		printf '0'
+	else
+		printf 'f'
+	fi
+}
+
+apply_mask() {
+	local dev="$1" mask="$2" file
+
+	[ -d "$SYS_NET/$dev" ] || return 0
+	for file in "$SYS_NET/$dev"/queues/rx-*/rps_cpus; do
+		[ -e "$file" ] || [ -L "$file" ] || continue
+		printf '%s\n' "$mask" > "$file" 2>/dev/null || true
+	done
+}
+
+apply_rps_domains() {
+	local dev name full_mask
+
+	if rps_domain_enabled; then
+		for dev in cpu lan2 wan; do
+			apply_mask "$dev" "3"
+		done
+		for dev in "$SYS_NET"/phy*-ap*; do
+			[ -d "$dev" ] || continue
+			name="${dev##*/}"
+			case "$name" in
+			*.sta*) continue ;;
+			esac
+			apply_mask "$name" "c"
+		done
+	else
+		full_mask="$(fallback_full_mask)"
+		for dev in cpu lan2 wan; do
+			apply_mask "$dev" "$full_mask"
+		done
+		for dev in "$SYS_NET"/phy*-ap*; do
+			[ -d "$dev" ] || continue
+			name="${dev##*/}"
+			case "$name" in
+			*.sta*) continue ;;
+			esac
+			apply_mask "$name" "$full_mask"
+		done
+	fi
+}
+
+schedule_reapply() {
+	[ "${XR_RPS_NO_BACKGROUND:-0}" = "1" ] && return 0
+	(
+		sleep 2
+		exec 9>"${XR_RPS_LOCK:-/var/run/xr-rps-domain.lock}"
+		flock -n 9 || exit 0
+		apply_rps_domains
+	) </dev/null >/dev/null 2>&1 &
+}
+
+start_service() {
+	board_supported || return 0
+	apply_rps_domains
+	schedule_reapply
+}
+
+reload_service() {
+	start_service
+}
+
+service_triggers() {
+	procd_add_reload_trigger "network"
+	procd_add_reload_trigger "firewall"
+	procd_add_raw_trigger "interface.*" 2500 /etc/init.d/xr-rps-domain reload
+	procd_add_raw_trigger "instance.update" 2500 /etc/init.d/xr-rps-domain reload
+}
