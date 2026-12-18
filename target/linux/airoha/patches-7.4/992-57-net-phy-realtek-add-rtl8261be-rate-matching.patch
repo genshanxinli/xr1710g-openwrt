@@ -1,15 +1,21 @@
 From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
 Subject: [PATCH 992-57] net: phy: realtek: add RTL8261BE rate matching support
 
-Add rtl826x_get_rate_matching() returning RATE_MATCH_PAUSE for USXGMII
-and 10GBASE-R (XFI) host links, register it for the RTL8261BE driver,
-and refresh phydev->rate_matching from rtl826x_read_status().
+Add rtl826x_get_rate_matching() returning RATE_MATCH_PAUSE for 10GBASE-R
+(XFI) host links only, register it for the RTL8261BE driver, and refresh
+phydev->rate_matching from rtl826x_read_status().
+
+USXGMII uses native hardware symbol replication across 100M/1G/2.5G/5G/10G
+and MUST return RATE_MATCH_NONE; returning RATE_MATCH_PAUSE for USXGMII
+causes phylink_link_up() to override speed to SPEED_10000 and program the
+Airoha PCS to 10G (1x replication) on sub-10G links, turning every RX
+frame into an rx_jabber drop.
 
 Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
 ---
 --- a/drivers/net/phy/realtek/realtek_main.c	2026-12-16 23:33:18.108431273 +0800
 +++ b/drivers/net/phy/realtek/realtek_main.c	2026-12-18 12:37:09.513604620 +0800
-@@ -4642,6 +4642,18 @@
+@@ -4642,6 +4642,17 @@
  	return genphy_c45_check_and_restart_aneg(phydev, changed);
  }
  
@@ -17,7 +23,6 @@ Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
 +				     phy_interface_t iface)
 +{
 +	switch (iface) {
-+	case PHY_INTERFACE_MODE_USXGMII:
 +	case PHY_INTERFACE_MODE_10GBASER:
 +		return RATE_MATCH_PAUSE;
 +	default:

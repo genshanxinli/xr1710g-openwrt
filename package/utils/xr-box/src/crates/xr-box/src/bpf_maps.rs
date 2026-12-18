@@ -538,8 +538,17 @@ impl XrFlowTupleKey {
             saddr[i] = u32::from_ne_bytes(b[4 + i * 4..8 + i * 4].try_into().unwrap());
             daddr[i] = u32::from_ne_bytes(b[20 + i * 4..24 + i * 4].try_into().unwrap());
         }
+        // `xr_flow_key.family` in xr1710g_flow_cls.bpf.c stores IP version (4/6),
+        // while Contract B/C (`airoha_ppe_reweight_req` and `xr_host_key`) use
+        // Linux AF_INET (2) / AF_INET6 (10). Normalize here so reweight_batch and
+        // host-isolation lookups match kernel policy.
+        let family = match b[0] {
+            4 | AF_INET => AF_INET,
+            6 | AF_INET6 => AF_INET6,
+            other => return Err(format!("unsupported flow key family {other}")),
+        };
         Ok(Self {
-            family: b[0],
+            family,
             proto: b[1],
             pad: u16::from_ne_bytes(b[2..4].try_into().unwrap()),
             saddr,
@@ -867,6 +876,16 @@ mod tests {
         assert_eq!(size_of::<XrHostStats>(), 64);
         assert_eq!(size_of::<XrFlowMetrics>(), 64);
         assert_eq!(size_of::<XrFlowEvent>(), 192);
+        assert_eq!(size_of::<XrFlowTupleKey>(), 40);
+
+        let mut raw_v4 = [0u8; 40];
+        raw_v4[0] = 4;
+        raw_v4[1] = 17;
+        assert_eq!(XrFlowTupleKey::from_bytes(&raw_v4).unwrap().family, AF_INET);
+        let mut raw_v6 = [0u8; 40];
+        raw_v6[0] = 6;
+        raw_v6[1] = 6;
+        assert_eq!(XrFlowTupleKey::from_bytes(&raw_v6).unwrap().family, AF_INET6);
 
         let cfg = XrAiqosCfg {
             version: 2,

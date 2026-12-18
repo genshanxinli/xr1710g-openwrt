@@ -854,7 +854,9 @@ impl QdmaShaperBackend for QdmaNetlinkBackend {
             return Err(e);
         }
         for ch in HTB_ISOLATION_FIRST_CHAN..=HTB_ISOLATION_LAST_CHAN {
-            let cid = format!("1:{ch}");
+            // Linux `tc` parses classid minor numbers in hexadecimal (`1:a`..`1:18` = ch 10..=24),
+            // matching binary `handle = (HTB_MAJOR << 16) | ch` in `encode_rtm_newtclass_htb()`.
+            let cid = format!("1:{ch:x}");
             if let Err(e) = self.run_tc(&[
                 "class", "replace", "dev", &self.wan_dev, "parent", "1:", "classid", &cid, "htb",
                 "rate", &rate, "ceil", &rate, "quantum", &q,
@@ -920,7 +922,7 @@ impl QdmaShaperBackend for QdmaNetlinkBackend {
         // Restore default mq root + fq_codel leaf qdiscs on hardware TX queues.
         self.run_tc(&["qdisc", "replace", "dev", &self.wan_dev, "root", "handle", "1:", "mq"])?;
         for q in 1u8..=8 {
-            let parent = format!("1:{q}");
+            let parent = format!("1:{q:x}");
             let _ = self.run_tc(&[
                 "qdisc", "replace", "dev", &self.wan_dev, "parent", &parent, "fq_codel",
             ]);
@@ -1049,7 +1051,9 @@ mod tests {
         // Must NOT set NLM_F_CREATE (0x400): modifies pre-created class in place.
         let flags = u16::from_ne_bytes([msg[6], msg[7]]);
         assert_eq!(flags, NLM_F_REQUEST | NLM_F_ACK);
-        // tcmsg handle = 1:12 -> 0x0001_000c, parent = 1:0 -> 0x0001_0000.
+        // tcmsg handle = 1:c -> 0x0001_000c (ch 12), parent = 1:0 -> 0x0001_0000.
+        assert_eq!(format!("1:{HTB_ISOLATION_FIRST_CHAN:x}"), "1:a");
+        assert_eq!(format!("1:{HTB_ISOLATION_LAST_CHAN:x}"), "1:18");
         assert_eq!(i32::from_ne_bytes(msg[20..24].try_into().unwrap()), 3);
         assert_eq!(u32::from_ne_bytes(msg[24..28].try_into().unwrap()), 0x0001_000C);
         assert_eq!(u32::from_ne_bytes(msg[28..32].try_into().unwrap()), 0x0001_0000);

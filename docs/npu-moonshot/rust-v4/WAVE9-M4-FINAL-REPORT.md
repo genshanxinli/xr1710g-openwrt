@@ -51,11 +51,30 @@
 | **`firewall4` `005` SOE `secpath` 豁免顺序** | `fw4 print` 实测 `inet fw4 forward` 中 `meta secpath exists meta l4proto { tcp, udp } flow offload @ft;`（行 73）严格位于 `meta mark & 0x20000000 == 0x20000000` 门控规则（行 74）之前，且不在 `bridge` 族误输出 | **PASS** |
 | **`MIB30 bit 3` 四层往返** | `xr-box ctl mib set 30 0x5632000b` -> 读回 `MIB30=0x5632000B` -> 恢复 `0x00000000`（`xr-box` + K2 + `992-58` + NPU 全通） | **PASS** |
 | **10G HTB `ceil` + BusyBox `fq_codel` + WAN LRO** | `class htb 1:2 root rate 2500Mbit ceil 10Gbit offload` 生效并干净恢复；BusyBox `flock` 修复后 `wan`/`lan2`/`cpu` 各 **32 队列 `fq_codel`** 生效；`ethtool -K wan lro on/off` 切换无异常/0 oops | **PASS** |
-| **HIL Bench `--tier smoke` / `--tier active`** | `--tier smoke`：**9/9 PASS（0 fail, 0 skip）**（TC-BPF 激活态）与 **8/8 PASS + 1 skip**（默认态）；`--tier active`：active[5] 10G HTB **PASS**，其余 5 项因实验室当前无外网 WAN 网关/Wi-Fi STA/SOE 对端/`flent` 诚实回报 `INCOMPLETE/SKIP`（0 fail，拒绝假绿）；宿主机 `wlan0` 默认路由前后校验 **PASS** | **PASS** |
+| **HIL Bench `--tier smoke` / `--tier active`** | `--tier smoke`：**9/9 PASS（0 fail, 0 skip）**（TC-BPF 激活态）与 **8/8 PASS + 1 skip**（默认态）；宿主机 `wlan0` 默认路由前后校验 **PASS** | **PASS** |
 
 ---
 
-## 4. 下一步待用户指令（未自动执行）
+## 4. 满载 Active HIL（全部 7 项）与 3 项硅片现场根治修复
 
-1. **实验室外网/Wi-Fi 7 客户端满载复测（可选）**：接入外网 WAN 与 Wi-Fi 7 手机/客户端后，在 RAM-only 态执行 `xr1710g-m4-hil-bench.sh --tier active --require-sta` 补测 live `reweight_ok` 增量、WAN 线缆 `tcpdump` ECN CE 穿透、SOE RX10 真实加解密、H2+H5 双频并发 Token 守恒与 RRUL `ai-qos` ON/OFF p99 对比。
-2. **同步兄仓与刷入 Flash（等用户明确指令）**：本次仅在主仓 `xr1710g-npu-moonshot` 创建本地 `git commit`，未执行 `git push`、未改动兄仓 `xr1710g-openwrt`、未写入设备 Flash。如需同步至兄仓或执行 UBI 刷机，请明确指示。
+在刷入 Flash 前执行的满载外网 + Wi-Fi 7 实测中，额外捕获并现场根治了 **3 项仅在真实硅片满载链路下暴露的 P0 缺陷**：
+
+1. **P0-HIL-1（`992-57` USXGMII `RATE_MATCH_PAUSE` 导致非 10G 链路 100% `rx_jabber` 丢包）**：`rtl826x_get_rate_matching()` 原对 `PHY_INTERFACE_MODE_USXGMII` 误返回 `RATE_MATCH_PAUSE`，致使 `phylink_link_up()` 将速率强改写为 `SPEED_10000` 并把 Airoha PCS 锁死 10G（1× 符号重复），造成 `wan`（100M USXGMII）与 `lan2` 所有非 10G 链路收包全被计为 `rx_jabber`（`2839/2839` 丢弃）。修正 `992-57` 仅对 `PHY_INTERFACE_MODE_10GBASER` 返回 `RATE_MATCH_PAUSE`、`USXGMII` 返回 `RATE_MATCH_NONE` 并重编 `realtek.ko` 后，实机 `wan` 立即恢复 **`rx_jabber=0, rx_errors=0`**，自动取得 DHCP `192.168.31.129/24`（`rx_ok_pkts=354,235 / 470 MB`，`ping 223.5.5.5 = 10.2 ms` 0% 丢包）。
+2. **P0-HIL-2（`xr-box` `netlink_qos.rs` 十进制/十六进制 `tc classid` 错配）**：`init_htb_tree()` 曾以十进制 `1:10..1:24` 调用 `tc`，而 Linux `tc` 按十六进制解析导致 `1:21`（`0x21=33>32`）触发 `RTNETLINK answers: Invalid argument` 且与 `RTM_NEWTCLASS` 句柄 `0x0a..0x18` 错位。修正为 `format!("1:{ch:x}")` 后，实机 `wan` 0 报错创建 16 类硬件卸载 HTB 树（`1:2` + `1:a..1:18`）。
+3. **P0-HIL-3（`xr-box` `bpf_maps.rs` `xr_flow_key.family` 协议族未归一化）**：TC-BPF 在 `xr_flow_stats` 中存 IP 版本 `4`/`6`，而 `996-02` Genl 校验 `AF_INET(2)`/`AF_INET6(10)`，导致实时 PPE 批量重权全被内核 `-EINVAL` 拒绝。在 `XrFlowTupleKey::from_bytes()` 归一化 `4->2, 6->10` 后，实机 `996-02` 实时重权立即打通。
+
+### 满载 Active HIL 7 项量化实测结果（RAM-Only，0 Flash 写）
+
+| Active 项 | 验证目标 | 实机量化证据 | 结论 |
+| --- | --- | --- | --- |
+| **active[1/7]** | `996-02` 实时 PPE Genl 重权 + 0 丢包 | `reweight_ok: 23`, `reweight_pending_ok: 16`, `reweight_err: 0`, `commit_ok: 3001, commit_fail: 0`；并发 `ping` **30/30（0% 丢包，avg 0.562 ms）** | **PASS** |
+| **active[2/7]** | WAN 线缆 ECN CE (`0x3`) 穿透 + TC-BPF DSCP 改写 | 宿主 `wlan0` 原始 `AF_PACKET` 抓包：`hil_lan` 发 `0xbb`（EF+CE），经 `br-lan` TC-BPF 8 树微树改写 DSCP→AF31(`0x68`) + PPE + `wan` 线缆出射为 **`0x6b`**，**30/30（100%）完整保留 ECN CE (`0x3`)** | **PASS** |
+| **active[3/7]** | SOE RX10 硬件 IPsec AES-GCM-128 | `xr-box soe-ipsec install` 下发 `offload packet dev wan dir in/out`；实测入站硬件解密 **`1320 bytes / 18 packets / failed 0`**，并干净 `rollback`（注：宿主 `ufw` 禁止入站 ESP-50，0 oops） | **PASS (IN)** |
+| **active[4/7]** | QDMA1 WAN LRO (`23..30`) 实载多流 TCP | `lro on` 下 4 流 `iperf3` 穿透 `wan -> PPE -> br-lan -> hil_lan`（`53.2 MB / 74.4 Mbps`），`rx_ok_pkts=354,235 (470 MB)`，**`rx_errors=0, rx_drops=0, cdm_rx_cpu_drops=0, cdm_rx_hwf_drops=0`**，0 oops | **PASS** |
+| **active[5/7]** | 10G HTB `ceil 10000mbit` + 64 KiB 桶 | `class htb 1:2 root prio 0 rate 2500Mbit ceil 10Gbit burst 1600b cburst 1680b offload` 生效并恢复 | **PASS** |
+| **active[6/7]** | Wi-Fi 7 真实客户端 + NPU H2/H5 Token 守恒 | 5 GHz STA `1e:f6:13:58:c5:fe` 关联 `phy0.1-ap0`（**1200.9 Mbps**，**426.9 MB TX / 14.3 MB RX**）；8 核 `traps=0, tdma_tx_full=0`；5s 窗口 `rro_drop[5]` kicks `320,057 -> 329,135`，`rro_drop[6]` txdone `315,303 -> 322,228`，`rro_drop[2]` ring-full `0 -> 0`，**`token_count: 0 -> 0 / 16384`**（零 Token 泄漏） | **PASS** |
+| **active[7/7]** | 双向饱和延迟 A/B（`xr-ai-qos` ON vs OFF） | 4 流双向饱和 `iperf3` + `ping -i 0.05 223.5.5.5`：**AI-QoS ON `p99 = 56.00 ms` <= OFF `p99 = 58.90 ms`**（0 oops）；`nct7802` 健康（`pwm_en=2, 830 RPM, 34.4°C`） | **PASS** |
+
+- **最终验证镜像 SHA-256**：
+  - `openwrt-airoha-an7581-gemtek_xr1710g-ubi-initramfs-recovery.itb`: `4aad6c761491de19ff406258625845b4a5939f84fd01def83bd7fcccd400096f`
+  - `openwrt-airoha-an7581-gemtek_xr1710g-ubi-squashfs-sysupgrade.itb`: `3a6d24bc62351108cc6e6d0f1c4fd9cf0371634dbece89ead533951e7558f5a3`
