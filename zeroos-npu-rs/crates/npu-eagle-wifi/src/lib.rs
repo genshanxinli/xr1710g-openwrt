@@ -22,8 +22,9 @@ pub mod hart3_ec3l;
 pub mod hart4_erfl;
 
 pub use bufid::{
-    MsduPgPool, RxBufIdPool, TxTokenPool, MSDU_PG_COUNT, MSDU_PG_SIZE, RX_BUFID_COUNT,
-    TX_JUMBO_COUNT, TX_JUMBO_FIRST, TX_JUMBO_PAIRS, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW,
+    MsduPgPool, RxBufIdPool, TxTokenElasticPool, TxTokenPool, MSDU_PG_COUNT, MSDU_PG_SIZE,
+    RX_BUFID_COUNT, TX_CENTRAL_SLOTS, TX_ELASTIC_MAGIC, TX_ELASTIC_TOTAL_BYTES, TX_JUMBO_COUNT,
+    TX_JUMBO_FIRST, TX_JUMBO_PAIRS, TX_Q_MASK, TX_Q_SLOTS, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW,
     TX_TOKEN_TERM,
 };
 pub use emlsr::{
@@ -80,11 +81,37 @@ pub fn mirror_live_tx_cidx(tx_cidx: [u32; 2]) {
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
+/// Publish a single band's live TX ring CPU index (single-writer: Hart 2 -> band 0, Hart 5 -> band 1).
+#[inline(always)]
+pub fn mirror_live_tx_cidx_band(band: usize, cidx: u32) {
+    if band < 2 {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        LIVE_TX_CIDX[band].store(cidx, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
 /// Reset the shared live TX ring CPU index mirror to `[0, 0]`.
 #[inline(always)]
 pub fn reset_live_tx_cidx() {
     core::sync::atomic::fence(Ordering::SeqCst);
     mirror_live_tx_cidx([0, 0]);
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Data SRAM scalar tracking currently armed eMLSR WCID slots.
+/// When `0`, Hart 2 / Hart 5 / Hart 3 bypass eMLSR lookups with zero uncached DRAM reads.
+static EMLSR_ARMED_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[inline(always)]
+pub fn emlsr_armed_count() -> u32 {
+    EMLSR_ARMED_COUNT.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+pub fn set_emlsr_armed_count(n: u32) {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    EMLSR_ARMED_COUNT.store(n, Ordering::Relaxed);
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 

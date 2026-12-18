@@ -1,10 +1,11 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# XR1710G Stage U1 cgroup2 unified hierarchy & slice setup (fixes Review A7).
-# Creates ctl.slice (xr-npud), obs.slice (telemetry), wifi-ctl.slice (hostapd on
-# CPU0-1) and sys-ctl.slice (dnsmasq/ntpd/uhttpd on CPU0), enables cpuset, and
-# reports RSS + CPU-s/s metrics for G10.
+# XR1710G Wave 9 cgroup2 unified hierarchy & slice setup.
+# - ctl.slice: xr-npud (fused single-writer MIB13 + optional AI QoS), cpuset 0-1
+# - obs.slice: passive observers (airoha-fan-monitor, xr1710g-flowsense-ringbuf), cpuset 0
+# - wifi-ctl.slice: hostapd on CPU0-1 (protects CPU2 Wi-Fi IRQ core)
+# - sys-ctl.slice: dnsmasq/ntpd/uhttpd on CPU0
 
 START=15
 STOP=90
@@ -15,7 +16,7 @@ EXTRA_HELP="        selfcheck    Verify cgroup2 mount, controllers, quotas, and 
         metrics      Sample xr-npud RSS (MiB/KiB) and CPU-s/s from ctl.slice
         cpustats     Sample total ARM u_cp and idle i_task_pct over window
         attach_npud  Move running xr-npud PID(s) into ctl.slice
-        attach_services Move hostapd/dnsmasq/ntpd/uhttpd into wifi-ctl/sys-ctl slices"
+        attach_services Move hostapd/dnsmasq/ntpd/uhttpd/fan/flowsense into slices"
 
 CGROUP_ROOT="${XR_CGROUP_ROOT:-/sys/fs/cgroup}"
 CTL_SLICE="$CGROUP_ROOT/ctl.slice"
@@ -27,6 +28,24 @@ LOG_TAG="xr-cgroup2"
 log_info() {
 	logger -t "$LOG_TAG" "$@" 2>/dev/null || true
 	echo "$LOG_TAG: $*"
+}
+
+valid_ifname() {
+	case "$1" in
+	""|.|..|-*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-]*)
+		return 1
+		;;
+	esac
+	[ "${#1}" -le 15 ] || return 1
+	return 0
+}
+
+valid_uint() {
+	case "$1" in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 100000 ] 2>/dev/null || return 1
+	return 0
 }
 
 ensure_cgroup2_mounted() {
@@ -61,15 +80,19 @@ enable_controllers() {
 setup_slices() {
 	mkdir -p "$CTL_SLICE" "$OBS_SLICE" "$WIFI_CTL_SLICE" "$SYS_CTL_SLICE"
 
-	# ctl.slice: xr-npud control plane (weight 300, 1.5 cores burst cap)
+	# ctl.slice: xr-npud control plane (weight 300, 1.5 cores burst, pinned CPU0-1 off CPU2 Wi-Fi)
 	[ -w "$CTL_SLICE/cpu.weight" ] && printf '300\n' > "$CTL_SLICE/cpu.weight" 2>/dev/null || true
 	[ -w "$CTL_SLICE/cpu.max" ] && printf '150000 100000\n' > "$CTL_SLICE/cpu.max" 2>/dev/null || true
 	[ -w "$CTL_SLICE/memory.high" ] && printf '16777216\n' > "$CTL_SLICE/memory.high" 2>/dev/null || true
 	[ -w "$CTL_SLICE/pids.max" ] && printf '64\n' > "$CTL_SLICE/pids.max" 2>/dev/null || true
+	[ -w "$CTL_SLICE/cpuset.mems" ] && printf '0\n' > "$CTL_SLICE/cpuset.mems" 2>/dev/null || true
+	[ -w "$CTL_SLICE/cpuset.cpus" ] && printf '0-1\n' > "$CTL_SLICE/cpuset.cpus" 2>/dev/null || true
 
-	# obs.slice: passive observers / telemetry (0.25 core cap)
+	# obs.slice: passive observers / telemetry (0.25 core cap, CPU0 only)
 	[ -w "$OBS_SLICE/cpu.max" ] && printf '25000 100000\n' > "$OBS_SLICE/cpu.max" 2>/dev/null || true
 	[ -w "$OBS_SLICE/pids.max" ] && printf '32\n' > "$OBS_SLICE/pids.max" 2>/dev/null || true
+	[ -w "$OBS_SLICE/cpuset.mems" ] && printf '0\n' > "$OBS_SLICE/cpuset.mems" 2>/dev/null || true
+	[ -w "$OBS_SLICE/cpuset.cpus" ] && printf '0\n' > "$OBS_SLICE/cpuset.cpus" 2>/dev/null || true
 
 	# wifi-ctl.slice: hostapd control plane (weight 200, CPUs 0-1)
 	[ -w "$WIFI_CTL_SLICE/cpu.weight" ] && printf '200\n' > "$WIFI_CTL_SLICE/cpu.weight" 2>/dev/null || true
@@ -115,9 +138,12 @@ attach_by_name() {
 attach_services() {
 	attach_by_name "$WIFI_CTL_SLICE" hostapd
 	attach_by_name "$SYS_CTL_SLICE" dnsmasq ntpd uhttpd
+	attach_by_name "$OBS_SLICE" airoha-fan-monitor xr1710g-flowsense-ringbuf
 }
 
 start_service() {
+	local ai_en ai_mode ai_dry ai_gate wan_dev wan_up wan_down ppe_genl qdma_en aqm_en
+
 	ensure_cgroup2_mounted || return 1
 	enable_controllers
 	setup_slices
@@ -125,26 +151,63 @@ start_service() {
 	attach_services
 
 	if [ -x /usr/sbin/xr-npud ]; then
+		ai_en=0
+		ai_mode="fused"
+		ai_dry=1
+		ai_gate=0
+		wan_dev="wan"
+		wan_up="1000"
+		wan_down="2500"
+		ppe_genl=1
+		qdma_en=1
+		aqm_en=1
+		if command -v uci >/dev/null 2>&1; then
+			ai_en="$(uci -q get xr-ai-qos.@global[0].enabled 2>/dev/null || echo 0)"
+			ai_mode="$(uci -q get xr-ai-qos.@global[0].mode 2>/dev/null || echo fused)"
+			ai_dry="$(uci -q get xr-ai-qos.@global[0].dry_run 2>/dev/null || echo 1)"
+			ai_gate="$(uci -q get xr-ai-qos.@global[0].ai_qos_gate 2>/dev/null || echo 0)"
+			wan_dev="$(uci -q get xr-ai-qos.@global[0].wan_dev 2>/dev/null || echo wan)"
+			wan_up="$(uci -q get xr-ai-qos.@global[0].wan_up_mbit 2>/dev/null || echo 1000)"
+			wan_down="$(uci -q get xr-ai-qos.@global[0].wan_down_mbit 2>/dev/null || echo 2500)"
+			ppe_genl="$(uci -q get xr-ai-qos.@global[0].ppe_genl 2>/dev/null || echo 1)"
+			qdma_en="$(uci -q get xr-ai-qos.@global[0].qdma_shaping 2>/dev/null || echo 1)"
+			aqm_en="$(uci -q get xr-ai-qos.@global[0].npu_aqm_dynamic 2>/dev/null || echo 1)"
+		fi
+
 		procd_open_instance xr-npud
-		# Self-attach into ctl.slice before exec so every procd respawn stays confined
-		procd_set_param command /bin/sh -c \
-			"echo \$\$ > '$CTL_SLICE/cgroup.procs' 2>/dev/null || true; exec /usr/sbin/xr-npud"
+		# Self-attach into ctl.slice before exec via positional args (zero shell injection).
+		# Respect /var/run/xr-ai-qos/stopped so `/etc/init.d/xr-ai-qos stop` cleanly drops --ai-qos.
+		if [ "$ai_en" = "1" ] && [ "$ai_mode" != "standalone" ] && [ ! -f /var/run/xr-ai-qos/stopped ]; then
+			valid_ifname "$wan_dev" || wan_dev="wan"
+			valid_uint "$wan_up" || wan_up="1000"
+			valid_uint "$wan_down" || wan_down="2500"
+			procd_set_param command /bin/sh -c \
+				'echo $$ > "$1/cgroup.procs" 2>/dev/null || true; shift; exec "$@"' \
+				_ "$CTL_SLICE" /usr/sbin/xr-npud --ai-qos \
+				--wan-dev "$wan_dev" --wan-up-mbit "$wan_up" --wan-down-mbit "$wan_down"
+			[ "$ai_dry" = "1" ] && procd_append_param command --ai-qos-dry-run
+			[ "$ai_gate" = "1" ] && procd_append_param command --ai-qos-gate
+			[ "$ppe_genl" = "0" ] && procd_append_param command --no-ppe-genl
+			[ "$qdma_en" = "0" ] && procd_append_param command --no-qdma-shaping
+			[ "$aqm_en" = "0" ] && procd_append_param command --no-npu-aqm
+		else
+			procd_set_param command /bin/sh -c \
+				'echo $$ > "$1/cgroup.procs" 2>/dev/null || true; shift; exec "$@"' \
+				_ "$CTL_SLICE" /usr/sbin/xr-npud
+		fi
 		procd_set_param respawn 30 5 0
 		procd_close_instance
 	fi
 }
 
 service_triggers() {
-	# Late-arriving daemons (wpad/dnsmasq/uhttpd/ntpd) trigger instance.update
-	# or interface.* after their own init scripts run; attach them without
-	# reloading xr-npud.
 	procd_add_raw_trigger "interface.*" 2500 /etc/init.d/xr-cgroup2 attach_services
 	procd_add_raw_trigger "instance.update" 2500 /etc/init.d/xr-cgroup2 attach_services
 	procd_add_raw_trigger "config.change" 2500 /etc/init.d/xr-cgroup2 attach_services
 }
 
 selfcheck() {
-	local rc=0 sub ctl_w ctl_m obs_m wifi_w wifi_cpus sys_cpus npud_pids pid
+	local rc=0 sub ctl_w ctl_m ctl_cpus obs_m obs_cpus wifi_w wifi_cpus sys_cpus npud_pids pid
 	if [ ! -f "$CGROUP_ROOT/cgroup.controllers" ]; then
 		echo "FAIL: cgroup2 not mounted at $CGROUP_ROOT"
 		return 1
@@ -167,14 +230,18 @@ selfcheck() {
 
 	ctl_w="$(cat "$CTL_SLICE/cpu.weight" 2>/dev/null || echo n/a)"
 	ctl_m="$(cat "$CTL_SLICE/cpu.max" 2>/dev/null || echo n/a)"
+	ctl_cpus="$(cat "$CTL_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
 	obs_m="$(cat "$OBS_SLICE/cpu.max" 2>/dev/null || echo n/a)"
+	obs_cpus="$(cat "$OBS_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
 	wifi_w="$(cat "$WIFI_CTL_SLICE/cpu.weight" 2>/dev/null || echo n/a)"
 	wifi_cpus="$(cat "$WIFI_CTL_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
 	sys_cpus="$(cat "$SYS_CTL_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
 
 	[ "$ctl_w" = "300" ] && echo "PASS: ctl.slice cpu.weight=300" || { echo "FAIL: ctl.slice cpu.weight=$ctl_w (expected 300)"; rc=1; }
 	[ "$ctl_m" = "150000 100000" ] && echo "PASS: ctl.slice cpu.max=150000 100000" || { echo "FAIL: ctl.slice cpu.max=$ctl_m (expected 150000 100000)"; rc=1; }
+	[ "$ctl_cpus" = "0-1" ] && echo "PASS: ctl.slice cpuset.cpus=0-1" || { echo "FAIL: ctl.slice cpuset.cpus=$ctl_cpus (expected 0-1)"; rc=1; }
 	[ "$obs_m" = "25000 100000" ] && echo "PASS: obs.slice cpu.max=25000 100000" || { echo "FAIL: obs.slice cpu.max=$obs_m (expected 25000 100000)"; rc=1; }
+	[ "$obs_cpus" = "0" ] && echo "PASS: obs.slice cpuset.cpus=0" || { echo "FAIL: obs.slice cpuset.cpus=$obs_cpus (expected 0)"; rc=1; }
 	[ "$wifi_w" = "200" ] && echo "PASS: wifi-ctl.slice cpu.weight=200" || { echo "FAIL: wifi-ctl.slice cpu.weight=$wifi_w (expected 200)"; rc=1; }
 	[ "$wifi_cpus" = "0-1" ] && echo "PASS: wifi-ctl.slice cpuset.cpus=0-1" || { echo "FAIL: wifi-ctl.slice cpuset.cpus=$wifi_cpus (expected 0-1)"; rc=1; }
 	[ "$sys_cpus" = "0" ] && echo "PASS: sys-ctl.slice cpuset.cpus=0" || { echo "FAIL: sys-ctl.slice cpuset.cpus=$sys_cpus (expected 0)"; rc=1; }

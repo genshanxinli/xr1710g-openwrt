@@ -16,14 +16,21 @@
 //!   once per batch and `DIDX` is cached in `dma_idx[band]`, only refreshed when cached
 //!   ring room drops below `EAGLE_TX_RING_ROOM`.
 
-use npu_hal_iface::{CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps};
+use npu_hal_iface::{
+    dma_copy_ch, regs, CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps,
+};
 use npu_qos_aqm::{AqmCtl, StaQEngine, StaQMode};
 
-use crate::bufid::TxTokenPool;
+use crate::bufid::{TxTokenElasticPool, TxTokenPool};
 use crate::emlsr::{
     emlsr_flags, entry_off, EmlsrRoute, EmlsrTable, EMLSR_META_BAND_MASK, EMLSR_META_BAND_SHIFT,
     WCID_SLOT_INVALID,
 };
+
+/// `MIB30` (`NPU_MIB_V2_EXT`) magic and bit 3 opt-in flag for `WDMA_QOS` (`w0[28:26]`)
+/// DSCP remarking (RFC 1624 incremental IPv4 checksum / IPv6 TC, preserving 2-bit ECN).
+pub const MIB30_V2_MAGIC: u32 = 0x5632;
+pub const MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK: u32 = 1 << 3;
 
 /// MT7996 TX ring sizes (power of 2) and masks.
 pub const EAGLE_TX_RING0_SIZE: u32 = 1_024;
@@ -81,15 +88,15 @@ pub struct EtxfConfig {
     pub hif_base: HifMmioBase,
     /// Offsets from `hif_base` to Band 0 / Band 1 TX ring register blocks (`+0x08 CIDX`, `+0x0C DIDX`).
     pub tx_ring_reg_off: [u32; 2],
-    /// DRAM bases of Band 0 (`512 × 16 B`) & Band 1 (`1024 × 16 B`) TX descriptor rings.
+    /// Buffer SRAM (`type 1`) bases of Band 0 (`1024 × 16 B`) & Band 1 (`1024 × 16 B`) TX descriptor rings.
     pub tx_ring_desc_base: [u32; 2],
-    /// DRAM bases of Band 0 (`512 × 256 B`) & Band 1 (`1024 × 256 B`) fast-path TXD spaces
+    /// DRAM bases of Band 0 (`1024 × 256 B`) & Band 1 (`1024 × 256 B`) fast-path TXD spaces
     /// (`npu_wifi_eagle_dp.c`: `eagle_tx_buf_space_pg[band]`, indexed by `cpu << 8`).
     pub tx_buf_space_pg: [u32; 2],
-    /// DRAM bases of Band 0 (`512 × 256 B`) & Band 1 (`1024 × 256 B`) host-TX TXD spaces
+    /// DRAM bases of Band 0 (`1024 × 256 B`) & Band 1 (`1024 × 256 B`) host-TX TXD spaces
     /// (`npu_wifi_eagle.c`: `eagle_txd_space[band]`, indexed by `cpu << 8`).
     pub txd_space: [u32; 2],
-    /// DRAM bases of TDMA RX descriptor rings 0 & 1 (`1024 × 32 B` each).
+    /// Buffer SRAM (`type 133`) bases of TDMA RX descriptor rings 0 & 1 (`1024 × 32 B` each).
     pub tdma_rx_desc_base: [u32; 2],
     /// MMIO bases of TDMA RX ring registers (`TDMA_RX_BASE_PTR0`, `TDMA_RX_BASE_PTR1`).
     pub tdma_rx_reg_base: [u32; 2],
@@ -99,17 +106,17 @@ pub struct EtxfConfig {
     pub tx_pkt_buf_base: u32,
     /// Compact 24 KiB STA-QLimit / AQM (`type 41`) base (`0` disables).
     pub sta_q41_base: u32,
-    /// Type 28 token-to-WCID overlay base (`13312 × u16`).
+    /// Type 28 token-to-WCID overlay base (`8,192 × u16`).
     pub buf_state_base: u32,
     /// AQM operating mode (`FrameLimit`, `DelayLimit`, `Hybrid`).
     pub aqm_mode: StaQMode,
     /// Shared eMLSR lookup table (`0x441A_5000` / `0x441A_7000`).
     pub emlsr: EmlsrTable,
-    /// TX token pool (`13,312` tokens).
+    /// TX token pool (`8,192` tokens; Buffer SRAM `type 18` elastic SPSC layout `"TPE2"` in Wave 9).
     pub token_pool: TxTokenPool,
 }
 
-/// Cumulative counters for Hart2 `ETXF`.
+/// Cumulative counters for Hart2 / Hart5 `ETXF`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct EtxfStats {
     pub host_tx_sent: u32,
@@ -118,6 +125,8 @@ pub struct EtxfStats {
     pub token_empty: u32,
     pub emlsr_paused: u32,
     pub emlsr_rerouted: u32,
+    pub band_mismatch: u32,
+    pub wdma_dscp_remarked: u32,
     pub aqm_dropped: u32,
     pub aqm_ecn_marked: u32,
     pub dma_addr_rejects: u32,
@@ -125,20 +134,18 @@ pub struct EtxfStats {
     pub kicks: u32,
 }
 
-/// Compact 28 B per-batch scratchpad keeping `poll_batch` (in `.text.hot`) free of register spills.
+/// Compact 12 B per-batch scratchpad keeping `poll_band_batch` (in `.text.hot`) free of register spills.
 #[repr(C)]
 struct TdmaBatch {
-    tokens: [u16; TDMA_TX_TOKEN_BATCH],
     last_inv_line: u32,
     last_non_emlsr_wcid: u16,
-    tok_avail: u8,
-    tok_pos: u8,
     /// 0 = probe coherent cached alias on first frame, 1 = coherent cached DRAM (AN7581),
     /// 2 = uncached fallback (non-DRAM or non-aliased host mock).
     td_mode: u8,
     touched_mask: u8,
     batch_cnt: u8,
-    _pad: u8,
+    wdma_dscp_remark: u8,
+    _pad: [u8; 2],
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -149,7 +156,7 @@ enum FrameOutcome {
     Stop = 2,
 }
 
-/// Runtime state of Hart2 `ETXF` (fits cleanly in registers / local SRAM).
+/// Runtime state of Hart2 / Hart5 `ETXF` (per-core private state, zero cross-core sharing).
 #[derive(Copy, Clone, Debug)]
 pub struct EtxfState {
     /// Software producer index (`CIDX`) for Band 0 & Band 1 TX rings.
@@ -165,6 +172,10 @@ pub struct EtxfState {
     /// Persisted TDMA cached-alias probe state per ring (`0 = unprobed`, `1 = coherent cached DRAM`,
     /// `2 = uncached fallback`), avoiding per-batch re-probing overhead.
     tdma_cached_mode: [u8; 2],
+    /// Per-hart private 8-token SPSC consumer cache (never written back to `TAIL_OFF` at batch end).
+    tok_cache: [u16; TDMA_TX_TOKEN_BATCH],
+    tok_pos: u8,
+    tok_avail: u8,
     /// Cumulative statistics.
     pub stats: EtxfStats,
 }
@@ -179,6 +190,9 @@ impl EtxfState {
             stage_ridx: [0, 0],
             sta_q: StaQEngine::new(rng_seed),
             tdma_cached_mode: [0, 0],
+            tok_cache: [0; TDMA_TX_TOKEN_BATCH],
+            tok_pos: 0,
+            tok_avail: 0,
             stats: EtxfStats {
                 host_tx_sent: 0,
                 tdma_tx_sent: 0,
@@ -186,6 +200,8 @@ impl EtxfState {
                 token_empty: 0,
                 emlsr_paused: 0,
                 emlsr_rerouted: 0,
+                band_mismatch: 0,
+                wdma_dscp_remarked: 0,
                 aqm_dropped: 0,
                 aqm_ecn_marked: 0,
                 dma_addr_rejects: 0,
@@ -193,6 +209,47 @@ impl EtxfState {
                 kicks: 0,
             },
         }
+    }
+
+    /// Drop any locally cached TX tokens (must be called by Hart 0 after quiescing
+    /// Harts 1..=5 and before `TxTokenElasticPool::init_elastic_excluding_bitset` on L1 SER).
+    #[inline(always)]
+    pub fn clear_tok_cache(&mut self) {
+        self.tok_pos = 0;
+        self.tok_avail = 0;
+    }
+
+    /// Number of tokens currently buffered in this hart's private `tok_cache`.
+    #[inline(always)]
+    pub const fn tok_cache_len(&self) -> usize {
+        (self.tok_avail as usize).saturating_sub(self.tok_pos as usize)
+    }
+
+    /// Return all unused tokens held in this hart's private `tok_cache` back to the shared
+    /// pool and clear the cache. Must only be called by Hart 0 while Harts 1..=5 are
+    /// quiesced (e.g. before a stop/reinit/reset) so pause/resume or reset paths never
+    /// silently lose the up-to-7 cached tokens per band.
+    pub fn return_tok_cache_to_pool<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        pool: TxTokenPool,
+    ) -> usize {
+        let pos = self.tok_pos as usize;
+        let avail = self.tok_avail as usize;
+        let mut returned = 0usize;
+        if pos < avail {
+            if let Some(unused) = self.tok_cache.get(pos..avail) {
+                let elastic = TxTokenElasticPool::from_legacy(pool);
+                if elastic.is_elastic(hal) {
+                    returned = elastic.h3_push_central_batch(hal, unused);
+                } else {
+                    returned = pool.free_batch_fenced(hal, unused);
+                }
+            }
+        }
+        self.tok_pos = 0;
+        self.tok_avail = 0;
+        returned
     }
 
     #[inline(always)]
@@ -295,6 +352,31 @@ impl EtxfState {
 
     #[cold]
     #[inline(never)]
+    fn emlsr_route_slot_no_reroute_slow<H: MmioOps>(
+        hal: &H,
+        table: &EmlsrTable,
+        slot: u8,
+    ) -> EmlsrRoute {
+        let base = table.slot_addr(slot);
+        let ctl = hal.read32(base.wrapping_add(entry_off::HOST_CTL));
+        if (ctl & (emlsr_flags::ARMED | emlsr_flags::EMLSR))
+            != (emlsr_flags::ARMED | emlsr_flags::EMLSR)
+        {
+            return EmlsrRoute::Pass;
+        }
+        // Wave 9 single-authority eMLSR: Host `mt7996_net_fill_forward_path()` switches
+        // to the healthy sibling `(wdma_idx, wcid, bss)`. NPU datapath NEVER cross-band
+        // reroutes; pause on EXPECT_PAUSE | PENDING | REQUEST_REROUTE.
+        if (ctl & (emlsr_flags::EXPECT_PAUSE | emlsr_flags::PENDING | emlsr_flags::REQUEST_REROUTE))
+            != 0
+        {
+            return EmlsrRoute::Pause { slot };
+        }
+        EmlsrRoute::Pass
+    }
+
+    #[cold]
+    #[inline(never)]
     fn emlsr_route_slot_slow<H: MmioOps>(hal: &H, table: &EmlsrTable, slot: u8) -> EmlsrRoute {
         let base = table.slot_addr(slot);
         let ctl = hal.read32(base.wrapping_add(entry_off::HOST_CTL));
@@ -322,6 +404,131 @@ impl EtxfState {
         hal.write32(addr, v.wrapping_add(1));
     }
 
+    #[inline(always)]
+    fn mib30_wdma_dscp_remark_enabled<H: MmioOps>(hal: &H) -> bool {
+        let v = hal.read32(regs::NPU_MIB_V2_EXT);
+        (v >> 16) == MIB30_V2_MAGIC && (v & MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK) != 0
+    }
+
+    #[inline(always)]
+    const fn wdma_qos_to_dscp(wdma_qos: u8) -> u8 {
+        // Branch-free byte-packed lookup (q 0..7 -> DSCP high 6 bits):
+        // 0->0(CS0), 1->0(CS0), 2->18(AF21), 3->26(AF31),
+        // 4->32(CS4), 5->40(CS5), 6->34(AF41), 7->46(EF).
+        // Deliberately avoids any `match`/dense-switch table that LLVM lowers to an
+        // indirect `jr` jump table on RV32 (`hot_div/rem` gate treats indirect `jr` as
+        // an unresolved division helper).
+        let q = (wdma_qos & 0x7) as u32;
+        let lo = (18u32 << 16) | (26u32 << 24);
+        let hi = 32u32 | (40u32 << 8) | (34u32 << 16) | (46u32 << 24);
+        let word = if (q & 4) == 0 { lo } else { hi };
+        ((word >> ((q & 3) << 3)) & 0xFF) as u8
+    }
+
+    /// Lightweight, zero-`unsafe` RFC 1624 incremental IPv4 checksum / IPv6 TC DSCP
+    /// remarking driven by `WDMA_QOS` (`w0[28:26]`) when `MIB30` bit 3 is enabled.
+    /// Strictly preserves the low 2-bit ECN field and bounds-checks EtherType & packet length.
+    #[cold]
+    #[inline(never)]
+    pub fn remark_dscp_from_wdma_qos<H: MmioOps>(
+        hal: &H,
+        pkt_uncached: u32,
+        pkt_len: u32,
+        wdma_qos: u8,
+    ) -> bool {
+        let q = wdma_qos & 0x7;
+        if q == 0 || pkt_uncached == 0 || pkt_len < 34 {
+            return false;
+        }
+        let mut off = 12u32;
+        let mut vlans = 0u8;
+        let mut ethertype: u16;
+        loop {
+            if off.wrapping_add(2) > pkt_len {
+                return false;
+            }
+            let hi = hal.read8(pkt_uncached.wrapping_add(off)) as u16;
+            let lo = hal.read8(pkt_uncached.wrapping_add(off.wrapping_add(1))) as u16;
+            ethertype = (hi << 8) | lo;
+            off = off.wrapping_add(2);
+            if (ethertype == 0x8100 || ethertype == 0x88A8 || ethertype == 0x884C) && vlans < 4 {
+                off = off.wrapping_add(2);
+                vlans += 1;
+                continue;
+            }
+            break;
+        }
+        if ethertype == 0x8864 {
+            if off.wrapping_add(8) > pkt_len {
+                return false;
+            }
+            let p_hi = hal.read8(pkt_uncached.wrapping_add(off.wrapping_add(6))) as u16;
+            let p_lo = hal.read8(pkt_uncached.wrapping_add(off.wrapping_add(7))) as u16;
+            let ppp_proto = (p_hi << 8) | p_lo;
+            off = off.wrapping_add(8);
+            ethertype = if ppp_proto == 0x0021 {
+                0x0800
+            } else if ppp_proto == 0x0057 {
+                0x86DD
+            } else {
+                return false;
+            };
+        }
+        let new_dscp = Self::wdma_qos_to_dscp(q);
+        if ethertype == 0x0800 {
+            if off.wrapping_add(20) > pkt_len {
+                return false;
+            }
+            let ver_ihl = hal.read8(pkt_uncached.wrapping_add(off));
+            let ihl_bytes = ((ver_ihl & 0x0F) as u32) << 2;
+            if (ver_ihl >> 4) != 4 || ihl_bytes < 20 || off.wrapping_add(ihl_bytes) > pkt_len {
+                return false;
+            }
+            let tos_addr = pkt_uncached.wrapping_add(off.wrapping_add(1));
+            let old_tos = hal.read8(tos_addr);
+            let new_tos = (new_dscp << 2) | (old_tos & 0x03);
+            if new_tos == old_tos {
+                return false;
+            }
+            let csum_addr = pkt_uncached.wrapping_add(off.wrapping_add(10));
+            let old_csum = ((hal.read8(csum_addr) as u16) << 8)
+                | (hal.read8(csum_addr.wrapping_add(1)) as u16);
+            let old_w0 = ((ver_ihl as u16) << 8) | (old_tos as u16);
+            let new_w0 = ((ver_ihl as u16) << 8) | (new_tos as u16);
+            // RFC 1624 Eq. (3): HC' = ~(~HC + ~m + m')
+            let mut sum =
+                ((!old_csum) as u32) + ((!old_w0) as u32) + (new_w0 as u32);
+            sum = (sum & 0xFFFF) + (sum >> 16);
+            sum = (sum & 0xFFFF) + (sum >> 16);
+            let new_csum = !(sum as u16);
+            hal.write8(tos_addr, new_tos);
+            hal.write8(csum_addr, (new_csum >> 8) as u8);
+            hal.write8(csum_addr.wrapping_add(1), new_csum as u8);
+            return true;
+        }
+        if ethertype == 0x86DD {
+            if off.wrapping_add(40) > pkt_len {
+                return false;
+            }
+            let b0_addr = pkt_uncached.wrapping_add(off);
+            let b1_addr = b0_addr.wrapping_add(1);
+            let b0 = hal.read8(b0_addr);
+            if (b0 >> 4) != 6 {
+                return false;
+            }
+            let b1 = hal.read8(b1_addr);
+            let old_tc = ((b0 & 0x0F) << 4) | (b1 >> 4);
+            let new_tc = (new_dscp << 2) | (old_tc & 0x03);
+            if new_tc == old_tc {
+                return false;
+            }
+            hal.write8(b0_addr, (b0 & 0xF0) | (new_tc >> 4));
+            hal.write8(b1_addr, ((new_tc & 0x0F) << 4) | (b1 & 0x0F));
+            return true;
+        }
+        false
+    }
+
     #[cold]
     #[inline(never)]
     fn on_tx_ring_fill_fail(&mut self, band: usize) {
@@ -331,22 +538,6 @@ impl EtxfState {
         // `ensure_tx_room()` is forced to re-read hardware DIDX.
         let mask = Self::band_mask(b);
         self.tx_dma_cached[b] = self.tx_cidx[b].wrapping_sub(mask);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn return_unused_tokens<H: MmioOps + CacheOps + HwMutexOps>(
-        hal: &H,
-        cfg: &EtxfConfig,
-        tokens: &[u16; TDMA_TX_TOKEN_BATCH],
-        tok_pos: usize,
-        tok_avail: usize,
-    ) {
-        if let Some(rem) = tokens.get(tok_pos..tok_avail) {
-            if !rem.is_empty() {
-                cfg.token_pool.free_batch_fenced(hal, rem);
-            }
-        }
     }
 
     #[cold]
@@ -498,11 +689,33 @@ impl EtxfState {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn tx_ring_push_host_txd<H: MmioOps + CacheOps + CycleCounter + DmaRingOps>(
         &mut self,
         hal: &H,
         cfg: &EtxfConfig,
         band: usize,
+        stage_txd_phys: u32,
+        pkt_buf: u32,
+        pkt_len: u32,
+        tok: u16,
+    ) -> bool {
+        let dma_ch = if (band & 1) == 0 {
+            dma_copy_ch::TX_BAND0
+        } else {
+            dma_copy_ch::TX_BAND1
+        };
+        self.tx_ring_push_host_txd_ch(hal, cfg, band, dma_ch, stage_txd_phys, pkt_buf, pkt_len, tok)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn tx_ring_push_host_txd_ch<H: MmioOps + CacheOps + CycleCounter + DmaRingOps>(
+        &mut self,
+        hal: &H,
+        cfg: &EtxfConfig,
+        band: usize,
+        dma_ch: u32,
         stage_txd_phys: u32,
         pkt_buf: u32,
         pkt_len: u32,
@@ -530,7 +743,7 @@ impl EtxfState {
 
         if stage_txd_phys != 0 {
             let src_phys = crate::to_dma_phys_addr(stage_txd_phys);
-            if !hal.dma_copy(1, src_phys, slot_phys, crate::hart3_ec3l::EAGLE_TXD_BYTES) {
+            if !hal.dma_copy(dma_ch, src_phys, slot_phys, crate::hart3_ec3l::EAGLE_TXD_BYTES) {
                 let src = crate::to_uncached_addr(stage_txd_phys);
                 let mut w = 0u32;
                 while w < crate::hart3_ec3l::EAGLE_TXD_WORDS {
@@ -633,85 +846,354 @@ impl EtxfState {
         }
     }
 
-    /// Drain SRAM TX staging rings (`tx_stage_base[0..2]`, `512 × 16 B`, owner bit in `e+12`)
-    /// up to `EAGLE_TX_HOST_BUDGET` per band (`NPUTX=1`).
+    /// Drain a single band's SRAM TX staging ring (`tx_stage_base[band]`, `512 × 16 B`,
+    /// owner bit in `e+12`) using dedicated `dma_ch` (`ch 1` = Hart 2, `ch 2` = Hart 5).
+    #[inline(never)]
+    fn drain_host_staged_band<H: MmioOps + CacheOps + CycleCounter + DmaRingOps>(
+        &mut self,
+        hal: &H,
+        cfg: &EtxfConfig,
+        band: usize,
+        dma_ch: u32,
+    ) -> u32 {
+        let b = band & 1;
+        if crate::wifi_is_stopping() {
+            return 0;
+        }
+        let stage_base = cfg.tx_stage_base[b];
+        if stage_base == 0 || cfg.txd_space[b] == 0 || cfg.tx_ring_desc_base[b] == 0 {
+            return 0;
+        }
+        let mut idx = self.stage_ridx[b] & HOST_STAGED_RING_MASK;
+        let mut consumed = 0u32;
+        let mut pushed = 0u32;
+
+        while consumed < EAGLE_TX_HOST_BUDGET {
+            if crate::wifi_is_stopping() {
+                break;
+            }
+            let e = stage_base.wrapping_add(idx << 4);
+            if hal.read8(e.wrapping_add(12)) != 1 {
+                break;
+            }
+            hal.rmb();
+
+            let stage_txd_phys = hal.read32(e);
+            let pkt_buf = hal.read32(e.wrapping_add(4));
+            let tok_len = hal.read32(e.wrapping_add(8));
+            let tok = (tok_len & 0xFFFF) as u16;
+            let pkt_len = (tok_len >> 16) & 0xFFFF;
+
+            if tok != 0xFFFF && pkt_len != 0 {
+                if !self.ensure_tx_room(hal, cfg, b, 1) {
+                    self.stats.tx_ring_full = self.stats.tx_ring_full.wrapping_add(1);
+                    break;
+                }
+                if !self.tx_ring_push_host_txd_ch(
+                    hal,
+                    cfg,
+                    b,
+                    dma_ch,
+                    stage_txd_phys,
+                    pkt_buf,
+                    pkt_len,
+                    tok,
+                ) {
+                    self.stats.tx_ring_full = self.stats.tx_ring_full.wrapping_add(1);
+                    break;
+                }
+                pushed += 1;
+                self.stats.host_tx_sent = self.stats.host_tx_sent.wrapping_add(1);
+            }
+
+            hal.write32(e.wrapping_add(4), 0);
+            hal.write32(e.wrapping_add(8), 0xFFFF);
+            hal.fence_rw();
+            hal.write8(e.wrapping_add(12), 0);
+
+            idx = idx.wrapping_add(1) & HOST_STAGED_RING_MASK;
+            consumed += 1;
+        }
+
+        self.stage_ridx[b] = idx;
+        if pushed > 0 {
+            self.kick_tx_band(hal, cfg, b);
+        }
+        pushed
+    }
+
+    /// Legacy dual-band SRAM TX staging drain (retained for legacy `poll_batch` callers).
     #[inline(never)]
     fn drain_host_staged<H: MmioOps + CacheOps + CycleCounter + HwMutexOps + DmaRingOps>(
         &mut self,
         hal: &H,
         cfg: &EtxfConfig,
     ) -> u32 {
-        let mut total_pushed = 0u32;
-        let mut b = 0usize;
-        while b < 2 {
-            if crate::wifi_is_stopping() {
-                break;
-            }
-            let stage_base = cfg.tx_stage_base[b];
-            if stage_base != 0 && cfg.txd_space[b] != 0 && cfg.tx_ring_desc_base[b] != 0 {
-                let mut idx = self.stage_ridx[b] & HOST_STAGED_RING_MASK;
-                let mut consumed = 0u32;
-                let mut pushed = 0u32;
-
-                while consumed < EAGLE_TX_HOST_BUDGET {
-                    if crate::wifi_is_stopping() {
-                        break;
-                    }
-                    let e = stage_base.wrapping_add(idx << 4);
-                    if hal.read8(e.wrapping_add(12)) != 1 {
-                        break;
-                    }
-                    hal.rmb();
-
-                    let stage_txd_phys = hal.read32(e);
-                    let pkt_buf = hal.read32(e.wrapping_add(4));
-                    let tok_len = hal.read32(e.wrapping_add(8));
-                    let tok = (tok_len & 0xFFFF) as u16;
-                    let pkt_len = (tok_len >> 16) & 0xFFFF;
-
-                    if tok != 0xFFFF && pkt_len != 0 {
-                        if !self.ensure_tx_room(hal, cfg, b, 1) {
-                            self.stats.tx_ring_full = self.stats.tx_ring_full.wrapping_add(1);
-                            break;
-                        }
-                        if !self.tx_ring_push_host_txd(
-                            hal,
-                            cfg,
-                            b,
-                            stage_txd_phys,
-                            pkt_buf,
-                            pkt_len,
-                            tok,
-                        ) {
-                            self.stats.tx_ring_full = self.stats.tx_ring_full.wrapping_add(1);
-                            break;
-                        }
-                        pushed += 1;
-                        self.stats.host_tx_sent = self.stats.host_tx_sent.wrapping_add(1);
-                    }
-
-                    hal.write32(e.wrapping_add(4), 0);
-                    hal.write32(e.wrapping_add(8), 0xFFFF);
-                    hal.fence_rw();
-                    hal.write8(e.wrapping_add(12), 0);
-
-                    idx = idx.wrapping_add(1) & HOST_STAGED_RING_MASK;
-                    consumed += 1;
-                }
-
-                self.stage_ridx[b] = idx;
-                if pushed > 0 {
-                    self.kick_tx_band(hal, cfg, b);
-                    total_pushed = total_pushed.wrapping_add(pushed);
-                }
-            }
-            b += 1;
-        }
-        total_pushed
+        let p0 = self.drain_host_staged_band(hal, cfg, 0, dma_copy_ch::TX_BAND0);
+        let p1 = self.drain_host_staged_band(hal, cfg, 1, dma_copy_ch::TX_BAND1);
+        p0.wrapping_add(p1)
     }
 
-    /// Per-frame TDMA->Wi-Fi dispatch (outlined from `.text.hot` to keep `poll_hart2_etxf_disjoint`
-    /// stack frame `<= 128 B` and eliminate loop register spills).
+    /// Wave 9 dual-core lock-free per-frame TDMA->Wi-Fi dispatch for a single dedicated band
+    /// (`my_band = 0` on Hart 2, `my_band = 1` on Hart 5).
+    /// - Strictly rejects `((w0 >> 25) & 1) != my_band` (`band_mismatch`, never writes peer ring)
+    /// - Zero `HW_MUTEX 3` via `TxTokenElasticPool::alloc_band_spsc` + persistent `self.tok_cache`
+    /// - Zero uncached eMLSR DRAM reads when `emlsr_armed_count() == 0`; no cross-band `Reroute`
+    /// - Reads `WDMA_QOS = (w0 >> 26) & 0x7` and optionally remarks IPv4/IPv6 DSCP (preserving ECN)
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_tdma_frame_band<H: MmioOps + CacheOps + CycleCounter + DmaRingOps>(
+        &mut self,
+        hal: &H,
+        cfg: &EtxfConfig,
+        my_band: usize,
+        sta_ctl: AqmCtl,
+        batch: &mut TdmaBatch,
+        td: u32,
+        rd_base: u32,
+        w1: u32,
+    ) -> FrameOutcome {
+        let pkt_len = w1 & 0xFFFF;
+        let pkt_buf = hal.read32(rd_base.wrapping_add(8));
+        let w0 = hal.read32(rd_base.wrapping_add(16));
+        let w2 = hal.read32(rd_base.wrapping_add(24));
+        let desc_band = ((w0 >> 25) & 1) as usize;
+        let wcid = ((w0 >> 14) & 0x07FF) as u16;
+        let wdma_qos = ((w0 >> 26) & 0x7) as u8;
+
+        // 1. Strict single-band isolation + bounds + DMA whitelist.
+        if desc_band != my_band {
+            self.stats.band_mismatch = self.stats.band_mismatch.wrapping_add(1);
+            hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
+            return FrameOutcome::Skipped;
+        }
+        if pkt_len == 0
+            || pkt_len > crate::hart3_ec3l::EAGLE_TX_BUF_BYTES
+            || (wcid as u32) >= npu_qos_aqm::STA_Q_STAS
+        {
+            hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
+            return FrameOutcome::Skipped;
+        }
+        if !crate::gate::gate_dma_range_ok(pkt_buf, pkt_len, 1) {
+            self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+            hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
+            return FrameOutcome::Skipped;
+        }
+
+        // 2. Zero-overhead eMLSR bypass when no eMLSR slots are armed; Pause-only when armed.
+        let mut emlsr_slot = WCID_SLOT_INVALID;
+        if crate::emlsr_armed_count() != 0 && wcid != batch.last_non_emlsr_wcid {
+            emlsr_slot = cfg.emlsr.lookup_slot(hal, wcid);
+            if emlsr_slot == WCID_SLOT_INVALID {
+                batch.last_non_emlsr_wcid = wcid;
+            }
+        }
+        if emlsr_slot != WCID_SLOT_INVALID {
+            match Self::emlsr_route_slot_no_reroute_slow(hal, &cfg.emlsr, emlsr_slot) {
+                EmlsrRoute::Pass => {}
+                EmlsrRoute::Pause { .. } | EmlsrRoute::Reroute { .. } => {
+                    self.stats.emlsr_paused = self.stats.emlsr_paused.wrapping_add(1);
+                    hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
+                    return FrameOutcome::Skipped;
+                }
+            }
+        }
+
+        let pkt_uncached = crate::to_uncached_addr(pkt_buf);
+
+        // 3. Optional `WDMA_QOS` (`w0[28:26]`) -> IPv4/IPv6 DSCP remarking (0 cycles when
+        //    `wdma_qos == 0` or `MIB30` bit 3 disabled; strictly preserves low 2-bit ECN).
+        if batch.wdma_dscp_remark != 0 && wdma_qos != 0 {
+            if Self::remark_dscp_from_wdma_qos(hal, pkt_uncached, pkt_len, wdma_qos) {
+                self.stats.wdma_dscp_remarked = self.stats.wdma_dscp_remarked.wrapping_add(1);
+            }
+        }
+
+        // 4. STA-QLimit / AQM check (uses batch-snapshotted `sta_ctl`, zero per-frame MMIO).
+        let decision = self.sta_q.check_enqueue_with_ctl(
+            hal,
+            cfg.sta_q41_base,
+            cfg.buf_state_base,
+            sta_ctl,
+            cfg.aqm_mode,
+            wcid,
+            pkt_uncached,
+            pkt_len,
+        );
+        if decision.is_drop() {
+            self.stats.aqm_dropped = self.stats.aqm_dropped.wrapping_add(1);
+            hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
+            return FrameOutcome::Skipped;
+        }
+        if decision == npu_qos_aqm::StaQDecision::MarkedEcn {
+            self.stats.aqm_ecn_marked = self.stats.aqm_ecn_marked.wrapping_add(1);
+        }
+
+        // 5. Ensure TX ring room on `my_band` (cached DIDX; MMIO read only on cache miss).
+        if !self.ensure_tx_room(hal, cfg, my_band, 1) {
+            self.stats.tx_ring_full = self.stats.tx_ring_full.wrapping_add(1);
+            return FrameOutcome::Stop;
+        }
+
+        // 6. Lock-free SPSC token pop from per-hart persistent 8-token cache (`0 HW_MUTEX`).
+        if self.tok_pos >= self.tok_avail {
+            let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
+            self.tok_avail = elastic.alloc_band_spsc(hal, my_band, &mut self.tok_cache) as u8;
+            self.tok_pos = 0;
+            if self.tok_avail == 0 {
+                self.stats.token_empty = self.stats.token_empty.wrapping_add(1);
+                return FrameOutcome::Stop;
+            }
+        }
+        let repl_tok = self.tok_cache[(self.tok_pos as usize) & (TDMA_TX_TOKEN_BATCH - 1)];
+        self.tok_pos = self.tok_pos.wrapping_add(1);
+
+        // 7. Derive `frame_tok`, fill 256 B TXD + 16 B TX ring desc, swap `repl_buf` and rearm.
+        let (frame_tok, repl_buf, tok_valid) = if cfg.tx_pkt_buf_base != 0 {
+            Self::derive_frame_tok_slow(cfg.tx_pkt_buf_base, pkt_buf, repl_tok)
+        } else {
+            (repl_tok, 0u32, true)
+        };
+
+        if !tok_valid {
+            self.tok_pos = self.tok_pos.wrapping_sub(1);
+            hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
+            return FrameOutcome::Skipped;
+        }
+
+        if !self.tx_ring_fill_fast(hal, cfg, my_band, pkt_buf, pkt_len, w0, w2, frame_tok) {
+            self.on_tx_ring_fill_fail(my_band);
+            self.tok_pos = self.tok_pos.wrapping_sub(1);
+            return FrameOutcome::Stop;
+        }
+
+        StaQEngine::record_sent(hal, cfg.sta_q41_base, cfg.buf_state_base, wcid, frame_tok);
+        if emlsr_slot != WCID_SLOT_INVALID {
+            Self::emlsr_inc_sent_slot_slow(hal, &cfg.emlsr, emlsr_slot);
+        }
+        if repl_buf != 0 {
+            hal.write32(td.wrapping_add(8), repl_buf);
+            hal.fence_rw();
+        }
+        hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
+        batch.touched_mask |= 1u8 << my_band;
+        self.stats.tdma_tx_sent = self.stats.tdma_tx_sent.wrapping_add(1);
+        FrameOutcome::Sent
+    }
+
+    /// Wave 9 S0 hot path: lock-free single-band TX poll for Hart 2 (`band = 0`, `dma_ch = 1`)
+    /// and Hart 5 (`band = 1`, `dma_ch = 2`).
+    ///
+    /// Never writes peer band's TX ring, never writes `TAIL_OFF`, and acquires 0 `HW_MUTEX`.
+    #[inline(never)]
+    pub fn poll_band_batch<H: MmioOps + CacheOps + CycleCounter + DmaRingOps>(
+        &mut self,
+        hal: &H,
+        cfg: &EtxfConfig,
+        band: u8,
+        dma_ch: u32,
+        budget: u32,
+    ) -> u32 {
+        if cfg.mode == NpuTxMode::RxOnly {
+            return 0;
+        }
+        let b = (band & 1) as usize;
+        let sta_ctl = StaQEngine::snapshot_ctl(hal);
+        let wdma_dscp_remark = if Self::mib30_wdma_dscp_remark_enabled(hal) {
+            1u8
+        } else {
+            0u8
+        };
+        let mut total_sent = self.drain_host_staged_band(hal, cfg, b, dma_ch);
+
+        let desc_base = cfg.tdma_rx_desc_base[b];
+        if desc_base == 0 || budget == 0 {
+            return total_sent;
+        }
+
+        let mut batch = TdmaBatch {
+            last_inv_line: u32::MAX,
+            last_non_emlsr_wcid: u16::MAX,
+            td_mode: if desc_base >= 0x4000_0000 && desc_base < 0x8000_0000 {
+                self.tdma_cached_mode[b]
+            } else {
+                2
+            },
+            touched_mask: 0,
+            batch_cnt: 0,
+            wdma_dscp_remark,
+            _pad: [0; 2],
+        };
+        let mut tdma_consumed = 0u32;
+
+        while tdma_consumed < budget {
+            let idx = self.tdma_idx[b] & TDMA_RX_RING_MASK;
+            let td = crate::to_uncached_addr(desc_base.wrapping_add(idx << 5));
+
+            let (rd_base, w1) = if batch.td_mode != 2 {
+                let td_c = crate::to_dma_phys_addr(td);
+                let line = td_c & !63;
+                let fresh_line = line != batch.last_inv_line;
+                if fresh_line {
+                    hal.dcache_inv_line_0xfc2(td_c);
+                    hal.fence_rw();
+                    batch.last_inv_line = line;
+                }
+                let w1_val = hal.read32(td_c.wrapping_add(4));
+                if batch.td_mode == 1 && (w1_val & (1 << 31)) != 0 {
+                    (td_c, w1_val)
+                } else {
+                    Self::tdma_probe_or_recheck_w1(
+                        hal,
+                        td_c,
+                        td,
+                        &mut batch.td_mode,
+                        fresh_line,
+                        w1_val,
+                    )
+                }
+            } else {
+                (td, hal.read32(td.wrapping_add(4)))
+            };
+
+            if w1 == 0xFFFF_FFFF || (w1 & (1 << 31)) == 0 {
+                break;
+            }
+            hal.rmb();
+
+            match self.dispatch_tdma_frame_band(hal, cfg, b, sta_ctl, &mut batch, td, rd_base, w1) {
+                FrameOutcome::Sent => total_sent += 1,
+                FrameOutcome::Skipped => {}
+                FrameOutcome::Stop => break,
+            }
+
+            self.tdma_idx[b] = idx.wrapping_add(1) & TDMA_RX_RING_MASK;
+            tdma_consumed += 1;
+            batch.batch_cnt += 1;
+
+            if batch.batch_cnt == 8 {
+                self.kick_tdma_and_tx(hal, cfg, b, idx, batch.touched_mask);
+                batch.batch_cnt = 0;
+                batch.touched_mask = 0;
+            }
+        }
+
+        if desc_base >= 0x4000_0000 && desc_base < 0x8000_0000 && batch.td_mode != 0 {
+            self.tdma_cached_mode[b] = batch.td_mode;
+        }
+
+        // Unused tokens stay safely in `self.tok_cache[tok_pos..tok_avail]` for the next batch
+        // (NEVER written back to `TAIL_OFF`!).
+        if batch.batch_cnt > 0 {
+            let last_tdma = self.tdma_idx[b].wrapping_sub(1) & TDMA_RX_RING_MASK;
+            self.kick_tdma_and_tx(hal, cfg, b, last_tdma, batch.touched_mask);
+        }
+
+        total_sent
+    }
+
+    /// Legacy per-frame TDMA->Wi-Fi dispatch (used only by untouched `n1-sim-tests` legacy
+    /// `poll_batch`; production RV32 firmware exclusively uses `poll_band_batch`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn dispatch_tdma_frame<H: MmioOps + CacheOps + CycleCounter + HwMutexOps + DmaRingOps>(
@@ -727,7 +1209,7 @@ impl EtxfState {
         // Exact C 32 B TDMA RX descriptor layout:
         // +4: w1 (bit 31 DDONE, [15:0] pkt_len)
         // +8: buf (packet DMA address)
-        // +16: w0 (bit 25 = band, [24:14] = wcid)
+        // +16: w0 (bit 25 = band, [24:14] = wcid, [28:26] = wdma_qos)
         // +24: w2 (TXD metadata word)
         let pkt_len = w1 & 0xFFFF;
         let pkt_buf = hal.read32(rd_base.wrapping_add(8));
@@ -735,6 +1217,7 @@ impl EtxfState {
         let w2 = hal.read32(rd_base.wrapping_add(24));
         let mut band = ((w0 >> 25) & 1) as usize;
         let wcid = ((w0 >> 14) & 0x07FF) as u16;
+        let wdma_qos = ((w0 >> 26) & 0x7) as u8;
 
         // 1. Bounds check, DMA whitelist (`pkt_buf` must be valid DRAM outside NPU private
         //    windows before any AQM/ECN header read or writeback), & eMLSR O(1) lookup (`0x441A_5000`).
@@ -775,6 +1258,13 @@ impl EtxfState {
             }
         }
 
+        let pkt_uncached = crate::to_uncached_addr(pkt_buf);
+        if batch.wdma_dscp_remark != 0 && wdma_qos != 0 {
+            if Self::remark_dscp_from_wdma_qos(hal, pkt_uncached, pkt_len, wdma_qos) {
+                self.stats.wdma_dscp_remarked = self.stats.wdma_dscp_remarked.wrapping_add(1);
+            }
+        }
+
         // 2. STA-QLimit / AQM check (uses batch-snapshotted `sta_ctl`, zero per-frame MMIO;
         //    must read/mark packet header via uncached alias on RV32).
         let decision = self.sta_q.check_enqueue_with_ctl(
@@ -784,7 +1274,7 @@ impl EtxfState {
             sta_ctl,
             cfg.aqm_mode,
             wcid,
-            crate::to_uncached_addr(pkt_buf),
+            pkt_uncached,
             pkt_len,
         );
         if decision.is_drop() {
@@ -802,17 +1292,19 @@ impl EtxfState {
             return FrameOutcome::Stop;
         }
 
-        // 4. Batch-allocate replacement TX tokens (8 at a time).
-        if batch.tok_pos >= batch.tok_avail {
-            batch.tok_avail = cfg.token_pool.alloc_batch_fenced(hal, &mut batch.tokens) as u8;
-            batch.tok_pos = 0;
-            if batch.tok_avail == 0 {
+        // 4. Allocate a batch of replacement TX tokens into `self.tok_cache` (legacy
+        //    `poll_batch` returns unused tokens at the end of the call, preserving the
+        //    historical sim-test semantics; production `poll_band_batch` never writes TAIL_OFF).
+        if self.tok_pos >= self.tok_avail {
+            self.tok_avail = cfg.token_pool.alloc_batch_fenced(hal, &mut self.tok_cache) as u8;
+            self.tok_pos = 0;
+            if self.tok_avail == 0 {
                 self.stats.token_empty = self.stats.token_empty.wrapping_add(1);
                 return FrameOutcome::Stop;
             }
         }
-        let repl_tok = batch.tokens[(batch.tok_pos as usize) & (TDMA_TX_TOKEN_BATCH - 1)];
-        batch.tok_pos = batch.tok_pos.wrapping_add(1);
+        let repl_tok = self.tok_cache[(self.tok_pos as usize) & (TDMA_TX_TOKEN_BATCH - 1)];
+        self.tok_pos = self.tok_pos.wrapping_add(1);
 
         // 5. Derive `frame_tok` from `pkt_buf`, fill 256 B TXD + 16 B TX ring desc,
         //    swap `repl_buf` into `td+8` and re-arm `td+4`.
@@ -823,14 +1315,14 @@ impl EtxfState {
         };
 
         if !tok_valid {
-            batch.tok_pos = batch.tok_pos.wrapping_sub(1);
+            self.tok_pos = self.tok_pos.wrapping_sub(1);
             hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
             return FrameOutcome::Skipped;
         }
 
         if !self.tx_ring_fill_fast(hal, cfg, band, pkt_buf, pkt_len, w0, w2, frame_tok) {
             self.on_tx_ring_fill_fail(band);
-            batch.tok_pos = batch.tok_pos.wrapping_sub(1);
+            self.tok_pos = self.tok_pos.wrapping_sub(1);
             return FrameOutcome::Stop;
         }
 
@@ -848,18 +1340,8 @@ impl EtxfState {
         FrameOutcome::Sent
     }
 
-    /// S0 hot path: poll one Hart2 `ETXF` batch.
-    ///
-    /// - When `cfg.mode == NpuTxMode::RxOnly` (`NPUTX=0`, `-DEAGLE_NO_TX_PUSH`): returns `0`
-    ///   immediately without touching Wi-Fi TX rings or kicking TX doorbells.
-    /// - When `cfg.mode == NpuTxMode::FullOffload` (`NPUTX=1`): snapshots `MIB13` **once**
-    ///   for the entire batch (register-only 4 B `AqmCtl`), drains host-staged TX once per
-    ///   Hart 2 iteration when `(tdma_ring & 1) == 0` (caller invariant: Hart 2 polls both
-    ///   TDMA RX rings `0` and `1` each loop; do not add a ring-1-only caller without
-    ///   invoking `drain_host_staged` explicitly), then polls TDMA RX ring `tdma_ring & 1` via
-    ///   64 B-line-aware cached DRAM reads (`0xfc2` inv), evaluates eMLSR + STA-QLimit/AQM,
-    ///   allocates TX tokens in batches of 8, fills 256 B TXD + 16 B TX ring descriptors, and
-    ///   kicks once per touched band.
+    /// Legacy S0 poll entry (retained for untouched `n1-sim-tests`; production Wave 9 firmware
+    /// uses `poll_band_batch` directly on Hart 2 Band 0 and Hart 5 Band 1).
     #[inline(always)]
     pub fn poll_batch<H: MmioOps + CacheOps + CycleCounter + HwMutexOps + DmaRingOps>(
         &mut self,
@@ -873,8 +1355,20 @@ impl EtxfState {
             return 0;
         }
 
+        // Legacy `poll_batch` (host sim only) keeps the historical batch-8 legacy-pool
+        // allocation semantics: unused cached tokens are returned to the legacy ring pool
+        // at the end of the call. Production Hart 2/Hart 5 use `poll_band_batch` +
+        // `TxTokenElasticPool`, which NEVER writes `tail`.
+        self.tok_pos = 0;
+        self.tok_avail = 0;
+
         // Single status read per batch (`MIB13` 4 B register snapshot -> 0 stack, 0 per-frame MMIO).
         let sta_ctl = StaQEngine::snapshot_ctl(hal);
+        let wdma_dscp_remark = if Self::mib30_wdma_dscp_remark_enabled(hal) {
+            1u8
+        } else {
+            0u8
+        };
         // Drain SRAM host-staged rings once per Hart 2 iteration (on ring 0) rather than
         // scanning both bands twice when polling TDMA RX rings 0 and 1 back-to-back.
         let mut total_sent = if (tdma_ring & 1) == 0 {
@@ -890,11 +1384,8 @@ impl EtxfState {
         }
 
         let mut batch = TdmaBatch {
-            tokens: [0u16; TDMA_TX_TOKEN_BATCH],
             last_inv_line: u32::MAX,
             last_non_emlsr_wcid: u16::MAX,
-            tok_avail: 0,
-            tok_pos: 0,
             td_mode: if desc_base >= 0x4000_0000 && desc_base < 0x8000_0000 {
                 self.tdma_cached_mode[r]
             } else {
@@ -902,7 +1393,8 @@ impl EtxfState {
             },
             touched_mask: 0,
             batch_cnt: 0,
-            _pad: 0,
+            wdma_dscp_remark,
+            _pad: [0; 2],
         };
         let mut tdma_consumed = 0u32;
 
@@ -966,23 +1458,22 @@ impl EtxfState {
             self.tdma_cached_mode[r] = batch.td_mode;
         }
 
-        // Return any unused tokens from the batch back to pool.
-        if batch.tok_pos < batch.tok_avail {
-            Self::return_unused_tokens(
-                hal,
-                cfg,
-                &batch.tokens,
-                batch.tok_pos as usize,
-                batch.tok_avail as usize,
-            );
-        }
-
         // Tail doorbell kick for remaining < 8 frames (`npu_wifi_eagle_dp.c:341-346`):
         // TDMA RX writes last-processed `(tdma_idx - 1) & mask`, Wi-Fi TX writes next index.
         if batch.batch_cnt > 0 {
             let last_tdma = self.tdma_idx[r].wrapping_sub(1) & TDMA_RX_RING_MASK;
             self.kick_tdma_and_tx(hal, cfg, r, last_tdma, batch.touched_mask);
         }
+
+        if self.tok_pos < self.tok_avail {
+            let pos = self.tok_pos as usize;
+            let avail = self.tok_avail as usize;
+            if let Some(unused) = self.tok_cache.get(pos..avail) {
+                let _ = cfg.token_pool.free_batch_fenced(hal, unused);
+            }
+        }
+        self.tok_pos = 0;
+        self.tok_avail = 0;
 
         total_sent
     }
@@ -1361,7 +1852,8 @@ mod tests {
         assert_eq!(st.tx_cidx[0], 0);
         assert_eq!(st.tdma_idx[0], 0);
         assert_eq!(st.cached_room(0), 0);
-        assert_eq!(cfg.token_pool.available(&hal), 16);
+        // Token stays safely cached in `st.tok_cache` (never written back to `TAIL_OFF`!).
+        assert_eq!(cfg.token_pool.available(&hal) as usize + st.tok_cache_len(), 16);
     }
 
     #[test]
@@ -1493,5 +1985,198 @@ mod tests {
         for i in 0..4u32 {
             assert_eq!(hal.read32(tdma_base + (i << 5) + 4), TDMA_DESC_REARM_WORD1);
         }
+    }
+
+    #[test]
+    fn test_wave9_poll_band_batch_elastic_spsc_band_mismatch_and_dscp_remark() {
+        let hal = MockHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let elastic_base = 0x4430_0000u32;
+        let elastic = TxTokenElasticPool::new(elastic_base, crate::bufid::TX_TOKEN_COUNT);
+        // 2,048 tokens -> Q0=512, Q1=512, H3_CENTRAL=1,024 so both bands are primed.
+        assert_eq!(elastic.init_elastic(&hal, 2_048), 2_048);
+
+        let tdma0 = 0x4450_0000u32;
+        let tdma1 = 0x4451_0000u32;
+        let cfg = EtxfConfig {
+            mode: NpuTxMode::FullOffload,
+            hif_base: hif,
+            tx_ring_reg_off: [0x0100, 0x0200],
+            tx_ring_desc_base: [0x4431_0000, 0x4432_0000],
+            tx_buf_space_pg: [0x4433_0000, 0x4434_0000],
+            txd_space: [0x4435_0000, 0x4436_0000],
+            tdma_rx_desc_base: [tdma0, tdma1],
+            tdma_rx_reg_base: [0, 0],
+            tx_stage_base: [0, 0],
+            tx_pkt_buf_base: 0,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            aqm_mode: StaQMode::FrameLimit,
+            emlsr: EmlsrTable::new(0x441A_5000, 0x441A_7000),
+            token_pool: TxTokenPool::new(elastic_base, crate::bufid::TX_TOKEN_COUNT, 0),
+        };
+
+        hal.write32(
+            regs::NPU_MIB_V2_EXT,
+            (MIB30_V2_MAGIC << 16) | MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK,
+        );
+        crate::set_emlsr_armed_count(0);
+
+        let pkt_v4 = 0x4460_0000u32;
+        let mut ipv4_hdr: [u8; 20] = [
+            0x45, 0x02, 0x00, 0x3C,
+            0x12, 0x34, 0x40, 0x00,
+            0x40, 0x11, 0x00, 0x00,
+            0xC0, 0xA8, 0x01, 0x0A,
+            0xC0, 0xA8, 0x01, 0x01,
+        ];
+        let compute_csum = |hdr: &[u8; 20]| -> u16 {
+            let mut sum = 0u32;
+            for i in (0..20).step_by(2) {
+                sum += ((hdr[i] as u32) << 8) | (hdr[i + 1] as u32);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        };
+        let orig_csum = compute_csum(&ipv4_hdr);
+        ipv4_hdr[10] = (orig_csum >> 8) as u8;
+        ipv4_hdr[11] = orig_csum as u8;
+        hal.write8(pkt_v4 + 12, 0x08);
+        hal.write8(pkt_v4 + 13, 0x00);
+        for (i, &b) in ipv4_hdr.iter().enumerate() {
+            hal.write8(pkt_v4 + 14 + (i as u32), b);
+        }
+
+        let pkt_v6 = 0x4460_1000u32;
+        hal.write8(pkt_v6 + 12, 0x86);
+        hal.write8(pkt_v6 + 13, 0xDD);
+        hal.write8(pkt_v6 + 14, 0x60);
+        hal.write8(pkt_v6 + 15, 0x1A);
+
+        // Band 0: valid IPv4 frame (wdma_qos=7 -> EF), then band-mismatch descriptor.
+        hal.write32(tdma0 + 4, (1u32 << 31) | 74);
+        hal.write32(tdma0 + 8, pkt_v4);
+        hal.write32(tdma0 + 16, (7u32 << 26) | (1u32 << 14));
+
+        hal.write32(tdma0 + 32 + 4, (1u32 << 31) | 74);
+        hal.write32(tdma0 + 32 + 8, pkt_v4);
+        hal.write32(tdma0 + 32 + 16, (1u32 << 25) | (1u32 << 14));
+
+        // Band 1: valid IPv6 frame (wdma_qos=3 -> AF31).
+        hal.write32(tdma1 + 4, (1u32 << 31) | 80);
+        hal.write32(tdma1 + 8, pkt_v6);
+        hal.write32(tdma1 + 16, (3u32 << 26) | (1u32 << 25) | (2u32 << 14));
+
+        let mut etxf0 = EtxfState::new(1);
+        let mut etxf1 = EtxfState::new(2);
+        assert_eq!(
+            etxf0.poll_band_batch(&hal, &cfg, 0, dma_copy_ch::TX_BAND0, 8),
+            1
+        );
+        assert_eq!(etxf0.stats.tdma_tx_sent, 1);
+        assert_eq!(etxf0.stats.band_mismatch, 1);
+        assert_eq!(etxf0.stats.wdma_dscp_remarked, 1);
+        assert_eq!(etxf0.tx_cidx[0], 1);
+        assert_eq!(etxf0.tx_cidx[1], 0);
+        assert_eq!(etxf0.tok_cache_len(), 7);
+        assert!(
+            hal.locked_mutexes.borrow().is_empty(),
+            "0 HW_MUTEX in poll_band_batch"
+        );
+
+        let mut updated_v4 = [0u8; 20];
+        for i in 0..20 {
+            updated_v4[i] = hal.read8(pkt_v4 + 14 + (i as u32));
+        }
+        assert_eq!(updated_v4[1], (46 << 2) | 0x02);
+        let mut verify_sum = 0u32;
+        for i in (0..20).step_by(2) {
+            verify_sum += ((updated_v4[i] as u32) << 8) | (updated_v4[i + 1] as u32);
+        }
+        while (verify_sum >> 16) != 0 {
+            verify_sum = (verify_sum & 0xFFFF) + (verify_sum >> 16);
+        }
+        assert_eq!(
+            verify_sum as u16, 0xFFFF,
+            "RFC 1624 IPv4 header checksum must verify to 0xFFFF"
+        );
+
+        assert_eq!(
+            etxf1.poll_band_batch(&hal, &cfg, 1, dma_copy_ch::TX_BAND1, 8),
+            1
+        );
+        assert_eq!(etxf1.stats.tdma_tx_sent, 1);
+        assert_eq!(etxf1.stats.wdma_dscp_remarked, 1);
+        assert_eq!(etxf1.tx_cidx[1], 1);
+        assert_eq!(etxf1.tx_cidx[0], 0);
+        let b0 = hal.read8(pkt_v6 + 14);
+        let b1 = hal.read8(pkt_v6 + 15);
+        assert_eq!(b0 >> 4, 6);
+        assert_eq!(((b0 & 0x0F) << 4) | (b1 >> 4), (26 << 2) | 0x01);
+        assert_eq!(b1 & 0x0F, 0x0A);
+
+        etxf0.clear_tok_cache();
+        assert_eq!(etxf0.tok_cache_len(), 0);
+    }
+
+    #[test]
+    fn test_wave9_return_tok_cache_preserves_quiesce_token_conservation() {
+        let hal = MockHal::new();
+        let base = 0x4430_0000u32;
+        let pool = TxTokenPool::new(base, crate::bufid::TX_TOKEN_COUNT, 0);
+        let elastic = TxTokenElasticPool::from_legacy(pool);
+        assert_eq!(elastic.init_elastic(&hal, 2_048), 2_048);
+
+        // Elastic path: tokens genuinely allocated from the real SPSC queue, 1 consumed
+        // by the batch and 7 left in the private cache.
+        let mut allocated = [0u16; 8];
+        assert_eq!(elastic.alloc_band_spsc(&hal, 0, &mut allocated), 8);
+        let before_elastic = elastic.available_total(&hal);
+        let mut st = EtxfState::new(1);
+        st.tok_cache = allocated;
+        st.tok_pos = 1;
+        st.tok_avail = 8;
+        assert_eq!(st.tok_cache_len(), 7);
+
+        let returned = st.return_tok_cache_to_pool(&hal, pool);
+        assert_eq!(returned, 7);
+        assert_eq!(st.tok_cache_len(), 0);
+        assert_eq!(elastic.available_total(&hal), before_elastic + 7);
+        // Returned tokens are live again: refill + reallocate must recover them.
+        let _ = elastic.h3_refill_spsc_queues(&hal);
+        let mut found_returned = 0usize;
+        let mut reallocated = [0u16; 8];
+        let mut rounds = 0u32;
+        while rounds < 64 {
+            let n = elastic.alloc_band_spsc(&hal, 0, &mut reallocated);
+            if n == 0 {
+                break;
+            }
+            for tok in &reallocated[..n] {
+                if allocated[1..].contains(tok) {
+                    found_returned += 1;
+                }
+            }
+            rounds += 1;
+        }
+        assert_eq!(found_returned, 7, "all 7 returned tokens must be reallocatable");
+
+        // Legacy pool fallback: same conservation for the non-elastic ring layout.
+        let legacy_base = 0x4440_0000u32;
+        let legacy = TxTokenPool::new(legacy_base, 64, 0);
+        legacy.init(&hal, 60);
+        let mut legacy_alloc = [0u16; 8];
+        assert_eq!(legacy.alloc_batch_fenced(&hal, &mut legacy_alloc), 8);
+        let before_legacy = legacy.available(&hal);
+        let mut st_legacy = EtxfState::new(2);
+        st_legacy.tok_cache = legacy_alloc;
+        st_legacy.tok_pos = 1;
+        st_legacy.tok_avail = 8;
+        let returned_legacy = st_legacy.return_tok_cache_to_pool(&hal, legacy);
+        assert_eq!(returned_legacy, 7);
+        assert_eq!(st_legacy.tok_cache_len(), 0);
+        assert_eq!(legacy.available(&hal), before_legacy + 7);
     }
 }

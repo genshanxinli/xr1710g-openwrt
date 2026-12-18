@@ -260,7 +260,7 @@ impl StaQEngine {
     ///
     /// Lock-free single-writer split-slot protocol: Hart 2 owns `+0 (tokts)`,
     /// Hart 3 owns `+4 (delay)` and `+6 (done_id)`.
-    #[inline(always)]
+    #[inline(never)]
     pub fn delay_ticks<H: MmioOps + CycleCounter>(hal: &H, base: u32, wcid: u16) -> u16 {
         if base == 0 || (wcid as u32) >= STA_Q_STAS {
             return 0;
@@ -395,57 +395,22 @@ impl StaQEngine {
         let l4s_step_hit = inflight >= 1 && delay >= cfg.delay_target_ticks;
 
         if cfg.ctl.sta_ecn() {
-            let mut cur_prob = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF));
-            if above || l4s_step_hit {
-                let prev_err = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF)) as i16;
-                let err = (delay as i32).wrapping_sub(cfg.pi2_target_ticks as i32);
-                let (new_prob, clamped_err) = aqm_pi2_step(cur_prob, err, prev_err);
-                cur_prob = new_prob;
-                hal.write16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF), cur_prob);
-                hal.write16(
-                    aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF),
-                    clamped_err as u16,
-                );
-            }
-            // Fast-path skip: only parse Ethernet/VLAN/PPPoE/IP header when either
-            // ECN marking is possible (`l4s_step_hit || cur_prob != 0`) or standing-queue
-            // drop is active (`above && cfg.ctl.sta_drop()`, where ECN-capable frames
-            // must be exempted from Not-ECT drop).
-            if l4s_step_hit || cur_prob != 0 || (above && cfg.ctl.sta_drop()) {
-                let u_pkt_addr = crate::ecn::to_uncached_addr(pkt_addr);
-                if let Some((ecn, loc)) = crate::ecn::classify_ecn_loc(hal, u_pkt_addr, pkt_len) {
-                    match ecn {
-                        crate::ecn::EcnCodepoint::Ect1 => {
-                            let p2 = ((cur_prob as u32) << 1).min(65_535);
-                            if (l4s_step_hit
-                                || (p2 != 0 && (aqm_rand16(&mut self.rng_state) as u32) < p2))
-                                && crate::ecn::try_mark_ce_at(hal, u_pkt_addr, loc, false)
-                                    == EcnResult::MarkedL4s
-                            {
-                                self.marks_ecn = self.marks_ecn.wrapping_add(1);
-                                return StaQDecision::MarkedEcn;
-                            }
-                            return StaQDecision::Pass;
-                        }
-                        crate::ecn::EcnCodepoint::Ect0 => {
-                            if cfg.ctl.classic_ecn() {
-                                let p = cur_prob as u32;
-                                let sq = (p * p) >> 16;
-                                if sq != 0
-                                    && (aqm_rand16(&mut self.rng_state) as u32) < sq
-                                    && crate::ecn::try_mark_ce_at(hal, u_pkt_addr, loc, true)
-                                        == EcnResult::MarkedClassic
-                                {
-                                    self.marks_ecn = self.marks_ecn.wrapping_add(1);
-                                    return StaQDecision::MarkedEcn;
-                                }
-                                return StaQDecision::Pass;
-                            }
-                            // Classic ECN off: fall through to drop/CoDel path like Not-ECT.
-                        }
-                        crate::ecn::EcnCodepoint::Ce => return StaQDecision::Pass,
-                        crate::ecn::EcnCodepoint::NotEct => {}
-                    }
+            let cur_prob = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF));
+            if above || l4s_step_hit || cur_prob != 0 {
+                // Pack (cur_prob[15:0] | delay[31:16]) and (above:bit0 | l4s_step_hit:bit1)
+                // so the cold call passes all args in RV32 registers a0..a7 (zero stack spills).
+                let prob_delay = (cur_prob as u32) | ((delay as u32) << 16);
+                let mode_bits = (above as u8) | ((l4s_step_hit as u8) << 1);
+                if let Some(dec) = self.check_enqueue_ecn_slow(
+                    hal,
+                    cfg,
+                    aqm_base,
+                    prob_delay,
+                    mode_bits,
+                    pkt_addr,
+                    pkt_len,
+                ) {
+                    return dec;
                 }
             }
         }
@@ -460,6 +425,87 @@ impl StaQEngine {
             }
             return StaQDecision::Pass;
         }
+        self.check_enqueue_codel_slow(hal, cfg, aqm_base, flags, pkt_len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_enqueue_ecn_slow<H: MmioOps + CycleCounter>(
+        &mut self,
+        hal: &H,
+        cfg: &StaQCfg,
+        aqm_base: u32,
+        prob_delay: u32,
+        mode_bits: u8,
+        pkt_addr: u32,
+        pkt_len: u32,
+    ) -> Option<StaQDecision> {
+        let mut cur_prob = (prob_delay & 0xFFFF) as u16;
+        let delay = (prob_delay >> 16) as u16;
+        let above = (mode_bits & 1) != 0;
+        let l4s_step_hit = (mode_bits & 2) != 0;
+        if above || l4s_step_hit {
+            let prev_err = hal.read16(aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF)) as i16;
+            let err = (delay as i32).wrapping_sub(cfg.pi2_target_ticks as i32);
+            let (new_prob, clamped_err) = aqm_pi2_step(cur_prob, err, prev_err);
+            cur_prob = new_prob;
+            hal.write16(aqm_base.wrapping_add(STA_Q_AQM_PROB_OFF), cur_prob);
+            hal.write16(
+                aqm_base.wrapping_add(STA_Q_AQM_LAST_ERR_OFF),
+                clamped_err as u16,
+            );
+        }
+        if l4s_step_hit || cur_prob != 0 || (above && cfg.ctl.sta_drop()) {
+            let u_pkt_addr = crate::ecn::to_uncached_addr(pkt_addr);
+            if let Some((ecn, loc)) = crate::ecn::classify_ecn_loc(hal, u_pkt_addr, pkt_len) {
+                match ecn {
+                    crate::ecn::EcnCodepoint::Ect1 => {
+                        let p2 = ((cur_prob as u32) << 1).min(65_535);
+                        if (l4s_step_hit
+                            || (p2 != 0 && (aqm_rand16(&mut self.rng_state) as u32) < p2))
+                            && crate::ecn::try_mark_ce_at(hal, u_pkt_addr, loc, false)
+                                == EcnResult::MarkedL4s
+                        {
+                            self.marks_ecn = self.marks_ecn.wrapping_add(1);
+                            return Some(StaQDecision::MarkedEcn);
+                        }
+                        return Some(StaQDecision::Pass);
+                    }
+                    crate::ecn::EcnCodepoint::Ect0 => {
+                        if cfg.ctl.classic_ecn() {
+                            let p = cur_prob as u32;
+                            let sq = (p * p) >> 16;
+                            if sq != 0
+                                && (aqm_rand16(&mut self.rng_state) as u32) < sq
+                                && crate::ecn::try_mark_ce_at(hal, u_pkt_addr, loc, true)
+                                    == EcnResult::MarkedClassic
+                            {
+                                self.marks_ecn = self.marks_ecn.wrapping_add(1);
+                                return Some(StaQDecision::MarkedEcn);
+                            }
+                            return Some(StaQDecision::Pass);
+                        }
+                        // Classic ECN off: fall through to drop/CoDel path like Not-ECT.
+                    }
+                    crate::ecn::EcnCodepoint::Ce => return Some(StaQDecision::Pass),
+                    crate::ecn::EcnCodepoint::NotEct => {}
+                }
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_enqueue_codel_slow<H: MmioOps + CycleCounter>(
+        &mut self,
+        hal: &H,
+        cfg: &StaQCfg,
+        aqm_base: u32,
+        flags: u8,
+        pkt_len: u32,
+    ) -> StaQDecision {
         let now_tick = (hal.mcycle() >> STA_Q_TICK_SHIFT) as u16;
         if (flags & STA_Q_FLAG_ABOVE) == 0 {
             hal.write8(aqm_base.wrapping_add(STA_Q_AQM_FLAGS_OFF), STA_Q_FLAG_ABOVE);

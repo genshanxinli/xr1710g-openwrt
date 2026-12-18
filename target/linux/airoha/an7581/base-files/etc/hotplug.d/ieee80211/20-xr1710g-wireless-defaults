@@ -145,7 +145,8 @@ has_sae_key() {
 		esac
 	fi
 
-	# Idempotently provision tri-band MLO AP preset if no mlo='1' section exists.
+	# Idempotently provision 5G+6G dual-high-band MLO AP preset if no mlo='1' section exists
+	# (radio0 2.4 GHz remains standalone for legacy IoT compatibility and Plan 2 PCIe0 offload).
 	has_mlo=0
 	for _sec in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
 		if [ "$(uci -q get "wireless.$_sec.mlo")" = "1" ]; then
@@ -155,7 +156,6 @@ has_sae_key() {
 	done
 	if [ "$has_mlo" -eq 0 ] && ! uci -q get wireless.mlo0 >/dev/null 2>&1; then
 		uci -q set wireless.mlo0=wifi-iface
-		uci -q add_list wireless.mlo0.device=radio0
 		uci -q add_list wireless.mlo0.device=radio1
 		uci -q add_list wireless.mlo0.device=radio2
 		uci -q set wireless.mlo0.network=lan

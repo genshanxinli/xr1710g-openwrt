@@ -266,7 +266,9 @@ pub const MIB30_FLAG_DP_ARENA_EN: u32 = 1 << 0;
 pub const MIB30_FLAG_Q8_COALESCE_EN: u32 = 1 << 1;
 #[allow(dead_code)]
 pub const MIB30_FLAG_WIFI_RX_PPE_BYPASS: u32 = 1 << 2;
-pub const MIB30_VALID_FLAGS_MASK: u32 = 0x0000_0007;
+#[allow(dead_code)]
+pub const MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK: u32 = 1 << 3;
+pub const MIB30_VALID_FLAGS_MASK: u32 = 0x0000_000F;
 
 /// Validate a `MIB30` write value (`0` revokes ABI v2 and is allowed).
 pub fn validate_mib30_value(val: u32) -> Result<(), String> {
@@ -541,7 +543,9 @@ mod tests {
         assert!(check_mib_write_abi(30, 0x5632_0004, CTL_ABI_VERSION_V2).is_ok());
         assert!(check_mib_write_abi(30, 0x5632_0007, CTL_ABI_VERSION_V2).is_ok());
         assert!(check_mib_write_abi(30, 0xDEAD_0001, CTL_ABI_VERSION_V2).is_err());
-        assert!(check_mib_write_abi(30, 0x5632_0008, CTL_ABI_VERSION_V2).is_err());
+        assert!(check_mib_write_abi(30, 0x5632_0008, CTL_ABI_VERSION_V2).is_ok());
+        assert!(check_mib_write_abi(30, 0x5632_000F, CTL_ABI_VERSION_V2).is_ok());
+        assert!(check_mib_write_abi(30, 0x5632_0010, CTL_ABI_VERSION_V2).is_err());
         for idx in [0u32, 8, 9, 10, 11, 12, 14, 21, 23] {
             assert!(check_mib_read_abi(idx, CTL_ABI_VERSION_V2).is_err());
             assert!(check_mib_write_abi(idx, 0, CTL_ABI_VERSION_V2).is_err());

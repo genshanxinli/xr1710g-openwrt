@@ -1,18 +1,33 @@
 #!/bin/sh
-# Re-apply lan3/lan4 GRO forwarding and WAN fq_codel after interface up events.
+# Re-apply lan3/lan4 GRO forwarding and wan/lan2/cpu fq_codel after interface up events.
 
 case "$ACTION" in
 ifup|ifupdate) ;;
 *) exit 0 ;;
 esac
 case "$INTERFACE" in
-wan|lan) ;;
+wan|lan|lan2|cpu) ;;
 *) exit 0 ;;
 esac
 
+LOCK_FILE="${XR_NET_TUNING_LOCK:-/var/run/xr-net-tuning.lock}"
+INIT_SCRIPT="${XR_NET_TUNING_INIT:-/etc/init.d/xr-net-tuning}"
+
 (
 	sleep 2
-	[ -x /etc/init.d/xr-net-tuning ] && /etc/init.d/xr-net-tuning reload
+	if command -v flock >/dev/null 2>&1; then
+		mkdir -p "${LOCK_FILE%/*}" 2>/dev/null || true
+		exec 9>"$LOCK_FILE"
+		_tries=0
+		while ! flock -n 9; do
+			_tries=$((_tries + 1))
+			[ "$_tries" -ge 10 ] && exit 0
+			sleep 1
+		done
+		[ -x "$INIT_SCRIPT" ] && XR_NET_TUNING_LOCKED=1 "$INIT_SCRIPT" reload
+	else
+		[ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" reload
+	fi
 ) </dev/null >/dev/null 2>&1 &
 
 exit 0

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Apply lan3/lan4 rx-udp-gro-forwarding and WAN fq_codel child qdiscs when a
-# netdev appears; use a short defer so the stack has finalized its qdiscs.
+# Apply lan3/lan4 rx-udp-gro-forwarding and wan/lan2/cpu fq_codel child qdiscs when a
+# netdev appears; use a short defer and shared flock so concurrent events serialize.
 
 case "$ACTION" in
 add|move) ;;
@@ -8,13 +8,28 @@ add|move) ;;
 esac
 DEV="${DEVICENAME:-}"
 case "$DEV" in
-lan3|lan4|wan) ;;
+lan2|lan3|lan4|wan|cpu) ;;
 *) exit 0 ;;
 esac
 
+LOCK_FILE="${XR_NET_TUNING_LOCK:-/var/run/xr-net-tuning.lock}"
+INIT_SCRIPT="${XR_NET_TUNING_INIT:-/etc/init.d/xr-net-tuning}"
+
 (
 	sleep 2
-	[ -x /etc/init.d/xr-net-tuning ] && /etc/init.d/xr-net-tuning reload
+	if command -v flock >/dev/null 2>&1; then
+		mkdir -p "${LOCK_FILE%/*}" 2>/dev/null || true
+		exec 9>"$LOCK_FILE"
+		_tries=0
+		while ! flock -n 9; do
+			_tries=$((_tries + 1))
+			[ "$_tries" -ge 10 ] && exit 0
+			sleep 1
+		done
+		[ -x "$INIT_SCRIPT" ] && XR_NET_TUNING_LOCKED=1 "$INIT_SCRIPT" reload
+	else
+		[ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" reload
+	fi
 ) </dev/null >/dev/null 2>&1 &
 
 exit 0

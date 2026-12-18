@@ -38,6 +38,7 @@ const _: () = {
     assert!(MSDU_PG_RING0_SIZE.is_power_of_two());
     assert!(MSDU_PG_RING1_SIZE.is_power_of_two());
     assert!(MSDU_PG_RING2_SIZE.is_power_of_two());
+    assert!(ERFL_RX_FILL_CHUNK == ERFL_PG_KICK_BATCH as usize);
 };
 
 /// Hardware configuration for Hart4 `ERFL`.
@@ -88,6 +89,9 @@ pub struct ErflState {
     pub pg_didx_cached: [u32; 3],
     pub pg_alloc_cursor: u32,
     pub stats: ErflStats,
+    /// Persistent scratch buffer for RX/PG batch ID allocations; avoids 32 B stack
+    /// zero-init (`call <memset>` under `-C opt-level=z`) inside hot fill loops.
+    scratch_ids: [u16; ERFL_RX_FILL_CHUNK],
 }
 
 impl ErflState {
@@ -110,11 +114,12 @@ impl ErflState {
                 pg_gen_wraps: 0,
                 pool_empty: 0,
             },
+            scratch_ids: [0u16; ERFL_RX_FILL_CHUNK],
         }
     }
 
     /// Out-of-line RX data ring refill body (`#[inline(never)]`) with `<= 128 B` RV32 stack frame
-    /// (7 register args + 32 B chunk scratchpad) so it never bloats `poll_hart4_erfl_disjoint`.
+    /// and zero `<memset>` (reuses `self.scratch_ids`).
     #[inline(never)]
     fn refill_rx_ring_fill<H: MmioOps + CacheOps + HwMutexOps + DmaRingOps>(
         &mut self,
@@ -125,7 +130,6 @@ impl ErflState {
         didx: u32,
         avail: u32,
     ) -> u32 {
-        let mut bufids = [0u16; ERFL_RX_FILL_CHUNK];
         let desc_base = cfg.rx_ring_desc_base[r];
         let size = cfg.rx_ring_mask[r].wrapping_add(1);
         let mut cidx = self.rx_cidx[r];
@@ -142,7 +146,7 @@ impl ErflState {
                 break;
             }
             let want = (avail - refilled).min(ERFL_RX_FILL_CHUNK as u32) as usize;
-            let got = match bufids.get_mut(..want) {
+            let got = match self.scratch_ids.get_mut(..want) {
                 Some(slice) => cfg.rx_bufid_pool.alloc_batch_fenced(hal, slice),
                 None => 0,
             };
@@ -155,7 +159,7 @@ impl ErflState {
             let batch_start_cidx = cidx;
             let mut i = 0usize;
             while i < got {
-                let bid = bufids[i & (ERFL_RX_FILL_CHUNK - 1)];
+                let bid = self.scratch_ids[i & (ERFL_RX_FILL_CHUNK - 1)];
                 let pkt_addr = rx_buf_base.wrapping_add((bid as u32) << EAGLE_PKT_BUF_SHIFT);
                 let desc = desc_base.wrapping_add(cidx << 4);
 
@@ -315,7 +319,6 @@ impl ErflState {
         let desc_base = cfg.pg_ring_desc_base[r];
         let mask = cfg.pg_ring_mask[r];
         let mut cidx = self.pg_cidx[r] & mask;
-        let mut pg_ids = [0u16; ERFL_PG_KICK_BATCH as usize];
         let mut refilled = 0u32;
         let mut pending_kick = 0u32;
         let mut gen_bits = ((self.pg_gen[r] & 0x0F) as u32) << 28;
@@ -325,7 +328,7 @@ impl ErflState {
                 break;
             }
             let want = (avail - refilled).min(ERFL_PG_KICK_BATCH) as usize;
-            let got = match pg_ids.get_mut(..want) {
+            let got = match self.scratch_ids.get_mut(..want) {
                 Some(slice) => cfg
                     .msdu_pg_pool
                     .alloc_batch(hal, &mut self.pg_alloc_cursor, slice),
@@ -340,7 +343,7 @@ impl ErflState {
             let batch_start_cidx = cidx;
             let mut i = 0usize;
             while i < got {
-                let pg_id = pg_ids[i & ((ERFL_PG_KICK_BATCH as usize) - 1)];
+                let pg_id = self.scratch_ids[i & ((ERFL_PG_KICK_BATCH as usize) - 1)];
                 let pg_addr = cfg.msdu_pg_pool.page_addr(pg_id);
                 let desc = desc_base.wrapping_add(cidx << 4);
 
@@ -454,5 +457,48 @@ impl ErflState {
         }
 
         self.refill_pg_ring_fill(hal, cfg, r, reg_base, didx, avail)
+    }
+
+    /// Cheap empty-ring gate for Hart 4 before entering cold `refill_pg_ring` calls:
+    /// checks cached DIDX (or refreshes DIDX once per configured PG ring) and returns
+    /// `true` as soon as any of PG rings 0..=2 has `didx != cidx`.
+    #[inline(always)]
+    pub fn pg_rings_have_work<H: MmioOps + DmaRingOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErflConfig,
+    ) -> bool {
+        let mut r = 0usize;
+        while r < 3 {
+            let desc_base = cfg.pg_ring_desc_base[r];
+            let mask = cfg.pg_ring_mask[r];
+            if desc_base != 0 && mask != 0 {
+                let size = mask.wrapping_add(1);
+                let cidx = self.pg_cidx[r] & mask;
+                let cached = self.pg_didx_cached[r];
+                if cached < size && cached != cidx {
+                    return true;
+                }
+                if let Some(reg_base) = crate::resolve_hif_reg(cfg.hif_base, cfg.pg_ring_reg_off[r])
+                {
+                    let raw_didx = hal.ring_read_didx(reg_base);
+                    if raw_didx != u32::MAX {
+                        let hw_didx = raw_didx & 0xFFFF;
+                        if hw_didx < size {
+                            self.pg_didx_cached[r] = hw_didx;
+                            if hw_didx != cidx {
+                                return true;
+                            }
+                        } else {
+                            self.pg_didx_cached[r] = u32::MAX;
+                        }
+                    } else {
+                        self.pg_didx_cached[r] = u32::MAX;
+                    }
+                }
+            }
+            r += 1;
+        }
+        false
     }
 }

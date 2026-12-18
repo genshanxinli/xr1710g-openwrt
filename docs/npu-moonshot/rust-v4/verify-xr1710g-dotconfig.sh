@@ -94,6 +94,9 @@ CRITICAL_KEYS=(
 	"CONFIG_PACKAGE_kmod-airoha-npu-ctl-rust=y"
 	"CONFIG_PACKAGE_xr-box=y"
 	"CONFIG_PACKAGE_xr-cgroup2=y"
+	"CONFIG_PACKAGE_xr1710g-flow-classifier=y"
+	"CONFIG_KERNEL_SWAP=n"
+	"CONFIG_KERNEL_ARM64_BRBE=n"
 	"CONFIG_KERNEL_XDP_SOCKETS=y"
 	"CONFIG_PACKAGE_kmod-airoha-eth=y"
 	"CONFIG_PACKAGE_kmod-dsa-mt7530-mmio=y"
@@ -209,7 +212,12 @@ is_allowed_diff() {
 	CONFIG_PACKAGE_yggdrasil-jumper|CONFIG_RUST_TOOLCHAIN_BUILD|\
 	CONFIG_RUST_TOOLCHAIN_HOST_PATH|CONFIG_RUST_TOOLCHAIN_NONE|\
 	CONFIG_RUST_TOOLCHAIN_PREBUILT|CONFIG_PACKAGE_kmod-nft-xfrm|\
-	CONFIG_PACKAGE_kmod-wireguard|CONFIG_PACKAGE_kmod-xfrm-interface)
+	CONFIG_PACKAGE_kmod-wireguard|CONFIG_PACKAGE_kmod-xfrm-interface|\
+	CONFIG_PACKAGE_kmod-crypto-acompress|CONFIG_PACKAGE_kmod-crypto-cbc|\
+	CONFIG_PACKAGE_kmod-crypto-deflate|CONFIG_PACKAGE_kmod-crypto-echainiv|\
+	CONFIG_PACKAGE_kmod-ipsec6-offload|CONFIG_PACKAGE_kmod-iptunnel4|\
+	CONFIG_PACKAGE_kmod-lib-zlib-deflate|CONFIG_PACKAGE_kmod-lib-zlib-inflate|\
+	CONFIG_PACKAGE_kmod-xdp-sockets-diag|CONFIG_PACKAGE_kmod-crypto-hw-eip93)
 		return 0 ;;
 	esac
 	return 1

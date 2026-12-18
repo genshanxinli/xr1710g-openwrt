@@ -327,12 +327,14 @@ impl<H: MmioOps + CacheOps + CycleCounter> DmaRingOps for MmioEagleHal<'_, H> {
     }
 }
 
-/// Complete Hart 1–4 Eagle Wi-Fi runtime hooks wired into `npu_runtime::NpuRuntime`.
+/// Complete Hart 1–5 Eagle Wi-Fi runtime hooks wired into `npu_runtime::NpuRuntime`
+/// (Hart 2 = 6G Band 0 `etxf`, Hart 5 = 5G Band 1 `etxf1`, zero `CrossBandTxQueue`).
 pub struct EagleWifiHooks {
     pub erxd_cfg: ErxdConfig,
     pub erxd: ErxdState,
     pub etxf_cfg: EtxfConfig,
     pub etxf: EtxfState,
+    pub etxf1: EtxfState,
     pub ec3l_cfg: Ec3lConfig,
     pub ec3l: Ec3lState,
     pub erfl_cfg: ErflConfig,
@@ -343,12 +345,10 @@ pub struct EagleWifiHooks {
     pub erfl_budget: u32,
     /// RRO v3 address-element table bases (128 groups × 8 sessions, populated from `WifiInitContext`).
     pub rro_addr_elem_bases: [u32; 128],
-    #[cfg(feature = "nputx1")]
-    tdma_rr: u8,
 }
 
 impl EagleWifiHooks {
-    /// Construct from explicit Hart 1–4 configs (used by host tests & mailbox-configured init).
+    /// Construct from explicit Hart 1–5 configs (used by host tests & mailbox-configured init).
     pub const fn from_configs(
         erxd_cfg: ErxdConfig,
         etxf_cfg: EtxfConfig,
@@ -367,6 +367,7 @@ impl EagleWifiHooks {
             erxd: ErxdState::new(),
             etxf_cfg,
             etxf: EtxfState::new(rng_seed),
+            etxf1: EtxfState::new(rng_seed ^ 0x5A5A_5A5A),
             ec3l_cfg,
             ec3l: Ec3lState::new(),
             erfl_cfg,
@@ -376,8 +377,6 @@ impl EagleWifiHooks {
             ec3l_budget: 32,
             erfl_budget: 64,
             rro_addr_elem_bases: [0; 128],
-            #[cfg(feature = "nputx1")]
-            tdma_rr: 0,
         }
     }
 
@@ -458,17 +457,17 @@ impl EagleWifiHooks {
         self.etxf_cfg.mode
     }
 
-    /// Reset all 4-Hart datapath state machines when applying a fresh firmware/host config.
+    /// Reset all 5-Hart datapath state machines when applying a fresh firmware/host config.
+    /// Explicitly flushes both Hart 2 (`etxf`) and Hart 5 (`etxf1`) private token caches.
     pub fn reset_states(&mut self, rng_seed: u32) {
+        self.etxf.clear_tok_cache();
+        self.etxf1.clear_tok_cache();
         self.erxd = ErxdState::new();
         self.etxf = EtxfState::new(rng_seed);
+        self.etxf1 = EtxfState::new(rng_seed ^ 0x5A5A_5A5A);
         self.ec3l = Ec3lState::new();
         self.erfl = ErflState::new();
         npu_eagle_wifi::reset_live_tx_cidx();
-        #[cfg(feature = "nputx1")]
-        {
-            self.tdma_rr = 0;
-        }
     }
 
     /// S0 hot-path body for Hart 1 (`ERXD`), inlined into `.text.hot` entry shim by `npu-firmware`.
@@ -489,7 +488,7 @@ impl EagleWifiHooks {
         )
     }
 
-    /// S0 hot-path body for Hart 2 (`ETXF`), inlined into `.text.hot` entry shim by `npu-firmware`.
+    /// S0 hot-path body for Hart 2 (`ETXF`, Band 0 / 6G, DMA ch 1).
     /// Under `feature = "nputx0"` (`-DEAGLE_NO_TX_PUSH`), compiles to a strict no-push stub.
     #[inline(always)]
     pub fn hot_hart2_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
@@ -504,21 +503,41 @@ impl EagleWifiHooks {
                 return 0;
             }
             let eagle_hal = MmioEagleHal::new(hal, 2);
-            let start = (self.tdma_rr & 1) as u8;
-            self.tdma_rr = self.tdma_rr.wrapping_add(1);
-            let mut total = 0u32;
-            let mut n = 0u8;
-            while n < 2 {
-                let ring = (start + n) & 1;
-                total = total.wrapping_add(self.etxf.poll_batch(
-                    &eagle_hal,
-                    &self.etxf_cfg,
-                    ring,
-                    self.etxf_budget,
-                ));
-                n += 1;
+            let total = self.etxf.poll_band_batch(
+                &eagle_hal,
+                &self.etxf_cfg,
+                0,
+                npu_hal_iface::dma_copy_ch::TX_BAND0,
+                self.etxf_budget,
+            );
+            npu_eagle_wifi::mirror_live_tx_cidx_band(0, self.etxf.tx_cidx[0]);
+            total
+        }
+    }
+
+    /// S0 hot-path body for Hart 5 (`ETX1`, Band 1 / 5G, DMA ch 2).
+    /// Under `feature = "nputx0"` (`-DEAGLE_NO_TX_PUSH`), compiles to a strict no-push stub.
+    #[inline(always)]
+    pub fn hot_hart5_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
+        #[cfg(feature = "nputx0")]
+        {
+            let _ = hal;
+            0
+        }
+        #[cfg(feature = "nputx1")]
+        {
+            if self.etxf_cfg.txd_space[1] == 0 || self.etxf_cfg.tx_ring_desc_base[1] == 0 {
+                return 0;
             }
-            npu_eagle_wifi::mirror_live_tx_cidx(self.etxf.tx_cidx);
+            let eagle_hal = MmioEagleHal::new(hal, 5);
+            let total = self.etxf1.poll_band_batch(
+                &eagle_hal,
+                &self.etxf_cfg,
+                1,
+                npu_hal_iface::dma_copy_ch::TX_BAND1,
+                self.etxf_budget,
+            );
+            npu_eagle_wifi::mirror_live_tx_cidx_band(1, self.etxf1.tx_cidx[1]);
             total
         }
     }
@@ -610,6 +629,11 @@ impl Neon4WifiHooks for EagleWifiHooks {
     #[inline(always)]
     fn poll_hart4_erfl<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
         self.hot_hart4_erfl(hal)
+    }
+
+    #[inline(always)]
+    fn poll_hart5_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
+        self.hot_hart5_etxf(hal)
     }
 }
 

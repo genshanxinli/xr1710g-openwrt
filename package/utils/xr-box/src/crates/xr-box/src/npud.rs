@@ -1,15 +1,17 @@
-//! `xr-box npud` — Event-driven NPU policy daemon.
+//! `xr-box npud` — Event-driven NPU policy daemon (single-writer `MIB13`).
 //!
 //! Implements the transactional control loop:
 //!   `plan -> diff -> apply -> health-probe -> auto-rollback`
-//! plus `airoha-npu-evt` multicast blackbox snapshot capture and `--mock-transport`.
+//! plus `airoha-npu-evt` multicast blackbox snapshot capture, `--mock-transport`,
+//! and optional single-process `--ai-qos` fusion (sole `MIB13` writer).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use crate::abi::{NpuEvent, RoDramWindow, MIB13_MAGIC_VAL, NPU_EVT_MCAST_GROUP};
-use crate::common::parse_u32;
+use crate::ai_qos::{run_daemon_with_transport, AiQosConfig};
+use crate::common::{parse_u32, valid_ifname};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,10 +166,18 @@ fn to_hex(bytes: &[u8]) -> String {
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut use_mock = false;
     let mut once = false;
-    let mut desired_mib13 = MIB13_MAGIC_VAL | 0x0001_0019; // epoch=1, EN|STA_ECN|CLASSIC_ECN (no fake BRIDGE_L4S)
+    let mut desired_mib13 = MIB13_MAGIC_VAL | 0x0001_0019; // epoch=1, EN|STA_ECN|CLASSIC_ECN
     let mut blackbox_dir: Option<String> = None;
     let mut simulate_unhealthy = false;
     let mut mcast_group_id: u32 = 1;
+
+    // Single-process AI QoS fusion flags (sole MIB13 writer).
+    let mut enable_ai_qos = false;
+    let mut ai_cfg = AiQosConfig {
+        dry_run: false,
+        ..AiQosConfig::default()
+    };
+    let mut ai_ticks: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -175,6 +185,43 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--mock-transport" => use_mock = true,
             "--once" => once = true,
             "--simulate-unhealthy" => simulate_unhealthy = true,
+            "--ai-qos" => enable_ai_qos = true,
+            "--ai-qos-dry-run" => {
+                enable_ai_qos = true;
+                ai_cfg.dry_run = true;
+            }
+            "--ai-qos-gate" => ai_cfg.ai_qos_gate = true,
+            "--no-ppe-genl" => ai_cfg.ppe_genl = false,
+            "--no-qdma-shaping" => ai_cfg.qdma_shaping = false,
+            "--no-npu-aqm" => ai_cfg.npu_aqm_dynamic = false,
+            "--wan-dev" => {
+                i += 1;
+                let dev = args.get(i).ok_or("--wan-dev requires ifname")?;
+                if !valid_ifname(dev) {
+                    return Err(format!("invalid --wan-dev '{dev}'"));
+                }
+                ai_cfg.wan_dev = dev.clone();
+            }
+            "--wan-up-mbit" => {
+                i += 1;
+                ai_cfg.wan_up_mbit = parse_u32(args.get(i).ok_or("--wan-up-mbit requires u32")?)?;
+            }
+            "--wan-down-mbit" => {
+                i += 1;
+                ai_cfg.wan_down_mbit =
+                    parse_u32(args.get(i).ok_or("--wan-down-mbit requires u32")?)?;
+            }
+            "--status-file" => {
+                i += 1;
+                ai_cfg.status_path = args
+                    .get(i)
+                    .ok_or("--status-file requires path")?
+                    .into();
+            }
+            "--ticks" => {
+                i += 1;
+                ai_ticks = Some(parse_u32(args.get(i).ok_or("--ticks requires N")?)? as u64);
+            }
             "--mib13" => {
                 i += 1;
                 desired_mib13 = parse_u32(args.get(i).ok_or("--mib13 requires value")?)?;
@@ -193,7 +240,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xr-box npud [--mock-transport] [--once] [--mib13 HEX] [--mcast-group-id N] [--blackbox-dir DIR] [--simulate-unhealthy]"
+                    "Usage: xr-box npud [--mock-transport] [--once] [--mib13 HEX] [--mcast-group-id N] [--blackbox-dir DIR] [--simulate-unhealthy] [--ai-qos [--ai-qos-dry-run] [--ai-qos-gate] [--wan-dev IF] [--wan-up-mbit N] [--wan-down-mbit N]]"
                 );
                 return Ok(());
             }
@@ -214,18 +261,29 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Box::new(DeviceTransport::new(None, mcast_group_id))
     };
 
-    let outcome = execute_policy_tx(&mut *transport, &plan)?;
-    match &outcome {
-        TxOutcome::NoChange => println!("npud: plan matches live state (no-op)"),
-        TxOutcome::Committed { applied } => {
-            println!("npud: committed {} change(s), health-probe OK", applied.len());
+    // In --ai-qos-dry-run mode, skip live startup MIB13 mutation (strictly read-only).
+    if enable_ai_qos && ai_cfg.dry_run {
+        println!("npud: --ai-qos-dry-run active; skipping startup MIB13 write");
+    } else {
+        let outcome = execute_policy_tx(&mut *transport, &plan)?;
+        match &outcome {
+            TxOutcome::NoChange => println!("npud: plan matches live state (no-op)"),
+            TxOutcome::Committed { applied } => {
+                println!("npud: committed {} change(s), health-probe OK", applied.len());
+            }
+            TxOutcome::RolledBack { attempted, reason } => {
+                println!(
+                    "npud: auto-rolled back {} change(s): {reason}",
+                    attempted.len()
+                );
+            }
         }
-        TxOutcome::RolledBack { attempted, reason } => {
-            println!(
-                "npud: auto-rolled back {} change(s): {reason}",
-                attempted.len()
-            );
-        }
+    }
+
+    // Fused single-process AI QoS mode: shares `transport` as sole MIB13 writer.
+    if enable_ai_qos {
+        let max_ticks = if once { Some(1) } else { ai_ticks };
+        return run_daemon_with_transport(ai_cfg, &mut *transport, use_mock, max_ticks);
     }
 
     // In --once mode on a real device, do NOT block on AF_NETLINK recv.
@@ -241,8 +299,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             );
         }
     } else if !once {
-        // Real daemon loop awaits netlink multicast events (0 polling wakeups);
-        // propagate socket errors so procd can respawn cleanly.
         loop {
             match transport.poll_event()? {
                 Some(evt) => {
@@ -277,7 +333,6 @@ mod tests {
         assert!(matches!(out, TxOutcome::Committed { .. }));
         assert_eq!(mock.get_mib(13).unwrap(), 0xA502_000B);
 
-        // Second run is a no-op
         let out2 = execute_policy_tx(&mut mock, &plan).unwrap();
         assert_eq!(out2, TxOutcome::NoChange);
     }
@@ -321,5 +376,22 @@ mod tests {
         let snap = capture_blackbox(&mut mock, evt, None).unwrap();
         assert_eq!(snap.event.kind, "w3_selfheal_ok");
         assert!(snap.ndbg_hex.starts_with("4e444247")); // "NDBG"
+    }
+
+    #[test]
+    fn npud_fused_ai_qos_single_writer_mock() {
+        let status = std::env::temp_dir().join(format!("xr-npud-aiqos-{}.json", std::process::id()));
+        run(&[
+            "--mock-transport".into(),
+            "--once".into(),
+            "--ai-qos".into(),
+            "--ai-qos-dry-run".into(),
+            "--status-file".into(),
+            status.to_str().unwrap().into(),
+        ])
+        .unwrap();
+        let txt = fs::read_to_string(&status).unwrap();
+        assert!(txt.contains("\"mib13\""));
+        let _ = fs::remove_file(&status);
     }
 }

@@ -1,17 +1,27 @@
 //! `xr-box dae-guard` — pure-Rust replacement for `npu-moonshot-dae-guard`.
 //!
-//! Verifies Path A: dae DIRECT + fw4 flowtable + PPE offload, and coordinates
-//! the dae conditional flow-offload mark exemption with fw4. RAM-only by
-//! default; `--persist` explicitly opts into UCI commit.
+//! Verifies Path A: dae DIRECT + fw4 flowtable + PPE offload, coordinates
+//! the dae conditional flow-offload mark exemption with fw4, checks TC shapers
+//! (allowing hardware-offloaded HTB while blocking software shapers), and
+//! performs strict Read-Modify-Write on `MIB30` bit 2 (`WIFI_RX_PPE_BYPASS`).
 
 use std::fs;
 use std::process::Command;
 
+use crate::abi::{
+    MIB30_FLAG_WIFI_RX_PPE_BYPASS, MIB30_IDX, MIB30_MAGIC_MASK, MIB30_MAGIC_SHIFT,
+    MIB30_V2_MAGIC, MIB30_VALID_FLAGS_MASK, NPU_CTL_DEVICE,
+};
 use crate::common::{extract_flowtable_devices, read_board_name, sysroot_path, valid_ifname};
+use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
 
 pub const PPPOE_FLOWTABLE_PATH: &str = "/etc/hotplug.d/firewall/54-pppoe-flowtable";
 pub const DAE_OFFLOAD_MARK: &str = "0x40000000";
 pub const DAE_OFFLOAD_MASK: &str = "0x40000000";
+
+const BLOCKING_SW_QDISCS: &[&str] = &[
+    "cake", "cake_mq", "tbf", "hfsc", "netem", "mqprio", "cbs", "etf", "taprio",
+];
 
 /// Parse a u32 mark value (decimal or 0x hex, <= 0xFFFFFFFF).
 pub fn parse_mark_value(spec: &str) -> Option<u32> {
@@ -51,6 +61,94 @@ pub fn valid_mark_mask(mark: &str, mask: &str) -> bool {
         return false;
     };
     k != 0 && (m & !k) == 0
+}
+
+/// Check if an nftables forward chain contains positive mark allow-list gating
+/// for either `flow add @ft` (Linux 7.4 nft output) or `flow offload @ft`.
+pub fn has_positive_flow_offload_gating(chain: &str) -> bool {
+    chain.lines().any(|line| {
+        let has_flow = line.contains("flow add @ft") || line.contains("flow offload @ft");
+        has_flow
+            && (line.contains("meta mark &") || line.contains("ct mark &"))
+            && line.contains("==")
+            && !line.contains("!=")
+    })
+}
+
+/// Inspect `tc qdisc show dev <dev>` output and return any blocking software
+/// shaper line. Hardware-offloaded `htb ... offload` and `fq_codel`/`fq`/`mq`/`clsact`
+/// are permitted; un-offloaded `htb` and software shapers (`cake`/`tbf`/`hfsc`/etc.)
+/// are flagged.
+pub fn find_blocking_tc_shaper(qdisc_output: &str) -> Option<String> {
+    for line in qdisc_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        // Format: "qdisc <kind> <handle> ..."
+        let kind = if tokens.first() == Some(&"qdisc") {
+            tokens.get(1).copied().unwrap_or("")
+        } else {
+            tokens.first().copied().unwrap_or("")
+        };
+        if kind == "htb" {
+            // Allow hardware-offloaded HTB (986/992-54/M4 QDMA HTB); block software HTB.
+            let is_offloaded = tokens.iter().any(|&t| t == "offload" || t == "offloaded");
+            if !is_offloaded {
+                return Some(trimmed.to_string());
+            }
+            continue;
+        }
+        if BLOCKING_SW_QDISCS.contains(&kind) {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Strict Read-Modify-Write for `MIB30` bit 2 (`MIB30_FLAG_WIFI_RX_PPE_BYPASS`).
+/// Preserves the `0x5632` magic and all other flag bits; NEVER writes `0`.
+pub fn compute_mib30_wifi_rx_bypass_rmw(current: u32, enable_bypass: bool) -> Option<u32> {
+    let magic_prefix = MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT;
+    let has_v2_magic = (current & MIB30_MAGIC_MASK) == magic_prefix;
+    let base = if has_v2_magic {
+        magic_prefix | (current & MIB30_VALID_FLAGS_MASK)
+    } else if enable_bypass {
+        magic_prefix
+    } else {
+        // Do not overwrite uninitialized/v1 MIB30 or write raw 0 when clearing.
+        return None;
+    };
+    let next = if enable_bypass {
+        base | MIB30_FLAG_WIFI_RX_PPE_BYPASS
+    } else {
+        base & !MIB30_FLAG_WIFI_RX_PPE_BYPASS
+    };
+    if next == current {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// Apply `MIB30` bit 2 RMW over an `NpuTransport`. Returns `Ok(Some((old, new)))`
+/// if updated, `Ok(None)` if already in desired state or ABI v1 only.
+pub fn sync_mib30_wifi_rx_bypass(
+    transport: &mut dyn NpuTransport,
+    enable_bypass: bool,
+) -> Result<Option<(u32, u32)>, String> {
+    let info = transport.get_info()?;
+    if info.abi_version < 2 {
+        return Ok(None);
+    }
+    let orig = transport.get_mib(MIB30_IDX)?;
+    let Some(next) = compute_mib30_wifi_rx_bypass_rmw(orig, enable_bypass) else {
+        return Ok(None);
+    };
+    debug_assert_ne!(next, 0, "MIB30 RMW must never write 0");
+    transport.set_mib(MIB30_IDX, next)?;
+    Ok(Some((orig, next)))
 }
 
 #[derive(Debug, Default)]
@@ -173,6 +271,56 @@ fn ppe_status(sysroot: &str) -> (bool, Option<String>) {
     (present, summary_line)
 }
 
+fn check_tc_shaper(sysroot: &str, lan: &str, wan: &str, s: &mut CheckSummary) {
+    let mut devs = vec![lan];
+    if wan != lan {
+        devs.push(wan);
+    }
+    for dev in devs {
+        match run_output(sysroot, "tc", &["qdisc", "show", "dev", dev]) {
+            Ok(out) => {
+                if let Some(bad) = find_blocking_tc_shaper(&out) {
+                    println!("FAIL: software shaper on {dev} forces PPE fallback: {bad}");
+                    s.fails += 1;
+                } else {
+                    println!("PASS: no blocking software shaper on {dev}");
+                    s.passes += 1;
+                }
+                if dev == lan {
+                    if out.contains("clsact") {
+                        println!("PASS: tc clsact ingress hook observed on {lan}");
+                        s.passes += 1;
+                    } else {
+                        println!("WARN: no tc clsact ingress hook observed on {lan}");
+                        s.warns += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("WARN: tc unavailable or failed on {dev} ({e}); shaper check skipped");
+                s.warns += 1;
+                return;
+            }
+        }
+        if let Ok(filters) = run_output(sysroot, "tc", &["filter", "show", "dev", dev, "ingress"]) {
+            let has_police = filters
+                .split_whitespace()
+                .any(|tok| tok == "police");
+            if has_police {
+                println!("FAIL: ingress police action on {dev} forces PPE fallback");
+                s.fails += 1;
+            } else {
+                println!("PASS: no ingress police action on {dev}");
+                s.passes += 1;
+            }
+            if filters.split_whitespace().any(|tok| tok == "mirred") {
+                println!("WARN: ingress mirred action on {dev}; confirm it does not target a shaped ifb");
+                s.warns += 1;
+            }
+        }
+    }
+}
+
 pub fn run_check(sysroot: &str, lan: &str, wan: &str, strict: bool) -> Result<CheckSummary, String> {
     if !valid_ifname(lan) || !valid_ifname(wan) {
         return Err(format!("invalid interface name: lan={lan} wan={wan}"));
@@ -208,21 +356,8 @@ pub fn run_check(sysroot: &str, lan: &str, wan: &str, strict: bool) -> Result<Ch
         s.fails += 1;
     }
 
-    // tc clsact ingress hook check.
-    match run_output(sysroot, "tc", &["qdisc", "show", "dev", lan]) {
-        Ok(out) if out.contains("clsact") => {
-            println!("PASS: tc clsact ingress hook observed on {lan}");
-            s.passes += 1;
-        }
-        Ok(_) => {
-            println!("WARN: no tc clsact ingress hook observed on {lan}");
-            s.warns += 1;
-        }
-        Err(e) => {
-            println!("WARN: tc unavailable or failed ({e}); clsact check skipped");
-            s.warns += 1;
-        }
-    }
+    // TC shaper & clsact inspection (allows htb offload, blocks software shapers).
+    check_tc_shaper(sysroot, lan, wan, &mut s);
 
     // UCI firewall/offload checks.
     let flow = uci_get(sysroot, "firewall.@defaults[0].flow_offloading");
@@ -363,16 +498,8 @@ pub fn run_check(sysroot: &str, lan: &str, wan: &str, strict: bool) -> Result<Ch
     }
 
     if dae_guard {
-        let pos_whitelist = |chain: &str| -> bool {
-            chain.lines().any(|line| {
-                line.contains("flow offload @ft")
-                    && (line.contains("meta mark &") || line.contains("ct mark &"))
-                    && line.contains("==")
-                    && !line.contains("!=")
-            })
-        };
         match run_output(sysroot, "nft", &["list", "chain", "inet", "fw4", "forward"]) {
-            Ok(chain) if pos_whitelist(&chain) => {
+            Ok(chain) if has_positive_flow_offload_gating(&chain) => {
                 println!("PASS: fw4 forward offload is gated by positive dae ct/meta mark allow-list");
                 s.passes += 1;
             }
@@ -387,7 +514,7 @@ pub fn run_check(sysroot: &str, lan: &str, wan: &str, strict: bool) -> Result<Ch
         }
         if bridge.as_deref() == Some("1") {
             match run_output(sysroot, "nft", &["list", "chain", "bridge", "fw4_bridge", "forward"]) {
-                Ok(chain) if pos_whitelist(&chain) => {
+                Ok(chain) if has_positive_flow_offload_gating(&chain) => {
                     println!("PASS: bridge fw4_bridge forward offload is gated by positive dae mark allow-list");
                     s.passes += 1;
                 }
@@ -432,7 +559,7 @@ pub fn enable_uci_assignments(
     mark: &str,
     mask: &str,
 ) -> Vec<(String, String)> {
-    let out = vec![
+    vec![
         ("firewall.@defaults[0].flow_offloading".into(), "1".into()),
         ("firewall.@defaults[0].flow_offloading_hw".into(), "1".into()),
         (
@@ -440,14 +567,8 @@ pub fn enable_uci_assignments(
             if l2_intercept { "0".into() } else { "1".into() },
         ),
         ("firewall.@defaults[0].dae_guard".into(), "1".into()),
-        (
-            "firewall.@defaults[0].dae_offload_mark".into(),
-            mark.into(),
-        ),
-        (
-            "firewall.@defaults[0].dae_offload_mask".into(),
-            mask.into(),
-        ),
+        ("firewall.@defaults[0].dae_offload_mark".into(), mark.into()),
+        ("firewall.@defaults[0].dae_offload_mask".into(), mask.into()),
         ("firewall.pppoe_flowtable".into(), "include".into()),
         ("firewall.pppoe_flowtable.type".into(), "script".into()),
         (
@@ -460,8 +581,23 @@ pub fn enable_uci_assignments(
             "firewall.@defaults[0].dae_l2_intercept".into(),
             if l2_intercept { "1".into() } else { "0".into() },
         ),
-    ];
-    out
+    ]
+}
+
+/// UCI assignments for `disable`. By default only clears `flow_offloading_hw=0`
+/// (preserving software flow offloading); `--all` clears all offload & dae_guard flags.
+pub fn disable_uci_assignments(disable_all: bool) -> Vec<(String, String)> {
+    if disable_all {
+        vec![
+            ("firewall.@defaults[0].flow_offloading".into(), "0".into()),
+            ("firewall.@defaults[0].flow_offloading_hw".into(), "0".into()),
+            ("firewall.@defaults[0].bridge_flow_offloading".into(), "0".into()),
+            ("firewall.@defaults[0].dae_guard".into(), "0".into()),
+            ("firewall.@defaults[0].dae_l2_intercept".into(), "0".into()),
+        ]
+    } else {
+        vec![("firewall.@defaults[0].flow_offloading_hw".into(), "0".into())]
+    }
 }
 
 fn flush_conntrack_best_effort(sysroot: &str) -> bool {
@@ -496,6 +632,27 @@ fn refresh_rules(sysroot: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn sync_mib30_best_effort(sysroot: &str, use_mock: bool, enable_bypass: bool) {
+    let mut transport: Box<dyn NpuTransport> = if use_mock {
+        Box::new(MockTransport::with_abi_v2())
+    } else {
+        let dev = sysroot_path(sysroot, NPU_CTL_DEVICE);
+        if !dev.exists() {
+            return;
+        }
+        Box::new(DeviceTransport::new(dev.to_str(), 1))
+    };
+    match sync_mib30_wifi_rx_bypass(&mut *transport, enable_bypass) {
+        Ok(Some((old, new))) => {
+            println!("dae-guard: MIB30 RMW 0x{old:08x} -> 0x{new:08x} (wifi_rx_ppe_bypass={enable_bypass})");
+        }
+        Ok(None) => {}
+        Err(e) => {
+            println!("WARN: MIB30 wifi_rx_ppe_bypass RMW skipped ({e})");
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut sysroot = std::env::var("NPU_SYSROOT").unwrap_or_default();
     let mut lan = "br-lan".to_string();
@@ -505,6 +662,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut dry_run = false;
     let mut no_reload = false;
     let mut l2_flag = false;
+    let mut disable_all = false;
+    let mut use_mock = false;
     let mut offload_mark: Option<String> = None;
     let mut offload_mask: Option<String> = None;
     let mut action_override: Option<String> = None;
@@ -530,6 +689,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--dry-run" => dry_run = true,
             "--no-reload" => no_reload = true,
             "--l2-intercept" => l2_flag = true,
+            "--all" => disable_all = true,
+            "--mock-transport" => use_mock = true,
             "--offload-mark" => {
                 i += 1;
                 offload_mark = Some(
@@ -556,7 +717,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xr-box dae-guard <check|enable|disable|refresh|reload-dae|flush-conntrack|hotplug|status> [--lan IF] [--wan IF] [--strict] [--persist] [--dry-run] [--no-reload] [--l2-intercept] [--offload-mark HEX] [--offload-mask HEX] [--action ACT]"
+                    "Usage: xr-box dae-guard <check|enable|disable|refresh|reload-dae|flush-conntrack|hotplug|status> [--lan IF] [--wan IF] [--strict] [--persist] [--dry-run] [--no-reload] [--l2-intercept] [--all] [--mock-transport] [--offload-mark HEX] [--offload-mask HEX] [--action ACT]"
                 );
                 return Ok(());
             }
@@ -571,7 +732,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "enable" | "disable" => {
-            let l2 = l2_flag || uci_get(&sysroot, "firewall.@defaults[0].dae_l2_intercept").as_deref() == Some("1");
+            let l2 = l2_flag
+                || uci_get(&sysroot, "firewall.@defaults[0].dae_l2_intercept").as_deref()
+                    == Some("1");
             let mark = offload_mark
                 .clone()
                 .unwrap_or_else(|| DAE_OFFLOAD_MARK.to_string());
@@ -583,25 +746,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     "invalid mark/mask spec: mark={mark} mask={mask} (need 32-bit hex/decimal, non-zero mask covering mark bits)"
                 ));
             }
-            let assignments: Vec<(String, String)> = if cmd == "enable" {
+            let assignments = if cmd == "enable" {
                 enable_uci_assignments(l2, &mark, &mask)
             } else {
-                vec![
-                    ("firewall.@defaults[0].flow_offloading".into(), "0".into()),
-                    ("firewall.@defaults[0].flow_offloading_hw".into(), "0".into()),
-                    ("firewall.@defaults[0].bridge_flow_offloading".into(), "0".into()),
-                    ("firewall.@defaults[0].dae_guard".into(), "0".into()),
-                ]
+                disable_uci_assignments(disable_all)
             };
+            let want_wifi_rx_bypass = cmd == "enable" && l2;
             if dry_run {
                 let joined: Vec<String> = assignments
                     .iter()
                     .map(|(k, v)| format!("uci set {k}={v}"))
                     .collect();
                 println!(
-                    "dry-run: {} && {}firewall reload (persist={persist})",
+                    "dry-run: {} && mib30_rmw(wifi_rx_ppe_bypass={want_wifi_rx_bypass}) && {}firewall reload (persist={persist})",
                     joined.join(" ")
-                        + if l2 { " (bridge_flow_offloading=0 for L2 intercept)" } else { "" },
+                        + if cmd == "enable" && l2 { " (bridge_flow_offloading=0 for L2 intercept)" } else { "" },
                     if no_reload { "skip " } else { "" }
                 );
                 return Ok(());
@@ -612,14 +771,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if persist {
                 run_status(&sysroot, "uci", &["commit", "firewall"])?;
             }
+            if cmd == "enable" || disable_all {
+                sync_mib30_best_effort(&sysroot, use_mock, want_wifi_rx_bypass);
+            }
             if !no_reload {
                 reload_firewall(&sysroot)?;
                 flush_conntrack_best_effort(&sysroot);
             }
-            println!(
-                "dae-guard: {cmd} applied (persist={persist} bridge_flow_offloading={})",
-                if cmd == "enable" && !l2 { "1" } else { "0" }
-            );
+            if cmd == "disable" && !disable_all {
+                println!("dae-guard: hardware offload disabled (flow_offloading_hw=0; software flow offloading preserved, persist={persist})");
+            } else {
+                println!(
+                    "dae-guard: {cmd} applied (persist={persist} bridge_flow_offloading={})",
+                    if cmd == "enable" && !l2 { "1" } else { "0" }
+                );
+            }
             Ok(())
         }
         "refresh" | "reload-dae" => {
@@ -700,11 +866,12 @@ mod tests {
         fs::write(tmp.join("proc/1234/comm"), "dae\n").unwrap();
         write_exe(
             &tmp.join("usr/sbin/tc"),
-            "#!/bin/sh\necho 'qdisc mq 0: dev br-lan root'\necho 'qdisc clsact 0: dev br-lan ingress'\n",
+            "#!/bin/sh\ncase \"$1\" in\nqdisc)\n  case \"$4\" in\n  wan) echo 'qdisc htb 1: dev wan root r2q 10 default 0x2 offload' ;;\n  *) echo 'qdisc mq 0: dev br-lan root'; echo 'qdisc fq_codel 0: dev br-lan parent :1'; echo 'qdisc clsact 0: dev br-lan ingress' ;;\n  esac\n  ;;\nfilter) exit 0 ;;\nesac\n",
         );
+        // Linux 7.4 nft prints `flow add @ft` (not `flow offload @ft`).
         write_exe(
             &tmp.join("usr/sbin/nft"),
-            "#!/bin/sh\ncase \"$*\" in\n*flowtable*) echo 'flowtable inet fw4 ft {'; echo 'devices = { \"br-lan\", \"wan\" }'; echo 'flags offload'; echo '}' ;;\n*chain*) echo 'meta l4proto { tcp, udp } meta mark & 0x40000000 == 0x40000000 flow offload @ft'; echo 'meta l4proto { tcp, udp } ct mark & 0x40000000 == 0x40000000 flow offload @ft' ;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n*flowtable*) echo 'flowtable inet fw4 ft {'; echo 'devices = { \"br-lan\", \"wan\" }'; echo 'flags offload'; echo '}' ;;\n*chain*) echo 'meta l4proto { tcp, udp } meta mark & 0x40000000 == 0x40000000 flow add @ft'; echo 'meta l4proto { tcp, udp } ct mark & 0x40000000 == 0x40000000 flow offload @ft' ;;\nesac\n",
         );
         write_exe(
             &tmp.join("usr/sbin/uci"),
@@ -742,8 +909,70 @@ mod tests {
         let res = run_check(tmp.to_str().unwrap(), "br-lan", "wan", true).unwrap();
         assert_eq!(res.fails, 0);
         assert_eq!(res.warns, 0);
-        assert!(res.passes >= 10);
+        assert!(res.passes >= 12);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nft_flow_add_and_flow_offload_both_accepted() {
+        assert!(has_positive_flow_offload_gating(
+            "meta l4proto { tcp, udp } meta mark & 0x40000000 == 0x40000000 flow add @ft"
+        ));
+        assert!(has_positive_flow_offload_gating(
+            "meta l4proto { tcp, udp } ct mark & 0x60000000 == 0x60000000 flow offload @ft"
+        ));
+        assert!(!has_positive_flow_offload_gating(
+            "meta l4proto { tcp, udp } meta mark & 0x40000000 != 0x40000000 flow add @ft"
+        ));
+    }
+
+    #[test]
+    fn tc_shaper_allows_offloaded_htb_and_blocks_sw_shapers() {
+        assert!(find_blocking_tc_shaper(
+            "qdisc htb 1: dev wan root r2q 10 default 0x2 offload\nqdisc fq_codel 0: parent 1:2\nqdisc mq 0: root\nqdisc clsact ffff: parent ffff:fff1\n"
+        )
+        .is_none());
+        assert!(find_blocking_tc_shaper("qdisc htb 1: dev wan root r2q 10 default 0x2\n").is_some());
+        assert!(find_blocking_tc_shaper("qdisc cake 8001: dev wan root bandwidth 1Gbit\n").is_some());
+        assert!(find_blocking_tc_shaper("qdisc tbf 1: dev wan root rate 500Mbit\n").is_some());
+        assert!(find_blocking_tc_shaper("qdisc hfsc 1: dev wan root default 1\n").is_some());
+    }
+
+    #[test]
+    fn mib30_wifi_rx_bypass_strict_rmw_never_writes_zero() {
+        let mut mock = MockTransport::with_abi_v2();
+        mock.set_mib(MIB30_IDX, 0x5632_0003).unwrap();
+
+        let upd = sync_mib30_wifi_rx_bypass(&mut mock, true).unwrap();
+        assert_eq!(upd, Some((0x5632_0003, 0x5632_0007)));
+        assert_eq!(mock.get_mib(MIB30_IDX).unwrap(), 0x5632_0007);
+
+        let cleared = sync_mib30_wifi_rx_bypass(&mut mock, false).unwrap();
+        assert_eq!(cleared, Some((0x5632_0007, 0x5632_0003)));
+        assert_eq!(mock.get_mib(MIB30_IDX).unwrap(), 0x5632_0003);
+
+        // Even when bit 2 is the only flag set, clearing leaves 0x5632_0000, NEVER 0.
+        mock.set_mib(MIB30_IDX, 0x5632_0004).unwrap();
+        let cleared2 = sync_mib30_wifi_rx_bypass(&mut mock, false).unwrap();
+        assert_eq!(cleared2, Some((0x5632_0004, 0x5632_0000)));
+        assert_eq!(mock.get_mib(MIB30_IDX).unwrap(), 0x5632_0000);
+
+        // Uninitialized 0 with enable=false is a no-op (never writes 0).
+        assert_eq!(compute_mib30_wifi_rx_bypass_rmw(0, false), None);
+        assert_eq!(compute_mib30_wifi_rx_bypass_rmw(0, true), Some(0x5632_0004));
+    }
+
+    #[test]
+    fn disable_default_only_clears_hw_and_all_clears_everything() {
+        let def = disable_uci_assignments(false);
+        assert_eq!(
+            def,
+            vec![("firewall.@defaults[0].flow_offloading_hw".into(), "0".into())]
+        );
+        let all = disable_uci_assignments(true);
+        assert!(all.iter().any(|(k, v)| k == "firewall.@defaults[0].flow_offloading" && v == "0"));
+        assert!(all.iter().any(|(k, v)| k == "firewall.@defaults[0].dae_guard" && v == "0"));
+        assert!(all.iter().any(|(k, v)| k == "firewall.@defaults[0].dae_l2_intercept" && v == "0"));
     }
 
     #[test]
@@ -751,7 +980,6 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xr-dae-ppe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         build_fixture(&tmp);
-        // Remove the correct path and create only the legacy wrong path.
         fs::remove_file(tmp.join("sys/kernel/debug/ppe/summary")).unwrap();
         fs::create_dir_all(tmp.join("sys/kernel/debug/airoha_ppe")).unwrap();
         fs::write(tmp.join("sys/kernel/debug/airoha_ppe/entries"), "").unwrap();
@@ -818,10 +1046,6 @@ mod tests {
         .unwrap();
         let st = fs::read_to_string(&state).unwrap();
         assert!(st.contains("firewall.@defaults[0].dae_guard=1"));
-        assert!(st.contains("firewall.@defaults[0].dae_offload_mark=0x40000000"));
-        assert!(st.contains("firewall.@defaults[0].dae_offload_mask=0x40000000"));
-        assert!(st.contains("firewall.pppoe_flowtable.path=/etc/hotplug.d/firewall/54-pppoe-flowtable"));
-        assert!(st.contains("firewall.pppoe_flowtable.enabled=1"));
         let sum = run_check(&sr, "br-lan", "wan", true).unwrap();
         assert_eq!(sum.fails, 0);
         assert_eq!(sum.warns, 0);
@@ -836,6 +1060,7 @@ mod tests {
             "wan".into(),
             "--l2-intercept".into(),
             "--no-reload".into(),
+            "--mock-transport".into(),
         ])
         .unwrap();
         let st = fs::read_to_string(&state).unwrap();

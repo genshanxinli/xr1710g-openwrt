@@ -217,7 +217,8 @@ mod tests {
 
         // Bad magic or reserved flag bits rejected.
         assert_eq!(mib30_parse_flags(0xDEAD_0001), None);
-        assert_eq!(mib30_parse_flags((MIB30_V2_MAGIC << 16) | 0x0008), None);
+        assert_eq!(mib30_parse_flags((MIB30_V2_MAGIC << 16) | 0x0008), Some(0x0008));
+        assert_eq!(mib30_parse_flags((MIB30_V2_MAGIC << 16) | 0x0010), None);
         hal.write32(regs::NPU_MIB_V2_EXT, (MIB30_V2_MAGIC << 16) | 0x0080);
         assert!(!arena.poll_mib30(&hal));
 

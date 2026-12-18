@@ -21,14 +21,32 @@ SECTIONS
 {
     .text : ALIGN(4) {
         KEEP(*(.text.init))
+        . = ALIGN(64);
+        /* Wave 9 per-hart contiguous L1 I-Cache groups (hash-independent wildcards +
+         * LLD --symbol-ordering-file):
+         *   [H2/H5_etxf_hot] -> [H3_ec3l_txdone_hot] -> [.text.hot hub]
+         *   -> [shared_helpers] -> [H4_erfl_rx_hot] -> [H1_erxd_hot] -> [run_hart1..5]
+         * Placing inner hot bodies of H2/H5 and H3 immediately before `.text.hot`
+         * and H4/H1 immediately after shared helpers keeps EVERY hart's hot closure
+         * AND physical address span strictly <= 8,192 B (private 8 KiB L1 I-Cache). */
+        *(.text.*poll_band_batch* .text.*dispatch_tdma_frame* .text.*tx_ring_fill_fast* .text.*refresh_tx_didx* .text.*kick_tdma_and_tx* .text.*kick_tx_band* .text.*wait_tx_desc_ddone* .text.*tx_desc_retry* .text.*on_tx_ring_fill_fail* .text.*check_enqueue_active* .text.*delay_ticks* .text.*record_sent_inner* .text.*snapshot_ctl* .text.*TxTokenElasticPool*alloc_band_spsc* .text.*mirror_live_tx_cidx_band*)
+        *(.text.hart3 .text.hart3.*)
+        *(.text.*process_txdone_entry* .text.*process_txdone_report* .text.*handle_token* .text.*kick_txdone* .text.*record_done_tok_inner* .text.*forward_txdone_to_host* .text.*reclaim_tx_tokens* .text.*TxTokenElasticPool*h3_push_central_batch* .text.*TxTokenElasticPool*h3_refill_spsc_queues*)
         . = ALIGN(4);
         __text_hot_start = .;
         KEEP(*(.text.hot.asm))
         *(.text.hot .text.hot.*)
         __text_hot_end = .;
         . = ALIGN(64);
-        *(.text.hart3 .text.hart3.*)
         *(.text.asm .text.asm.*)
+        *(.text.*resolve_hif_reg* .text.*eagle_buf_phys* .text.*eagle_buf_uncached* .text.*gate_dma_range_ok* .text.*RxBufIdPool*alloc_batch_fenced* .text.*RxBufIdPool*free_batch_fenced_checked* .text.*TxTokenPool*free_batch_fenced*)
+        . = ALIGN(64);
+        *(.text.*refill_rx_ring_fill*)
+        . = ALIGN(64);
+        *(.text.*process_rro_v3_cmd* .text.*process_rro_v3_elem* .text.*v3_rxd_frame* .text.*try_push_tdma_tx_ppe* .text.*flush_v3_txq_batch* .text.*kick_tdma_tx_ring0* .text.*write_ack_sn* .text.*flush_msdu_pg_free_batch* .text.*try_free_msdu_page* .text.*MsduPgPool*free_batch* .text.*MsduPgPool*free_one* .text.*delay_cycles*)
+        . = ALIGN(64);
+        *(.text.*run_hart1_erxd* .text.*run_hart2_etxf* .text.*run_hart3_ec3l* .text.*run_hart4_erfl* .text.*run_hart5_etxf1*)
+        . = ALIGN(64);
         *(.text .text.*)
     } > DRAM
 
@@ -55,12 +73,20 @@ SECTIONS
         *(.bss .bss.*)
         *(.sbss .sbss.*)
         *(COMMON)
+        . = MAX(ALIGN(64), 0x3E900100);
+        __sram_hot_start = .;
+        *(.sram_hot .sram_hot.*)
+        . = ALIGN(64);
+        __sram_hot_end = .;
         . = ALIGN(4);
         __bss_end = .;
     } > SRAM
 
     ASSERT(__data_end > __data_start, ".data must be non-empty for npu_data.bin")
     ASSERT(((__data_end - __data_start) & 3) == 0, ".data must be 4-byte aligned")
+    ASSERT(__sram_hot_start >= 0x3E9000E0, ".sram_hot overlaps low .data/.bss")
+    ASSERT(__sram_hot_end <= 0x3E903800, ".sram_hot exceeds 0x3E903800 ceiling")
+    ASSERT(__sram_hot_end - __sram_hot_start <= 12288, ".sram_hot exceeds 12 KiB budget")
     ASSERT(__bss_end < 0x3E904000, "globals overlap operator scratch")
     ASSERT(__bss_end + 0x1000 <= 0x3E907800,
            "data+bss+NDBG exceeds the Data SRAM upper window")

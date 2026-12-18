@@ -3,7 +3,7 @@
 //! `CtlDramReq`, `CtlInfoRsp`), plus an in-memory `MockTransport` for host tests.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 
 use crate::abi::{
@@ -25,9 +25,10 @@ pub trait NpuTransport {
 }
 
 /// Real Linux device transport backed by fixed-size `xr_sys::ioctl_mut` frames
-/// and a persistent `xr_sys::NetlinkSocket`.
+/// and a persistent `xr_sys::NetlinkSocket` + cached `/dev/airoha-npu-ctl` fd.
 pub struct DeviceTransport {
     dev_path: String,
+    ctl_file: Option<File>,
     generation: u32,
     mcast_group_id: u32,
     netlink: Option<xr_sys::NetlinkSocket>,
@@ -35,16 +36,36 @@ pub struct DeviceTransport {
     negotiated: bool,
 }
 
+const ERRNO_EBADF: i32 = 9;
+const ERRNO_ENODEV: i32 = 19;
+
+fn should_reopen_ctl_fd(raw_errno: Option<i32>) -> bool {
+    matches!(raw_errno, Some(ERRNO_EBADF) | Some(ERRNO_ENODEV))
+}
+
 impl DeviceTransport {
     pub fn new(dev_path: Option<&str>, mcast_group_id: u32) -> Self {
         Self {
             dev_path: dev_path.unwrap_or(NPU_CTL_DEVICE).to_string(),
+            ctl_file: None,
             generation: 1,
             mcast_group_id,
             netlink: None,
             abi_version: CTL_ABI_VERSION_V1,
             negotiated: false,
         }
+    }
+
+    fn open_ctl_fd(&mut self) -> Result<std::os::fd::RawFd, String> {
+        if self.ctl_file.is_none() {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.dev_path)
+                .map_err(|e| format!("open {} failed: {e}", self.dev_path))?;
+            self.ctl_file = Some(file);
+        }
+        Ok(self.ctl_file.as_ref().unwrap().as_raw_fd())
     }
 
     fn exec_fixed_ioctl(
@@ -54,19 +75,22 @@ impl DeviceTransport {
         crc_end: usize,
         validate_rsp_hdr: bool,
     ) -> Result<Option<CtlHeader>, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.dev_path)
-            .map_err(|e| format!("open {} failed: {e}", self.dev_path))?;
-
         self.generation = self.generation.wrapping_add(1);
         let payload = &buf[CtlHeader::SIZE..crc_end];
         let hdr = CtlHeader::new_versioned(self.abi_version, 0, self.generation, payload);
         buf[..CtlHeader::SIZE].copy_from_slice(&hdr.to_le_bytes());
 
-        xr_sys::ioctl_mut(file.as_raw_fd(), req_code, buf)
-            .map_err(|e| format!("ioctl(0x{req_code:08x}) failed: {e}"))?;
+        let fd = self.open_ctl_fd()?;
+        if let Err(e) = xr_sys::ioctl_mut(fd, req_code, buf) {
+            if should_reopen_ctl_fd(e.raw_os_error()) {
+                self.ctl_file = None;
+                let retry_fd = self.open_ctl_fd()?;
+                xr_sys::ioctl_mut(retry_fd, req_code, buf)
+                    .map_err(|e2| format!("ioctl(0x{req_code:08x}) retry failed: {e2}"))?;
+            } else {
+                return Err(format!("ioctl(0x{req_code:08x}) failed: {e}"));
+            }
+        }
 
         if !validate_rsp_hdr {
             return Ok(None);
@@ -485,7 +509,8 @@ mod tests {
         v2.set_mib(30, 0x5632_0007).unwrap();
         assert_eq!(v2.get_mib(30).unwrap(), 0x5632_0007);
         assert!(v2.set_mib(30, 0xDEAD_0001).is_err());
-        assert!(v2.set_mib(30, 0x5632_0008).is_err());
+        assert!(v2.set_mib(30, 0x5632_0008).is_ok());
+        assert!(v2.set_mib(30, 0x5632_0010).is_err());
         assert!(v2.set_mib(30, 0).is_ok()); // explicit revoke to v1
         // Blacklist and other MIBs stay denied under v2.
         assert!(v2.get_mib(0).is_err());
@@ -512,5 +537,21 @@ mod tests {
         assert!(v2
             .dram_write(WrDramWindow::DpArena, 0, &[0u8; 4096 + 64])
             .is_err());
+    }
+
+    #[test]
+    fn device_transport_reopen_errno_policy_and_fd_cache() {
+        assert!(should_reopen_ctl_fd(Some(ERRNO_EBADF)));
+        assert!(should_reopen_ctl_fd(Some(ERRNO_ENODEV)));
+        assert!(!should_reopen_ctl_fd(Some(22))); // EINVAL
+        assert!(!should_reopen_ctl_fd(None));
+
+        let tmp = std::env::temp_dir().join(format!("xr-ctl-fd-{}", std::process::id()));
+        std::fs::write(&tmp, b"ok").unwrap();
+        let mut t = DeviceTransport::new(Some(tmp.to_str().unwrap()), 1);
+        let fd1 = t.open_ctl_fd().unwrap();
+        let fd2 = t.open_ctl_fd().unwrap();
+        assert_eq!(fd1, fd2, "ctl_file fd must be cached across calls");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

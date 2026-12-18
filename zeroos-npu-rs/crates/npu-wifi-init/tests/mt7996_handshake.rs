@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 
 use npu_abi_spec::wifi::{NpuOpType, WlanGetCmd, WlanMboxHeader, WlanSetCmd};
 use npu_eagle_wifi::{
-    emlsr::WCID_SLOT_INVALID, NpuTxMode, TxTokenPool, EAGLE_TX_RING0_SIZE, EAGLE_TX_RING1_SIZE,
-    TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
+    emlsr::WCID_SLOT_INVALID, NpuTxMode, TxTokenElasticPool, EAGLE_TX_RING0_SIZE,
+    EAGLE_TX_RING1_SIZE, TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
 };
-use npu_hal_iface::{HwMutexGuard, HwMutexOps, MmioOps};
+use npu_hal_iface::{CacheOps, HwMutexGuard, HwMutexOps, MmioOps};
 use npu_mbox_abi::{encode_wifi_v1, DecodedWifiMsg, MboxError, MboxState};
 use npu_qos_aqm::{StaQMode, NPU_MIB_AQM};
 
@@ -104,6 +104,11 @@ impl HwMutexOps for MockHal {
     fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
         Some(MockGuard(id))
     }
+}
+
+impl CacheOps for MockHal {
+    fn fence_rw(&self) {}
+    fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
 }
 
 impl npu_hal_iface::CycleCounter for MockHal {
@@ -291,11 +296,12 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
     assert_eq!(hal.read32(0x200D_4708), 0x05FF);
     assert_eq!(hal.read32(0x200D_4808), 0x01FF);
 
-    // Verify TX token pool tail (last 6 normal entries) and ICV word 0 are untouched BEFORE sub_id=2!
+    // Verify elastic TX token pool magic + tail (last 6 H3_CENTRAL entries) and ICV word 0 BEFORE sub_id=2!
     assert_eq!(hal.read32(ctrl.ctx.sram.icv_err_table), 0xA5A5_5A5A);
-    let entries_base = ctrl.ctx.sram.tx_token_pool_base + TxTokenPool::ENTRIES_OFF;
-    for i in (EAGLE_TX_TOKEN_SRAM_SLOTS - 6)..EAGLE_TX_TOKEN_SRAM_SLOTS {
-        assert_eq!(hal.read16(entries_base + (i << 1)), i as u16);
+    assert!(ctrl.ctx.tx_token_elastic.is_elastic(&hal));
+    let central_base = ctrl.ctx.sram.tx_token_pool_base + TxTokenElasticPool::H3_CENTRAL_DATA_OFF;
+    for i in (npu_eagle_wifi::TX_CENTRAL_SLOTS - 6)..npu_eagle_wifi::TX_CENTRAL_SLOTS {
+        assert_eq!(hal.read16(central_base + (i << 1)), (1024 + i) as u16);
     }
 
     assert_eq!(send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
@@ -324,18 +330,17 @@ fn test_mt7996_linux74_boot_handshake_and_hart_configs() {
 
     // Verify hardware pools are live (lock-free ring usable capacity = capacity - 1)
     assert_eq!(cfgs.erfl.rx_bufid_pool.available(&hal), RX_BUFID_SRAM_CAPACITY - 1 - 512);
-    assert_eq!(cfgs.etxf.token_pool.available(&hal), EAGLE_TX_TOKEN_SRAM_SLOTS);
+    let elastic = TxTokenElasticPool::from_legacy(cfgs.etxf.token_pool);
+    assert_eq!(elastic.available_total(&hal), EAGLE_TX_TOKEN_SRAM_SLOTS);
     assert_eq!(cfgs.etxf.token_pool.jumbo_available(&hal), 0);
-    // Verify WaitTokenIdSize(8192) is REJECTED while active (init_done && !hw_stopped),
-    // and succeeds cleanly once datapath is stopped (`WaitInodeStopAction(1)`).
     assert_eq!(
         send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192),
         Err(MboxError::BadHifAddr(8192))
     );
-    assert_eq!(cfgs.etxf.token_pool.available(&hal), EAGLE_TX_TOKEN_SRAM_SLOTS);
+    assert_eq!(elastic.available_total(&hal), EAGLE_TX_TOKEN_SRAM_SLOTS);
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 1), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
-    assert_eq!(cfgs.etxf.token_pool.available(&hal), 8192);
+    assert_eq!(elastic.available_total(&hal), 8192);
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitInodeStopAction, 0), Ok(1));
     let mut cursor = 0u32;
     assert_eq!(cfgs.erfl.msdu_pg_pool.alloc_one(&hal, &mut cursor), Some(0));
@@ -660,46 +665,52 @@ fn test_linux74_tdma_rx_auto_init_and_l1_ser_token_preservation() {
     assert_eq!(hal.read32(TDMA_RX_BASE_PTR1 + 8), TDMA_RX_RING_DESCS - 1);
 
     let cfgs = ctrl.ctx.build_all_hart_configs().expect("configs must build");
+    let elastic = TxTokenElasticPool::from_legacy(cfgs.etxf.token_pool);
     assert_eq!(cfgs.etxf.tdma_rx_desc_base, [sram.tdma_rx_ring_base, sram.tdma_rx_ring_base + 0x8000]);
-    assert_eq!(cfgs.etxf.token_pool.available(&hal), 8192 - 2048);
+    assert_eq!(elastic.available_total(&hal), 8192 - 2048);
+    assert_eq!(elastic.available_band(&hal, 0), 512);
+    assert_eq!(elastic.available_band(&hal, 1), 512);
+    assert_eq!(elastic.central_len(&hal), 5120);
 
-    // Check first and last parked descriptors in ring 0/1.
-    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 8), 0x8CC0_0000);
+    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 8), 0x8CC0_0000 + (8191 << 11));
     assert_eq!(hal.read32(sram.tdma_rx_ring_base + 4), 0x800);
-    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 0x8000 + 8), 0x8CC0_0000 + (1024 << 11));
+    assert_eq!(hal.read32(sram.tdma_rx_ring_base + 0x8000 + 8), 0x8CC0_0000 + (7167 << 11));
     assert_eq!(hal.read32(sram.tdma_rx_ring_base + 0x8000 + 4), 0x800);
 
-    // Simulate runtime swap: token 0 leaves TDMA RX slot 0, replaced by token 5000.
     hal.write32(sram.tdma_rx_ring_base + 8, 0x8CC0_0000 + (5000 << 11));
 
-    // Simulate L1 SER: stop(4) -> resume(6) -> WaitTokenIdSize(8192) -> start(7).
     assert_eq!(send_set(&mut ctrl, &hal, 4, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 6, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
     assert_eq!(send_set(&mut ctrl, &hal, 7, WlanSetCmd::WaitInodeTxrxRegAddr, 0), Ok(1));
 
     assert_eq!(ctrl.ctx.tdma_rx_gen, 1, "L1 SER must not re-init TDMA HW");
-    assert_eq!(cfgs.etxf.token_pool.available(&hal), 6144);
+    assert_eq!(elastic.available_total(&hal), 6144);
 
-    // Drain all 6144 free tokens: token 0 must be free, token 5000 must be excluded!
-    let mut seen_0 = false;
+    let mut seen_8191 = false;
     let mut seen_5000 = false;
+    let mut total_drained = 0u32;
     let mut batch = [0u16; 64];
     loop {
-        let n = cfgs.etxf.token_pool.alloc_batch(&hal, &mut batch);
-        if n == 0 {
+        let n0 = elastic.alloc_band_spsc(&hal, 0, &mut batch);
+        for &tok in &batch[..n0] {
+            total_drained += 1;
+            if tok == 8191 { seen_8191 = true; }
+            if tok == 5000 { seen_5000 = true; }
+        }
+        let n1 = elastic.alloc_band_spsc(&hal, 1, &mut batch);
+        for &tok in &batch[..n1] {
+            total_drained += 1;
+            if tok == 8191 { seen_8191 = true; }
+            if tok == 5000 { seen_5000 = true; }
+        }
+        let moved = elastic.h3_refill_spsc_queues(&hal);
+        if n0 == 0 && n1 == 0 && moved == 0 {
             break;
         }
-        for &tok in &batch[..n] {
-            if tok == 0 {
-                seen_0 = true;
-            }
-            if tok == 5000 {
-                seen_5000 = true;
-            }
-        }
     }
-    assert!(seen_0, "token 0 left TDMA RX and must be back in free pool");
+    assert_eq!(total_drained, 6144);
+    assert!(seen_8191, "token 8191 left TDMA RX and must be back in free pool");
     assert!(!seen_5000, "token 5000 is parked in TDMA RX and must NOT be in free pool");
 }
 
@@ -852,7 +863,7 @@ fn test_wave4_dual_hif_etxf_and_l1_ser_repeated_idempotency() {
         // Type-31 jumbo stack is retired; normal pool excludes only 2046 valid aligned TDMA RX tokens.
         assert_eq!(ctrl.ctx.tx_token_pool.jumbo_available(&hal), 0);
         assert_eq!(
-            ctrl.ctx.tx_token_pool.available(&hal),
+            ctrl.ctx.tx_token_elastic.available_total(&hal),
             EAGLE_TX_TOKEN_SRAM_SLOTS - (TDMA_RX_RING_DESCS * 2 - 2)
         );
 
@@ -1093,13 +1104,13 @@ fn test_nputx0_init_tdma_tx_hw_runs_and_jumbo_stack_retired() {
     let mut ctrl2 = WifiMboxController::new();
     assert_eq!(ctrl2.ctx.sram.tx_jumbo_stack_base, 0);
     assert_eq!(send_set(&mut ctrl2, &hal2, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
-    assert_eq!(ctrl2.ctx.tx_token_pool.available(&hal2), EAGLE_TX_TOKEN_SRAM_SLOTS);
+    assert_eq!(ctrl2.ctx.tx_token_elastic.available_total(&hal2), EAGLE_TX_TOKEN_SRAM_SLOTS);
     assert_eq!(ctrl2.ctx.tx_token_pool.jumbo_available(&hal2), 0);
     assert_eq!(
         send_set(&mut ctrl2, &hal2, 0, WlanSetCmd::WaitTokenIdSize, 13312),
         Err(MboxError::BadHifAddr(13312))
     );
-    assert_eq!(ctrl2.ctx.tx_token_pool.available(&hal2), EAGLE_TX_TOKEN_SRAM_SLOTS);
+    assert_eq!(ctrl2.ctx.tx_token_elastic.available_total(&hal2), EAGLE_TX_TOKEN_SRAM_SLOTS);
     assert_eq!(ctrl2.ctx.tx_token_pool.jumbo_available(&hal2), 0);
 }
 
@@ -1181,7 +1192,7 @@ fn test_wave8_fix2_token_size_bounds_and_txbuf_space_span() {
     // M1: NPU SRAM-backed token boundary is exactly 8192 (MT7996_HW_TOKEN_SIZE).
     assert_eq!(send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8192), Ok(1));
     assert_eq!(ctrl.ctx.token_id_size, 8192);
-    assert_eq!(ctrl.ctx.tx_token_pool.available(&hal), 8192);
+    assert_eq!(ctrl.ctx.tx_token_elastic.available_total(&hal), 8192);
     assert_eq!(ctrl.ctx.tx_token_pool.jumbo_available(&hal), 0);
     assert_eq!(
         send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTokenIdSize, 8193),
@@ -1217,5 +1228,33 @@ fn test_wave8_fix2_token_size_bounds_and_txbuf_space_span() {
     assert_eq!(
         send_set(&mut ctrl, &hal, 10, WlanSetCmd::WaitTxBufSpaceHwBase, 0x43FE_0000),
         Ok(1)
+    );
+}
+
+#[test]
+fn test_wave9_p0_tdma_tx_didx0_readback_sync_on_hot_reload() {
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+    hal.write32(npu_wifi_init::sram_layout::TDMA_TX_RING0_DIDX, 0xABCD_0357);
+    ctrl.ctx.init_tdma_tx_hw(&hal);
+    assert_eq!(ctrl.ctx.tdma_tx_init_idx, 0x357);
+    assert_eq!(hal.read32(TDMA_TX_RING0_IDX), 0x357);
+    let gen_after_init = ctrl.ctx.tdma_tx_init_gen;
+    assert!(gen_after_init > 0);
+
+    hal.write32(npu_wifi_init::sram_layout::TDMA_TX_RING0_DIDX, 0xFFFF_FFFF);
+    ctrl.ctx.init_tdma_tx_hw(&hal);
+    assert_eq!(ctrl.ctx.tdma_tx_init_idx, 0);
+    assert_eq!(hal.read32(TDMA_TX_RING0_IDX), 0);
+    assert_eq!(ctrl.ctx.tdma_tx_init_gen, gen_after_init.wrapping_add(1));
+
+    // Reset/re-sync path reads hardware PRODUCER CIDX (0x0808), not consumer DIDX (0x080C).
+    hal.write32(npu_wifi_init::sram_layout::TDMA_TX_RING0_IDX, 0x2AA);
+    hal.write32(npu_wifi_init::sram_layout::TDMA_TX_RING0_DIDX, 0x111);
+    assert_eq!(ctrl.ctx.refresh_tdma_tx_init_idx(&hal), 0x2AA);
+    assert_eq!(ctrl.ctx.tdma_tx_init_idx, 0x2AA);
+    assert_eq!(
+        ctrl.ctx.tdma_tx_init_gen,
+        gen_after_init.wrapping_add(2)
     );
 }

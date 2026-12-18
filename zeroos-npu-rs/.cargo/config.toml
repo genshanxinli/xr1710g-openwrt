@@ -1,8 +1,16 @@
 # AN7581 NPU target configuration (Fix A5: explicit +zicsr,+zifencei, no RV32A)
 # Isolated inside zeroos-npu-rs/.cargo/config.toml (never in $(TOPDIR) or ancestors).
+# Wave 9: disable MachineOutliner (eliminates +64 KiB OUTLINED_FUNCTION_* jumps)
+# and enable LLD per-hart symbol ordering.
+# Note: `-C target-feature=+relax` emits an unstable-feature warning on rustc 1.99.1
+# and is therefore intentionally omitted under `-D warnings`.
 
 [target.riscv32imc-unknown-none-elf]
 linker = "rust-lld"
 rustflags = [
     "-C", "target-feature=+zicsr,+zifencei",
+    "-C", "llvm-args=-enable-machine-outliner=never",
+    "-C", "link-arg=--symbol-ordering-file=scripts/symbol-order.txt",
+    "-C", "link-arg=--no-warn-symbol-ordering",
+    "-D", "warnings",
 ]

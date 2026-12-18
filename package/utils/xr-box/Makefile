@@ -60,6 +60,7 @@ define Package/xr-box/install
 	# Multi-call argv[0] symlinks replacing legacy shell utilities
 	$(LN) ../bin/xr-box $(1)/usr/sbin/npu-moonshot-ctl
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-npud
+	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-ai-qos
 	$(LN) ../bin/xr-box $(1)/usr/sbin/npu-moonshot-dae-guard
 	$(LN) ../bin/xr-box $(1)/usr/sbin/npu-moonshot-soe-ipsec
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-irq

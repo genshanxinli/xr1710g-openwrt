@@ -1,36 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * XR-23 FlowSense: tc-bpf early flow-feature sampler for the AN7581
- * (XR1710G) and the M4 Micro-ML AI QoS control loop.
+ * XR-23 / Wave 9 M4 FlowSense + Pre-PPE-Bind TC-BPF fixed-point micro-tree
+ * for the AN7581 (XR1710G).
  *
- * The program is attached as a clsact direct-action filter and keeps a
- * small LRU-hashed, direction-independent 5-tuple table:
- *
- *  - the first 8 and 16 packets of every TCP/UDP flow are summarised into a
- *    feature vector (packet length min/max/sum/square sum/4-bin histogram,
- *    inter-arrival time min/max/sum, forward/reverse packet and byte
- *    counters, DSCP) and sent through a BPF RingBuf.  This happens before
- *    the PPE hardware binds the flow (typically packet 1..30), so the
- *    classifier no longer has to wait for the legacy 1 MiB byte threshold;
- *  - flows above XR_FLOW_ELEPHANT_BYTES still get the reserved high mark
- *    bit ORed into skb->mark.  The bit is deliberately ORed, never
- *    assigned, so dae/fw4/mwan3 low mark bits are preserved;
- *  - the packet parser understands single/double 802.1Q/802.1ad VLAN tags,
- *    PPPoE Session (0x8864) with the PPP IPv4/IPv6 protocol field, IPv4
- *    (variable IHL) and IPv6 (bounded extension-header walk) TCP/UDP.
- *    Every pointer read is bounded before it is dereferenced; unknown or
- *    unsupported traffic is passed untouched.
- *
- * skb->priority is not written unless the build defines XR_FLOW_SET_PRIORITY.
- * On the AN7581 the TX priority also selects the hardware TX QoS queue
- * (priority % 8, patches 915-02/992-27) and disables hash-based TX queue
- * sharding, so a fixed priority would pin every elephant flow to one queue.
- * The DSCP hint is therefore an explicit opt-in bench knob.
- *
- * The byte threshold, mark, sample windows and DSCP are compile-time knobs
- * (see the package Makefile) because iproute2 tc attaches the object without
- * a userspace map loader; UCI only controls where and how the object is
- * attached.
+ * Attached on br-lan (clsact ingress + egress, single attachment point seeing
+ * pre-NAT LAN IPs across 2.4G/5G/6G Wi-Fi and wired lan2/3/4 with zero
+ * multi-port double counting):
+ *  - Zero kernel BTF / CO-RE kfuncs, zero CONFIG_NF_CONNTRACK_ACCT;
+ *  - Per-flow bpf_spin_lock eliminates 4x Cortex-A53 SMP stat tearing;
+ *  - Collects window features over packets 1..gate_pkts-1, runs an 8-tree
+ *    depth<=3 fixed-point micro-tree (hot-updatable via xr_model_nodes,
+ *    with safe built-in WRR4 default rules and QUIC anti-false-positive
+ *    guardrails) at packet gate_pkts (or immediately on DNS/NTP/EF/CS6);
+ *  - Rewrites IPv4 TOS / IPv6 TC upper 6-bit DSCP in place while strictly
+ *    preserving the lower 2-bit ECN field;
+ *  - Applies per-host isolation from xr_host_chan_map (DSCP cap / demote /
+ *    unified 992-59 skb->priority = (htb_major << 16) | wan_chan) and
+ *    records per-LAN-host counters in xr_host_stats_map;
+ *  - Sets orthogonal skb->mark bit XR_AI_QOS_READY_MARK (0x20000000) once
+ *    classified, or unconditionally when gate is disabled or userspace
+ *    watchdog heartbeat expires (100% Fail-Open).
  */
 
 #include <linux/bpf.h>
@@ -47,6 +36,7 @@
 #include <bpf/bpf_endian.h>
 
 #include "xr1710g_flow_event.h"
+#include "xr1710g_microtree.h"
 
 #ifndef XR_FLOW_ELEPHANT_BYTES
 #define XR_FLOW_ELEPHANT_BYTES (1024 * 1024)
@@ -70,13 +60,15 @@
 #endif
 #endif
 
-/* UAPI <linux/ip.h> has no fragment-flag names; these are the IPv4
- * frag_off bit definitions from RFC 791. */
 #define XR_IP_MF	0x2000
 #define XR_IP_OFFSET	0x1fff
 
 #define XR_PPP_IP	0x0021
 #define XR_PPP_IPV6	0x0057
+
+#define XR_EMIT_EARLY8		(1U << 0)
+#define XR_EMIT_EARLY16		(1U << 1)
+#define XR_EMIT_ELEPHANT	(1U << 2)
 
 struct xr_vlan_hdr {
 	__be16 h_vlan_TCI;
@@ -95,9 +87,6 @@ struct xr_ipv6_opt_hdr {
 	__u8 hdrlen;
 } __attribute__((packed));
 
-/* Canonical direction-independent 5-tuple.  IPv4 addresses live in
- * saddr[0]/daddr[0]; the remaining words stay zero.
- */
 struct xr_flow_key {
 	__u8 family;
 	__u8 proto;
@@ -114,9 +103,14 @@ struct xr_l2_info {
 	__u8 vlan_count;
 	__u8 dscp;
 	__u16 flags;
+	__u16 l3_off;
+	__u8 l3_b0;
+	__u8 l3_b1;
 };
 
 struct xr_flow_stat {
+	struct bpf_spin_lock lock;
+	__u32 pad_lock;
 	__u64 bytes;
 	__u64 packets;
 	__u64 first_seen_ns;
@@ -126,6 +120,7 @@ struct xr_flow_stat {
 	__u64 iat_sum_ns;
 	__u64 iat_min_ns;
 	__u64 iat_max_ns;
+	__u32 first_pkt_len;
 	__u32 len_min;
 	__u32 len_max;
 	__u32 fwd_packets;
@@ -141,33 +136,106 @@ struct xr_flow_stat {
 	__u8 init_dir;
 	__u8 vlan_count;
 	__u8 dscp;
-	__u8 pad8[3];
-	__u32 sampled8;
-	__u32 sampled16;
-	__u32 promoted;
+	__u8 classified;
+	__u8 cls_id;
+	__u8 cls_dscp;
+	__u8 sampled8;
+	__u8 sampled16;
+	__u8 promoted;
+	__u8 pad_byte;
 	__u16 flags;
 	__u16 pad16;
 };
 
+_Static_assert(offsetof(struct xr_flow_stat, last_seen_ns) ==
+	       XR_FLOW_STAT_LAST_SEEN_OFF,
+	       "xr_flow_stat.last_seen_ns offset mismatch for userspace GC");
+_Static_assert(sizeof(struct xr_flow_feat_in) == sizeof(struct xr_flow_stat) - 8U,
+	       "xr_flow_feat_in must mirror xr_flow_stat after the spinlock");
+
+/* Compact lock-free snapshot copied out of xr_flow_stat before unlocking.
+ * Fields mirror xr_flow_stat after the 8-byte spinlock header. */
+struct xr_stat_snap {
+	struct xr_flow_feat_in fin;
+};
+
+/* Compact parameter bundle keeping every BPF subprog <= 5 register args */
+struct xr_pkt_ctx {
+	struct xr_flow_key key;
+	struct xr_host_key hkey;
+	struct xr_l2_info l2;
+	__u64 now;
+	__u8 dir;
+	__u8 classified;
+	__u8 just_classified;
+	__u8 is_new_flow;
+	struct xr_cls_result cls;
+};
+
+/*
+ * Core flow state map (pinned under /sys/fs/bpf/tc/globals/).
+ * Uses BPF_MAP_TYPE_HASH (not LRU_HASH) because Linux map_check_btf()
+ * restricts BPF_SPIN_LOCK values to HASH/RHASH/ARRAY/STORAGE maps.
+ */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 16384);
 	__type(key, struct xr_flow_key);
 	__type(value, struct xr_flow_stat);
-	/* Pin so the ingress and egress tc attachments (direction 'both')
-	 * share one flow table and one early-event dedup state.
-	 */
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xr_flow_stats SEC(".maps");
 
+/* Pinned map 6: 256 KiB RingBuf (192 B xr_flow_event, 100% forward-compatible) */
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 64 * 1024);
-	/* Pin as /sys/fs/bpf/tc/globals/xr_flow_events for the userspace
-	 * FlowSense stream consumer.
-	 */
+	__uint(max_entries, 256 * 1024);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xr_flow_events SEC(".maps");
+
+/* Pinned map 1: AI QoS runtime config & watchdog heartbeat (32 B) */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct xr_aiqos_cfg);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xr_aiqos_cfg SEC(".maps");
+
+/* Pinned map 2: 8 trees x 8 nodes fixed-point model (64 x 16 B) */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, XR_AIQOS_MAX_MODEL_NODES);
+	__type(key, __u32);
+	__type(value, struct xr_tree_node);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xr_model_nodes SEC(".maps");
+
+/* Pinned map 3: Per-LAN-host QDMA channel & DSCP policy (256 entries) */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct xr_host_key);
+	__type(value, struct xr_host_action);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xr_host_chan_map SEC(".maps");
+
+/* Pinned map 4: Per-LAN-host traffic & class telemetry (256 entries) */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct xr_host_key);
+	__type(value, struct xr_host_stats);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xr_host_stats_map SEC(".maps");
+
+/* Pinned map 5: Lock-free per-CPU metrics (64 B) */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct xr_flow_metrics);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xr_flow_metrics SEC(".maps");
 
 static __always_inline __u32 xr_len_bin(__u32 len)
 {
@@ -182,227 +250,487 @@ static __always_inline __u32 xr_len_bin(__u32 len)
 
 static __always_inline void xr_hist_inc(__u16 *hist, __u32 len)
 {
-	__u32 bin = xr_len_bin(len);
-
-	if (bin == 0)
-		hist[0]++;
-	else if (bin == 1)
-		hist[1]++;
-	else if (bin == 2)
-		hist[2]++;
-	else
-		hist[3]++;
+	hist[xr_len_bin(len) & 3U]++;
 }
 
-static __always_inline int xr_key_cmp(const struct xr_flow_key *a,
-				      const struct xr_flow_key *b)
+static __always_inline int xr_key_cmp_rev(const struct xr_flow_key *k)
 {
 	int i;
 
-	if (a->family != b->family)
-		return a->family < b->family ? -1 : 1;
-	if (a->proto != b->proto)
-		return a->proto < b->proto ? -1 : 1;
-
-#pragma unroll
+#pragma clang loop unroll(disable)
 	for (i = 0; i < 4; i++) {
-		if (a->saddr[i] != b->saddr[i])
-			return a->saddr[i] < b->saddr[i] ? -1 : 1;
+		if (k->saddr[i] != k->daddr[i])
+			return k->saddr[i] < k->daddr[i] ? -1 : 1;
 	}
-#pragma unroll
-	for (i = 0; i < 4; i++) {
-		if (a->daddr[i] != b->daddr[i])
-			return a->daddr[i] < b->daddr[i] ? -1 : 1;
-	}
-	if (a->sport != b->sport)
-		return a->sport < b->sport ? -1 : 1;
-	if (a->dport != b->dport)
-		return a->dport < b->dport ? -1 : 1;
+	if (k->sport != k->dport)
+		return k->sport < k->dport ? -1 : 1;
 	return 0;
 }
 
-static __always_inline void xr_emit_event(const struct xr_flow_key *key,
-					  const struct xr_flow_stat *stat,
-					  __u16 event_type)
+static __attribute__((__noinline__, minsize)) void xr_emit_event(const struct xr_flow_key *key,
+				     const struct xr_stat_snap *snap,
+				     struct xr_flow_metrics *m,
+				     __u16 event_type)
 {
 	struct xr_flow_event *evt;
 
 	evt = bpf_ringbuf_reserve(&xr_flow_events, sizeof(*evt), 0);
-	if (!evt)
+	if (!evt) {
+		if (m)
+			m->rb_drops++;
 		return;
+	}
 
 	evt->magic = XR_FLOW_EVENT_MAGIC;
 	evt->version = XR_FLOW_EVENT_VERSION;
 	evt->event_type = event_type;
-	evt->ts_ns = stat->last_seen_ns;
-	evt->first_seen_ns = stat->first_seen_ns;
-	evt->last_seen_ns = stat->last_seen_ns;
-	evt->packets = stat->packets;
-	evt->bytes = stat->bytes;
-	evt->len_sum = stat->len_sum;
-	evt->len_sq_sum = stat->len_sq_sum;
-	evt->iat_sum_ns = stat->iat_sum_ns;
-	evt->iat_min_ns = stat->iat_min_ns == ~0ULL ? 0 : stat->iat_min_ns;
-	evt->iat_max_ns = stat->iat_max_ns;
-	evt->len_min = stat->len_min;
-	evt->len_max = stat->len_max;
-	evt->fwd_packets = stat->fwd_packets;
-	evt->rev_packets = stat->rev_packets;
-	evt->fwd_bytes = stat->fwd_bytes;
-	evt->rev_bytes = stat->rev_bytes;
-	evt->saddr[0] = key->saddr[0];
-	evt->saddr[1] = key->saddr[1];
-	evt->saddr[2] = key->saddr[2];
-	evt->saddr[3] = key->saddr[3];
-	evt->daddr[0] = key->daddr[0];
-	evt->daddr[1] = key->daddr[1];
-	evt->daddr[2] = key->daddr[2];
-	evt->daddr[3] = key->daddr[3];
+	evt->ts_ns = snap->fin.last_seen_ns;
+	evt->first_seen_ns = snap->fin.first_seen_ns;
+	evt->last_seen_ns = snap->fin.last_seen_ns;
+	evt->packets = snap->fin.packets;
+	evt->bytes = snap->fin.bytes;
+	evt->len_sum = snap->fin.len_sum;
+	evt->len_sq_sum = snap->fin.len_sq_sum;
+	evt->iat_sum_ns = snap->fin.iat_sum_ns;
+	evt->iat_min_ns = snap->fin.iat_min_ns == ~0ULL ? 0 : snap->fin.iat_min_ns;
+	evt->iat_max_ns = snap->fin.iat_max_ns;
+	evt->len_min = snap->fin.len_min;
+	evt->len_max = snap->fin.len_max;
+	evt->fwd_packets = snap->fin.fwd_packets;
+	evt->rev_packets = snap->fin.rev_packets;
+	evt->fwd_bytes = snap->fin.fwd_bytes;
+	evt->rev_bytes = snap->fin.rev_bytes;
+	__builtin_memcpy(evt->saddr, key->saddr, sizeof(evt->saddr));
+	__builtin_memcpy(evt->daddr, key->daddr, sizeof(evt->daddr));
 	evt->sport = key->sport;
 	evt->dport = key->dport;
 	evt->family = key->family;
 	evt->proto = key->proto;
-	evt->init_dir = stat->init_dir;
-	evt->vlan_count = stat->vlan_count;
-	evt->vlan_tci[0] = stat->vlan_tci[0];
-	evt->vlan_tci[1] = stat->vlan_tci[1];
-	evt->pppoe_sid = stat->pppoe_sid;
-	evt->len_hist[0] = stat->len_hist[0];
-	evt->len_hist[1] = stat->len_hist[1];
-	evt->len_hist[2] = stat->len_hist[2];
-	evt->len_hist[3] = stat->len_hist[3];
-	evt->dscp = stat->dscp;
+	evt->init_dir = snap->fin.init_dir;
+	evt->vlan_count = snap->fin.vlan_count;
+	evt->vlan_tci[0] = snap->fin.vlan_tci[0];
+	evt->vlan_tci[1] = snap->fin.vlan_tci[1];
+	evt->pppoe_sid = snap->fin.pppoe_sid;
+	__builtin_memcpy(evt->len_hist, snap->fin.len_hist, sizeof(evt->len_hist));
+	evt->dscp = snap->fin.dscp;
 	evt->pad8 = 0;
-	evt->flags = stat->flags;
+	evt->flags = snap->fin.flags;
 	evt->pad16 = 0;
-	evt->sample_packets = stat->sample_packets;
+	evt->sample_packets = snap->fin.sample_packets;
 	evt->pad32 = 0;
 
 	bpf_ringbuf_submit(evt, 0);
+	if (m)
+		m->rb_emitted++;
 }
 
-static __always_inline int xr_account(struct __sk_buff *skb,
-				      const struct xr_flow_key *key,
-				      const struct xr_l2_info *l2)
+/*
+ * Evaluate 8 depth<=3 trees from xr_model_nodes map (bounded loop, zero
+ * float, verifier-friendly).  Returns 1 if model is loaded and produced a
+ * vote; 0 if xr_model_nodes is all-zero (caller falls back to default rules).
+ */
+static __always_inline int xr_eval_model_map(const __s32 feat[XR_AIQOS_NUM_FEATURES],
+					     struct xr_cls_result *res)
 {
-	struct xr_flow_key reverse = *key;
-	struct xr_flow_key map_key;
-	struct xr_flow_stat *stat;
-	__u32 addr_tmp;
-	__be16 port_tmp;
-	__u64 len = skb->len;
-	__u64 now, prev_last, delta, old_packets, total_packets;
-	__u8 dir;
-	int i;
+	__u32 votes[XR_AIQOS_NUM_CLASSES] = { 0, 0, 0, 0, 0, 0 };
+	__u32 t, d, best_cls = XR_AIQOS_CLS_DEFAULT, best_score = 0;
 
-#pragma unroll
-	for (i = 0; i < 4; i++) {
-		addr_tmp = reverse.saddr[i];
-		reverse.saddr[i] = reverse.daddr[i];
-		reverse.daddr[i] = addr_tmp;
+#pragma clang loop unroll(disable)
+	for (t = 0; t < XR_AIQOS_NUM_TREES; t++) {
+		__u32 cur = 0;
+
+#pragma clang loop unroll(disable)
+		for (d = 0; d < 4; d++) {
+			__u32 idx = t * XR_AIQOS_NODES_PER_TREE + (cur & 7U);
+			struct xr_tree_node *n =
+				bpf_map_lookup_elem(&xr_model_nodes, &idx);
+			__u8 fidx;
+
+			if (!n)
+				break;
+			if (!n->is_leaf && !n->left_idx && !n->right_idx)
+				break;
+
+			if (n->is_leaf || d == 3) {
+				__u8 c = n->leaf_class;
+				__u32 w = n->confidence_pm ? n->confidence_pm : 1U;
+
+				if (c >= XR_AIQOS_NUM_CLASSES)
+					c = XR_AIQOS_CLS_DEFAULT;
+				votes[c] += w;
+				break;
+			}
+
+			fidx = n->feat_idx;
+			if (fidx >= XR_AIQOS_NUM_FEATURES)
+				fidx = 0;
+			if (feat[fidx] <= n->threshold)
+				cur = n->left_idx;
+			else
+				cur = n->right_idx;
+		}
 	}
-	port_tmp = reverse.sport;
-	reverse.sport = reverse.dport;
-	reverse.dport = port_tmp;
 
-	if (xr_key_cmp(key, &reverse) <= 0) {
-		map_key = *key;
-		dir = XR_FLOW_DIR_FWD;
+	/* Tie-breaking aligned with Agent 5 micro_ml.rs: lowest class index wins */
+#pragma clang loop unroll(disable)
+	for (t = 0; t < XR_AIQOS_NUM_CLASSES; t++) {
+		if (votes[t] > best_score) {
+			best_score = votes[t];
+			best_cls = t;
+		}
+	}
+
+	if (!best_score)
+		return 0;
+
+	res->class_id = (__u8)best_cls;
+	return 1;
+}
+
+static __attribute__((__noinline__, minsize)) void xr_classify_snapshot(const struct xr_flow_key *key,
+					    const struct xr_stat_snap *snap,
+					    struct xr_cls_result *res)
+{
+	__s32 feat[XR_AIQOS_NUM_FEATURES];
+
+	xr_extract_features(&snap->fin, feat);
+
+	if (!xr_eval_model_map(feat, res)) {
+		xr_default_rule_classify_raw(feat, bpf_ntohs(key->sport),
+					     bpf_ntohs(key->dport), res);
+	}
+	xr_apply_guardrails(feat, snap->fin.bytes, res);
+}
+
+static __always_inline int xr_rewrite_dscp(struct __sk_buff *skb,
+					   __u8 family,
+					   const struct xr_l2_info *l2,
+					   __u8 new_dscp)
+{
+	__u32 l3_off = l2->l3_off;
+
+	if (l3_off < ETH_HLEN || l3_off > 48)
+		return 0;
+
+	if (family == 4) {
+		__u8 old_tos = l2->l3_b1;
+		__u8 new_tos = xr_ipv4_tos_with_dscp(old_tos, new_dscp);
+		__be16 old_w, new_w;
+
+		if (new_tos == old_tos)
+			return 0;
+
+		old_w = bpf_htons(((__u16)l2->l3_b0 << 8) | old_tos);
+		new_w = bpf_htons(((__u16)l2->l3_b0 << 8) | new_tos);
+		if (bpf_l3_csum_replace(skb, l3_off + offsetof(struct iphdr, check),
+					old_w, new_w, 2) < 0)
+			return 0;
+		if (bpf_skb_store_bytes(skb, l3_off + offsetof(struct iphdr, tos),
+					&new_tos, 1, 0) < 0)
+			return 0;
+		return 1;
+	}
+
+	if (family == 6) {
+		__u8 hdr2[2];
+
+		xr_ipv6_tc_with_dscp(l2->l3_b0, l2->l3_b1, new_dscp,
+				     &hdr2[0], &hdr2[1]);
+		if (hdr2[0] == l2->l3_b0 && hdr2[1] == l2->l3_b1)
+			return 0;
+		if (bpf_skb_store_bytes(skb, l3_off, hdr2, 2, 0) < 0)
+			return 0;
+		return 1;
+	}
+
+	return 0;
+}
+
+static __always_inline void xr_build_lan_host_key(struct __sk_buff *skb,
+						  const struct xr_flow_key *orig_key,
+						  struct xr_host_key *hkey)
+{
+	const __be32 *src = (skb->ingress_ifindex != skb->ifindex) ?
+			    orig_key->daddr : orig_key->saddr;
+
+	/* Contract C / 992-60: xr_host_key.family uses AF_INET=2 / AF_INET6=10 */
+	hkey->family = orig_key->family == 4U ? XR_AF_INET : XR_AF_INET6;
+	hkey->pad[0] = 0;
+	hkey->pad[1] = 0;
+	hkey->pad[2] = 0;
+	__builtin_memcpy(hkey->ip, src, sizeof(hkey->ip));
+}
+
+static __attribute__((__noinline__, minsize)) void xr_update_host_stats(const struct xr_pkt_ctx *pctx,
+					    __u64 pkt_len)
+{
+	struct xr_host_stats *hs;
+	__u8 cls_id = pctx->cls.class_id;
+
+	hs = bpf_map_lookup_elem(&xr_host_stats_map, &pctx->hkey);
+	if (!hs) {
+		struct xr_host_stats fresh = {};
+
+		fresh.total_bytes = pkt_len;
+		fresh.total_pkts = 1;
+		fresh.active_flows = 1;
+		if (pctx->just_classified && cls_id < XR_AIQOS_NUM_CLASSES)
+			fresh.class_flows[cls_id] = 1;
+		fresh.last_seen_ns = pctx->now;
+		bpf_map_update_elem(&xr_host_stats_map, &pctx->hkey, &fresh,
+				    BPF_NOEXIST);
+		return;
+	}
+
+	__sync_fetch_and_add(&hs->total_bytes, pkt_len);
+	__sync_fetch_and_add(&hs->total_pkts, 1);
+	if (pctx->is_new_flow)
+		__sync_fetch_and_add(&hs->active_flows, 1);
+	if (pctx->just_classified && cls_id < XR_AIQOS_NUM_CLASSES)
+		__sync_fetch_and_add(&hs->class_flows[cls_id], 1);
+	hs->last_seen_ns = pctx->now;
+}
+
+static __attribute__((__noinline__, minsize)) int xr_insert_new_flow(const struct xr_pkt_ctx *pctx,
+					 __u64 len)
+{
+	struct xr_flow_stat fresh = {};
+
+	fresh.bytes = len;
+	fresh.packets = 1;
+	fresh.first_seen_ns = pctx->now;
+	fresh.last_seen_ns = pctx->now;
+	fresh.len_sum = len;
+	fresh.len_sq_sum = len * len;
+	fresh.first_pkt_len = (__u32)len;
+	fresh.len_min = (__u32)len;
+	fresh.len_max = (__u32)len;
+	fresh.sample_packets = 1;
+	fresh.iat_min_ns = ~0ULL;
+	fresh.family = pctx->key.family;
+	fresh.proto = pctx->key.proto;
+	fresh.init_dir = pctx->dir;
+	fresh.vlan_tci[0] = pctx->l2.vlan_tci[0];
+	fresh.vlan_tci[1] = pctx->l2.vlan_tci[1];
+	fresh.pppoe_sid = pctx->l2.pppoe_sid;
+	fresh.vlan_count = pctx->l2.vlan_count;
+	fresh.dscp = pctx->l2.dscp;
+	fresh.classified = pctx->classified;
+	fresh.cls_id = pctx->cls.class_id;
+	fresh.cls_dscp = pctx->cls.dscp;
+	fresh.flags = pctx->l2.flags;
+	xr_hist_inc(fresh.len_hist, (__u32)len);
+	if (pctx->dir == XR_FLOW_DIR_FWD) {
+		fresh.fwd_packets = 1;
+		fresh.fwd_bytes = len;
 	} else {
-		map_key = reverse;
-		dir = XR_FLOW_DIR_REV;
+		fresh.rev_packets = 1;
+		fresh.rev_bytes = len;
 	}
 
-	stat = bpf_map_lookup_elem(&xr_flow_stats, &map_key);
-	now = bpf_ktime_get_ns();
+	return bpf_map_update_elem(&xr_flow_stats, &pctx->key, &fresh,
+				   BPF_NOEXIST);
+}
 
-	if (!stat) {
-		struct xr_flow_stat fresh = {};
+static __attribute__((__noinline__, minsize)) void xr_apply_post_cls(struct __sk_buff *skb,
+					 struct xr_pkt_ctx *pctx,
+					 const struct xr_aiqos_cfg *cfg,
+					 struct xr_flow_metrics *m)
+{
+	struct xr_host_action *act = NULL;
+	__u32 flags = cfg ? cfg->flags : 0U;
 
-		fresh.bytes = len;
-		fresh.packets = 1;
-		fresh.first_seen_ns = now;
-		fresh.last_seen_ns = now;
-		fresh.len_sum = len;
-		fresh.len_sq_sum = len * len;
-		fresh.len_min = len;
-		fresh.len_max = len;
-		fresh.sample_packets = 1;
-		fresh.iat_min_ns = ~0ULL;
-		fresh.family = key->family;
-		fresh.proto = key->proto;
-		fresh.init_dir = dir;
-		fresh.vlan_tci[0] = l2->vlan_tci[0];
-		fresh.vlan_tci[1] = l2->vlan_tci[1];
-		fresh.pppoe_sid = l2->pppoe_sid;
-		fresh.vlan_count = l2->vlan_count;
-		fresh.dscp = l2->dscp;
-		fresh.flags = l2->flags;
-		xr_hist_inc(fresh.len_hist, len);
-		if (dir == XR_FLOW_DIR_FWD) {
-			fresh.fwd_packets = 1;
-			fresh.fwd_bytes = len;
+	if (!flags) {
+		skb->mark |= XR_AI_QOS_READY_MARK;
+		return;
+	}
+
+	/* Watchdog fail-open: stop DSCP/priority mutation and immediately pass gate */
+	if ((flags & XR_AIQOS_FLAG_ENABLE_GATE) &&
+	    !xr_gate_is_active(cfg, pctx->now)) {
+		skb->mark |= XR_AI_QOS_READY_MARK;
+		if (m)
+			m->failopen_bypass++;
+		return;
+	}
+
+	xr_update_host_stats(pctx, skb->len);
+
+	if (flags & (XR_AIQOS_FLAG_ENABLE_DSCP | XR_AIQOS_FLAG_ENABLE_HOST_CHAN))
+		act = bpf_map_lookup_elem(&xr_host_chan_map, &pctx->hkey);
+
+	if (pctx->classified) {
+		if (act)
+			xr_apply_host_action(act, &pctx->cls);
+
+		if (flags & XR_AIQOS_FLAG_ENABLE_DSCP) {
+			if (xr_rewrite_dscp(skb, pctx->key.family, &pctx->l2,
+					    pctx->cls.dscp)) {
+				if (m)
+					m->dscp_rewrites++;
+			}
+		}
+	}
+
+	if ((flags & XR_AIQOS_FLAG_ENABLE_HOST_CHAN) && act &&
+	    act->wan_chan > 0U && act->wan_chan < 32U) {
+		__u32 maj = (cfg && cfg->htb_major) ?
+			    cfg->htb_major : XR_AIQOS_DEFAULT_HTB_MAJOR;
+		skb->priority = (maj << 16) | act->wan_chan;
+	}
+
+	if (!(flags & XR_AIQOS_FLAG_ENABLE_GATE) || pctx->classified)
+		skb->mark |= XR_AI_QOS_READY_MARK;
+	else if (m)
+		m->gated_held++;
+}
+
+static __attribute__((__noinline__, minsize)) int xr_account_existing(struct __sk_buff *skb,
+					  struct xr_pkt_ctx *pctx,
+					  struct xr_flow_stat *stat,
+					  struct xr_aiqos_cfg *cfg,
+					  struct xr_flow_metrics *m)
+{
+	struct xr_stat_snap snap;
+	__u64 len = skb->len;
+	__u32 gate_pkts;
+	__u32 emit_mask = 0;
+	int need_classify = 0;
+	int is_elephant = 0;
+
+	gate_pkts = (cfg && cfg->gate_pkts >= 2U && cfg->gate_pkts <= 32U) ?
+		    cfg->gate_pkts : XR_AIQOS_DEFAULT_GATE_PKTS;
+
+	/*
+	 * Critical section protected by bpf_spin_lock: ZERO BPF helper calls
+	 * inside!  Updates SMP-shared stats atomically and copies a snapshot
+	 * if classification or RingBuf emission is needed.
+	 */
+	bpf_spin_lock(&stat->lock);
+	{
+		__u64 prev_last = stat->last_seen_ns;
+		__u64 delta = pctx->now > prev_last ?
+			      (pctx->now - prev_last) : 0ULL;
+		__u64 total_packets = ++stat->packets;
+
+		stat->bytes += len;
+		stat->last_seen_ns = pctx->now;
+		stat->dscp = pctx->l2.dscp;
+
+		if (total_packets <= XR_FLOW_SAMPLE_PACKETS) {
+			stat->sample_packets++;
+			stat->len_sum += len;
+			stat->len_sq_sum += len * len;
+			if ((__u32)len < stat->len_min)
+				stat->len_min = (__u32)len;
+			if ((__u32)len > stat->len_max)
+				stat->len_max = (__u32)len;
+			xr_hist_inc(stat->len_hist, (__u32)len);
+
+			if (delta) {
+				stat->iat_sum_ns += delta;
+				if (delta < stat->iat_min_ns)
+					stat->iat_min_ns = delta;
+				if (delta > stat->iat_max_ns)
+					stat->iat_max_ns = delta;
+			}
+
+			if (pctx->dir == XR_FLOW_DIR_FWD) {
+				stat->fwd_packets++;
+				stat->fwd_bytes += len;
+			} else {
+				stat->rev_packets++;
+				stat->rev_bytes += len;
+			}
+		}
+
+		if (total_packets >= XR_FLOW_EARLY_PACKETS && !stat->sampled8) {
+			stat->sampled8 = 1;
+			emit_mask |= XR_EMIT_EARLY8;
+		}
+		if (total_packets >= XR_FLOW_SAMPLE_PACKETS && !stat->sampled16) {
+			stat->sampled16 = 1;
+			emit_mask |= XR_EMIT_EARLY16;
+		}
+		if (stat->bytes > XR_FLOW_ELEPHANT_BYTES) {
+			is_elephant = 1;
+			if (!stat->promoted) {
+				stat->promoted = 1;
+				emit_mask |= XR_EMIT_ELEPHANT;
+			}
+		}
+
+		if (cfg && cfg->flags && !stat->classified &&
+		    total_packets >= gate_pkts) {
+			need_classify = 1;
+		} else if (cfg && cfg->flags && stat->classified &&
+			   stat->cls_id <= XR_AIQOS_CLS_CONTROL) {
+			/* M1: demote-only SP guardrail re-check inside spinlock (0 helpers) */
+			xr_recheck_sp_guardrail(pctx->key.proto, stat->len_sum,
+						stat->sample_packets,
+						stat->iat_sum_ns,
+						stat->len_hist,
+						stat->fwd_packets,
+						stat->rev_packets,
+						stat->bytes,
+						(__u32)len,
+						&stat->cls_id,
+						&stat->cls_dscp);
+		}
+
+		pctx->classified = stat->classified;
+		pctx->cls.class_id = stat->cls_id;
+		pctx->cls.dscp = stat->cls_dscp;
+
+		if (emit_mask || need_classify) {
+			__builtin_memcpy(&snap.fin, &stat->bytes,
+					 sizeof(snap.fin));
+		}
+	}
+	bpf_spin_unlock(&stat->lock);
+
+	/* Run micro-tree outside spinlock (needs bpf_map_lookup_elem) */
+	if (need_classify) {
+		xr_classify_snapshot(&pctx->key, &snap, &pctx->cls);
+		bpf_spin_lock(&stat->lock);
+		if (!stat->classified) {
+			stat->classified = 1;
+			stat->cls_id = pctx->cls.class_id;
+			stat->cls_dscp = pctx->cls.dscp;
+			pctx->just_classified = 1;
 		} else {
-			fresh.rev_packets = 1;
-			fresh.rev_bytes = len;
+			pctx->cls.class_id = stat->cls_id;
+			pctx->cls.dscp = stat->cls_dscp;
 		}
-		bpf_map_update_elem(&xr_flow_stats, &map_key, &fresh, BPF_ANY);
-		return TC_ACT_OK;
+		pctx->classified = 1;
+		bpf_spin_unlock(&stat->lock);
+
+		if (pctx->just_classified && m)
+			m->classified++;
 	}
 
-	prev_last = stat->last_seen_ns;
-	delta = now > prev_last ? now - prev_last : 0;
-	old_packets = __sync_fetch_and_add(&stat->packets, 1);
-	total_packets = old_packets + 1;
-	__sync_fetch_and_add(&stat->bytes, len);
-	stat->last_seen_ns = now;
-	stat->dscp = l2->dscp;
-
-	if (total_packets <= XR_FLOW_SAMPLE_PACKETS) {
-		__sync_fetch_and_add(&stat->sample_packets, 1);
-		__sync_fetch_and_add(&stat->len_sum, len);
-		__sync_fetch_and_add(&stat->len_sq_sum, len * len);
-		if (len < stat->len_min)
-			stat->len_min = len;
-		if (len > stat->len_max)
-			stat->len_max = len;
-		xr_hist_inc(stat->len_hist, len);
-
-		if (delta) {
-			__sync_fetch_and_add(&stat->iat_sum_ns, delta);
-			if (delta < stat->iat_min_ns)
-				stat->iat_min_ns = delta;
-			if (delta > stat->iat_max_ns)
-				stat->iat_max_ns = delta;
-		}
-
-		if (dir == XR_FLOW_DIR_FWD) {
-			__sync_fetch_and_add(&stat->fwd_packets, 1);
-			__sync_fetch_and_add(&stat->fwd_bytes, len);
-		} else {
-			__sync_fetch_and_add(&stat->rev_packets, 1);
-			__sync_fetch_and_add(&stat->rev_bytes, len);
-		}
-	}
-
-	if (total_packets >= XR_FLOW_EARLY_PACKETS &&
-	    __sync_bool_compare_and_swap(&stat->sampled8, 0, 1))
-		xr_emit_event(&map_key, stat, XR_FLOW_EVT_EARLY_8);
-	if (total_packets >= XR_FLOW_SAMPLE_PACKETS &&
-	    __sync_bool_compare_and_swap(&stat->sampled16, 0, 1))
-		xr_emit_event(&map_key, stat, XR_FLOW_EVT_EARLY_16);
-
-	if (stat->bytes > XR_FLOW_ELEPHANT_BYTES) {
-		/* Keep dae/fw4/mwan3 low mark bits intact. */
+	if (is_elephant) {
 		skb->mark |= XR_FLOW_MARK;
 #ifdef XR_FLOW_SET_PRIORITY
-		/* Opt-in only: on AN7581 this also picks the HW TX queue. */
 		skb->priority = (XR_FLOW_DSCP & 0x3f) << 2;
 #endif
-		if (__sync_bool_compare_and_swap(&stat->promoted, 0, 1))
-			xr_emit_event(&map_key, stat, XR_FLOW_EVT_ELEPHANT);
 	}
 
+	if (emit_mask) {
+		__u32 bit;
+
+#pragma clang loop unroll(disable)
+		for (bit = 0; bit < 3; bit++) {
+			if (emit_mask & (1U << bit)) {
+				__u16 et = bit == 0 ? XR_FLOW_EVT_EARLY_8 :
+					   bit == 1 ? XR_FLOW_EVT_EARLY_16 :
+						      XR_FLOW_EVT_ELEPHANT;
+				xr_emit_event(&pctx->key, &snap, m, et);
+			}
+		}
+	}
+
+	xr_apply_post_cls(skb, pctx, cfg, m);
 	return TC_ACT_OK;
 }
 
@@ -415,6 +743,7 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 	struct ethhdr *eth = data;
 	__be16 proto;
 	void *ptr;
+	__u16 l3_off = ETH_HLEN;
 	int i;
 
 	if ((void *)(eth + 1) > data_end)
@@ -423,10 +752,7 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 	proto = eth->h_proto;
 	ptr = eth + 1;
 
-	/* Single or double 802.1Q / 802.1ad tag.  The loop is fully unrolled
-	 * and every iteration re-checks the packet boundary.
-	 */
-#pragma unroll
+#pragma clang loop unroll(disable)
 	for (i = 0; i < XR_FLOW_MAX_VLAN; i++) {
 		struct xr_vlan_hdr *vh;
 
@@ -443,6 +769,7 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 		l2->vlan_count++;
 		proto = vh->h_vlan_encapsulated_proto;
 		ptr = vh + 1;
+		l3_off += sizeof(*vh);
 	}
 	if (l2->vlan_count)
 		l2->flags |= XR_FLOW_FLAG_VLAN;
@@ -467,11 +794,17 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 		l2->pppoe_sid = bpf_ntohs(ph->sid);
 		l2->flags |= XR_FLOW_FLAG_PPPOE;
 		ptr = ppp_proto + 1;
+		l3_off += sizeof(*ph) + sizeof(*ppp_proto);
 	}
+
+	l2->l3_off = l3_off;
+
+	void *l4_ptr;
+	__u8 l4_proto;
 
 	if (proto == bpf_htons(ETH_P_IP)) {
 		struct iphdr *iph = ptr;
-		void *l4;
+		__u8 *raw = ptr;
 
 		if ((void *)(iph + 1) > data_end)
 			return 0;
@@ -480,38 +813,20 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 		if (iph->frag_off & bpf_htons(XR_IP_MF | XR_IP_OFFSET))
 			return 0;
 
-		l4 = (void *)iph + (__u32)iph->ihl * 4;
-		if (l4 > data_end)
+		l4_ptr = (void *)iph + (__u32)iph->ihl * 4;
+		if (l4_ptr > data_end)
 			return 0;
 
 		key->family = 4;
-		key->proto = iph->protocol;
+		l4_proto = iph->protocol;
 		key->saddr[0] = iph->saddr;
 		key->daddr[0] = iph->daddr;
+		l2->l3_b0 = raw[0];
+		l2->l3_b1 = raw[1];
 		l2->dscp = (iph->tos >> 2) & 0x3f;
-
-		if (iph->protocol == IPPROTO_TCP) {
-			struct tcphdr *th = l4;
-
-			if ((void *)(th + 1) > data_end)
-				return 0;
-			key->sport = th->source;
-			key->dport = th->dest;
-		} else if (iph->protocol == IPPROTO_UDP) {
-			struct udphdr *uh = l4;
-
-			if ((void *)(uh + 1) > data_end)
-				return 0;
-			key->sport = uh->source;
-			key->dport = uh->dest;
-		} else {
-			return 0;
-		}
-		return 1;
-	}
-
-	if (proto == bpf_htons(ETH_P_IPV6)) {
+	} else if (proto == bpf_htons(ETH_P_IPV6)) {
 		struct ipv6hdr *ip6h = ptr;
+		__u8 *raw = ptr;
 		void *nh = ip6h + 1;
 		__u8 nexthdr;
 
@@ -521,21 +836,16 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 			return 0;
 
 		key->family = 6;
-		key->saddr[0] = ip6h->saddr.in6_u.u6_addr32[0];
-		key->saddr[1] = ip6h->saddr.in6_u.u6_addr32[1];
-		key->saddr[2] = ip6h->saddr.in6_u.u6_addr32[2];
-		key->saddr[3] = ip6h->saddr.in6_u.u6_addr32[3];
-		key->daddr[0] = ip6h->daddr.in6_u.u6_addr32[0];
-		key->daddr[1] = ip6h->daddr.in6_u.u6_addr32[1];
-		key->daddr[2] = ip6h->daddr.in6_u.u6_addr32[2];
-		key->daddr[3] = ip6h->daddr.in6_u.u6_addr32[3];
-		/* DSCP is the upper 6 bits of the IPv6 traffic class. */
+		__builtin_memcpy(key->saddr, &ip6h->saddr, 16);
+		__builtin_memcpy(key->daddr, &ip6h->daddr, 16);
+		l2->l3_b0 = raw[0];
+		l2->l3_b1 = raw[1];
 		l2->dscp = (((__u32)ip6h->priority << 2) |
 			    (ip6h->flow_lbl[0] >> 6)) & 0x3f;
 		l2->flags |= XR_FLOW_FLAG_IPV6;
 
 		nexthdr = ip6h->nexthdr;
-#pragma unroll
+#pragma clang loop unroll(disable)
 		for (i = 0; i < XR_FLOW_MAX_IPV6_EXT; i++) {
 			if (nexthdr != IPPROTO_HOPOPTS &&
 			    nexthdr != IPPROTO_ROUTING &&
@@ -557,40 +867,104 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 		if (nexthdr == IPPROTO_FRAGMENT)
 			return 0;
 
-		key->proto = nexthdr;
-		if (nexthdr == IPPROTO_TCP) {
-			struct tcphdr *th = nh;
-
-			if ((void *)(th + 1) > data_end)
-				return 0;
-			key->sport = th->source;
-			key->dport = th->dest;
-		} else if (nexthdr == IPPROTO_UDP) {
-			struct udphdr *uh = nh;
-
-			if ((void *)(uh + 1) > data_end)
-				return 0;
-			key->sport = uh->source;
-			key->dport = uh->dest;
-		} else {
-			return 0;
-		}
-		return 1;
+		l4_proto = nexthdr;
+		l4_ptr = nh;
+	} else {
+		return 0;
 	}
 
-	return 0;
+	key->proto = l4_proto;
+	if (l4_proto == IPPROTO_TCP) {
+		if (l4_ptr + sizeof(struct tcphdr) > data_end)
+			return 0;
+	} else if (l4_proto == IPPROTO_UDP) {
+		if (l4_ptr + sizeof(struct udphdr) > data_end)
+			return 0;
+	} else {
+		return 0;
+	}
+	{
+		const __be16 *ports = l4_ptr;
+
+		key->sport = ports[0];
+		key->dport = ports[1];
+	}
+	return 1;
 }
 
 SEC("classifier")
+__attribute__((minsize))
 int xr1710g_flow_cls(struct __sk_buff *skb)
 {
-	struct xr_flow_key key = {};
-	struct xr_l2_info l2 = {};
+	struct xr_pkt_ctx pctx = {};
+	struct xr_flow_stat *stat;
+	struct xr_aiqos_cfg *cfg;
+	struct xr_flow_metrics *m;
+	__u32 zero = 0;
 
-	if (!xr_parse_packet(skb, &key, &l2))
+	if (!xr_parse_packet(skb, &pctx.key, &pctx.l2))
 		return TC_ACT_OK;
 
-	return xr_account(skb, &key, &l2);
+	m = bpf_map_lookup_elem(&xr_flow_metrics, &zero);
+	if (m)
+		m->pkts_seen++;
+
+	cfg = bpf_map_lookup_elem(&xr_aiqos_cfg, &zero);
+
+	/* Extract LAN-side host IP before canonicalising key in place */
+	xr_build_lan_host_key(skb, &pctx.key, &pctx.hkey);
+
+	if (xr_key_cmp_rev(&pctx.key) <= 0) {
+		pctx.dir = XR_FLOW_DIR_FWD;
+	} else {
+		__u32 tmp;
+		__be16 ptmp;
+		int i;
+
+#pragma clang loop unroll(disable)
+		for (i = 0; i < 4; i++) {
+			tmp = pctx.key.saddr[i];
+			pctx.key.saddr[i] = pctx.key.daddr[i];
+			pctx.key.daddr[i] = tmp;
+		}
+		ptmp = pctx.key.sport;
+		pctx.key.sport = pctx.key.dport;
+		pctx.key.dport = ptmp;
+		pctx.dir = XR_FLOW_DIR_REV;
+	}
+
+	pctx.now = bpf_ktime_get_ns();
+	stat = bpf_map_lookup_elem(&xr_flow_stats, &pctx.key);
+	if (!stat) {
+		pctx.is_new_flow = 1;
+		pctx.cls.class_id = XR_AIQOS_CLS_DEFAULT;
+		pctx.cls.dscp = XR_AIQOS_DSCP_DEFAULT;
+
+		if (cfg && cfg->flags) {
+			if (xr_check_deterministic_rule(
+				    pctx.key.proto,
+				    bpf_ntohs(pctx.key.sport),
+				    bpf_ntohs(pctx.key.dport),
+				    pctx.l2.dscp, skb->len, &pctx.cls)) {
+				pctx.classified = 1;
+				pctx.just_classified = 1;
+				if (m)
+					m->classified++;
+			}
+		}
+
+		if (xr_insert_new_flow(&pctx, skb->len) < 0) {
+			/* Map full (16k active flows): fail-open so PPE offload never stalls */
+			skb->mark |= XR_AI_QOS_READY_MARK;
+			if (m)
+				m->failopen_bypass++;
+			return TC_ACT_OK;
+		}
+		xr_apply_post_cls(skb, &pctx, cfg, m);
+		return TC_ACT_OK;
+	}
+
+	return xr_account_existing(skb, &pctx, stat, cfg, m);
 }
 
 char xr_flow_cls_license[] SEC("license") = "GPL";

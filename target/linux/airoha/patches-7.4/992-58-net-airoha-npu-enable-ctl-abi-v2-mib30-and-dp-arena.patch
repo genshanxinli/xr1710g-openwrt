@@ -37,7 +37,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  #define NPU_CTL_DRAM_MAX_CHUNK	4096U
 +#define NPU_CTL_MIB30_IDX	30U
 +#define NPU_CTL_MIB30_V2_MAGIC	0x5632U
-+#define NPU_CTL_MIB30_FLAGS	0x7U
++#define NPU_CTL_MIB30_FLAGS	0xfU
 +/* NPU_BOOT_DATA layout at local SRAM offset 0 (firmware .data.npu_boot). */
 +#define NPU_BOOT_DATA_MAGIC	0x5a4f5334U /* "ZOS4" */
 +#define NPU_BOOT_DATA_MAGIC_OFF	0x004U

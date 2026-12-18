@@ -1020,5 +1020,46 @@ run_ok "ft status queries transport info and stats" \
 assert_grep "ft status prints info" "mock-fasttab version=1" "$OUT"
 assert_grep "ft status prints stats" "hits=0 drops=0" "$OUT"
 
+# ---------------------------------------------------------------------------
+# 6. Wave 9 M4 HIL bench safety & DTS hardware exclusion guards
+# ---------------------------------------------------------------------------
+REPO_ROOT="${XR1710G_REPO_ROOT:-$(CDPATH= cd -- "$PKG_DIR/../../.." && pwd)}"
+M4_HIL_BENCH="$REPO_ROOT/docs/npu-moonshot/rust-v4/xr1710g-m4-hil-bench.sh"
+XR1710G_DTS="$REPO_ROOT/target/linux/airoha/dts/an7581-gemtek_xr1710g-ubi.dts"
+
+if [ -f "$M4_HIL_BENCH" ]; then
+	run_ok "Wave 9 M4 HIL bench syntax check (bash -n)" bash -n "$M4_HIL_BENCH"
+	run_ok "Wave 9 M4 HIL bench --dry-run --audit-flash-safety" \
+		bash "$M4_HIL_BENCH" --dry-run --audit-flash-safety
+	assert_grep "M4 HIL bench flash-safety passes" \
+		"0 Flash-write commands and 0 persistent uci-commit calls" "$OUT"
+	run_ok "Wave 9 M4 HIL bench active --dry-run --require-sta" \
+		bash "$M4_HIL_BENCH" --dry-run --tier active --require-sta
+else
+	bad "Wave 9 M4 HIL bench script missing: $M4_HIL_BENCH"
+fi
+
+if [ -f "$XR1710G_DTS" ]; then
+	# Ensure EN7581_I2C2_RST (i2c0 / nct7802 fan/thermal) and HL-07 (USB P1 U3 PHY) are NEVER asserted.
+	ASSERT_BLOCK="$(awk '/airoha,assert-resets/{f=1} f{print} f && /;/{f=0}' "$XR1710G_DTS")"
+	case "$ASSERT_BLOCK" in
+	*EN7581_I2C2_RST*)
+		bad "DTS must NEVER assert EN7581_I2C2_RST (kills i2c0/nct7802 fan controller)" ;;
+	*)
+		ok "DTS assert-resets excludes EN7581_I2C2_RST" ;;
+	esac
+	case "$ASSERT_BLOCK" in
+	*EN7581_USB_HOST_P1_U3_PHY_RST*)
+		bad "DTS must NEVER assert EN7581_USB_HOST_P1_U3_PHY_RST (HL-07 PCIe2 PHY)" ;;
+	*)
+		ok "DTS assert-resets excludes EN7581_USB_HOST_P1_U3_PHY_RST (HL-07)" ;;
+	esac
+	assert_grep "DTS documents EN7581_I2C2_RST permanent exclusion" "EN7581_I2C2_RST" "$XR1710G_DTS"
+	assert_grep "DTS board-local npu_txpkt 16 MiB reclaim" "0x1000000" "$XR1710G_DTS"
+	assert_grep "DTS board-local npu_pkt 24 MiB reclaim" "0x1800000" "$XR1710G_DTS"
+else
+	bad "XR1710G board DTS missing: $XR1710G_DTS"
+fi
+
 printf '\nSmoke summary: pass=%s fail=%s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

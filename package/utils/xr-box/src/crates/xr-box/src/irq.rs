@@ -1,10 +1,11 @@
 //! `xr-box irq` — pure-Rust replacement for `etc/init.d/qdma-irq-affinity`.
 //!
-//! Unified 4×A53 IRQ topology:
+//! Unified 4×A53 IRQ topology (Wave 9 M4):
 //!   CPU0: airoha_eth.0 (QDMA0 RX bank0), airoha_eth.2, airoha_eth.6
-//!   CPU1: airoha_eth.4 (QDMA1 RX bank0), airoha_eth.1/.5 (TX bank1), mt76-npu.0
+//!   CPU1: airoha_eth.4 (QDMA1 RX bank0), mt76-npu.0
 //!   CPU2: 1fc00000.pcie exclusively (carries mt7996e MSI)
-//!   CPU3: mt76-npu.1, 1fc40000.pcie, 1fb70000.crypto, airoha_eth.3/.7
+//!   CPU3: airoha_eth.1/.5 (TX bank1/SOE), airoha_eth.3/.7, mt76-npu.1,
+//!         1fc40000.pcie, airoha-soe
 //!
 //! PCIe MSI domains marked `MSI_FLAG_NO_AFFINITY` cannot be pinned directly;
 //! mirroring kernel patch 992-35, their parent PCIe host IRQ is pinned instead
@@ -21,7 +22,7 @@ const OTHER_IRQ_NAMES: &[&str] = &[
     "mt76-npu",
     "mt7996e-hif",
     "mt7996e",
-    "1fb70000.crypto",
+    "airoha-soe",
     "1fc00000.pcie",
     "1fc40000.pcie",
 ];
@@ -85,11 +86,11 @@ pub fn qdma_bank0(suffix: &str) -> Option<u32> {
 fn qdma_target_index(suffix: &str) -> Option<usize> {
     match suffix.trim_start_matches('.') {
         "0" => Some(0),
-        "1" => Some(1),
+        "1" => Some(3),
         "2" => Some(0),
         "3" => Some(3),
         "4" => Some(1),
-        "5" => Some(1),
+        "5" => Some(3),
         "6" => Some(0),
         "7" => Some(3),
         _ => None,
@@ -272,7 +273,7 @@ fn decision_for(
             "1" => pin_idx(3),
             _ => Decision::Fallback,
         },
-        "1fb70000.crypto" => pin_idx(3),
+        "airoha-soe" => pin_idx(3),
         "1fc00000.pcie" => pin_idx(2),
         "1fc40000.pcie" => pin_idx(3),
         "mt7996e" | "mt7996e-hif" => {
@@ -445,24 +446,26 @@ mod tests {
  47:     0  0       0  0  GICv3  airoha_eth.7
  50:     0  0       0  0  GICv3  mt76-npu.0
  51:     0  0       0  0  GICv3  mt76-npu.1
+ 31:     0  0       0  0  GICv3  airoha-soe
  60:     0  0       0  0  GICv3  1fb70000.crypto
 ";
         let matched = parse_matching_irqs(intr);
         let plan = plan_irq_affinity(&cpus, &matched, &MsiTopology::default());
         let m = plan_map(&plan);
         assert_eq!(m.get(&40), Some(&0));
-        assert_eq!(m.get(&41), Some(&1));
+        assert_eq!(m.get(&41), Some(&3));
         assert_eq!(m.get(&42), Some(&0));
         assert_eq!(m.get(&43), Some(&3));
         assert_eq!(m.get(&44), Some(&1));
-        assert_eq!(m.get(&45), Some(&1));
+        assert_eq!(m.get(&45), Some(&3));
         assert_eq!(m.get(&46), Some(&0));
         assert_eq!(m.get(&47), Some(&3));
         assert_eq!(m.get(&15), Some(&2));
         assert_eq!(m.get(&16), Some(&3));
         assert_eq!(m.get(&50), Some(&1));
         assert_eq!(m.get(&51), Some(&3));
-        assert_eq!(m.get(&60), Some(&3));
+        assert_eq!(m.get(&31), Some(&3));
+        assert!(!m.contains_key(&60), "disabled 1fb70000.crypto must not be matched");
         for (irq, cpu) in m {
             if cpu == 2 {
                 assert_eq!(irq, 15, "CPU2 must be exclusive to 1fc00000.pcie");

@@ -16,8 +16,10 @@
 //!   doorbell kick every 16 + tail
 //! - Single-seg `txq` (`512` × 12 B, mask `0x1FF`, HW mutex 10) + multi-seg `mseg` (`128` × 12 B)
 
+#[cfg(any(test, not(target_arch = "riscv32")))]
+use npu_hal_iface::hw_mutex_id;
 use npu_hal_iface::{
-    hw_mutex_id, CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps,
+    CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps,
 };
 
 /// RRO v3 `ind_cmd` ring capacity (`npu_wifi_eagle_dp.c`).
@@ -156,10 +158,15 @@ pub struct ErxdState {
     v3_txq_buf: [u16; 8],
     v3_txq_len: [u16; 8],
     v3_txq_cnt: u8,
+    /// Local 16-page MSDU PG recycle buffer flushed in a batch at command end / full.
+    msdu_free_buf: [u16; 16],
+    msdu_free_cnt: u8,
     /// `TDMA_TX_RING0` descriptor ring base in Buffer SRAM (`type 132`, 2048 × 32 B; 0 = disabled).
     pub tdma_tx_ring_base: u32,
     /// Producer index (`CIDX`) for `TDMA_TX_RING0` (`0..2047`).
     pub tdma_tx_widx: u32,
+    /// Cached `TDMA_TX_DIDX0` (`0..2047`, `u32::MAX` = uninitialized/stale).
+    pub tdma_tx_didx_cached: u32,
     tdma_tx_pending: u32,
     /// Master enable for Wi-Fi RX -> `TDMA_TX_RING0` -> PPE direct offload (default: `true`).
     pub ppe_offload_enabled: bool,
@@ -167,6 +174,11 @@ pub struct ErxdState {
     pub force_to_cpu: bool,
     /// Per-batch snapshot of `MIB30` bit 2 (`MIB30_FLAG_WIFI_RX_PPE_BYPASS`).
     mib30_ppe_bypass: bool,
+    /// Host-only opt-in to read MSDU page RXDs via cached `cur_phys` (`0x8xxx_xxxx`)
+    /// for cache-coherency simulation tests; on `riscv32`, `dcache-rro-0xfc2` always
+    /// reads via `cur_phys` after `2×0xFC2 + rmb()`.
+    #[cfg(not(target_arch = "riscv32"))]
+    pub host_use_cached_rro_addr: bool,
     /// Test-only override for the page-hop safety bound (0 = use `RRO_V3_MAX_PAGE_HOPS`).
     #[cfg(test)]
     page_hop_limit_override: u32,
@@ -174,6 +186,9 @@ pub struct ErxdState {
 }
 
 impl ErxdState {
+    /// Local MSDU PG recycle batch capacity (matches `Erfl` 16-page cadence).
+    const MSDU_PG_FREE_BATCH: usize = 16;
+
     /// Matches C `eagle_rxdmad_gen = 0` initial generation.
     #[inline(always)]
     pub const fn new() -> Self {
@@ -191,12 +206,17 @@ impl ErxdState {
             v3_txq_buf: [0; 8],
             v3_txq_len: [0; 8],
             v3_txq_cnt: 0,
+            msdu_free_buf: [0; 16],
+            msdu_free_cnt: 0,
             tdma_tx_ring_base: 0,
             tdma_tx_widx: 0,
+            tdma_tx_didx_cached: u32::MAX,
             tdma_tx_pending: 0,
             ppe_offload_enabled: true,
             force_to_cpu: false,
             mib30_ppe_bypass: false,
+            #[cfg(not(target_arch = "riscv32"))]
+            host_use_cached_rro_addr: false,
             #[cfg(test)]
             page_hop_limit_override: 0,
             stats: ErxdStats {
@@ -219,14 +239,25 @@ impl ErxdState {
     }
 
     /// Configure `TDMA_TX_RING0` Buffer SRAM descriptor base (`type 132`, 2048 × 32 B).
-    /// Setting a new base resets the local `tdma_tx_widx` producer cursor.
+    /// Setting a new base resets the local `tdma_tx_widx` producer cursor and cached `DIDX`.
     #[inline]
     pub fn set_tdma_tx_ring_base(&mut self, base: u32) {
         if self.tdma_tx_ring_base != base {
             self.tdma_tx_ring_base = base;
             self.tdma_tx_widx = 0;
+            self.tdma_tx_didx_cached = u32::MAX;
             self.tdma_tx_pending = 0;
         }
+    }
+
+    /// Configure `TDMA_TX_RING0` base and initial producer index (`init_idx`), resetting
+    /// the cached `DIDX` so the next submission refreshes from `TDMA_TX_DIDX0_REG`.
+    #[inline]
+    pub fn set_tdma_tx_ring(&mut self, base: u32, init_idx: u32) {
+        self.tdma_tx_ring_base = base;
+        self.tdma_tx_widx = init_idx & TDMA_TX_RING_MASK;
+        self.tdma_tx_didx_cached = u32::MAX;
+        self.tdma_tx_pending = 0;
     }
 
     /// Enable or disable Wi-Fi RX -> `TDMA_TX_RING0` -> PPE direct offload (default: enabled).
@@ -303,11 +334,25 @@ impl ErxdState {
             return false;
         }
 
-        let didx = hal.read32(TDMA_TX_DIDX0_REG) & TDMA_TX_RING_MASK;
         let cidx = self.tdma_tx_widx & TDMA_TX_RING_MASK;
-        let free_slots = didx.wrapping_sub(cidx).wrapping_sub(1) & TDMA_TX_RING_MASK;
+        let mut didx = self.tdma_tx_didx_cached;
+        let mut free_slots = if didx <= TDMA_TX_RING_MASK {
+            didx.wrapping_sub(cidx).wrapping_sub(1) & TDMA_TX_RING_MASK
+        } else {
+            0
+        };
         if free_slots < TDMA_TX_MIN_FREE_SLOTS {
-            return false;
+            let raw = hal.read32(TDMA_TX_DIDX0_REG);
+            if raw == u32::MAX {
+                self.tdma_tx_didx_cached = u32::MAX;
+                return false;
+            }
+            didx = raw & TDMA_TX_RING_MASK;
+            self.tdma_tx_didx_cached = didx;
+            free_slots = didx.wrapping_sub(cidx).wrapping_sub(1) & TDMA_TX_RING_MASK;
+            if free_slots < TDMA_TX_MIN_FREE_SLOTS {
+                return false;
+            }
         }
 
         let desc = self.tdma_tx_ring_base.wrapping_add(cidx << 5);
@@ -384,7 +429,8 @@ impl ErxdState {
         let mut drop_buf = [0u16; Self::ERXD_BRIDGE_BATCH];
         let mut drop_cnt = 0usize;
         {
-            let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+            // SPSC ring (`txq[1]`, single producer Hart 1 -> single consumer Hart 3):
+            // synchronized via `fence_rw()` + owner-bit (`+8` bit 16) without HW_MUTEX 10.
             let start_idx = self.txq_widx[1] & TXQ_RING_MASK;
             let mut staged = 0usize;
             let mut i = 0usize;
@@ -434,12 +480,13 @@ impl ErxdState {
     }
 
     /// Atomically enqueue all `count` segments of a multi-segment RX frame into `mseg[band]`
-    /// under a single `EAGLE_TXQ` HW-mutex acquisition.
+    /// using SPSC owner-bit handoff (`fence_rw()` before publishing `+8` owner bits).
     ///
     /// Pre-checks that all `count` consecutive slots are free before writing any slot,
     /// eliminating partial/orphan segments without `last_bit` that would permanently stall Hart 3.
+    #[cold]
     #[inline(never)]
-    fn push_mseg_chain<H: MmioOps + CacheOps + HwMutexOps>(
+    fn push_mseg_chain<H: MmioOps + CacheOps>(
         &mut self,
         hal: &H,
         mseg_base: u32,
@@ -451,7 +498,6 @@ impl ErxdState {
             return false;
         }
         let b = band & 1;
-        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
         let start_idx = self.mseg_widx[b] & MSEG_RING_MASK;
 
         // Phase 1: atomic pre-check that all `count` consecutive slots are free.
@@ -567,6 +613,22 @@ impl ErxdState {
             return;
         }
 
+        self.v3_rxd_mseg_slow(hal, cfg, rx_bufid_pool, buf_id, seg_len, info);
+    }
+
+    /// Cold multi-segment chain assembly for RRO v3 RXDs, split out of `v3_rxd_frame`
+    /// to keep the single-segment fast path compact inside Hart 1's 8 KiB I-Cache.
+    #[cold]
+    #[inline(never)]
+    fn v3_rxd_mseg_slow<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        cfg: &ErxdConfig,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
+        buf_id: u16,
+        seg_len: u16,
+        info: u32,
+    ) {
         if self.chaining && self.mseg_abort {
             let _ = rx_bufid_pool.free_batch_fenced_checked(
                 hal,
@@ -1082,6 +1144,122 @@ impl ErxdState {
         }
     }
 
+    /// Flush up to 16 locally buffered MSDU page IDs back to `msdu_pg_pool`
+    /// in a single `HW_MUTEX 19` acquisition via Agent 1's `MsduPgPool::free_batch`.
+    #[inline(never)]
+    fn flush_msdu_pg_free_batch<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        msdu_pg_pool: &crate::bufid::MsduPgPool,
+    ) {
+        let n = (self.msdu_free_cnt as usize).min(Self::MSDU_PG_FREE_BATCH);
+        if n == 0 {
+            return;
+        }
+        self.msdu_free_cnt = 0;
+        if let Some(ids) = self.msdu_free_buf.get(..n) {
+            let _ = msdu_pg_pool.free_batch(hal, ids);
+        }
+    }
+
+    /// Queue a SW-owned 128 B MSDU page for batched recycling back to `msdu_pg_pool`.
+    #[inline(always)]
+    fn queue_free_msdu_page<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        msdu_pg_pool: &crate::bufid::MsduPgPool,
+        cur_phys: u32,
+    ) {
+        if msdu_pg_pool.pages_base == 0 || cur_phys == 0 {
+            return;
+        }
+        let delta = cur_phys.wrapping_sub(msdu_pg_pool.pages_base) & 0x3FFF_FFFF;
+        let pg_id = delta >> 7;
+        if (delta & 0x7F) != 0 || pg_id >= crate::bufid::MSDU_PG_COUNT {
+            return;
+        }
+        let pos = (self.msdu_free_cnt as usize) & (Self::MSDU_PG_FREE_BATCH - 1);
+        self.msdu_free_buf[pos] = pg_id as u16;
+        self.msdu_free_cnt = self.msdu_free_cnt.wrapping_add(1);
+        if (self.msdu_free_cnt as usize) >= Self::MSDU_PG_FREE_BATCH {
+            self.flush_msdu_pg_free_batch(hal, msdu_pg_pool);
+        }
+    }
+
+    /// Cold helper: retry `0xFF` addr_elem signature once and invalidate on mismatch.
+    #[cold]
+    #[inline(never)]
+    fn rro_elem_sig_retry_slow<H: MmioOps + CacheOps + CycleCounter>(
+        hal: &H,
+        elem: u32,
+        seq_num: u32,
+        mut edata: u32,
+    ) -> Option<u32> {
+        if (edata >> 24) == 0xFF {
+            Self::delay_cycles(hal, 200);
+            edata = hal.read32(elem.wrapping_add(4));
+        }
+        if (edata >> 24) != (seq_num >> 10) {
+            hal.fence_rw();
+            hal.write8(elem.wrapping_add(7), 0xFF);
+            return None;
+        }
+        Some(edata)
+    }
+
+    /// Cold helper: abort `process_rro_v3_elem` when `total_rxds_budget == 0`.
+    #[cold]
+    #[inline(never)]
+    fn rro_elem_abort_budget_slow<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        msdu_pg_pool: &crate::bufid::MsduPgPool,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
+        cur_phys: u32,
+        slot_in_page: u32,
+    ) {
+        self.stats.rro_budget_breaks = self.stats.rro_budget_breaks.wrapping_add(1);
+        self.abort_mseg_chain(hal, rx_bufid_pool, false);
+        self.flush_msdu_pg_free_batch(hal, msdu_pg_pool);
+        if slot_in_page == 0 {
+            Self::free_msdu_page_chain(hal, msdu_pg_pool, cur_phys);
+        } else {
+            let cur_page = crate::to_uncached_addr(cur_phys);
+            let next = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
+            let next_phys = if next == cur_phys { 0 } else { next };
+            let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, false);
+            Self::free_msdu_page_chain(hal, msdu_pg_pool, next_phys);
+        }
+    }
+
+    /// Cold helper: handle page-hop limit, DMA whitelist rejection, or owner timeout.
+    #[cold]
+    #[inline(never)]
+    fn rro_elem_abort_page_slow<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        msdu_pg_pool: &crate::bufid::MsduPgPool,
+        rx_bufid_pool: &crate::bufid::RxBufIdPool,
+        cur_phys: u32,
+        reason: u8,
+    ) {
+        self.abort_mseg_chain(hal, rx_bufid_pool, false);
+        self.flush_msdu_pg_free_batch(hal, msdu_pg_pool);
+        match reason {
+            0 => {
+                self.stats.rro_budget_breaks = self.stats.rro_budget_breaks.wrapping_add(1);
+                Self::free_msdu_page_chain(hal, msdu_pg_pool, cur_phys);
+            }
+            1 => {
+                self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
+            }
+            _ => {
+                self.stats.pg_owner_timeouts = self.stats.pg_owner_timeouts.wrapping_add(1);
+                let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, true);
+            }
+        }
+    }
+
     /// Process one RRO v3 `addr_elem` entry: validate signature and walk its chained
     /// 128 B MSDU pages, enqueueing frames and recycling pages. Returns `true` when the
     /// entry signature is still invalid after the 0xFF retry (caller skips/acks it).
@@ -1100,14 +1278,9 @@ impl ErxdState {
         let ind_reason = (packed_seq_reason >> 16) & 0x0F;
         let mut edata = hal.read32(elem.wrapping_add(4));
         if (edata >> 24) != (seq_num >> 10) {
-            if (edata >> 24) == 0xFF {
-                Self::delay_cycles(hal, 200);
-                edata = hal.read32(elem.wrapping_add(4));
-            }
-            if (edata >> 24) != (seq_num >> 10) {
-                hal.fence_rw();
-                hal.write8(elem.wrapping_add(7), 0xFF);
-                return true;
+            match Self::rro_elem_sig_retry_slow(hal, elem, seq_num, edata) {
+                Some(v) => edata = v,
+                None => return true,
             }
         }
 
@@ -1115,24 +1288,19 @@ impl ErxdState {
         let mut cur_phys = hal.read32(elem);
         let mut j = 0u32;
         let mut slot_in_page = 0u32;
-        let mut cur_page = 0u32;
+        let mut cur_page_u = 0u32;
+        let mut cur_page_rxd = 0u32;
         let mut page_hops = 0u32;
 
         while j < rxd_count && cur_phys != 0 {
             if *total_rxds_budget == 0 {
-                self.stats.rro_budget_breaks = self.stats.rro_budget_breaks.wrapping_add(1);
-                self.abort_mseg_chain(hal, rx_bufid_pool, false);
-                if slot_in_page == 0 {
-                    Self::free_msdu_page_chain(hal, msdu_pg_pool, cur_phys);
-                } else {
-                    // The current page was already owner-waited. Read its chain link before
-                    // freeing it, then walk/free the remaining linked pages as well.
-                    let cur_page = crate::to_uncached_addr(cur_phys);
-                    let next = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
-                    let next_phys = if next == cur_phys { 0 } else { next };
-                    let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, false);
-                    Self::free_msdu_page_chain(hal, msdu_pg_pool, next_phys);
-                }
+                self.rro_elem_abort_budget_slow(
+                    hal,
+                    msdu_pg_pool,
+                    rx_bufid_pool,
+                    cur_phys,
+                    slot_in_page,
+                );
                 break;
             }
             if slot_in_page == 0 {
@@ -1145,12 +1313,7 @@ impl ErxdState {
                 #[cfg(not(test))]
                 let max_page_hops = RRO_V3_MAX_PAGE_HOPS;
                 if page_hops >= max_page_hops {
-                    self.stats.rro_budget_breaks =
-                        self.stats.rro_budget_breaks.wrapping_add(1);
-                    self.abort_mseg_chain(hal, rx_bufid_pool, false);
-                    // Return the remaining chained pages so a page-hop safety break
-                    // never leaves pages stranded in HW ownership.
-                    Self::free_msdu_page_chain(hal, msdu_pg_pool, cur_phys);
+                    self.rro_elem_abort_page_slow(hal, msdu_pg_pool, rx_bufid_pool, cur_phys, 0);
                     break;
                 }
                 if !crate::gate::gate_dma_range_ok(
@@ -1158,28 +1321,48 @@ impl ErxdState {
                     crate::bufid::MSDU_PG_SIZE,
                     crate::bufid::MSDU_PG_SIZE,
                 ) {
-                    self.stats.dma_addr_rejects =
-                        self.stats.dma_addr_rejects.wrapping_add(1);
-                    self.abort_mseg_chain(hal, rx_bufid_pool, false);
+                    self.rro_elem_abort_page_slow(hal, msdu_pg_pool, rx_bufid_pool, cur_phys, 1);
                     break;
                 }
-                cur_page = crate::to_uncached_addr(cur_phys);
-                if Self::msdu_pg_owner_wait(hal, cur_page) != 0 {
-                    // Bus fault (0xFFFF_FFFF) or 50 us timeout with the owner bit still set:
-                    // never process/free a page MT7996E RRO may still own. Abort the walk;
-                    // `try_free_msdu_page(..., true)` only reclaims it if the owner bit is
-                    // actually clear and the address is valid.
-                    self.stats.pg_owner_timeouts =
-                        self.stats.pg_owner_timeouts.wrapping_add(1);
-                    self.abort_mseg_chain(hal, rx_bufid_pool, false);
-                    let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, true);
+                cur_page_u = crate::to_uncached_addr(cur_phys);
+                if Self::msdu_pg_owner_wait(hal, cur_page_u) != 0 {
+                    self.rro_elem_abort_page_slow(hal, msdu_pg_pool, rx_bufid_pool, cur_phys, 2);
                     break;
+                }
+                // Coherency order: uncached owner wait + rmb() (above) -> 2x 0xFC2 invalidate
+                // on both 64 B lines of the 128 B page -> rmb() -> read-only cached RXD loads.
+                // `MSDU_PG_NEXT_OFF` and `MSDU_PG_OWNER_OFF` always stay uncached (`cur_page_u`).
+                #[cfg(feature = "dcache-rro-0xfc2")]
+                {
+                    if (cur_phys & 0xC000_0000) == 0x8000_0000 {
+                        hal.dcache_inv_line_0xfc2(cur_phys);
+                        hal.dcache_inv_line_0xfc2(cur_phys.wrapping_add(64));
+                        hal.rmb();
+                        #[cfg(target_arch = "riscv32")]
+                        {
+                            cur_page_rxd = cur_phys;
+                        }
+                        #[cfg(not(target_arch = "riscv32"))]
+                        {
+                            cur_page_rxd = if self.host_use_cached_rro_addr {
+                                cur_phys
+                            } else {
+                                cur_page_u
+                            };
+                        }
+                    } else {
+                        cur_page_rxd = cur_page_u;
+                    }
+                }
+                #[cfg(not(feature = "dcache-rro-0xfc2"))]
+                {
+                    cur_page_rxd = cur_page_u;
                 }
                 page_hops += 1;
             }
 
             let rxd_addr =
-                cur_page.wrapping_add((slot_in_page << 4).wrapping_add(slot_in_page << 3));
+                cur_page_rxd.wrapping_add((slot_in_page << 4).wrapping_add(slot_in_page << 3));
             let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
             let rxd2 = hal.read32(rxd_addr.wrapping_add(8));
             let rxd3 = hal.read32(rxd_addr.wrapping_add(12));
@@ -1227,7 +1410,7 @@ impl ErxdState {
             let at_page_end = slot_in_page == MSDU_PG_MAX_RXD - 1;
             let at_last_rxd = j + 1 == rxd_count;
             let next_phys = if at_page_end && !at_last_rxd {
-                let np = hal.read32(cur_page.wrapping_add(MSDU_PG_NEXT_OFF));
+                let np = hal.read32(cur_page_u.wrapping_add(MSDU_PG_NEXT_OFF));
                 if np == cur_phys {
                     self.stats.dma_addr_rejects =
                         self.stats.dma_addr_rejects.wrapping_add(1);
@@ -1239,7 +1422,7 @@ impl ErxdState {
                 0
             };
             if at_page_end || at_last_rxd {
-                let _ = Self::try_free_msdu_page(hal, msdu_pg_pool, cur_phys, false);
+                self.queue_free_msdu_page(hal, msdu_pg_pool, cur_phys);
                 cur_phys = next_phys;
                 slot_in_page = 0;
             } else {
@@ -1342,6 +1525,9 @@ impl ErxdState {
         if self.v3_txq_cnt > 0 {
             self.flush_v3_txq_batch(hal, cfg, rx_bufid_pool);
         }
+        if self.msdu_free_cnt > 0 {
+            self.flush_msdu_pg_free_batch(hal, msdu_pg_pool);
+        }
         if ind_count > 0 {
             // The in-loop ack already covers the final sequence only when the full walk
             // completed and `ind_count % 4 == 0`; any other case (including a safety-budget
@@ -1368,6 +1554,7 @@ impl ErxdState {
         let mut pending_kick = 0u32;
         let ring_base = cfg.ind_cmd_ring_base;
         let kick_reg = crate::resolve_hif_reg(cfg.hif_base, cfg.ind_cmd_kick_off);
+        self.tdma_tx_didx_cached = u32::MAX;
 
         while processed < budget {
             if crate::wifi_is_stopping() {
@@ -1586,7 +1773,11 @@ mod tests {
         hal.txq_locks.set(0);
         assert_eq!(st3.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1), 1);
         assert_eq!(st3.stats.single_seg_enqueued, 4);
-        assert_eq!(hal.txq_locks.get(), 1, "4 single-seg v3 frames must share 1 EAGLE_TXQ lock");
+        assert_eq!(
+            hal.txq_locks.get(),
+            0,
+            "SPSC v3 txq[1] owner-bit handoff must use 0 EAGLE_TXQ HW mutex locks"
+        );
     }
     #[test]
     fn test_hart1_rro_v3_ind_count_gt_256_and_walk_break_ack_full_count() {
@@ -1921,4 +2112,290 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_hart1_tdma_tx_didx_cached_skips_redundant_mmio() {
+        struct DidxCountingHal {
+            inner: MockHal,
+            didx_reads: Cell<u32>,
+        }
+        impl MmioOps for DidxCountingHal {
+            fn read8(&self, addr: u32) -> u8 {
+                self.inner.read8(addr)
+            }
+            fn write8(&self, addr: u32, val: u8) {
+                self.inner.write8(addr, val);
+            }
+            fn read32(&self, addr: u32) -> u32 {
+                if addr == TDMA_TX_DIDX0_REG {
+                    self.didx_reads.set(self.didx_reads.get() + 1);
+                }
+                self.inner.read32(addr)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.inner.write32(addr, val);
+            }
+        }
+        impl CacheOps for DidxCountingHal {
+            fn dcache_inv_line_0xfc2(&self, addr: u32) {
+                self.inner.dcache_inv_line_0xfc2(addr);
+            }
+            fn fence_rw(&self) {
+                self.inner.fence_rw();
+            }
+            fn rmb(&self) {
+                self.inner.rmb();
+            }
+            fn wmb(&self) {
+                self.inner.wmb();
+            }
+        }
+
+        let hal = DidxCountingHal {
+            inner: MockHal::new(),
+            didx_reads: Cell::new(0),
+        };
+        let ring_base = 0x4428_0000u32;
+        // Pre-mark 64 descriptors as DDONE=1 and set DIDX=0 (2047 free slots).
+        for i in 0..64u32 {
+            hal.write32(ring_base + (i << 5) + 4, TDMA_TX_DESC_DDONE_BIT);
+        }
+        hal.write32(TDMA_TX_DIDX0_REG, 0);
+
+        let cfg = ErxdConfig {
+            hif_base: HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap(),
+            ind_cmd_kick_off: 0x0508,
+            ack_sn_off: 0x0510,
+            ind_cmd_ring_base: 0x4422_0000,
+            session_tbl_base: 0,
+            txq_base: [0, 0x4424_0000],
+            mseg_base: [0, 0x4425_0000],
+            rx_pkt_buf_base: 0x8450_0000,
+        };
+        let mut st = ErxdState::new();
+        st.set_tdma_tx_ring(ring_base, 0);
+        assert_eq!(st.tdma_tx_didx_cached, u32::MAX);
+
+        // Enqueue 32 eligible 802.3 frames (info: single-seg=0, 802.3=2, len=128<<3).
+        let info = 2u32 | (128u32 << 3);
+        for i in 0..32u16 {
+            assert!(st.try_push_tdma_tx_ppe(&hal, &cfg, i, info, true));
+        }
+        assert_eq!(st.stats.ppe_tx_enqueued, 32);
+        // Only 1 DIDX MMIO read on the very first frame; the next 31 reuse `tdma_tx_didx_cached`!
+        assert_eq!(
+            hal.didx_reads.get(),
+            1,
+            "cached DIDX must eliminate redundant TDMA_TX_DIDX0 MMIO reads"
+        );
+    }
+
+    #[cfg(feature = "dcache-rro-0xfc2")]
+    #[test]
+    fn test_hart1_rro_v3_dcache_0xfc2_coherency_and_reuse() {
+        extern crate std;
+        use std::vec::Vec;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Ev {
+            ReadU(u32),
+            ReadC(u32),
+            WriteC(u32),
+            Inv(u32),
+            Rmb,
+        }
+
+        // Cache-coherent SimBus model:
+        // - Backing DRAM indexed by physical offset (0x8xxx_xxxx and 0x4xxx_xxxx alias).
+        // - 64 B D-Cache lines for cached `0x8xxx_xxxx` reads; `0xFC2` invalidates a 64 B line.
+        struct SimCacheHal {
+            dram: RefCell<BTreeMap<u32, u32>>,
+            dcache: RefCell<BTreeMap<u32, [u32; 16]>>,
+            events: RefCell<Vec<Ev>>,
+            cycles: Cell<u32>,
+        }
+        impl SimCacheHal {
+            fn new() -> Self {
+                Self {
+                    dram: RefCell::new(BTreeMap::new()),
+                    dcache: RefCell::new(BTreeMap::new()),
+                    events: RefCell::new(Vec::new()),
+                    cycles: Cell::new(0),
+                }
+            }
+            fn phys_key(addr: u32) -> u32 {
+                if (addr & 0xC000_0000) == 0x4000_0000 {
+                    addr | 0x8000_0000 & !0x4000_0000
+                } else {
+                    addr
+                }
+            }
+            fn dma_write32(&self, phys: u32, val: u32) {
+                // DMA writes directly to backing DRAM without invalidating CPU D-Cache!
+                self.dram.borrow_mut().insert(Self::phys_key(phys), val);
+            }
+            fn prime_stale_line(&self, phys_line: u32, fill: u32) {
+                self.dcache.borrow_mut().insert(phys_line & !0x3F, [fill; 16]);
+            }
+        }
+        impl MmioOps for SimCacheHal {
+            fn read8(&self, addr: u32) -> u8 {
+                let w = self.read32(addr & !3);
+                ((w >> ((addr & 3) * 8)) & 0xFF) as u8
+            }
+            fn write8(&self, addr: u32, val: u8) {
+                let a = addr & !3;
+                let shift = (addr & 3) * 8;
+                let k = Self::phys_key(a);
+                let mut m = self.dram.borrow_mut();
+                let cur = *m.get(&k).unwrap_or(&0);
+                m.insert(k, (cur & !(0xFF << shift)) | ((val as u32) << shift));
+            }
+            fn read32(&self, addr: u32) -> u32 {
+                if (addr & 0xC000_0000) == 0x8000_0000 {
+                    self.events.borrow_mut().push(Ev::ReadC(addr));
+                    let line_base = addr & !0x3F;
+                    let word_idx = ((addr & 0x3F) >> 2) as usize;
+                    let mut dc = self.dcache.borrow_mut();
+                    let line = dc.entry(line_base).or_insert_with(|| {
+                        let m = self.dram.borrow();
+                        let mut arr = [0u32; 16];
+                        for i in 0..16u32 {
+                            arr[i as usize] = *m.get(&(line_base + i * 4)).unwrap_or(&0);
+                        }
+                        arr
+                    });
+                    line[word_idx]
+                } else {
+                    self.events.borrow_mut().push(Ev::ReadU(addr));
+                    *self.dram.borrow().get(&Self::phys_key(addr)).unwrap_or(&0)
+                }
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                if (addr & 0xC000_0000) == 0x8000_0000 {
+                    self.events.borrow_mut().push(Ev::WriteC(addr));
+                }
+                self.dram.borrow_mut().insert(Self::phys_key(addr), val);
+            }
+        }
+        impl CacheOps for SimCacheHal {
+            fn dcache_inv_line_0xfc2(&self, addr: u32) {
+                self.events.borrow_mut().push(Ev::Inv(addr & !0x3F));
+                self.dcache.borrow_mut().remove(&(addr & !0x3F));
+            }
+            fn fence_rw(&self) {}
+            fn rmb(&self) {
+                self.events.borrow_mut().push(Ev::Rmb);
+            }
+            fn wmb(&self) {}
+        }
+        impl CycleCounter for SimCacheHal {
+            fn mcycle(&self) -> u32 {
+                let c = self.cycles.get().wrapping_add(10);
+                self.cycles.set(c);
+                c
+            }
+        }
+        impl HwMutexOps for SimCacheHal {
+            type Guard<'a> = MockGuard;
+            fn try_lock(&self, _id: u8) -> Option<Self::Guard<'_>> {
+                Some(MockGuard)
+            }
+            fn lock(&self, _id: u8) -> Self::Guard<'_> {
+                MockGuard
+            }
+        }
+        impl DmaRingOps for SimCacheHal {
+            fn ring_write_cidx(&self, reg: u32, cidx: u32) {
+                self.write32(reg.wrapping_add(0x08), cidx);
+            }
+            fn ring_read_didx(&self, reg: u32) -> u32 {
+                self.read32(reg.wrapping_add(0x0C))
+            }
+        }
+
+        let hal = SimCacheHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
+        let pg_pool = crate::bufid::MsduPgPool::new(0x4420_0000, 0x8430_0000, 4);
+        pg_pool.init(&hal);
+        let rx_pool = crate::bufid::RxBufIdPool::new(0x4421_0000, 32);
+        rx_pool.init(&hal, 16);
+        let elem = 0x4426_0000u32;
+        let mut bases = [0u32; 128];
+        bases[0] = elem;
+        let cfg = ErxdConfig {
+            hif_base: hif,
+            ind_cmd_kick_off: 0x0508,
+            ack_sn_off: 0x0510,
+            ind_cmd_ring_base: 0x4422_0000,
+            session_tbl_base: 0,
+            txq_base: [0, 0x4424_0000],
+            mseg_base: [0, 0x4425_0000],
+            rx_pkt_buf_base: 0,
+        };
+
+        let mut st = ErxdState::new();
+        st.host_use_cached_rro_addr = true;
+
+        // Run TWO rounds reusing the EXACT SAME 128 B page `p0_phys = 0x8430_0000`
+        // with different DMA-written buf_ids while stale data sits in D-Cache!
+        let p0_phys = 0x8430_0000u32;
+        let p0_u = 0x4430_0000u32;
+        for round in 0..2u32 {
+            let mut cursor = 0u32;
+            let pid = pg_pool.alloc_one(&hal, &mut cursor).unwrap();
+            assert_eq!(pid, 0);
+            // Poison both 64 B D-Cache lines with stale garbage.
+            hal.prime_stale_line(p0_phys, 0xDEAD_BEEF);
+            hal.prime_stale_line(p0_phys + 64, 0xDEAD_BEEF);
+            // DMA writes fresh RXD for 5 frames across both 64 B lines (bytes 0..120).
+            for s in 0..5u32 {
+                let rxd = p0_phys + s * 24;
+                hal.dma_write32(rxd + 4, (1u32 << 30) | ((100 + round * 10) << 16));
+                hal.dma_write32(rxd + 8, 0);
+                hal.dma_write32(rxd + 12, 0);
+                hal.dma_write32(rxd + 16, round * 10 + s);
+            }
+            hal.dma_write32(p0_phys + MSDU_PG_NEXT_OFF, 0);
+            hal.dma_write32(p0_phys + MSDU_PG_OWNER_OFF, 0);
+            hal.write32(elem, p0_phys);
+            hal.write32(elem + 4, 5u32 << 4);
+            hal.write32(cfg.ind_cmd_ring_base + (round << 3), 0);
+            hal.write32(cfg.ind_cmd_ring_base + (round << 3) + 4, 1);
+            hal.write32(cfg.ind_cmd_ring_base + ((round + 1) << 3) + 4, 1u32 << 29);
+
+            hal.events.borrow_mut().clear();
+            assert_eq!(
+                st.poll_batch_rro_v3(&hal, &cfg, &bases, &pg_pool, &rx_pool, 1),
+                1
+            );
+            let evs = hal.events.borrow().clone();
+            // Zero cached writes permitted!
+            assert!(
+                !evs.iter().any(|e| matches!(e, Ev::WriteC(_))),
+                "round {round}: must never issue cached writes to MSDU page"
+            );
+            // Verify exact order: ReadU(owner) < Rmb < Inv(p0) < Inv(p0+64) < Rmb < ReadC(rxd).
+            let pos_owner = evs
+                .iter()
+                .position(|&e| e == Ev::ReadU(p0_u + MSDU_PG_OWNER_OFF))
+                .expect("must read owner uncached");
+            let pos_inv0 = evs
+                .iter()
+                .position(|&e| e == Ev::Inv(p0_phys))
+                .expect("must 0xFC2 invalidate line 0");
+            let pos_inv1 = evs
+                .iter()
+                .position(|&e| e == Ev::Inv(p0_phys + 64))
+                .expect("must 0xFC2 invalidate line 1");
+            let pos_rxd = evs
+                .iter()
+                .position(|&e| e == Ev::ReadC(p0_phys + 4))
+                .expect("must read RXD via cached address");
+            assert!(
+                pos_owner < pos_inv0 && pos_inv0 < pos_inv1 && pos_inv1 < pos_rxd,
+                "round {round}: invalid 0xFC2 coherency ordering: owner={pos_owner}, inv0={pos_inv0}, inv1={pos_inv1}, rxd={pos_rxd}"
+            );
+        }
+        assert_eq!(st.stats.single_seg_enqueued, 10);
+    }
 }

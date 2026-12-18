@@ -32,6 +32,7 @@ pub const AQM_DEFAULT_MIB13: u32 = encode_aqm_ctl(1, AQM_DEFAULT_FLAGS);
 ///
 /// Matches C `aqm_mib_read`: `valid` is `true` only when both `magic == 0xA5`
 /// and `aqm_flags::EN` is set.
+#[repr(C, align(4))]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AqmCtl {
     pub valid: bool,

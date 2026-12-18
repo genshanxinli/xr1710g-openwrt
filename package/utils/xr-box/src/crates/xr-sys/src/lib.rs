@@ -1,112 +1,259 @@
-//! Minimal Linux syscall glue for `xr-box`.
-//!
-//! Audited TCB scope: ONLY two Linux kernel interfaces that cannot be expressed
-//! in safe Rust `std`:
+//! Minimal Linux syscall glue for `xr-box` (audited TCB, 0 external crates):
 //! 1. `ioctl(fd, request, arg)` for `/dev/airoha-npu-ctl`
-//! 2. `AF_NETLINK` (`NETLINK_GENERIC`) multicast socket for `airoha-npu-evt`
-//!
-//! All framing, CRC32, MIB whitelist validation, CLI, and state machines live
-//! in `#![forbid(unsafe_code)]` crate `xr-box`.
+//! 2. `AF_NETLINK` (`NETLINK_GENERIC` / `NETLINK_ROUTE`) sockets
+//! 3. Native Linux `bpf(2)` syscall for pinned maps (zero `libbpf`)
+//! 4. `clock_gettime(CLOCK_MONOTONIC)` & `SIGTERM`/`SIGINT` flag for clean teardown
 
+use std::ffi::CString;
 use std::io;
+use std::mem::size_of;
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const NETLINK_ROUTE: i32 = 0;
+pub const NETLINK_GENERIC: i32 = 16;
+pub const BPF_ANY: u64 = 0;
+pub const BPF_F_LOCK: u64 = 4;
 
 const AF_NETLINK: i32 = 16;
 const SOCK_RAW: i32 = 3;
+const SOCK_NONBLOCK: i32 = 0o4000;
 const SOCK_CLOEXEC: i32 = 0o2000000;
-const NETLINK_GENERIC: i32 = 16;
+const SOL_SOCKET: i32 = 1;
+const SO_RCVTIMEO: i32 = 20;
 const SOL_NETLINK: i32 = 270;
 const NETLINK_ADD_MEMBERSHIP: i32 = 1;
+const CLOCK_MONOTONIC: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const ENOENT: i32 = 2;
+
+const BPF_MAP_LOOKUP_ELEM: u32 = 1;
+const BPF_MAP_UPDATE_ELEM: u32 = 2;
+const BPF_MAP_DELETE_ELEM: u32 = 3;
+const BPF_MAP_GET_NEXT_KEY: u32 = 4;
+const BPF_OBJ_GET: u32 = 7;
+
+#[cfg(target_arch = "aarch64")]
+const SYS_BPF: isize = 280;
+#[cfg(target_arch = "x86_64")]
+const SYS_BPF: isize = 321;
+
+static TERM_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_term_sig(_sig: i32) {
+    TERM_FLAG.store(true, Ordering::SeqCst);
+}
 
 #[repr(C)]
-struct SockAddrNl {
-    nl_family: u16,
-    nl_pad: u16,
-    nl_pid: u32,
-    nl_groups: u32,
-}
+struct SockAddrNl { nl_family: u16, nl_pad: u16, nl_pid: u32, nl_groups: u32 }
+#[repr(C)]
+struct TimeVal { tv_sec: i64, tv_usec: i64 }
+#[repr(C)]
+struct TimeSpec { tv_sec: i64, tv_nsec: i64 }
+#[repr(C)]
+struct BpfAttrObj { pathname: u64, bpf_fd: u32, file_flags: u32 }
+#[repr(C)]
+struct BpfAttrMapElem { map_fd: u32, pad: u32, key: u64, value_or_next: u64, flags: u64 }
 
 extern "C" {
     fn ioctl(fd: i32, request: usize, ...) -> i32;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn bind(fd: i32, addr: *const SockAddrNl, addrlen: u32) -> i32;
     fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const u8, optlen: u32) -> i32;
+    fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, dst: *const SockAddrNl, len2: u32) -> isize;
     fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
     fn close(fd: i32) -> i32;
+    fn syscall(num: isize, ...) -> isize;
+    fn clock_gettime(clk_id: i32, tp: *mut TimeSpec) -> i32;
+    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
-/// Perform a Linux `ioctl` with a mutable byte buffer argument.
-pub fn ioctl_mut(fd: RawFd, request: usize, buf: &mut [u8]) -> io::Result<i32> {
-    // SAFETY: `buf.as_mut_ptr()` is valid for the duration of the syscall and
-    // callers pass a fixed-size `#[repr(C)]` request buffer matching `request`.
-    let rc = unsafe { ioctl(fd, request, buf.as_mut_ptr()) };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc)
+/// Install an async-signal-safe `SIGTERM`/`SIGINT` handler so daemons run teardown.
+pub fn install_term_handler() {
+    TERM_FLAG.store(false, Ordering::SeqCst);
+    // SAFETY: `handle_term_sig` only performs an atomic store (async-signal-safe).
+    unsafe {
+        let _ = signal(SIGTERM, handle_term_sig);
+        let _ = signal(SIGINT, handle_term_sig);
     }
 }
 
-/// RAII wrapper around an `AF_NETLINK` (`NETLINK_GENERIC`) multicast listener.
-pub struct NetlinkSocket {
-    fd: RawFd,
+pub fn term_requested() -> bool {
+    TERM_FLAG.load(Ordering::SeqCst)
 }
 
+fn nl_kernel_addr() -> SockAddrNl {
+    SockAddrNl { nl_family: AF_NETLINK as u16, nl_pad: 0, nl_pid: 0, nl_groups: 0 }
+}
+
+fn retry_eintr<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop { match f() { Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, r => return r } }
+}
+
+/// Perform a Linux `ioctl` with a mutable byte buffer argument (retries on `EINTR`).
+pub fn ioctl_mut(fd: RawFd, request: usize, buf: &mut [u8]) -> io::Result<i32> {
+    if buf.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty ioctl buf"));
+    }
+    retry_eintr(|| {
+        // SAFETY: `buf` is non-empty and valid for the duration of the syscall.
+        let rc = unsafe { ioctl(fd, request, buf.as_mut_ptr()) };
+        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc) }
+    })
+}
+
+/// Read Linux `CLOCK_MONOTONIC` in nanoseconds (matches `bpf_ktime_get_ns()`).
+pub fn monotonic_ns() -> io::Result<u64> {
+    let mut ts = TimeSpec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid writable `timespec`.
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((ts.tv_sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec.max(0) as u64))
+}
+
+/// RAII wrapper around an `AF_NETLINK` socket (`NETLINK_GENERIC` / `NETLINK_ROUTE`).
+pub struct NetlinkSocket { fd: RawFd }
+
 impl NetlinkSocket {
-    pub fn open_multicast(group_id: u32) -> io::Result<Self> {
-        // SAFETY: Standard POSIX/Linux socket creation with fixed integer constants.
-        let fd = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let addr = SockAddrNl {
-            nl_family: AF_NETLINK as u16,
-            nl_pad: 0,
-            nl_pid: 0,
-            nl_groups: 0,
-        };
-        // SAFETY: `addr` is a properly initialized `sockaddr_nl` with matching length.
-        if unsafe { bind(fd, &addr, std::mem::size_of::<SockAddrNl>() as u32) } < 0 {
+    pub fn open_proto(proto: i32, nonblocking: bool) -> io::Result<Self> {
+        let ty = SOCK_RAW | SOCK_CLOEXEC | if nonblocking { SOCK_NONBLOCK } else { 0 };
+        // SAFETY: Standard Linux netlink socket creation with fixed constants.
+        let fd = unsafe { socket(AF_NETLINK, ty, proto) };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        let addr = nl_kernel_addr();
+        // SAFETY: `addr` is an initialized `sockaddr_nl` with matching length.
+        if unsafe { bind(fd, &addr, size_of::<SockAddrNl>() as u32) } < 0 {
             let err = io::Error::last_os_error();
+            // SAFETY: `fd` was opened by `socket()` above and is owned exclusively here.
             unsafe { close(fd) };
             return Err(err);
-        }
-        if group_id != 0 {
-            // SAFETY: `group_id` is a valid 4-byte `u32` option value.
-            let rc = unsafe {
-                setsockopt(
-                    fd,
-                    SOL_NETLINK,
-                    NETLINK_ADD_MEMBERSHIP,
-                    (&group_id as *const u32).cast::<u8>(),
-                    std::mem::size_of::<u32>() as u32,
-                )
-            };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                unsafe { close(fd) };
-                return Err(err);
-            }
         }
         Ok(Self { fd })
     }
 
-    pub fn recv_msg(&self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is a valid writable slice for `buf.len()` bytes.
-        let n = unsafe { recv(self.fd, buf.as_mut_ptr(), buf.len(), 0) };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+    pub fn open_multicast(group_id: u32) -> io::Result<Self> {
+        let sock = Self::open_proto(NETLINK_GENERIC, false)?;
+        if group_id != 0 {
+            // SAFETY: `group_id` is a valid 4-byte `u32` option value.
+            let rc = unsafe {
+                setsockopt(sock.fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, (&group_id as *const u32).cast::<u8>(), size_of::<u32>() as u32)
+            };
+            if rc < 0 { return Err(io::Error::last_os_error()); }
         }
+        Ok(sock)
+    }
+
+    pub fn set_recv_timeout_ms(&self, ms: u64) -> io::Result<()> {
+        let tv = TimeVal { tv_sec: (ms / 1000) as i64, tv_usec: ((ms % 1000) * 1000) as i64 };
+        // SAFETY: `tv` is a valid initialized `timeval` of matching byte size.
+        if unsafe { setsockopt(self.fd, SOL_SOCKET, SO_RCVTIMEO, (&tv as *const TimeVal).cast::<u8>(), size_of::<TimeVal>() as u32) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn send_msg(&self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty netlink msg")); }
+        let kernel = nl_kernel_addr();
+        retry_eintr(|| {
+            // SAFETY: `buf` is valid for `buf.len()` bytes; `kernel` is a valid `sockaddr_nl`.
+            let n = unsafe { sendto(self.fd, buf.as_ptr(), buf.len(), 0, &kernel, size_of::<SockAddrNl>() as u32) };
+            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        })
+    }
+
+    pub fn recv_msg(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty recv buf")); }
+        retry_eintr(|| {
+            // SAFETY: `buf` is a valid writable slice for `buf.len()` bytes.
+            let n = unsafe { recv(self.fd, buf.as_mut_ptr(), buf.len(), 0) };
+            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        })
     }
 }
 
 impl Drop for NetlinkSocket {
     fn drop(&mut self) {
         // SAFETY: `self.fd` is exclusively owned by this `NetlinkSocket`.
-        unsafe {
-            close(self.fd);
-        }
+        unsafe { close(self.fd) };
+    }
+}
+
+/// RAII wrapper around a Linux BPF map file descriptor.
+pub struct BpfMapFd { fd: RawFd }
+
+impl Drop for BpfMapFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is exclusively owned by this `BpfMapFd`.
+        unsafe { close(self.fd) };
+    }
+}
+
+fn bpf_map_op(cmd: u32, fd: RawFd, key: u64, val: u64, flags: u64) -> io::Result<()> {
+    let attr = BpfAttrMapElem { map_fd: fd as u32, pad: 0, key, value_or_next: val, flags };
+    retry_eintr(|| {
+        // SAFETY: Caller guarantees pointers in `key`/`val` remain live during `bpf(2)`.
+        let rc = unsafe { syscall(SYS_BPF, cmd as usize, &attr as *const BpfAttrMapElem, size_of::<BpfAttrMapElem>()) };
+        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    })
+}
+
+/// Open a pinned BPF map under `/sys/fs/bpf/...` via `bpf(BPF_OBJ_GET)`.
+pub fn bpf_obj_get(path: &str) -> io::Result<BpfMapFd> {
+    if path.is_empty() || path.len() > 256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid bpf path len"));
+    }
+    let cpath = CString::new(path).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let attr = BpfAttrObj { pathname: cpath.as_ptr() as u64, bpf_fd: 0, file_flags: 0 };
+    // SAFETY: `cpath` stays alive and NUL-terminated for the syscall duration.
+    let fd = unsafe { syscall(SYS_BPF, BPF_OBJ_GET as usize, &attr as *const BpfAttrObj, size_of::<BpfAttrObj>()) };
+    if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(BpfMapFd { fd: fd as RawFd }) }
+}
+
+pub fn bpf_map_lookup_elem_flags(map: &BpfMapFd, key: &[u8], value: &mut [u8], flags: u64) -> io::Result<()> {
+    if key.is_empty() || value.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty key/value")); }
+    bpf_map_op(BPF_MAP_LOOKUP_ELEM, map.fd, key.as_ptr() as u64, value.as_mut_ptr() as u64, flags)
+}
+pub fn bpf_map_lookup_elem(map: &BpfMapFd, key: &[u8], value: &mut [u8]) -> io::Result<()> { bpf_map_lookup_elem_flags(map, key, value, 0) }
+pub fn bpf_map_update_elem(map: &BpfMapFd, key: &[u8], value: &[u8], flags: u64) -> io::Result<()> {
+    if key.is_empty() || value.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty key/value")); }
+    bpf_map_op(BPF_MAP_UPDATE_ELEM, map.fd, key.as_ptr() as u64, value.as_ptr() as u64, flags)
+}
+
+pub fn bpf_map_delete_elem(map: &BpfMapFd, key: &[u8]) -> io::Result<bool> {
+    if key.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty key")); }
+    match bpf_map_op(BPF_MAP_DELETE_ELEM, map.fd, key.as_ptr() as u64, 0, 0) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(ENOENT) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn bpf_map_get_next_key(map: &BpfMapFd, key: Option<&[u8]>, next_key: &mut [u8]) -> io::Result<bool> {
+    if next_key.is_empty() || key.is_some_and(|k| k.is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty key buffer"));
+    }
+    match bpf_map_op(BPF_MAP_GET_NEXT_KEY, map.fd, key.map_or(0, |k| k.as_ptr() as u64), next_key.as_mut_ptr() as u64, 0) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(ENOENT) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uapi_sizes_and_input_validation() {
+        assert_eq!(size_of::<SockAddrNl>(), 12);
+        assert_eq!(size_of::<BpfAttrObj>(), 16);
+        assert_eq!(size_of::<BpfAttrMapElem>(), 32);
+        assert!(monotonic_ns().unwrap() > 0);
+        assert!(!term_requested());
+        assert!(bpf_obj_get("").is_err());
+        assert!(bpf_obj_get("/bad\0path").is_err());
     }
 }

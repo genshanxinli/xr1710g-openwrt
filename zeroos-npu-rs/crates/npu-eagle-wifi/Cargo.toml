@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = ["dcache-txdone-0xfc2", "dcache-rro-0xfc2"]
+dcache-txdone-0xfc2 = []
+dcache-rro-0xfc2 = []
+
 [dependencies]
 npu-hal-iface = { path = "../npu-hal-iface" }
 npu-qos-aqm = { path = "../npu-qos-aqm" }

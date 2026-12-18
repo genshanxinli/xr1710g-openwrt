@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chaos_wave3;
+pub mod chaos_wave9_h7;
 
 #[cfg(test)]
 mod tests {

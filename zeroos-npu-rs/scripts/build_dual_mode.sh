@@ -32,7 +32,10 @@ build_variant() {
     local mode="$1"
     shift
     echo "[BUILD] Building npu-firmware (${mode}) for riscv32imc-unknown-none-elf --release ..."
-    RUSTFLAGS="-C target-feature=+zicsr,+zifencei -D warnings" cargo build --release --target riscv32imc-unknown-none-elf -p npu-firmware -j2 "$@"
+    # Do not overwrite RUSTFLAGS so zeroos-npu-rs/.cargo/config.toml target rustflags
+    # (+zicsr,+zifencei, -enable-machine-outliner=never, --symbol-ordering-file, -D warnings)
+    # remain the single source of truth.
+    env -u RUSTFLAGS cargo build --release --target riscv32imc-unknown-none-elf -p npu-firmware -j2 "$@"
 
     local elf="$CARGO_TARGET_DIR/riscv32imc-unknown-none-elf/release/npu-firmware"
     local out_dir="$DIST_DIR/${mode}"

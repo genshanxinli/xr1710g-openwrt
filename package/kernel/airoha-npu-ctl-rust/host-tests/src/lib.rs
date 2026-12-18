@@ -101,7 +101,8 @@ mod tests {
         assert_eq!(validate_mib_write_abi(30, 0x5632_0004, true), Ok(()));
         assert_eq!(validate_mib_write_abi(30, 0x5632_0007, true), Ok(()));
         assert_eq!(validate_mib_write_abi(30, 0xDEAD_0001, true), Err(CoreError::InvalidArg));
-        assert_eq!(validate_mib_write_abi(30, 0x5632_0008, true), Err(CoreError::InvalidArg));
+        assert_eq!(validate_mib_write_abi(30, 0x5632_0008, true), Ok(()));
+        assert_eq!(validate_mib_write_abi(30, 0x5632_0010, true), Err(CoreError::InvalidArg));
         // v1 stays rejected even for a well-formed MIB30 value.
         assert_eq!(validate_mib_write_abi(30, 0x5632_0001, false), Err(CoreError::NotSupported));
     }

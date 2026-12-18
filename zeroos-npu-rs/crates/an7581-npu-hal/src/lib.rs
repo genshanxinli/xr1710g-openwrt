@@ -347,6 +347,8 @@ impl<const H: u8> DmaRingOps for HartContext<H> {
     fn dma_copy(&self, ch: u32, src: u32, dst: u32, len: u32) -> bool {
         if !bounds::validate_dma_copy_args(ch, len) || src == 0 || dst == 0 { return false; }
         let mask = 1u32 << ch;
+        self.write32(regs::DMA_COPY_STATUS, mask);
+        fence_rw();
         self.write32(regs::dma_copy_src(ch), src);
         self.write32(regs::dma_copy_dst(ch), dst);
         self.write32(regs::dma_copy_ctrl(ch), (len << 16) | 0x23);

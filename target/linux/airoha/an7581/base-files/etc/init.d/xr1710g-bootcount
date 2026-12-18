@@ -1,8 +1,32 @@
 #!/bin/sh /etc/rc.common
 # shellcheck disable=SC2034
-# Confirm successful boot and clear U-Boot BOOTCOUNT state inside mtd2 (ubi).
+# Confirm successful boot and atomically clear U-Boot BOOTCOUNT state inside mtd2 (ubi)
+# only after basic network (br-lan) and NPU health checks pass.
 
 START=99
+SYS_NET="${XR_BOOTCOUNT_SYS_NET:-/sys/class/net}"
+NPU_DEBUGFS="${XR_BOOTCOUNT_NPU_DEBUGFS:-/sys/kernel/debug/airoha_npu}"
+
+health_check_ok() {
+	local node
+
+	if [ ! -d "$SYS_NET/br-lan" ]; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: br-lan missing under $SYS_NET; preserving bootcount for A/B rollback"
+		return 1
+	fi
+
+	for node in "$NPU_DEBUGFS/selfheal" "$NPU_DEBUGFS/ndbg"; do
+		[ -r "$node" ] || continue
+		if grep -Eiq '(fatal|npu[_ ]panic|traps=[1-9])' "$node" 2>/dev/null; then
+			logger -t xr1710g-bootcount \
+				"boot NOT confirmed: fatal NPU state reported in $node; preserving bootcount for A/B rollback"
+			return 1
+		fi
+	done
+
+	return 0
+}
 
 boot_confirm() {
 	local upg cnt slot
@@ -15,15 +39,15 @@ boot_confirm() {
 	slot="$(fw_printenv -n ab_slot 2>/dev/null || echo fit)"
 
 	if [ "$upg" = "1" ] || [ "${cnt:-0}" != "0" ]; then
-		fw_setenv bootcount 0 2>/dev/null || return 0
-		fw_setenv upgrade_available 0 2>/dev/null || return 0
+		health_check_ok || return 0
+		printf 'bootcount 0\nupgrade_available 0\n' | fw_setenv -s - 2>/dev/null || return 0
 		logger -t xr1710g-bootcount \
-			"boot confirmed on slot=$slot (cleared bootcount=$cnt upgrade_available=$upg)"
+			"boot confirmed atomically on slot=$slot (cleared bootcount=$cnt upgrade_available=$upg)"
 	fi
 }
 
 start() {
-	case "$(board_name)" in
+	case "${BOARD_NAME:-$(board_name 2>/dev/null || true)}" in
 	gemtek,xr1710g*) ;;
 	*) return 0 ;;
 	esac

@@ -4,7 +4,8 @@
 use npu_abi_spec::wifi::{WlanGetCmd, WlanSetCmd};
 use npu_eagle_wifi::{
     Ec3lConfig, EmlsrTable, ErflConfig, ErxdConfig, EtxfConfig, MsduPgPool, NpuTxMode,
-    RxBufIdPool, TxTokenPool, MSDU_PG_COUNT, TDMA_RX_BASE_PTR0, TDMA_RX_BASE_PTR1,
+    RxBufIdPool, TxTokenElasticPool, TxTokenPool, MSDU_PG_COUNT, TDMA_RX_BASE_PTR0,
+    TDMA_RX_BASE_PTR1,
 };
 use npu_hal_iface::{HifMmioBase, MmioOps};
 use npu_mbox_abi::{MboxError, MboxState, WifiMboxDispatcher, WifiMboxHandler};
@@ -18,7 +19,7 @@ use crate::sram_layout::{
     EAGLE_TOKEN_ID_MAX, EAGLE_TX_TOKEN_SRAM_SLOTS, RX_BUFID_SRAM_CAPACITY, TDMA_FC_CFG0,
     TDMA_FC_CFG2, TDMA_GLB_CFG, TDMA_INT_CFG0, TDMA_INT_CFG1, TDMA_RX_CFG, TDMA_RX_RINGS,
     TDMA_RX_RING_DESCS, TDMA_TX_RING0_BASE, TDMA_TX_RING0_CFG, TDMA_TX_RING0_DESCS,
-    TDMA_TX_RING0_IDX, TDMA_WIFI_BUF_CFG,
+    TDMA_TX_RING0_DIDX, TDMA_TX_RING0_IDX, TDMA_WIFI_BUF_CFG,
 };
 
 pub const HIF0_MMIO_BASE: u32 = 0x2000_0000;
@@ -88,6 +89,14 @@ pub struct WifiInitContext {
     pub tdma_rx_initialized: bool,
     pub tdma_rx_gen: u32,
     pub tdma_rx_init_idx: [u32; 2],
+    /// Hardware `TDMA_TX_DIDX0` (`0x1FB5_080C & 0x7FF`) read back during `init_tdma_tx_hw()`
+    /// so Hart 1's `ErxdState::tdma_tx_widx` stays synchronized across hot-reload / L1 SER.
+    pub tdma_tx_init_idx: u32,
+    /// Freshness generation bumped whenever `tdma_tx_init_idx` is refreshed from hardware
+    /// (`init_tdma_tx_hw()` or `refresh_tdma_tx_init_idx()`). Firmware only overwrites
+    /// `ErxdState::tdma_tx_widx` when this generation changed (or after a full state reset),
+    /// so pure pause/resume paths never clobber a live Hart 1 cursor with a stale value.
+    pub tdma_tx_init_gen: u32,
     pub tx_buf_check_addr: u32,
     pub mdc_lock_addr: u32,
 
@@ -125,6 +134,7 @@ pub struct WifiInitContext {
 
     pub rx_bufid_pool: RxBufIdPool,
     pub tx_token_pool: TxTokenPool,
+    pub tx_token_elastic: TxTokenElasticPool,
     pub msdu_pg_pool: MsduPgPool,
 }
 
@@ -179,6 +189,8 @@ impl WifiInitContext {
             tdma_rx_initialized: false,
             tdma_rx_gen: 0,
             tdma_rx_init_idx: [0; 2],
+            tdma_tx_init_idx: 0,
+            tdma_tx_init_gen: 0,
             tx_buf_check_addr: 0,
             mdc_lock_addr: 0,
             npu_version: EAGLE_NPU_VERSION,
@@ -211,8 +223,12 @@ impl WifiInitContext {
             rx_bufid_pool: RxBufIdPool::new(sram.rx_bufid_pool_base, RX_BUFID_SRAM_CAPACITY),
             tx_token_pool: TxTokenPool::new(
                 sram.tx_token_pool_base,
-                EAGLE_TX_TOKEN_SRAM_SLOTS + 1,
+                EAGLE_TX_TOKEN_SRAM_SLOTS,
                 sram.tx_jumbo_stack_base,
+            ),
+            tx_token_elastic: TxTokenElasticPool::new(
+                sram.tx_token_pool_base,
+                EAGLE_TX_TOKEN_SRAM_SLOTS,
             ),
             msdu_pg_pool: MsduPgPool::new(sram.msdu_pg_bitmap_base, 0, MSDU_PG_BITMAP_WORDS),
         }
@@ -240,7 +256,7 @@ impl WifiInitContext {
         hal: &H,
         normal_tokens: u32,
     ) -> u32 {
-        let mut in_rx = [0u32; 416];
+        let mut in_rx = [0u32; 256];
         let tx_base = self.tx_pkt_buf_phys();
         if tx_base != 0 {
             let mut ring = 0usize;
@@ -268,8 +284,8 @@ impl WifiInitContext {
                 ring += 1;
             }
         }
-        self.tx_token_pool
-            .init_excluding_bitset(hal, normal_tokens, &in_rx)
+        self.tx_token_elastic
+            .init_elastic_excluding_bitset(hal, normal_tokens, &in_rx)
     }
 
     pub fn init_hardware_pools<H: MmioOps>(&mut self, hal: &H) {
@@ -287,7 +303,7 @@ impl WifiInitContext {
         if self.tdma_rx_initialized && self.tx_pkt_buf_base != 0 {
             let _ = self.rebuild_tx_token_pool_excluding_tdma_rx(hal, normal_tokens);
         } else {
-            self.tx_token_pool.init(hal, normal_tokens);
+            let _ = self.tx_token_elastic.init_elastic(hal, normal_tokens);
         }
         self.init_tx_jumbo(hal);
         self.msdu_pg_pool.pages_base = self.msdu_pg_pages_base;
@@ -354,7 +370,13 @@ impl WifiInitContext {
             hal.write8(d.wrapping_add(7), (b7 & 0x3F) | 0x80);
             i += 1;
         }
-        hal.write32(TDMA_TX_RING0_IDX, 0);
+        // P0 M1 hot-reload / L1 SER fix: read back hardware `TDMA_TX_DIDX0` (`0x1FB5_080C`)
+        // after pausing `TDMA_GLB_CFG` bit 0 so `TDMA_TX_RING0_IDX` and Hart 1's `tdma_tx_widx`
+        // never desync from a non-zero hardware DMA cursor.
+        let hw_dtx = Self::read_tdma_tx_didx_hw(hal);
+        hal.write32(TDMA_TX_RING0_IDX, hw_dtx);
+        self.tdma_tx_init_idx = hw_dtx;
+        self.tdma_tx_init_gen = self.tdma_tx_init_gen.wrapping_add(1);
         hal.write32(TDMA_INT_CFG1, 0x0101_0101);
         hal.write32(TDMA_INT_CFG0, 1);
         hal.write32(TDMA_GLB_CFG, hal.read32(TDMA_GLB_CFG) | 0x1);
@@ -368,6 +390,37 @@ impl WifiInitContext {
             TDMA_WIFI_BUF_CFG,
             (hal.read32(TDMA_WIFI_BUF_CFG) & 0xFFF3_00FF) | 0x0019_0100,
         );
+    }
+
+    /// Read hardware `TDMA_TX_DIDX0` (`0x1FB5_080C & 0x7FF`), treating the `0xFFFF_FFFF`
+    /// bus-fault sentinel as `0`.
+    #[inline(always)]
+    pub fn read_tdma_tx_didx_hw<H: MmioOps>(hal: &H) -> u32 {
+        let raw_dtx = hal.read32(TDMA_TX_RING0_DIDX);
+        if raw_dtx == 0xFFFF_FFFF {
+            0
+        } else {
+            raw_dtx & 0x7FF
+        }
+    }
+
+    /// Re-read the hardware **producer** register `TDMA_TX_RING0_IDX (0x1FB5_0808) & 0x7FF`
+    /// during activation after a state reset (e.g. `WaitDesc` / `WaitTxRingPcieAddr`) so Hart 1
+    /// resumes from the real producer cursor instead of the consumer/DIDX or a stale last-init
+    /// value. After quiesce, `process_rro_v3_cmd` has already kicked any pending TDMA TX
+    /// descriptors (tail `kick_tdma_tx_ring0`), so `tdma_tx_pending == 0` and hardware CIDX ==
+    /// software `tdma_tx_widx`; reading producer avoids skipping `[D, P)` in-flight descriptors.
+    /// Bumps `tdma_tx_init_gen`.
+    pub fn refresh_tdma_tx_init_idx<H: MmioOps>(&mut self, hal: &H) -> u32 {
+        let raw_cidx = hal.read32(TDMA_TX_RING0_IDX);
+        let hw_cidx = if raw_cidx == 0xFFFF_FFFF {
+            0
+        } else {
+            raw_cidx & 0x7FF
+        };
+        self.tdma_tx_init_idx = hw_cidx;
+        self.tdma_tx_init_gen = self.tdma_tx_init_gen.wrapping_add(1);
+        hw_cidx
     }
 
     /// Initialize AN7581 TDMA RX rings 0 & 1 (2 × 1024 descriptors pre-filled with TX
@@ -396,7 +449,7 @@ impl WifiInitContext {
             self.tdma_rx_desc_base[ring] = ring_base;
             let mut j = 0u32;
             while j < TDMA_RX_RING_DESCS {
-                let buf_id = match self.tx_token_pool.alloc_one_unlocked(hal) {
+                let buf_id = match self.tx_token_elastic.pop_init_central(hal) {
                     Some(id) => id as u32,
                     None => break,
                 };

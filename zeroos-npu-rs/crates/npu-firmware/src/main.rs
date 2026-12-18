@@ -25,6 +25,7 @@ use core::ptr::{read_volatile, write_volatile};
 
 mod boot;
 mod op_sandbox;
+mod sram_hot;
 
 use an7581_npu_hal::{
     dcache_inv_line_0xfc2, dcache_inv_range_0xfc2, dcache_wb_inv_line_0xfc0,
@@ -43,7 +44,10 @@ use npu_mbox_sram::{
 };
 use npu_runtime::{Neon4WifiHooks, NpuRuntime};
 use npu_wifi_hooks::{npu_eagle_wifi, EagleWifiHooks, BUILD_MODE_ID, BUILD_NPU_TX_MODE};
-use npu_wifi_init::{sram_layout::sram_block_addr, WifiInitContext, WifiInitMboxAdapter};
+use npu_wifi_init::{
+    sram_layout::{sram_block_addr, BUFFER_SRAM_ALLOC_COUNT, BUFFER_SRAM_USED_BYTES},
+    WifiInitContext, WifiInitMboxAdapter,
+};
 use op_sandbox::Hart6SandboxHook;
 
 const NPU_CTRL_READY_INIT: u32 = 0x0000_C712;
@@ -119,7 +123,7 @@ static mut NPU_CTRL_READY: u32 = NPU_CTRL_READY_INIT;
 /// exclusively by its owning hart `0..=7`, read by Hart 0 W3 supervisor).
 static mut HART_BEATS: [u32; 8] = [0; 8];
 static mut HART_SAFE: [u32; 8] = [0; 8];
-/// Per-hart Wi-Fi active-poll busy flags (`1..=4` written by owning hart, read by Hart 0).
+/// Per-hart Wi-Fi active-poll busy flags (`1..=5` written by owning hart, read by Hart 0).
 static mut HART_WIFI_BUSY: [u32; 8] = [0; 8];
 /// Release/acquire flag published by Hart 0 (`1` = Wi-Fi datapath active, `0` = quiescent).
 static mut WIFI_ACTIVE: u32 = 0;
@@ -568,10 +572,12 @@ impl<H: MmioOps + CacheOps> MboxAuxHandler for PpeAuxHandler<'_, H> {
 /// Thin `.text.hot` wrapper around `EagleWifiHooks` so `npu-eagle-wifi` S0 hot paths
 /// are placed inside `[__text_hot_start, __text_hot_end)` while `npu-wifi-hooks` stays
 /// strictly `#![forbid(unsafe_code)]`.
+///
+/// The single authoritative `rro_addr_elem_bases: [u32; 128]` lives in `.sram_hot`
+/// (`sram_hot::HotDatapathSram::shared`), eliminating the duplicate 512 B `.dram_bss` copy.
 struct HotEagleWifiHooks {
     inner: EagleWifiHooks,
     active: bool,
-    rro_addr_elem_bases: [u32; 128],
 }
 
 impl HotEagleWifiHooks {
@@ -579,7 +585,6 @@ impl HotEagleWifiHooks {
         Self {
             inner: EagleWifiHooks::new_an7581_default(),
             active: false,
-            rro_addr_elem_bases: [0; 128],
         }
     }
     // Keep HotEagleWifiHooks `Neon4WifiHooks` impl intact for trait compliance, while
@@ -615,13 +620,12 @@ impl HotEagleWifiHooks {
     fn poll_hart2_etxf_disjoint<H: NpuHal>(
         etxf: &mut npu_eagle_wifi::EtxfState,
         etxf_cfg: &npu_eagle_wifi::EtxfConfig,
-        tdma_rr: &mut u8,
         budget: u32,
         hal: &H,
     ) -> u32 {
         #[cfg(feature = "nputx0")]
         {
-            let _ = (etxf, etxf_cfg, tdma_rr, budget, hal);
+            let _ = (etxf, etxf_cfg, budget, hal);
             0
         }
         #[cfg(feature = "nputx1")]
@@ -629,20 +633,49 @@ impl HotEagleWifiHooks {
             if etxf_cfg.txd_space[0] == 0 || etxf_cfg.tx_ring_desc_base[0] == 0 {
                 return 0;
             }
-            let start = (*tdma_rr & 1) as u8;
-            *tdma_rr = tdma_rr.wrapping_add(1);
-            let mut total = 0u32;
-            let mut n = 0u8;
-            while n < 2 {
-                let ring = (start + n) & 1;
-                total = total.wrapping_add(etxf.poll_batch(hal, etxf_cfg, ring, budget));
-                n += 1;
-            }
-            npu_eagle_wifi::mirror_live_tx_cidx(etxf.tx_cidx);
+            let total = etxf.poll_band_batch(
+                hal,
+                etxf_cfg,
+                0,
+                npu_hal_iface::dma_copy_ch::TX_BAND0,
+                budget,
+            );
+            npu_eagle_wifi::mirror_live_tx_cidx_band(0, etxf.tx_cidx[0]);
             total
         }
     }
 
+    #[link_section = ".text.hot"]
+    #[inline(never)]
+    fn poll_hart5_etxf_disjoint<H: NpuHal>(
+        etxf1: &mut npu_eagle_wifi::EtxfState,
+        etxf_cfg: &npu_eagle_wifi::EtxfConfig,
+        budget: u32,
+        hal: &H,
+    ) -> u32 {
+        #[cfg(feature = "nputx0")]
+        {
+            let _ = (etxf1, etxf_cfg, budget, hal);
+            0
+        }
+        #[cfg(feature = "nputx1")]
+        {
+            if etxf_cfg.txd_space[1] == 0 || etxf_cfg.tx_ring_desc_base[1] == 0 {
+                return 0;
+            }
+            let total = etxf1.poll_band_batch(
+                hal,
+                etxf_cfg,
+                1,
+                npu_hal_iface::dma_copy_ch::TX_BAND1,
+                budget,
+            );
+            npu_eagle_wifi::mirror_live_tx_cidx_band(1, etxf1.tx_cidx[1]);
+            total
+        }
+    }
+
+    #[cold]
     #[inline(never)]
     fn cold_hart3_host_queues<H: NpuHal>(
         ec3l: &mut npu_eagle_wifi::Ec3lState,
@@ -659,6 +692,69 @@ impl HotEagleWifiHooks {
         };
         let out = ec3l.drain_out_queues(hal, ec3l_cfg);
         host_in.wrapping_add(out)
+    }
+
+    /// Cheap empty-ring fast-skip gate for `cold_hart3_host_queues`: skips touching
+    /// cold HostAdaptor IN/OUT & PPE queue code completely when all queues are idle.
+    #[inline(always)]
+    fn hart3_host_queues_have_work<H: NpuHal>(
+        ec3l: &npu_eagle_wifi::Ec3lState,
+        ec3l_cfg: &npu_eagle_wifi::Ec3lConfig,
+        hal: &H,
+    ) -> bool {
+        if (hal.read32(regs::PPE_WIFI_BUF_CNT) & 0xFFFF) != 0 {
+            return true;
+        }
+        #[cfg(feature = "nputx1")]
+        {
+            let mut b = 0usize;
+            while b < 2 {
+                let in_base = ec3l.in_ring_base[b];
+                let in_size = ec3l.in_ring_size[b];
+                if in_base != 0 && in_size != 0 && ec3l_cfg.tx_stage_base[b] != 0 {
+                    let idx = if ec3l.in_ridx[b] >= in_size {
+                        0
+                    } else {
+                        ec3l.in_ridx[b]
+                    };
+                    let in_off = (idx << 7).wrapping_add(idx << 6).wrapping_add(idx << 4);
+                    let w0 = hal.read32(in_base.wrapping_add(in_off));
+                    if w0 != 0xFFFF_FFFF && (w0 & 1) != 0 {
+                        return true;
+                    }
+                }
+                b += 1;
+            }
+        }
+        if ec3l.hostadpt_out_ready {
+            let mut b = 0usize;
+            while b < 2 {
+                let txq = ec3l_cfg.txq_base[b];
+                if txq != 0 {
+                    let idx = ec3l.txq_ridx[b] & 0x1FF;
+                    let w2 = hal.read32(
+                        txq.wrapping_add((idx << 3).wrapping_add(idx << 2))
+                            .wrapping_add(8),
+                    );
+                    if w2 != 0xFFFF_FFFF && (w2 & 0x0001_0000) != 0 {
+                        return true;
+                    }
+                }
+                b += 1;
+            }
+            let mseg = ec3l_cfg.mseg_base[1];
+            if mseg != 0 {
+                let idx = ec3l.mseg_ridx[1] & 0x7F;
+                let w2 = hal.read32(
+                    mseg.wrapping_add((idx << 3).wrapping_add(idx << 2))
+                        .wrapping_add(8),
+                );
+                if w2 != 0xFFFF_FFFF && (w2 & 1) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[cfg_attr(target_arch = "riscv32", link_section = ".text.hart3")]
@@ -684,9 +780,14 @@ impl HotEagleWifiHooks {
             return 0;
         }
         let txdone = Self::ec3l_poll_txdone_body(ec3l, ec3l_cfg, budget, hal);
-        txdone.wrapping_add(Self::cold_hart3_host_queues(ec3l, ec3l_cfg, budget, hal))
+        if Self::hart3_host_queues_have_work(ec3l, ec3l_cfg, hal) {
+            txdone.wrapping_add(Self::cold_hart3_host_queues(ec3l, ec3l_cfg, budget, hal))
+        } else {
+            txdone
+        }
     }
 
+    #[cold]
     #[inline(never)]
     fn cold_hart4_pg_rings<H: NpuHal>(
         erfl: &mut npu_eagle_wifi::ErflState,
@@ -720,7 +821,11 @@ impl HotEagleWifiHooks {
             total = total.wrapping_add(erfl.refill_rx_ring(hal, erfl_cfg, r, budget));
             r += 1;
         }
-        total.wrapping_add(Self::cold_hart4_pg_rings(erfl, erfl_cfg, budget, hal))
+        if erfl.pg_rings_have_work(hal, erfl_cfg) {
+            total.wrapping_add(Self::cold_hart4_pg_rings(erfl, erfl_cfg, budget, hal))
+        } else {
+            total
+        }
     }
 }
 
@@ -731,10 +836,11 @@ impl Neon4WifiHooks for HotEagleWifiHooks {
             return 0;
         }
         let eagle_hal = npu_wifi_hooks::MmioEagleHal::new(hal, 1);
+        let rro_bases = unsafe { &(*sram_hot::sram_hot_ptr()).shared.rro_addr_elem_bases };
         self.inner.erxd.poll_batch_rro_v3(
             &eagle_hal,
             &self.inner.erxd_cfg,
-            &self.rro_addr_elem_bases,
+            rro_bases,
             &self.inner.erfl_cfg.msdu_pg_pool,
             &self.inner.erfl_cfg.rx_bufid_pool,
             self.inner.erxd_budget,
@@ -764,6 +870,14 @@ impl Neon4WifiHooks for HotEagleWifiHooks {
         }
         self.inner.hot_hart4_erfl(hal)
     }
+
+    #[inline(never)]
+    fn poll_hart5_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32 {
+        if !self.active {
+            return 0;
+        }
+        self.inner.hot_hart5_etxf(hal)
+    }
 }
 
 struct FirmwareCluster {
@@ -778,6 +892,10 @@ struct FirmwareCluster {
     wifi_reinit_gen: u32,
     wifi_rro_tbl_gen: u32,
     wifi_tdma_gen: u32,
+    /// Last `WifiInitContext::tdma_tx_init_gen` whose TDMA TX producer snapshot was published
+    /// to Hart 1's `ErxdState::tdma_tx_widx`. Pure pause/resume (cfg_gen bump
+    /// without a fresh `init_tdma_tx_hw` or state reset) must NOT overwrite the live cursor.
+    wifi_tdma_tx_gen: u32,
     wifi_epoch: u32,
     wifi_needs_reset: bool,
 }
@@ -803,6 +921,7 @@ impl FirmwareCluster {
             wifi_reinit_gen: 0,
             wifi_rro_tbl_gen: 0,
             wifi_tdma_gen: 0,
+            wifi_tdma_tx_gen: 0,
             wifi_epoch: 0,
             wifi_needs_reset: true,
         }
@@ -1038,7 +1157,7 @@ fn read_wifi_busy_mask() -> u8 {
     fence_r();
     let mut mask = 0u8;
     let mut h = 1usize;
-    while h <= 4 {
+    while h <= 5 {
         let v = unsafe {
             let p = (&raw const HART_WIFI_BUSY) as *const u32;
             read_volatile(p.add(h))
@@ -1051,7 +1170,7 @@ fn read_wifi_busy_mask() -> u8 {
     mask
 }
 
-/// Returns `true` iff all Wi-Fi datapath harts (1..=4) reached quiescent state before timeout.
+/// Returns `true` iff all Wi-Fi datapath harts (1..=5) reached quiescent state before timeout.
 #[inline(never)]
 fn wait_wifi_harts_quiescent(hal: &DynHartHal) -> bool {
     let start = hal.mcycle();
@@ -1077,6 +1196,34 @@ const fn should_reset_wifi_states(
     cur_tdma_gen: u32,
 ) -> bool {
     wifi_needs_reset || init_reinit_gen != cur_reinit_gen || init_tdma_gen != cur_tdma_gen
+}
+
+/// Publish a fresh TDMA TX producer snapshot into Hart 1's `tdma_tx_widx` only when:
+/// - `init_tdma_tx_hw()` / `refresh_tdma_tx_init_idx()` bumped `tdma_tx_init_gen` since the
+///   last publication (true full init or explicit re-sync), or
+/// - this activation reset `ErxdState` (`reset_states`), in which case the cursor is re-read
+///   from hardware producer `TDMA_TX_RING0_IDX (0x1FB5_0808)` (never DIDX or a stale last-init
+///   value). Quiesce guarantees Hart 1 already kicked pending TDMA TX descriptors, so
+///   `tdma_tx_pending == 0` and hardware CIDX == software `tdma_tx_widx`.
+/// Pure pause/resume (`WaitInodeStopAction(0)` / `sub_id=2`) with neither condition leaves the
+/// live `tdma_tx_widx` (and `tdma_tx_pending`) untouched.
+#[inline(always)]
+fn sync_erxd_tdma_tx_cursor<H: MmioOps>(
+    wifi_init: &mut WifiInitContext,
+    erxd: &mut npu_eagle_wifi::ErxdState,
+    synced_gen: &mut u32,
+    reset_states: bool,
+    hal: &H,
+) {
+    if wifi_init.tdma_tx_init_gen != *synced_gen {
+        erxd.tdma_tx_widx = wifi_init.tdma_tx_init_idx;
+        erxd.tdma_tx_didx_cached = u32::MAX;
+        *synced_gen = wifi_init.tdma_tx_init_gen;
+    } else if reset_states {
+        erxd.tdma_tx_widx = wifi_init.refresh_tdma_tx_init_idx(hal);
+        erxd.tdma_tx_didx_cached = u32::MAX;
+        *synced_gen = wifi_init.tdma_tx_init_gen;
+    }
 }
 
 #[inline(never)]
@@ -1113,19 +1260,32 @@ fn wait_ctrl_ready() {
     }
 }
 
-struct QuiesceWifiAdapter<'a, H: MmioOps + CacheOps + CycleCounter> {
+struct QuiesceWifiAdapter<
+    'a,
+    H: MmioOps + CacheOps + CycleCounter + HwMutexOps,
+    F: FnMut(&DynHartHal),
+> {
     inner: WifiInitMboxAdapter<'a, H>,
     hal: &'a DynHartHal,
+    on_quiesced: F,
     quiesce_timed_out: bool,
     timed_out_mask: u8,
 }
 
-impl<'a, H: MmioOps + CacheOps + CycleCounter> QuiesceWifiAdapter<'a, H> {
+impl<'a, H: MmioOps + CacheOps + CycleCounter + HwMutexOps, F: FnMut(&DynHartHal)>
+    QuiesceWifiAdapter<'a, H, F>
+{
     #[inline(always)]
-    fn new(ctx: &'a mut WifiInitContext, hal: &'a DynHartHal, hal_inner: &'a H) -> Self {
+    fn new(
+        ctx: &'a mut WifiInitContext,
+        hal: &'a DynHartHal,
+        hal_inner: &'a H,
+        on_quiesced: F,
+    ) -> Self {
         Self {
             inner: WifiInitMboxAdapter::new(ctx, hal_inner),
             hal,
+            on_quiesced,
             quiesce_timed_out: false,
             timed_out_mask: 0,
         }
@@ -1141,19 +1301,20 @@ impl<'a, H: MmioOps + CacheOps + CycleCounter> QuiesceWifiAdapter<'a, H> {
     }
 }
 
-impl<H: MmioOps + CacheOps + CycleCounter> WifiMboxHandler for QuiesceWifiAdapter<'_, H> {
+impl<H: MmioOps + CacheOps + CycleCounter + HwMutexOps, F: FnMut(&DynHartHal)> WifiMboxHandler
+    for QuiesceWifiAdapter<'_, H, F>
+{
     fn on_set(&mut self, ifindex: u8, cmd: WlanSetCmd, words: &mut [u32]) -> Result<u16, MboxError> {
         if Self::needs_quiesce(ifindex, cmd, words) {
-            // Synchronously stop Hart 1–4 datapath loops before waiting for quiescence.
+            // Synchronously stop Hart 1–5 datapath loops before waiting for quiescence.
             npu_eagle_wifi::set_wifi_stopping(true);
             set_wifi_active(false);
             if !wait_wifi_harts_quiescent(self.hal) {
                 self.quiesce_timed_out = true;
                 self.timed_out_mask = read_wifi_busy_mask();
-                // Return error before mbox_isr writes DONE_BIT so pools/states are not cleared
-                // while Wi-Fi datapath harts (1..=4) are still executing.
                 return Err(MboxError::NotInitialized);
             }
+            (self.on_quiesced)(self.hal);
         }
         self.inner.on_set(ifindex, cmd, words)
     }
@@ -1242,8 +1403,25 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                     (*cluster).wifi_init.tx_ring_cpu_idx =
                         npu_eagle_wifi::live_tx_cidx();
                     (*cluster).wifi_init.datapath_busy_mask = read_wifi_busy_mask();
-                    let mut wifi_adapter =
-                        QuiesceWifiAdapter::new(&mut (*cluster).wifi_init, hal, hal);
+                    let hot = sram_hot::sram_hot_ptr();
+                    let mut wifi_adapter = QuiesceWifiAdapter::new(
+                        &mut (*cluster).wifi_init,
+                        hal,
+                        hal,
+                        move |quiesced_hal: &DynHartHal| {
+                            // Return private 8-token caches to the shared pool before clearing
+                            // so pause/resume or reset paths never silently lose up to 14 tokens.
+                            let pool = (*hot).h2.etxf_cfg.token_pool;
+                            let _ = (*hot)
+                                .h2
+                                .etxf
+                                .return_tok_cache_to_pool(quiesced_hal, pool);
+                            let _ = (*hot)
+                                .h5
+                                .etxf1
+                                .return_tok_cache_to_pool(quiesced_hal, pool);
+                        },
+                    );
                     let mut aux = PpeAuxHandler {
                         ndbg: &(*cluster).ndbg,
                         hal,
@@ -1286,18 +1464,18 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                             (*cluster).wifi.active = false;
                             record_quiesce_timeout(cluster, hal, read_wifi_busy_mask());
                         } else {
-                            let rro_words = (*cluster)
-                                .wifi
+                            let rro_words = (*hot)
+                                .shared
                                 .rro_addr_elem_bases
                                 .len()
                                 .min((*cluster).wifi_init.rro_addr_elem_bases.len());
                             copy_words_8w(
-                                (*cluster).wifi.rro_addr_elem_bases.as_mut_ptr(),
+                                (*hot).shared.rro_addr_elem_bases.as_mut_ptr(),
                                 (*cluster).wifi_init.rro_addr_elem_bases.as_ptr(),
                                 rro_words,
                             );
                             if (*cluster).wifi_init.rro_session_tbl_base != 0 {
-                                (*cluster).wifi.inner.erxd_cfg.session_tbl_base =
+                                (*hot).h1.erxd_cfg.session_tbl_base =
                                     ((*cluster).wifi_init.rro_session_tbl_base & 0x3FFF_FFFF)
                                         | 0x4000_0000;
                             }
@@ -1317,28 +1495,31 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                 && !(*cluster).wifi_init.hw_stopped
                 && (*cluster).wifi_init.cfg_gen != (*cluster).wifi_cfg_gen
             {
+                let hot = sram_hot::sram_hot_ptr();
                 npu_eagle_wifi::set_wifi_stopping(true);
                 set_wifi_active(false);
                 if !wait_wifi_harts_quiescent(hal) {
                     (*cluster).wifi.active = false;
                     record_quiesce_timeout(cluster, hal, read_wifi_busy_mask());
                 } else if let Some(cfgs) = (*cluster).wifi_init.build_all_hart_configs() {
-                    (*cluster).wifi.inner.erxd_cfg = cfgs.erxd;
-                    (*cluster).wifi.inner.etxf_cfg = cfgs.etxf;
-                    (*cluster).wifi.inner.etxf_cfg.mode = BUILD_NPU_TX_MODE;
-                    (*cluster).wifi.inner.ec3l_cfg = cfgs.ec3l;
-                    (*cluster).wifi.inner.erfl_cfg = cfgs.erfl;
-                    let rro_words = (*cluster)
-                        .wifi
+                    (*hot).h1.erxd_cfg = cfgs.erxd;
+                    (*hot).h2.etxf_cfg = cfgs.etxf;
+                    (*hot).h2.etxf_cfg.mode = BUILD_NPU_TX_MODE;
+                    (*hot).h5.etxf_cfg = (*hot).h2.etxf_cfg;
+                    (*hot).h3.ec3l_cfg = cfgs.ec3l;
+                    (*hot).h4.erfl_cfg = cfgs.erfl;
+                    let rro_words = (*hot)
+                        .shared
                         .rro_addr_elem_bases
                         .len()
                         .min((*cluster).wifi_init.rro_addr_elem_bases.len());
                     copy_words_8w(
-                        (*cluster).wifi.rro_addr_elem_bases.as_mut_ptr(),
+                        (*hot).shared.rro_addr_elem_bases.as_mut_ptr(),
                         (*cluster).wifi_init.rro_addr_elem_bases.as_ptr(),
                         rro_words,
                     );
                     (*cluster).wifi_rro_tbl_gen = (*cluster).wifi_init.rro_tbl_gen;
+                    let mut reset_wifi_states = false;
                     if should_reset_wifi_states(
                         (*cluster).wifi_needs_reset,
                         (*cluster).wifi_init.reinit_gen,
@@ -1346,28 +1527,44 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                         (*cluster).wifi_init.tdma_rx_gen,
                         (*cluster).wifi_tdma_gen,
                     ) {
-                        let saved_tdma_idx = (*cluster).wifi.inner.etxf.tdma_idx;
-                        (*cluster).wifi.inner.reset_states(0xA5A5_1710);
+                        // Preserve any cached H2/H5 tokens even if this reset path did not
+                        // go through `QuiesceWifiAdapter::on_quiesced` (e.g. WaitNpuInitDone).
+                        let pool = (*hot).h2.etxf_cfg.token_pool;
+                        let _ = (*hot).h2.etxf.return_tok_cache_to_pool(hal, pool);
+                        let _ = (*hot).h5.etxf1.return_tok_cache_to_pool(hal, pool);
+                        let saved_tdma_idx0 = (*hot).h2.etxf.tdma_idx[0];
+                        let saved_tdma_idx1 = (*hot).h5.etxf1.tdma_idx[1];
+                        (*hot).h1.erxd = npu_eagle_wifi::ErxdState::new();
+                        (*hot).h2.etxf = npu_eagle_wifi::EtxfState::new(0xA5A5_1710);
+                        (*hot).h5.etxf1 = npu_eagle_wifi::EtxfState::new(0xA5A5_1710 ^ 0x5A5A_0005);
+                        (*hot).h3.ec3l = npu_eagle_wifi::Ec3lState::new();
+                        (*hot).h4.erfl = npu_eagle_wifi::ErflState::new();
+                        npu_eagle_wifi::reset_live_tx_cidx();
                         if (*cluster).wifi_init.tdma_rx_gen != (*cluster).wifi_tdma_gen {
-                            (*cluster).wifi.inner.etxf.tdma_idx =
-                                (*cluster).wifi_init.tdma_rx_init_idx;
+                            (*hot).h2.etxf.tdma_idx = (*cluster).wifi_init.tdma_rx_init_idx;
+                            (*hot).h5.etxf1.tdma_idx = (*cluster).wifi_init.tdma_rx_init_idx;
                             (*cluster).wifi_tdma_gen = (*cluster).wifi_init.tdma_rx_gen;
                         } else {
-                            (*cluster).wifi.inner.etxf.tdma_idx = saved_tdma_idx;
+                            (*hot).h2.etxf.tdma_idx[0] = saved_tdma_idx0;
+                            (*hot).h5.etxf1.tdma_idx[1] = saved_tdma_idx1;
                         }
                         (*cluster).wifi_reinit_gen = (*cluster).wifi_init.reinit_gen;
                         (*cluster).wifi_needs_reset = false;
+                        reset_wifi_states = true;
                     }
-                    // M1 Core: wire `TDMA_TX_RING0` (`type 132` Buffer SRAM) and `force_to_cpu`
-                    // into Hart 1 `ErxdState` (applied after any `reset_states` so it is preserved).
-                    (*cluster)
-                        .wifi
-                        .inner
+                    (*hot)
+                        .h1
                         .erxd
                         .set_tdma_tx_ring_base((*cluster).wifi_init.sram.tdma_tx_ring_base);
-                    (*cluster)
-                        .wifi
-                        .inner
+                    sync_erxd_tdma_tx_cursor(
+                        &mut (*cluster).wifi_init,
+                        &mut (*hot).h1.erxd,
+                        &mut (*cluster).wifi_tdma_tx_gen,
+                        reset_wifi_states,
+                        hal,
+                    );
+                    (*hot)
+                        .h1
                         .erxd
                         .set_force_to_cpu((*cluster).wifi_init.force_to_cpu != 0);
                     fence_rw();
@@ -1407,64 +1604,46 @@ fn delay_ms_mcycle(hal: &DynHartHal, ms: u32) {
     }
 }
 
-/// Publish live X-ray datapath telemetry to `TLM_CTL` (`0x441AB400`) on Hart 0's cold
-/// 50 ms tick. Reads disjoint `u32` statistics via volatile/raw access (uncached cluster
-/// alias) and writes an odd/even `agg_epoch` seqlock snapshot matching Linux
-/// `struct airoha_npu_tlm_agg` byte offsets.
-///
-/// Diagnostic mapping:
-/// `rro_drop[0..23]` = host_in_drained, host_tx_sent, tx_ring_full, live_tx_cidx[0],
-/// live_tx_cidx[1], etxf_kicks, txdone_reports, host_sw_tokens, txdone_host_forwarded,
-/// txdone_fwd_drops, out_txq_drained, out_mseg_drained, host_out_full,
-/// dma_addr_rejects, dma_copy_timeouts, bus_faults, ind_cmds, rxds_processed,
-/// pg_owner_timeouts, rro_budget_breaks, rx_refilled, pg_refilled,
-/// host_in_non_sw_frames, `(in_ring_size[0] << 16) | (in_ring_size[1] & 0xFFFF)`;
-/// `wm[0..7]` = in_ring_base[0], in_ring_base[1], out_ring_base[0], out_ring_base[1],
-/// txd_space[0], txdone_desc_base, last_host_in_pkt_phys, last_rejected_addr.
+/// Publish live X-ray datapath telemetry to `TLM_CTL` (`0x441AB400`) on Hart 6's cold
+/// 50 ms tick (`40_000_000` cycles @ 800 MHz, zero `HW_MUTEX`). Sums dual-TX Hart 2 (`etxf`)
+/// + Hart 5 (`etxf1`) and distinguishes `tdma_tx_sent` (`diag[22]`) vs `host_tx_sent` (`diag[1]`).
 #[inline(never)]
 unsafe fn publish_eagle_telemetry(
     wifi: *mut HotEagleWifiHooks,
     tlm: &mut npu_supervisor::tlm::TlmRing,
+    ndbg: &NdbgWindow,
     hal: &DynHartHal,
     heartbeat: u32,
 ) {
-    let erxd = read_volatile(core::ptr::addr_of!((*wifi).inner.erxd.stats));
-    let etxf = read_volatile(core::ptr::addr_of!((*wifi).inner.etxf.stats));
-    let ec3l = read_volatile(core::ptr::addr_of!((*wifi).inner.ec3l.stats));
-    let erfl = read_volatile(core::ptr::addr_of!((*wifi).inner.erfl.stats));
+    let hot = sram_hot::sram_hot_ptr();
+    let _ = wifi;
+    let erxd = read_volatile(core::ptr::addr_of!((*hot).h1.erxd.stats));
+    let etxf0 = read_volatile(core::ptr::addr_of!((*hot).h2.etxf.stats));
+    let etxf1 = read_volatile(core::ptr::addr_of!((*hot).h5.etxf1.stats));
+    let ec3l = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.stats));
+    let erfl = read_volatile(core::ptr::addr_of!((*hot).h4.erfl.stats));
     let live = npu_eagle_wifi::live_tx_cidx();
-    let in0 = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.ec3l.in_ring_size[0]
-    ));
-    let in1 = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.ec3l.in_ring_size[1]
-    ));
-    let in_base0 = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.ec3l.in_ring_base[0]
-    ));
-    let in_base1 = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.ec3l.in_ring_base[1]
-    ));
-    let out_base0 = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.ec3l.out_ring_base[0]
-    ));
-    let out_base1 = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.ec3l.out_ring_base[1]
-    ));
-    let txd_space0 = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.etxf_cfg.txd_space[0]
-    ));
-    let txdone_desc_base = read_volatile(core::ptr::addr_of!(
-        (*wifi).inner.ec3l_cfg.txdone_desc_base
-    ));
+    let in0 = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.in_ring_size[0]));
+    let in1 = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.in_ring_size[1]));
+    let in_base0 = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.in_ring_base[0]));
+    let in_base1 = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.in_ring_base[1]));
+    let out_base0 = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.out_ring_base[0]));
+    let out_base1 = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.out_ring_base[1]));
+    let txd_space0 = read_volatile(core::ptr::addr_of!((*hot).h2.etxf_cfg.txd_space[0]));
+    let txdone_desc_base = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l_cfg.txdone_desc_base));
+
+    let total_host_tx = etxf0.host_tx_sent.wrapping_add(etxf1.host_tx_sent);
+    let total_tdma_tx = etxf0.tdma_tx_sent.wrapping_add(etxf1.tdma_tx_sent);
+    let total_tx_full = etxf0.tx_ring_full.wrapping_add(etxf1.tx_ring_full);
+    let total_kicks = etxf0.kicks.wrapping_add(etxf1.kicks);
 
     let diag = [
         ec3l.host_in_drained,
-        etxf.host_tx_sent,
-        etxf.tx_ring_full,
+        total_host_tx,
+        total_tx_full,
         live[0],
         live[1],
-        etxf.kicks,
+        total_kicks,
         ec3l.txdone_reports,
         ec3l.host_sw_tokens,
         ec3l.txdone_host_forwarded,
@@ -1481,7 +1660,7 @@ unsafe fn publish_eagle_telemetry(
         erxd.rro_budget_breaks,
         erfl.rx_refilled,
         erfl.pg_refilled,
-        ec3l.host_in_non_sw_frames,
+        total_tdma_tx,
         (in0 << 16) | (in1 & 0xFFFF),
     ];
     let wm = [
@@ -1495,7 +1674,9 @@ unsafe fn publish_eagle_telemetry(
         ec3l.last_rejected_addr,
     ];
     let rx_pkts = erxd.rxds_processed as u64;
-    let tx_pkts = etxf.tdma_tx_sent.wrapping_add(etxf.host_tx_sent) as u64;
+    let total_tx_u32 = total_tdma_tx.wrapping_add(total_host_tx);
+    let tx_pkts = total_tx_u32 as u64;
+    ndbg.set_counter(hal, NdbgCounter::WifiTxPkts, total_tx_u32);
     tlm.publish_eagle_snapshot(hal, rx_pkts, tx_pkts, heartbeat, &diag, &wm);
 }
 
@@ -1547,6 +1728,9 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                     .hart0_poll_with_tlm(&hal, &beats, &safe, tlm_summary);
                 if ticked {
                     (*cluster).rt.emlsr.scan_tick(&hal, &mut (*cluster).rt.w3);
+                    npu_eagle_wifi::set_emlsr_armed_count(
+                        (*cluster).rt.emlsr.stats.active_entries,
+                    );
                 }
                 ticked
             };
@@ -1565,25 +1749,27 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
 }
 
 #[inline(never)]
-fn run_hart1_erxd(wifi: *mut HotEagleWifiHooks) -> ! {
+fn run_hart1_erxd(hot: *mut sram_hot::HotDatapathSram) -> ! {
+    const H1_IDLE_BASE: u32 = 128;
+    const H1_IDLE_MAX: u32 = 1_024;
     let hal = DynHartHal { hart_id: 1 };
     let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut idle_delay = H1_IDLE_BASE;
     let mut last_cyc = hal.mcycle();
     let mut acc_busy = 0u32;
     let mut acc_total = 0u32;
     let mut acc_work_cyc = 0u32;
     let mut acc_frames = 0u32;
     let mut acc_iters = 0u32;
-    let mut seen_epoch = 0u32;
-    let mut cached_erxd: Option<(npu_eagle_wifi::ErxdConfig, u32)> = None;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(1, beat, false);
-        let _ = ndbg.beat(&hal, 1);
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = ndbg.beat(&hal, 1);
+        }
         if !wifi_is_active() {
-            cached_erxd = None;
-            seen_epoch = 0;
+            idle_delay = H1_IDLE_BASE;
             let now = hal.mcycle();
             acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
             last_cyc = now;
@@ -1605,24 +1791,19 @@ fn run_hart1_erxd(wifi: *mut HotEagleWifiHooks) -> ! {
             delay_cycles(&hal, 40_000);
             continue;
         }
-        if epoch != seen_epoch {
-            seen_epoch = epoch;
-            cached_erxd = None;
-        }
         let p0 = hal.mcycle();
-        let work = unsafe {
-            let (cfg, budget) = cached_erxd.get_or_insert_with(|| {
-                ((*wifi).inner.erxd_cfg, (*wifi).inner.erxd_budget)
-            });
-            HotEagleWifiHooks::poll_hart1_erxd_disjoint(
-                &mut (*wifi).inner.erxd,
-                cfg,
-                &(*wifi).rro_addr_elem_bases,
-                &(*wifi).inner.erfl_cfg.msdu_pg_pool,
-                &(*wifi).inner.erfl_cfg.rx_bufid_pool,
-                *budget,
+        let (work, ppe_enq, ppe_kicks, ppe_fb) = unsafe {
+            let work = HotEagleWifiHooks::poll_hart1_erxd_disjoint(
+                &mut (*hot).h1.erxd,
+                &(*hot).h1.erxd_cfg,
+                &(*hot).shared.rro_addr_elem_bases,
+                &(*hot).h4.erfl_cfg.msdu_pg_pool,
+                &(*hot).h4.erfl_cfg.rx_bufid_pool,
+                32,
                 &hal,
-            )
+            );
+            let st = (*hot).h1.erxd.stats;
+            (work, st.ppe_tx_enqueued, st.ppe_tx_kicks, st.ppe_fallback_txq)
         };
         set_hart_wifi_busy(1, false);
         let p1 = hal.mcycle();
@@ -1634,11 +1815,15 @@ fn run_hart1_erxd(wifi: *mut HotEagleWifiHooks) -> ! {
         if work > 0 {
             acc_work_cyc = acc_work_cyc.wrapping_add(dt);
             acc_frames = acc_frames.wrapping_add(work);
+            idle_delay = H1_IDLE_BASE;
         }
         acc_iters = acc_iters.wrapping_add(1);
         if acc_iters >= 64 {
             let _ = ndbg.add_counter(&hal, NdbgCounter::H1BusyCycles, acc_busy);
             let _ = ndbg.add_counter(&hal, NdbgCounter::H1TotalCycles, acc_total);
+            ndbg.set_counter(&hal, NdbgCounter::H1PpeTxEnq, ppe_enq);
+            ndbg.set_counter(&hal, NdbgCounter::H1PpeTxKicks, ppe_kicks);
+            ndbg.set_counter(&hal, NdbgCounter::H1PpeFallbackTxq, ppe_fb);
             if acc_frames > 0 {
                 let _ = ndbg.add_counter(&hal, NdbgCounter::H1WorkCycles, acc_work_cyc);
                 let _ = ndbg.add_counter(&hal, NdbgCounter::H1WorkFrames, acc_frames);
@@ -1652,32 +1837,34 @@ fn run_hart1_erxd(wifi: *mut HotEagleWifiHooks) -> ! {
         }
         record_local_beat(1, beat, true);
         if work == 0 {
-            delay_cycles(&hal, 8_000);
+            delay_cycles(&hal, idle_delay);
+            idle_delay = idle_backoff_step(idle_delay, H1_IDLE_MAX);
         }
     }
 }
 
 #[inline(never)]
-fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
+fn run_hart2_etxf(hot: *mut sram_hot::HotDatapathSram) -> ! {
+    const H2_IDLE_BASE: u32 = 128;
+    const H2_IDLE_MAX: u32 = 1_024;
     let hal = DynHartHal { hart_id: 2 };
     let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
-    let mut tdma_rr = 0u8;
+    let mut idle_delay = H2_IDLE_BASE;
     let mut last_cyc = hal.mcycle();
     let mut acc_busy = 0u32;
     let mut acc_total = 0u32;
     let mut acc_work_cyc = 0u32;
     let mut acc_frames = 0u32;
     let mut acc_iters = 0u32;
-    let mut seen_epoch = 0u32;
-    let mut cached_etxf: Option<(npu_eagle_wifi::EtxfConfig, u32)> = None;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(2, beat, false);
-        let _ = ndbg.beat(&hal, 2);
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = ndbg.beat(&hal, 2);
+        }
         if !wifi_is_active() {
-            cached_etxf = None;
-            seen_epoch = 0;
+            idle_delay = H2_IDLE_BASE;
             let now = hal.mcycle();
             acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
             last_cyc = now;
@@ -1699,20 +1886,12 @@ fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
             delay_cycles(&hal, 40_000);
             continue;
         }
-        if epoch != seen_epoch {
-            seen_epoch = epoch;
-            cached_etxf = None;
-        }
         let p0 = hal.mcycle();
         let work = unsafe {
-            let (cfg, budget) = cached_etxf.get_or_insert_with(|| {
-                ((*wifi).inner.etxf_cfg, (*wifi).inner.etxf_budget)
-            });
             HotEagleWifiHooks::poll_hart2_etxf_disjoint(
-                &mut (*wifi).inner.etxf,
-                cfg,
-                &mut tdma_rr,
-                *budget,
+                &mut (*hot).h2.etxf,
+                &(*hot).h2.etxf_cfg,
+                npu_eagle_wifi::EAGLE_TX_HOST_BUDGET,
                 &hal,
             )
         };
@@ -1726,6 +1905,7 @@ fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
         if work > 0 {
             acc_work_cyc = acc_work_cyc.wrapping_add(dt);
             acc_frames = acc_frames.wrapping_add(work);
+            idle_delay = H2_IDLE_BASE;
         }
         acc_iters = acc_iters.wrapping_add(1);
         if acc_iters >= 64 {
@@ -1734,7 +1914,6 @@ fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
             if acc_frames > 0 {
                 let _ = ndbg.add_counter(&hal, NdbgCounter::H2WorkCycles, acc_work_cyc);
                 let _ = ndbg.add_counter(&hal, NdbgCounter::H2WorkFrames, acc_frames);
-                let _ = ndbg.add_counter(&hal, NdbgCounter::WifiTxPkts, acc_frames);
                 acc_work_cyc = 0;
                 acc_frames = 0;
             }
@@ -1744,29 +1923,34 @@ fn run_hart2_etxf(wifi: *mut HotEagleWifiHooks) -> ! {
         }
         record_local_beat(2, beat, true);
         if work == 0 {
-            delay_cycles(&hal, 12_000);
+            delay_cycles(&hal, idle_delay);
+            idle_delay = idle_backoff_step(idle_delay, H2_IDLE_MAX);
         }
     }
 }
 
 #[inline(never)]
-fn run_hart3_ec3l(wifi: *mut HotEagleWifiHooks) -> ! {
+fn run_hart3_ec3l(hot: *mut sram_hot::HotDatapathSram) -> ! {
+    const H3_IDLE_BASE: u32 = 256;
+    const H3_IDLE_MAX: u32 = 2_048;
     let hal = DynHartHal { hart_id: 3 };
     let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut idle_delay = H3_IDLE_BASE;
     let mut last_cyc = hal.mcycle();
     let mut acc_busy = 0u32;
     let mut acc_total = 0u32;
     let mut acc_iters = 0u32;
     let mut seen_epoch = 0u32;
-    let mut cached_ec3l: Option<(npu_eagle_wifi::Ec3lConfig, u32)> = None;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(3, beat, false);
-        let _ = ndbg.beat(&hal, 3);
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = ndbg.beat(&hal, 3);
+        }
         if !wifi_is_active() {
             seen_epoch = 0;
-            cached_ec3l = None;
+            idle_delay = H3_IDLE_BASE;
             let now = hal.mcycle();
             acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
             last_cyc = now;
@@ -1791,22 +1975,18 @@ fn run_hart3_ec3l(wifi: *mut HotEagleWifiHooks) -> ! {
         let epoch_changed = epoch != seen_epoch;
         if epoch_changed {
             seen_epoch = epoch;
-            cached_ec3l = None;
         }
         let (p0, work) = unsafe {
             if epoch_changed
-                || ((*wifi).inner.ec3l.hostadpt_needs_init() && (beat & 0xFF) == 0)
+                || ((*hot).h3.ec3l.hostadpt_needs_init() && (beat & 0xFF) == 0)
             {
-                (*wifi).inner.ec3l.try_init_hostadpt(&hal);
+                (*hot).h3.ec3l.try_init_hostadpt(&hal);
             }
             let p0 = hal.mcycle();
-            let (cfg, budget) = cached_ec3l.get_or_insert_with(|| {
-                ((*wifi).inner.ec3l_cfg, (*wifi).inner.ec3l_budget)
-            });
             let work = HotEagleWifiHooks::poll_hart3_ec3l_disjoint(
-                &mut (*wifi).inner.ec3l,
-                cfg,
-                *budget,
+                &mut (*hot).h3.ec3l,
+                &(*hot).h3.ec3l_cfg,
+                32,
                 &hal,
             );
             (p0, work)
@@ -1816,6 +1996,9 @@ fn run_hart3_ec3l(wifi: *mut HotEagleWifiHooks) -> ! {
         acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
         acc_total = acc_total.wrapping_add(p1.wrapping_sub(last_cyc));
         last_cyc = p1;
+        if work > 0 {
+            idle_delay = H3_IDLE_BASE;
+        }
         acc_iters = acc_iters.wrapping_add(1);
         if acc_iters >= 64 {
             let _ = ndbg.add_counter(&hal, NdbgCounter::H3BusyCycles, acc_busy);
@@ -1826,29 +2009,32 @@ fn run_hart3_ec3l(wifi: *mut HotEagleWifiHooks) -> ! {
         }
         record_local_beat(3, beat, true);
         if work == 0 {
-            delay_cycles(&hal, 16_000);
+            delay_cycles(&hal, idle_delay);
+            idle_delay = idle_backoff_step(idle_delay, H3_IDLE_MAX);
         }
     }
 }
 
 #[inline(never)]
-fn run_hart4_erfl(wifi: *mut HotEagleWifiHooks) -> ! {
+fn run_hart4_erfl(hot: *mut sram_hot::HotDatapathSram) -> ! {
+    const H4_IDLE_BASE: u32 = 256;
+    const H4_IDLE_MAX: u32 = 2_048;
     let hal = DynHartHal { hart_id: 4 };
     let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
+    let mut idle_delay = H4_IDLE_BASE;
     let mut last_cyc = hal.mcycle();
     let mut acc_busy = 0u32;
     let mut acc_total = 0u32;
     let mut acc_iters = 0u32;
-    let mut seen_epoch = 0u32;
-    let mut cached_erfl: Option<(npu_eagle_wifi::ErflConfig, u32)> = None;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(4, beat, false);
-        let _ = ndbg.beat(&hal, 4);
+        if (beat & CTRL_BEAT_DIV_MASK) == 1 {
+            let _ = ndbg.beat(&hal, 4);
+        }
         if !wifi_is_active() {
-            cached_erfl = None;
-            seen_epoch = 0;
+            idle_delay = H4_IDLE_BASE;
             let now = hal.mcycle();
             acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
             last_cyc = now;
@@ -1870,19 +2056,12 @@ fn run_hart4_erfl(wifi: *mut HotEagleWifiHooks) -> ! {
             delay_cycles(&hal, 40_000);
             continue;
         }
-        if epoch != seen_epoch {
-            seen_epoch = epoch;
-            cached_erfl = None;
-        }
         let p0 = hal.mcycle();
         let work = unsafe {
-            let (cfg, budget) = cached_erfl.get_or_insert_with(|| {
-                ((*wifi).inner.erfl_cfg, (*wifi).inner.erfl_budget)
-            });
             HotEagleWifiHooks::poll_hart4_erfl_disjoint(
-                &mut (*wifi).inner.erfl,
-                cfg,
-                *budget,
+                &mut (*hot).h4.erfl,
+                &(*hot).h4.erfl_cfg,
+                64,
                 &hal,
             )
         };
@@ -1891,6 +2070,9 @@ fn run_hart4_erfl(wifi: *mut HotEagleWifiHooks) -> ! {
         acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
         acc_total = acc_total.wrapping_add(p1.wrapping_sub(last_cyc));
         last_cyc = p1;
+        if work > 0 {
+            idle_delay = H4_IDLE_BASE;
+        }
         acc_iters = acc_iters.wrapping_add(1);
         if acc_iters >= 64 {
             let _ = ndbg.add_counter(&hal, NdbgCounter::H4BusyCycles, acc_busy);
@@ -1901,42 +2083,115 @@ fn run_hart4_erfl(wifi: *mut HotEagleWifiHooks) -> ! {
         }
         record_local_beat(4, beat, true);
         if work == 0 {
-            delay_cycles(&hal, 16_000);
+            delay_cycles(&hal, idle_delay);
+            idle_delay = idle_backoff_step(idle_delay, H4_IDLE_MAX);
         }
     }
 }
 
+/// Hart 5 (`ETX1`): Dedicated 5G Band 1 lock-free Wi-Fi TX worker (`nputx1`, DMA ch 2).
+/// Under `nputx0`, idles safely without touching TX rings. Never touches `HW_MUTEX 3/4`.
 #[inline(never)]
-fn run_hart5_tunnel_acl(rt: *mut NpuRuntime) -> ! {
-    const HART5_IDLE_BASE: u32 = 16_000;
-    const HART5_IDLE_MAX: u32 = 128_000;
+fn run_hart5_etxf1(hot: *mut sram_hot::HotDatapathSram) -> ! {
+    const H5_IDLE_BASE: u32 = 128;
+    const H5_IDLE_MAX: u32 = 1_024;
     let hal = DynHartHal { hart_id: 5 };
-    l4s_init_window(&hal, L4S_STATE_BASE);
+    let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
-    let mut idle_delay = HART5_IDLE_BASE;
+    let mut idle_delay = H5_IDLE_BASE;
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_work_cyc = 0u32;
+    let mut acc_frames = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(5, beat, false);
         if (beat & CTRL_BEAT_DIV_MASK) == 1 {
-            let _ = NdbgWindow::new().beat(&hal, 5);
+            let _ = ndbg.beat(&hal, 5);
         }
-        let had_event = unsafe {
-            let tun_ev = (*rt).tunnel_h5.poll_mib_cmd_clanker_v1(
-                &hal,
-                5,
-                npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
-            );
-            let ft_ev = (*rt).fasttab.poll_mib(&hal, &hal);
-            let frag_ev = (*rt).tunnel_h5.frag.sweep_timeouts(hal.mcycle());
-            tun_ev || ft_ev.is_some() || frag_ev != 0
-        };
-        record_local_beat(5, beat, true);
-        if had_event {
-            idle_delay = HART5_IDLE_BASE;
+        #[cfg(feature = "nputx0")]
+        {
+            let _ = (hot, &mut idle_delay, &mut acc_busy, &mut acc_work_cyc, &mut acc_frames);
+            let now = hal.mcycle();
+            acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
+            last_cyc = now;
+            acc_iters = acc_iters.wrapping_add(1);
+            if acc_iters >= 16 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H5TotalCycles, acc_total);
+                acc_total = 0;
+                acc_iters = 0;
+            }
+            record_local_beat(5, beat, true);
+            delay_cycles(&hal, 40_000);
+            continue;
         }
-        delay_cycles(&hal, idle_delay);
-        if !had_event {
-            idle_delay = idle_backoff_step(idle_delay, HART5_IDLE_MAX);
+        #[cfg(feature = "nputx1")]
+        {
+            if !wifi_is_active() {
+                idle_delay = H5_IDLE_BASE;
+                let now = hal.mcycle();
+                acc_total = acc_total.wrapping_add(now.wrapping_sub(last_cyc));
+                last_cyc = now;
+                acc_iters = acc_iters.wrapping_add(1);
+                if acc_iters >= 16 {
+                    let _ = ndbg.add_counter(&hal, NdbgCounter::H5TotalCycles, acc_total);
+                    acc_total = 0;
+                    acc_iters = 0;
+                }
+                record_local_beat(5, beat, true);
+                delay_cycles(&hal, 40_000);
+                continue;
+            }
+            set_hart_wifi_busy(5, true);
+            let epoch = wifi_active_epoch();
+            if epoch == 0 {
+                set_hart_wifi_busy(5, false);
+                record_local_beat(5, beat, true);
+                delay_cycles(&hal, 40_000);
+                continue;
+            }
+            let p0 = hal.mcycle();
+            let work = unsafe {
+                HotEagleWifiHooks::poll_hart5_etxf_disjoint(
+                    &mut (*hot).h5.etxf1,
+                    &(*hot).h5.etxf_cfg,
+                    npu_eagle_wifi::EAGLE_TX_HOST_BUDGET,
+                    &hal,
+                )
+            };
+            set_hart_wifi_busy(5, false);
+            let p1 = hal.mcycle();
+            let dt = p1.wrapping_sub(p0);
+            let loop_dt = p1.wrapping_sub(last_cyc);
+            last_cyc = p1;
+            acc_busy = acc_busy.wrapping_add(dt);
+            acc_total = acc_total.wrapping_add(loop_dt);
+            if work > 0 {
+                acc_work_cyc = acc_work_cyc.wrapping_add(dt);
+                acc_frames = acc_frames.wrapping_add(work);
+                idle_delay = H5_IDLE_BASE;
+            }
+            acc_iters = acc_iters.wrapping_add(1);
+            if acc_iters >= 64 {
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H5BusyCycles, acc_busy);
+                let _ = ndbg.add_counter(&hal, NdbgCounter::H5TotalCycles, acc_total);
+                if acc_frames > 0 {
+                    let _ = ndbg.add_counter(&hal, NdbgCounter::H5WorkCycles, acc_work_cyc);
+                    let _ = ndbg.add_counter(&hal, NdbgCounter::H5WorkFrames, acc_frames);
+                    acc_work_cyc = 0;
+                    acc_frames = 0;
+                }
+                acc_busy = 0;
+                acc_total = 0;
+                acc_iters = 0;
+            }
+            record_local_beat(5, beat, true);
+            if work == 0 {
+                delay_cycles(&hal, idle_delay);
+                idle_delay = idle_backoff_step(idle_delay, H5_IDLE_MAX);
+            }
         }
     }
 }
@@ -2077,11 +2332,12 @@ fn run_hart6_governance(
                 }
             }
             let now = hal.mcycle();
-            if now.wrapping_sub(last_telemetry_cycle) >= 50_000_000 {
+            // Exact 50 ms @ 800 MHz = 40,000,000 cycles (0 HW_MUTEX on Hart 6).
+            if now.wrapping_sub(last_telemetry_cycle) >= 40_000_000 {
                 had_event = true;
                 last_telemetry_cycle = now;
                 telemetry_heartbeat = telemetry_heartbeat.wrapping_add(1);
-                publish_eagle_telemetry(wifi, &mut (*rt).tlm, &hal, telemetry_heartbeat);
+                publish_eagle_telemetry(wifi, &mut (*rt).tlm, &ndbg, &hal, telemetry_heartbeat);
             }
             (*rt).operator.is_bypass()
         };
@@ -2112,15 +2368,25 @@ fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
         if (beat & CTRL_BEAT_DIV_MASK) == 1 {
             let _ = NdbgWindow::new().beat(&hal, 7);
         }
+        // Hart 7 takes over all former Hart 5 control-plane tasks (`fasttab` + `tunnel_h5` MIB25
+        // + `tunnel_h5.frag`) alongside `tunnel_h7` and `tr471` (zero Wi-Fi TX, zero HW_MUTEX).
         let had_event = unsafe {
-            let tun_ev = (*rt).tunnel_h7.poll_mib_cmd_clanker_v1(
+            let now_cyc = hal.mcycle();
+            let tun5_ev = (*rt).tunnel_h5.poll_mib_cmd_clanker_v1(
+                &hal,
+                5,
+                npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
+            );
+            let ft_ev = (*rt).fasttab.poll_mib(&hal, &hal);
+            let frag5_ev = (*rt).tunnel_h5.frag.sweep_timeouts(now_cyc);
+            let tun7_ev = (*rt).tunnel_h7.poll_mib_cmd_clanker_v1(
                 &hal,
                 7,
                 npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
             );
             let tr_ev = (*rt).tr471.poll_bridge_egress(&hal);
-            let frag_ev = (*rt).tunnel_h7.frag.sweep_timeouts(hal.mcycle());
-            tun_ev || tr_ev != 0 || frag_ev != 0
+            let frag7_ev = (*rt).tunnel_h7.frag.sweep_timeouts(now_cyc);
+            tun5_ev || ft_ev.is_some() || frag5_ev != 0 || tun7_ev || tr_ev != 0 || frag7_ev != 0
         };
         record_local_beat(7, beat, true);
         if had_event {
@@ -2144,16 +2410,23 @@ fn init_hart0_subsystems(c: &mut FirmwareCluster, hal0: &DynHartHal) {
     let _ = c.ndbg.set_hart_loop(hal0, 2, npu_mbox_sram::ndbg::ndbg_tag(b'E', b'T', b'X', b'0'));
     let _ = c.ndbg.set_hart_loop(hal0, 3, loop_tag::EC3L);
     let _ = c.ndbg.set_hart_loop(hal0, 4, loop_tag::ERFL);
-    let _ = c.ndbg.set_hart_loop(hal0, 5, npu_mbox_sram::ndbg::ndbg_tag(b'H', b'A', b'R', b'5'));
+    #[cfg(feature = "nputx1")]
+    let _ = c.ndbg.set_hart_loop(hal0, 5, loop_tag::ETX1);
+    #[cfg(feature = "nputx0")]
+    let _ = c.ndbg.set_hart_loop(hal0, 5, loop_tag::IDLE);
     let _ = c.ndbg.set_hart_loop(hal0, 6, npu_mbox_sram::ndbg::ndbg_tag(b'O', b'P', b'R', b'6'));
     let _ = c.ndbg.set_hart_loop(hal0, 7, loop_tag::TUNL);
+    c.ndbg.set_counter(hal0, NdbgCounter::SramAllocs, BUFFER_SRAM_ALLOC_COUNT);
+    c.ndbg.set_counter(hal0, NdbgCounter::SramUsed, BUFFER_SRAM_USED_BYTES);
 
     c.mbox.init(hal0);
     c.wifi_init.set_tx_mode(BUILD_NPU_TX_MODE);
+    l4s_init_window(hal0, L4S_STATE_BASE);
 
     // Safe AN7581 control-plane subsystems (do NOT call tdma.init_all on Eagle: no TDMA TX path).
     c.rt.w3.init(hal0);
     c.rt.emlsr.init(hal0);
+    npu_eagle_wifi::set_emlsr_armed_count(0);
     let bridge_sram = sram_block_addr(129);
     if bridge_sram != 0 {
         let _ = c.rt.bridge.init_core0_timed(hal0, bridge_sram);
@@ -2178,6 +2451,12 @@ pub extern "C" fn rust_npu_main() -> ! {
     let boot_mode = unsafe { read_volatile(&raw const NPU_BOOT_DATA.build_mode) };
     core::hint::black_box(boot_mode);
 
+    let (cluster, rt_ptr, sb_ptr, wifi_ptr) = unsafe {
+        let c = cluster_uncached_ptr();
+        (c, &raw mut (*c).rt, &raw mut (*c).sandbox, &raw mut (*c).wifi)
+    };
+    let hot = sram_hot::sram_hot_ptr();
+
     match read_mhartid() {
         0 => {
             let hal0 = DynHartHal { hart_id: 0 };
@@ -2200,46 +2479,43 @@ pub extern "C" fn rust_npu_main() -> ! {
                 );
                 fence_rw();
                 init_cluster_in_place();
-                init_hart0_subsystems(&mut *cluster_uncached_ptr(), &hal0);
+                sram_hot::init_sram_hot();
+                init_hart0_subsystems(&mut *cluster, &hal0);
             }
             fence_rw();
             unsafe {
                 write_volatile(&raw mut NPU_CTRL_READY, NPU_CTRL_READY_MAGIC);
             }
             fence_rw();
-            run_hart0(unsafe { cluster_uncached_ptr() })
+            run_hart0(cluster)
         }
         1 => {
             wait_ctrl_ready();
-            run_hart1_erxd(unsafe { &raw mut (*cluster_uncached_ptr()).wifi })
+            run_hart1_erxd(hot)
         }
         2 => {
             wait_ctrl_ready();
-            run_hart2_etxf(unsafe { &raw mut (*cluster_uncached_ptr()).wifi })
+            run_hart2_etxf(hot)
         }
         3 => {
             wait_ctrl_ready();
-            run_hart3_ec3l(unsafe { &raw mut (*cluster_uncached_ptr()).wifi })
+            run_hart3_ec3l(hot)
         }
         4 => {
             wait_ctrl_ready();
-            run_hart4_erfl(unsafe { &raw mut (*cluster_uncached_ptr()).wifi })
+            run_hart4_erfl(hot)
         }
         5 => {
             wait_ctrl_ready();
-            run_hart5_tunnel_acl(unsafe { &raw mut (*cluster_uncached_ptr()).rt })
+            run_hart5_etxf1(hot)
         }
         6 => {
             wait_ctrl_ready();
-            let (rt_ptr, sb_ptr, wifi_ptr) = unsafe {
-                let c = cluster_uncached_ptr();
-                (&raw mut (*c).rt, &raw mut (*c).sandbox, &raw mut (*c).wifi)
-            };
             run_hart6_governance(rt_ptr, sb_ptr, wifi_ptr)
         }
         7 => {
             wait_ctrl_ready();
-            run_hart7_tr471(unsafe { &raw mut (*cluster_uncached_ptr()).rt })
+            run_hart7_tr471(rt_ptr)
         }
         _ => loop {
             fence_rw();
@@ -2322,6 +2598,55 @@ mod tests {
     }
 
     #[test]
+    fn tdma_tx_cursor_sync_preserves_pause_resume_and_refreshes_after_init_or_reset() {
+        let mmio = MockDmaMmio::new(0);
+        let mut ctx = WifiInitContext::new();
+        let mut erxd = npu_eagle_wifi::ErxdState::new();
+        let mut synced_gen = 0u32;
+
+        // 1. Pure pause/resume (WaitInodeStopAction(0) / sub_id=2): no fresh init gen and
+        //    no state reset -> live Hart 1 cursor must remain untouched even if the cached
+        //    init snapshot is stale.
+        erxd.tdma_tx_widx = 0x123;
+        ctx.tdma_tx_init_idx = 0;
+        ctx.tdma_tx_init_gen = 0;
+        sync_erxd_tdma_tx_cursor(&mut ctx, &mut erxd, &mut synced_gen, false, &mmio);
+        assert_eq!(erxd.tdma_tx_widx, 0x123);
+        assert_eq!(synced_gen, 0);
+
+        // 2. Real `init_tdma_tx_hw()` bumped the freshness generation -> publish snapshot.
+        ctx.tdma_tx_init_idx = 0x355;
+        ctx.tdma_tx_init_gen = 1;
+        sync_erxd_tdma_tx_cursor(&mut ctx, &mut erxd, &mut synced_gen, false, &mmio);
+        assert_eq!(erxd.tdma_tx_widx, 0x355);
+        assert_eq!(synced_gen, 1);
+
+        // 3. `reset_states` path without a fresh init (e.g. WaitDesc / WaitTxRingPcieAddr):
+        //    Hart 1 state was reset to 0, so re-read hardware **producer** register
+        //    `TDMA_TX_RING0_IDX (0x1FB5_0808)` (NOT consumer DIDX `0x080C`). After quiesce
+        //    `tdma_tx_pending == 0` and producer CIDX equals software `tdma_tx_widx`.
+        erxd.tdma_tx_widx = 0;
+        mmio.write32(0x1FB5_0808, 0x222);
+        mmio.write32(0x1FB5_080C, 0x111); // consumer differs from producer
+        sync_erxd_tdma_tx_cursor(&mut ctx, &mut erxd, &mut synced_gen, true, &mmio);
+        assert_eq!(erxd.tdma_tx_widx, 0x222);
+        assert_eq!(ctx.tdma_tx_init_idx, 0x222);
+        assert_eq!(synced_gen, ctx.tdma_tx_init_gen);
+
+        // 4. A later pure resume must again preserve the live cursor.
+        erxd.tdma_tx_widx = 0x444;
+        sync_erxd_tdma_tx_cursor(&mut ctx, &mut erxd, &mut synced_gen, false, &mmio);
+        assert_eq!(erxd.tdma_tx_widx, 0x444);
+
+        // 5. Bus-fault sentinel `0xFFFF_FFFF` refreshes to 0 on a reset path.
+        mmio.write32(0x1FB5_0808, 0xFFFF_FFFF);
+        erxd.tdma_tx_widx = 0;
+        sync_erxd_tdma_tx_cursor(&mut ctx, &mut erxd, &mut synced_gen, true, &mmio);
+        assert_eq!(erxd.tdma_tx_widx, 0);
+        assert_eq!(ctx.tdma_tx_init_idx, 0);
+    }
+
+    #[test]
     fn dma_copy_enforces_bounds_bus_error_and_poll_limit_timeout() {
         let ok_mmio = MockDmaMmio::new(0);
         assert!(!dma_copy_with_mmio(&ok_mmio, 8, 0x8404_0000, 0x8404_1000, 64));
@@ -2360,30 +2685,35 @@ mod tests {
     }
 
     #[test]
-    fn wait_wifi_harts_quiescent_reports_true_when_idle() {
+    fn wait_wifi_harts_quiescent_reports_true_when_idle_and_tracks_hart5() {
         let hal0 = DynHartHal { hart_id: 0 };
-        for h in 1..=4u8 {
+        for h in 1..=5u8 {
             set_hart_wifi_busy(h, false);
         }
+        assert_eq!(read_wifi_busy_mask(), 0);
         assert!(wait_wifi_harts_quiescent(&hal0));
+        set_hart_wifi_busy(5, true);
+        assert_eq!(read_wifi_busy_mask(), 1u8 << 4);
+        set_hart_wifi_busy(5, false);
+        assert_eq!(read_wifi_busy_mask(), 0);
     }
 
     #[test]
     fn quiesce_wifi_adapter_matches_stop_and_reinit_commands() {
         let empty = [0u32; 4];
-        assert!(QuiesceWifiAdapter::<DynHartHal>::needs_quiesce(
+        assert!(QuiesceWifiAdapter::<DynHartHal, fn(&DynHartHal)>::needs_quiesce(
             4, WlanSetCmd::WaitInodeTxrxRegAddr, &empty
         ));
-        assert!(QuiesceWifiAdapter::<DynHartHal>::needs_quiesce(
+        assert!(QuiesceWifiAdapter::<DynHartHal, fn(&DynHartHal)>::needs_quiesce(
             6, WlanSetCmd::WaitInodeTxrxRegAddr, &empty
         ));
-        assert!(!QuiesceWifiAdapter::<DynHartHal>::needs_quiesce(
+        assert!(!QuiesceWifiAdapter::<DynHartHal, fn(&DynHartHal)>::needs_quiesce(
             2, WlanSetCmd::WaitInodeTxrxRegAddr, &empty
         ));
-        assert!(!QuiesceWifiAdapter::<DynHartHal>::needs_quiesce(
+        assert!(!QuiesceWifiAdapter::<DynHartHal, fn(&DynHartHal)>::needs_quiesce(
             0, WlanSetCmd::WaitInodeStopAction, &[0, 0, 0, 0]
         ));
-        assert!(QuiesceWifiAdapter::<DynHartHal>::needs_quiesce(
+        assert!(QuiesceWifiAdapter::<DynHartHal, fn(&DynHartHal)>::needs_quiesce(
             0, WlanSetCmd::WaitInodeStopAction, &[0, 0, 1, 0]
         ));
     }

@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
 #
-# XR-23 tc-bpf flow classifier attachment.
+# XR-23 / Wave 9 M4 tc-bpf flow classifier & micro-tree attachment.
 #
 # clsact may be shared with qosify/CAKE, and tc filter deletion is
 # selector-based, so this package keeps its filter at a high package-owned
@@ -18,6 +18,9 @@ BPF_SEC=classifier
 STATE_FILE=/var/run/xr1710g-flow-cls.state
 STATE_TMP=$STATE_FILE.tmp
 BPF_PIN_DIR=/sys/fs/bpf/tc/globals
+FLOWSENSE_INIT=/etc/init.d/xr1710g-flowsense
+
+PINNED_MAPS="xr_flow_stats xr_flow_events xr_aiqos_cfg xr_model_nodes xr_host_chan_map xr_host_stats_map xr_flow_metrics"
 
 record() {
 	printf '%s %s %s\n' "$1" "$2" "$3" >> "$STATE_TMP"
@@ -33,9 +36,10 @@ detach_one() {
 }
 
 cleanup_pins() {
-	local pin
+	local map pin
 
-	for pin in "$BPF_PIN_DIR/xr_flow_stats" "$BPF_PIN_DIR/xr_flow_events"; do
+	for map in $PINNED_MAPS; do
+		pin="$BPF_PIN_DIR/$map"
 		[ -e "$pin" ] || continue
 		rm -f "$pin" 2>/dev/null
 	done
@@ -53,9 +57,18 @@ detach_state() {
 		rm -f "$STATE_FILE"
 	fi
 	# Remove the maps this package pinned under /sys/fs/bpf/tc/globals so
-	# a disabled/restarted classifier never reuses stale flow state.  A
-	# running flow consumer must be restarted after the classifier.
+	# a disabled/restarted classifier never reuses stale flow state.  Any
+	# running RingBuf consumer is notified after re-attachment below.
 	cleanup_pins
+}
+
+notify_flowsense_consumer() {
+	[ -x "$FLOWSENSE_INIT" ] || return 0
+	if "$FLOWSENSE_INIT" running >/dev/null 2>&1; then
+		logger -t xr1710g-flow-cls "restarting xr1710g-flowsense to rebind pinned ringbuf"
+		"$FLOWSENSE_INIT" restart >/dev/null 2>&1 || \
+			logger -t xr1710g-flow-cls "warning: failed to restart xr1710g-flowsense"
+	fi
 }
 
 attach_one() {
@@ -86,6 +99,7 @@ attach_one() {
 
 	logger -t xr1710g-flow-cls "attached $dir classifier prio $prio on $dev"
 	record "$dev" "$dir" "$prio"
+	XR_ATTACHED=$((XR_ATTACHED + 1))
 	return 0
 }
 
@@ -149,13 +163,47 @@ start_service() {
 
 	: > "$STATE_TMP"
 	XR_RC=0
+	XR_ATTACHED=0
 	config_list_foreach "$CLS_SEC" device attach_device
 	mv "$STATE_TMP" "$STATE_FILE"
+
+	if [ "$XR_ATTACHED" -eq 0 ]; then
+		logger -t xr1710g-flow-cls "error: 0 netdevs attached; check configured device list in /etc/config/xr1710g-flow-cls"
+		rm -f "$STATE_FILE"
+		return 1
+	fi
+
+	# Always run lightweight xr_flow_stats HASH GC tied to flow-cls lifecycle
+	# so 16,384-entry HASH table never saturates even when optional flowsense
+	# consumer is disabled.
+	if [ -x /usr/libexec/xr1710g-flowsense-ringbuf ]; then
+		procd_open_instance flow_stats_gc
+		procd_set_param command /usr/libexec/xr1710g-flowsense-ringbuf \
+			--gc-only \
+			--stats-map /sys/fs/bpf/tc/globals/xr_flow_stats \
+			--gc-idle-sec 60
+		procd_set_param respawn 3600 5 0
+		procd_close_instance
+	fi
+
+	notify_flowsense_consumer
 	return "$XR_RC"
 }
 
 stop_service() {
 	detach_state
+}
+
+# procd's default `reload` falls back to start_service() when no
+# reload_service() exists.  start_service() removes every pinned map and
+# attaches to a newly created xr_flow_stats map, but procd would keep the
+# existing flow_stats_gc instance running (same command => no restart) and
+# that process would still hold the old, unlinked map fd, leaving the new
+# 16,384-entry map without GC.  A real reload must stop the old instance and
+# start a fresh one bound to the new map.
+reload_service() {
+	stop
+	start
 }
 
 service_triggers() {

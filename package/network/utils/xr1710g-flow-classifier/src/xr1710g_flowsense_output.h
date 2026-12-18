@@ -2,6 +2,7 @@
 #ifndef _XR_FLOWSENSE_OUTPUT_H
 #define _XR_FLOWSENSE_OUTPUT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #include "xr1710g_flow_event.h"
@@ -21,6 +22,7 @@ struct xr_flowsense_config {
 	const char *run_dir;
 	size_t max_log_bytes;
 	unsigned int max_log_files;
+	bool no_log;
 };
 
 struct xr_flowsense_log {
@@ -29,12 +31,14 @@ struct xr_flowsense_log {
 	size_t max_bytes;
 	size_t current_bytes;
 	unsigned int max_files;
+	bool disabled;
 };
 
 struct xr_flowsense_sock {
 	char path[256];
 	int listen_fd;
 	int clients[XR_FLOWSENSE_MAX_SOCKET_CLIENTS];
+	unsigned long long client_drops[XR_FLOWSENSE_MAX_SOCKET_CLIENTS];
 };
 
 struct xr_flowsense_output {
@@ -46,18 +50,31 @@ struct xr_flowsense_output {
 };
 
 /*
- * Open the bounded rotating NDJSON log and the streaming Unix socket under
- * cfg->run_dir.  The caller owns out and must call xr_flowsense_output_close()
- * to release file descriptors and unlink the socket path.
+ * Open the bounded rotating NDJSON log (unless cfg->no_log is set) and the
+ * streaming Unix socket under cfg->run_dir.  The caller owns out and must
+ * call xr_flowsense_output_close() to release file descriptors and unlink
+ * the socket path.
  */
 int xr_flowsense_output_open(struct xr_flowsense_output *out,
 			     const struct xr_flowsense_config *cfg);
 void xr_flowsense_output_close(struct xr_flowsense_output *out);
 
 /*
+ * Return the non-blocking Unix domain listen fd (>= 0) for epoll integration,
+ * or -1 if the socket is unavailable.
+ */
+int xr_flowsense_listen_fd(const struct xr_flowsense_output *out);
+
+/*
+ * Accept any pending Unix-socket clients immediately (called from the epoll
+ * loop on listen_fd readiness as well as before broadcast).
+ */
+void xr_flowsense_accept_clients(struct xr_flowsense_output *out);
+
+/*
  * Format one event as a single NDJSON line (including the trailing newline)
- * and append it to the bounded log and all connected stream clients.  Invalid
- * events return -EINVAL and are not published.
+ * and append it to the bounded log (if enabled) and all connected stream
+ * clients.  Invalid events return -EINVAL and are not published.
  */
 int xr_flowsense_publish(struct xr_flowsense_output *out,
 			 const struct xr_flow_event *evt);
@@ -69,7 +86,7 @@ int xr_flowsense_publish(struct xr_flowsense_output *out,
 int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
 			  size_t len);
 
-/* Testing helper: close one client slot (used by the self-test). */
+/* Testing helper: close the listening socket and all connected clients. */
 void xr_flowsense_output_close_socket(struct xr_flowsense_output *out);
 
 #endif /* _XR_FLOWSENSE_OUTPUT_H */

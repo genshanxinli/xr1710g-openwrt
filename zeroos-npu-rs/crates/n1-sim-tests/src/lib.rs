@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chaos_n1;
+pub mod chaos_wave9_m4;
 pub mod cycle_model;
 
 use std::cell::RefCell;

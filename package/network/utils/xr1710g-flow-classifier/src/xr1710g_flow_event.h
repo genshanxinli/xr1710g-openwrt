@@ -38,6 +38,82 @@
 #define XR_FLOW_DIR_REV	1U
 
 /*
+ * Wave 9 M4 Contract C: Pre-PPE-Bind TC-BPF micro-tree & 6-class WRR4 ABI.
+ *
+ * Orthogonal skb->mark release bit:
+ *   0x20000000 = XR_AI_QOS_READY_MARK (this package / AI QoS delay-gate)
+ *   0x40000000 = dae direct-bypass mark
+ *   0x60000000 = combined when both dae_guard=1 and ai_qos_gate=1
+ *   0x80000000 = legacy XR_FLOW_MARK elephant bit
+ */
+#define XR_AI_QOS_READY_MARK		0x20000000U
+
+/* 6-class WRR4-aligned traffic classes (Proxy/Video NEVER enter SP Q4..Q7) */
+#define XR_AIQOS_CLS_REALTIME		0U	/* Q7 SP,  DSCP 46 (EF)   */
+#define XR_AIQOS_CLS_CONTROL		1U	/* Q6 SP,  DSCP 34 (AF41) */
+#define XR_AIQOS_CLS_PROXY		2U	/* Q3 WRR, DSCP 26 (AF31) */
+#define XR_AIQOS_CLS_VIDEO		3U	/* Q2 WRR, DSCP 18 (AF21) */
+#define XR_AIQOS_CLS_DEFAULT		4U	/* Q1 WRR, DSCP  0 (CS0)  */
+#define XR_AIQOS_CLS_BULK		5U	/* Q0 WRR, DSCP  8 (CS1)  */
+#define XR_AIQOS_NUM_CLASSES		6U
+
+#define XR_AIQOS_DSCP_REALTIME		46U	/* EF   */
+#define XR_AIQOS_DSCP_CONTROL		34U	/* AF41 */
+#define XR_AIQOS_DSCP_PROXY		26U	/* AF31 */
+#define XR_AIQOS_DSCP_VIDEO		18U	/* AF21 */
+#define XR_AIQOS_DSCP_DEFAULT		0U	/* CS0  */
+#define XR_AIQOS_DSCP_BULK		8U	/* CS1  */
+
+/* xr_aiqos_cfg constants */
+#define XR_AIQOS_CFG_VERSION		2U
+#define XR_AIQOS_FLAG_ENABLE_DSCP	(1U << 0)
+#define XR_AIQOS_FLAG_ENABLE_GATE	(1U << 1)
+#define XR_AIQOS_FLAG_ENABLE_HOST_CHAN	(1U << 2)
+#define XR_AIQOS_DEFAULT_GATE_PKTS	8U
+#define XR_AIQOS_DEFAULT_WATCHDOG_MS	10000U
+#define XR_AIQOS_DEFAULT_HTB_MAJOR	1U
+
+/* xr_model_nodes constants: 8 trees x 8 nodes (depth <= 3) */
+#define XR_AIQOS_NUM_TREES		8U
+#define XR_AIQOS_NODES_PER_TREE		8U
+#define XR_AIQOS_MAX_MODEL_NODES	64U
+/*
+ * 0..13 are 1:1 index-compatible with Agent 5 micro_ml.rs;
+ * 14..15 retain Prompt 4 required window features (first_pkt_len, len_bimodal_pm)
+ * without shifting any Agent 5 feature index.
+ */
+#define XR_AIQOS_NUM_FEATURES		16U
+
+/* Feature indices (0..13 aligned with Agent 5 micro_ml.rs; 14..15 Prompt 4 ext) */
+#define XR_FEAT_PROTO			0U	/* 6=TCP, 17=UDP */
+#define XR_FEAT_LEN_MEAN		1U	/* len_sum / spkts (bytes, window) */
+#define XR_FEAT_LEN_STD			2U	/* floor(sqrt(mean_sq - len_mean^2)) */
+#define XR_FEAT_LEN_MIN			3U	/* len_min (bytes) */
+#define XR_FEAT_LEN_MAX			4U	/* len_max (bytes) */
+#define XR_FEAT_LEN_SPAN		5U	/* len_max - len_min (bytes) */
+#define XR_FEAT_HIST_SMALL_PM		6U	/* len_hist[0] <=128 B, per-mille 0..1000 */
+#define XR_FEAT_HIST_MED_PM		7U	/* len_hist[1] 129..512 B, per-mille */
+#define XR_FEAT_HIST_LARGE_PM		8U	/* len_hist[2] 513..1024 B, per-mille */
+#define XR_FEAT_HIST_MTU_PM		9U	/* len_hist[3] >1024 B, per-mille */
+#define XR_FEAT_IAT_MEAN_US		10U	/* (iat_sum_ns / iat_n) / 1000 */
+#define XR_FEAT_IAT_JITTER_PM		11U	/* (iat_max - iat_min) * 1000 / max(iat_mean, 1) */
+#define XR_FEAT_PKT_SYM_PM		12U	/* min(fwd,rev) * 1000 / max(max(fwd,rev), 1) */
+#define XR_FEAT_BYTE_ASYM_PM		13U	/* |fwd-rev| * 1000 / max(fwd+rev, 1) */
+#define XR_FEAT_FIRST_PKT_LEN		14U	/* first_pkt_len (bytes, Prompt 4) */
+#define XR_FEAT_LEN_BIMODAL_PM		15U	/* 2*min(small, large+mtu), 0..1000 (Prompt 4) */
+
+/* Offset of last_seen_ns inside kernel struct xr_flow_stat (for userspace HASH GC) */
+#define XR_FLOW_STAT_LAST_SEEN_OFF	32U
+
+/* Address family constants for xr_host_key.family (aligned with AF_INET/AF_INET6 & 992-60) */
+#define XR_AF_INET			2U
+#define XR_AF_INET6			10U
+
+/* xr_host_action flags */
+#define XR_HOST_FLAG_HEAVY_BULKER	(1U << 0)
+#define XR_HOST_FLAG_DEMOTE_TO_BULK	(1U << 1)
+
+/*
  * Flow feature event shared by the tc-bpf producer and the userspace
  * consumer.  All addresses use the 128-bit layout; IPv4 addresses occupy
  * saddr[0]/daddr[0] and the remaining words are zero.  len_* and len_hist
@@ -84,5 +160,84 @@ struct xr_flow_event {
 	__u32 sample_packets;
 	__u32 pad32;
 };
+
+/* Pinned map 1: /sys/fs/bpf/tc/globals/xr_aiqos_cfg (ARRAY, 1 entry, 32 B) */
+struct xr_aiqos_cfg {
+	__u32 version;
+	__u32 flags;
+	__u32 gate_pkts;
+	__u32 watchdog_ms;
+	__u64 heartbeat_ns;
+	__u32 htb_major;
+	__u32 reserved;
+};
+
+/* Pinned map 2: /sys/fs/bpf/tc/globals/xr_model_nodes (ARRAY, 64 entries, 16 B) */
+struct xr_tree_node {
+	__s32 threshold;
+	__u8 feat_idx;
+	__u8 is_leaf;
+	__u8 left_idx;
+	__u8 right_idx;
+	__u8 leaf_class;
+	__u8 leaf_dscp;
+	__u16 confidence_pm;
+	__u32 reserved;
+};
+
+/* Pinned map 3/4 key: LAN host IP (family: AF_INET=2, AF_INET6=10; 20 B) */
+struct xr_host_key {
+	__u8 family;
+	__u8 pad[3];
+	__be32 ip[4];
+};
+
+/* Pinned map 3 value: /sys/fs/bpf/tc/globals/xr_host_chan_map (HASH, 256, 16 B) */
+struct xr_host_action {
+	__u8 wan_chan;
+	__u8 flags;
+	__u8 max_dscp;
+	__u8 pad;
+	__u32 reserved[3];
+};
+
+/* Pinned map 4 value: /sys/fs/bpf/tc/globals/xr_host_stats_map (LRU_HASH, 256, 64 B) */
+struct xr_host_stats {
+	__u64 total_bytes;
+	__u64 total_pkts;
+	__u32 active_flows;
+	__u32 class_flows[XR_AIQOS_NUM_CLASSES];
+	__u32 pad;
+	__u64 last_seen_ns;
+	__u64 reserved;
+};
+
+/* Pinned map 5 value: /sys/fs/bpf/tc/globals/xr_flow_metrics (PERCPU_ARRAY, 1, 64 B) */
+struct xr_flow_metrics {
+	__u64 pkts_seen;
+	__u64 classified;
+	__u64 dscp_rewrites;
+	__u64 gated_held;
+	__u64 failopen_bypass;
+	__u64 rb_emitted;
+	__u64 rb_drops;
+	__u64 reserved;
+};
+
+/* Compile-time ABI size assertions (Wave 9 M4 Contract C) */
+_Static_assert(sizeof(struct xr_flow_event) == 192,
+	       "xr_flow_event must remain 192 bytes");
+_Static_assert(sizeof(struct xr_aiqos_cfg) == 32,
+	       "xr_aiqos_cfg must be 32 bytes");
+_Static_assert(sizeof(struct xr_tree_node) == 16,
+	       "xr_tree_node must be 16 bytes");
+_Static_assert(sizeof(struct xr_host_key) == 20,
+	       "xr_host_key must be 20 bytes");
+_Static_assert(sizeof(struct xr_host_action) == 16,
+	       "xr_host_action must be 16 bytes");
+_Static_assert(sizeof(struct xr_host_stats) == 64,
+	       "xr_host_stats must be 64 bytes");
+_Static_assert(sizeof(struct xr_flow_metrics) == 64,
+	       "xr_flow_metrics must be 64 bytes");
 
 #endif /* _XR1710G_FLOW_EVENT_H */

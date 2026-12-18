@@ -849,6 +849,434 @@ impl TxTokenPool {
     }
 }
 
+/// Wave 9 M4 Contract A: 0-SRAM-Delta bidirectional elastic lock-free SPSC TX token pool.
+///
+/// Reuses Buffer SRAM `type 18` exact `0x4020 = 16,416 B` layout:
+/// - `+0x0000`: `q0_head: u32` (monotonic, written ONLY by Hart 2)
+/// - `+0x0004`: `q0_tail: u32` (monotonic, written ONLY by Hart 3)
+/// - `+0x0008`: `q1_head: u32` (monotonic, written ONLY by Hart 5)
+/// - `+0x000C`: `q1_tail: u32` (monotonic, written ONLY by Hart 3)
+/// - `+0x0010`: `h3_top: u32`  (Hart 3 private LIFO stack top `0..=7168`)
+/// - `+0x0014`: `magic: u32`   (`0x5450_4532` `"TPE2"`)
+/// - `+0x0018..0x0020`: 8 B reserved alignment
+/// - `+0x0020..0x0420`: `Q0[512]: u16` (Band 0 / 6G / Hart 2 consumer)
+/// - `+0x0420..0x0820`: `Q1[512]: u16` (Band 1 / 5G / Hart 5 consumer)
+/// - `+0x0820..0x4020`: `H3_CENTRAL[7168]: u16` (Hart 3 private free stack; 0 static freeze)
+pub const TX_Q_SLOTS: u32 = 512;
+pub const TX_Q_MASK: u32 = 511;
+pub const TX_CENTRAL_SLOTS: u32 = 7_168;
+pub const TX_ELASTIC_MAGIC: u32 = 0x5450_4532;
+pub const TX_ELASTIC_TOTAL_BYTES: u32 = 0x4020;
+
+const _: () = {
+    assert!(TX_Q_SLOTS + TX_Q_SLOTS + TX_CENTRAL_SLOTS == TX_TOKEN_COUNT);
+    assert!(0x0020 + TX_Q_SLOTS * 2 == 0x0420);
+    assert!(0x0420 + TX_Q_SLOTS * 2 == 0x0820);
+    assert!(0x0820 + TX_CENTRAL_SLOTS * 2 == TX_ELASTIC_TOTAL_BYTES);
+};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TxTokenElasticPool {
+    pub base: u32,
+    pub capacity: u32,
+}
+
+impl TxTokenElasticPool {
+    pub const Q0_HEAD_OFF: u32 = 0x0000;
+    pub const Q0_TAIL_OFF: u32 = 0x0004;
+    pub const Q1_HEAD_OFF: u32 = 0x0008;
+    pub const Q1_TAIL_OFF: u32 = 0x000C;
+    pub const H3_TOP_OFF: u32 = 0x0010;
+    pub const MAGIC_OFF: u32 = 0x0014;
+    pub const Q0_DATA_OFF: u32 = 0x0020;
+    pub const Q1_DATA_OFF: u32 = 0x0420;
+    pub const H3_CENTRAL_DATA_OFF: u32 = 0x0820;
+
+    #[inline(always)]
+    pub const fn new(base: u32, capacity: u32) -> Self {
+        Self { base, capacity }
+    }
+
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            base: 0,
+            capacity: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_legacy(pool: TxTokenPool) -> Self {
+        Self {
+            base: pool.ring_base,
+            capacity: pool.capacity,
+        }
+    }
+
+    #[inline(always)]
+    const fn band_offsets(band: usize) -> (u32, u32, u32) {
+        if band == 0 {
+            (Self::Q0_HEAD_OFF, Self::Q0_TAIL_OFF, Self::Q0_DATA_OFF)
+        } else {
+            (Self::Q1_HEAD_OFF, Self::Q1_TAIL_OFF, Self::Q1_DATA_OFF)
+        }
+    }
+
+    /// Initialize elastic pool with tokens `0..n` (`n = count.min(capacity).min(8192)`).
+    /// Fills `Q0` (up to 512), `Q1` (up to 512), and `H3_CENTRAL` (up to 7,168).
+    /// Must only be called by Hart 0 while Harts 1..=5 are quiesced.
+    pub fn init_elastic<H: MmioOps>(&self, hal: &H, count: u32) -> u32 {
+        self.init_elastic_excluding_bitset(hal, count, &[])
+    }
+
+    /// Initialize elastic pool with tokens `0..n`, skipping any token whose bit is set
+    /// in `excluded` (`u32` words, bit `tok & 31` of `excluded[tok >> 5]`, e.g. 2,048 tokens
+    /// parked in TDMA RX rings 0 & 1 during L1 SER).
+    /// Must only be called by Hart 0 while Harts 1..=5 are quiesced and H2/H5 `tok_cache` cleared.
+    pub fn init_elastic_excluding_bitset<H: MmioOps>(
+        &self,
+        hal: &H,
+        count: u32,
+        excluded: &[u32],
+    ) -> u32 {
+        if self.base == 0 {
+            return 0;
+        }
+        let n = count.min(self.capacity).min(TX_TOKEN_COUNT);
+        let mut q0_n = 0u32;
+        let mut q1_n = 0u32;
+        let mut central_n = 0u32;
+
+        let mut tok = 0u32;
+        while tok < n {
+            let word_idx = (tok >> 5) as usize;
+            let bit_mask = 1u32 << (tok & 31);
+            let is_excluded = match excluded.get(word_idx) {
+                Some(&w) => (w & bit_mask) != 0,
+                None => false,
+            };
+            if !is_excluded {
+                if q0_n < TX_Q_SLOTS {
+                    hal.write16(
+                        self.base
+                            .wrapping_add(Self::Q0_DATA_OFF)
+                            .wrapping_add(q0_n << 1),
+                        tok as u16,
+                    );
+                    q0_n += 1;
+                } else if q1_n < TX_Q_SLOTS {
+                    hal.write16(
+                        self.base
+                            .wrapping_add(Self::Q1_DATA_OFF)
+                            .wrapping_add(q1_n << 1),
+                        tok as u16,
+                    );
+                    q1_n += 1;
+                } else if central_n < TX_CENTRAL_SLOTS {
+                    hal.write16(
+                        self.base
+                            .wrapping_add(Self::H3_CENTRAL_DATA_OFF)
+                            .wrapping_add(central_n << 1),
+                        tok as u16,
+                    );
+                    central_n += 1;
+                }
+            }
+            tok += 1;
+        }
+
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        hal.write32(self.base.wrapping_add(Self::Q0_HEAD_OFF), 0);
+        hal.write32(self.base.wrapping_add(Self::Q0_TAIL_OFF), q0_n);
+        hal.write32(self.base.wrapping_add(Self::Q1_HEAD_OFF), 0);
+        hal.write32(self.base.wrapping_add(Self::Q1_TAIL_OFF), q1_n);
+        hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), central_n);
+        hal.write32(self.base.wrapping_add(Self::MAGIC_OFF), TX_ELASTIC_MAGIC);
+        hal.write32(self.base.wrapping_add(0x0018), 0);
+        hal.write32(self.base.wrapping_add(0x001C), 0);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        q0_n.wrapping_add(q1_n).wrapping_add(central_n)
+    }
+
+    /// Returns `true` if `base` holds a valid `TxTokenElasticPool` (`magic == "TPE2"`).
+    #[inline(always)]
+    pub fn is_elastic<H: MmioOps>(&self, hal: &H) -> bool {
+        self.base != 0 && hal.read32(self.base.wrapping_add(Self::MAGIC_OFF)) == TX_ELASTIC_MAGIC
+    }
+
+    /// Total tokens currently stored across `Q0 + Q1 + H3_CENTRAL`.
+    #[inline]
+    pub fn available_total<H: MmioOps>(&self, hal: &H) -> u32 {
+        self.available_band(hal, 0)
+            .wrapping_add(self.available_band(hal, 1))
+            .wrapping_add(self.central_len(hal))
+    }
+
+    /// Pop one token during Hart 0 initialization (`init_tdma_rx_hw` pre-filling 2,048 TDMA RX slots).
+    /// Drains `H3_CENTRAL` first so `Q0[512]` and `Q1[512]` stay fully primed; falls back to
+    /// `Q1` then `Q0` only for small-capacity unit-test pools.
+    pub fn pop_init_central<H: MmioOps>(&self, hal: &H) -> Option<u16> {
+        if self.base == 0 {
+            return None;
+        }
+        let top = hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF));
+        if top > 0 && top <= TX_CENTRAL_SLOTS {
+            let new_top = top - 1;
+            let tok = hal.read16(
+                self.base
+                    .wrapping_add(Self::H3_CENTRAL_DATA_OFF)
+                    .wrapping_add(new_top << 1),
+            );
+            hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), new_top);
+            return Some(tok);
+        }
+        // Fallback for small test pools (< 1024 tokens): drain Q1 then Q0.
+        let mut band = 1usize;
+        loop {
+            let (head_off, tail_off, data_off) = Self::band_offsets(band);
+            let head = hal.read32(self.base.wrapping_add(head_off));
+            let tail = hal.read32(self.base.wrapping_add(tail_off));
+            if tail.wrapping_sub(head) > 0 {
+                let idx = head & TX_Q_MASK;
+                let tok = hal.read16(
+                    self.base
+                        .wrapping_add(data_off)
+                        .wrapping_add(idx << 1),
+                );
+                hal.write32(self.base.wrapping_add(head_off), head.wrapping_add(1));
+                return Some(tok);
+            }
+            if band == 0 {
+                break;
+            }
+            band = 0;
+        }
+        None
+    }
+
+    /// Lock-free SPSC consumer allocation for `band` (`0` = Hart 2 / 6G, `1` = Hart 5 / 5G).
+    /// Reads `tail`, issues `rmb()`, copies up to `out.len()` tokens, issues `fence_rw()`,
+    /// and advances `head`. NEVER writes `tail` and acquires 0 `HW_MUTEX`.
+    #[inline(never)]
+    pub fn alloc_band_spsc<H: MmioOps + CacheOps>(
+        &self,
+        hal: &H,
+        band: usize,
+        out: &mut [u16],
+    ) -> usize {
+        if self.base == 0 || band >= 2 || out.is_empty() {
+            return 0;
+        }
+        let (head_off, tail_off, data_off) = Self::band_offsets(band);
+        let head = hal.read32(self.base.wrapping_add(head_off));
+        let tail = hal.read32(self.base.wrapping_add(tail_off));
+        let avail = tail.wrapping_sub(head).min(TX_Q_SLOTS);
+        if avail == 0 {
+            return 0;
+        }
+        hal.rmb();
+        let take = (avail as usize).min(out.len());
+        let data_base = self.base.wrapping_add(data_off);
+        let mut i = 0usize;
+        while i < take {
+            let idx = head.wrapping_add(i as u32) & TX_Q_MASK;
+            out[i] = hal.read16(data_base.wrapping_add(idx << 1));
+            i += 1;
+        }
+        hal.fence_rw();
+        hal.write32(self.base.wrapping_add(head_off), head.wrapping_add(take as u32));
+        take
+    }
+
+    /// Hart 3 single-writer push of reclaimed TX tokens into `H3_CENTRAL`.
+    /// Rejects jumbo (`>= TX_JUMBO_FIRST`), host-SW (`0x7FFE`), terminator (`0x7FFF`),
+    /// and out-of-range tokens. If `H3_CENTRAL` reaches `7,168`, automatically drains into
+    /// `Q0`/`Q1` via `h3_refill_spsc_queues` so zero valid tokens are ever dropped.
+    #[inline(never)]
+    pub fn h3_push_central_batch<H: MmioOps + CacheOps>(&self, hal: &H, toks: &[u16]) -> usize {
+        if self.base == 0 || toks.is_empty() {
+            return 0;
+        }
+        let central_base = self.base.wrapping_add(Self::H3_CENTRAL_DATA_OFF);
+        let mut top = hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF));
+        if top > TX_CENTRAL_SLOTS {
+            top = TX_CENTRAL_SLOTS;
+        }
+        let mut pushed = 0usize;
+        let mut dirty = false;
+        let mut i = 0usize;
+        while i < toks.len() {
+            let tok = toks[i];
+            let tok_u32 = tok as u32;
+            if tok < TX_JUMBO_FIRST && tok_u32 < self.capacity && tok_u32 < TX_TOKEN_COUNT {
+                if top >= TX_CENTRAL_SLOTS {
+                    if dirty {
+                        hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), top);
+                        dirty = false;
+                    }
+                    let moved = self.h3_refill_spsc_queues(hal);
+                    if moved == 0 {
+                        break;
+                    }
+                    top = hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF));
+                    if top >= TX_CENTRAL_SLOTS {
+                        break;
+                    }
+                }
+                hal.write16(central_base.wrapping_add(top << 1), tok);
+                top += 1;
+                pushed += 1;
+                dirty = true;
+            }
+            i += 1;
+        }
+        if dirty {
+            hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), top);
+        }
+        pushed
+    }
+
+    /// Hart 3 single-producer refill of `Q0` and `Q1` from `H3_CENTRAL`.
+    /// Must be invoked at the end of EVERY Hart 3 `poll_txdone` cycle (even with 0 TXDONE
+    /// reports) to prevent `Q0`/`Q1` starvation during single-band bursts.
+    /// Splits fairly under token scarcity (`top < need0 + need1`) and elastically gives
+    /// full headroom when one band is idle. Issues `rmb()` before writing slots and `wmb()`
+    /// before advancing `tail`.
+    #[inline(never)]
+    pub fn h3_refill_spsc_queues<H: MmioOps + CacheOps>(&self, hal: &H) -> u32 {
+        if self.base == 0 {
+            return 0;
+        }
+        let mut top = hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF));
+        if top == 0 {
+            return 0;
+        }
+        if top > TX_CENTRAL_SLOTS {
+            top = TX_CENTRAL_SLOTS;
+        }
+
+        let head0 = hal.read32(self.base.wrapping_add(Self::Q0_HEAD_OFF));
+        let tail0 = hal.read32(self.base.wrapping_add(Self::Q0_TAIL_OFF));
+        let used0 = tail0.wrapping_sub(head0).min(TX_Q_SLOTS);
+        let need0 = TX_Q_SLOTS.saturating_sub(used0);
+
+        let head1 = hal.read32(self.base.wrapping_add(Self::Q1_HEAD_OFF));
+        let tail1 = hal.read32(self.base.wrapping_add(Self::Q1_TAIL_OFF));
+        let used1 = tail1.wrapping_sub(head1).min(TX_Q_SLOTS);
+        let need1 = TX_Q_SLOTS.saturating_sub(used1);
+
+        if need0 == 0 && need1 == 0 {
+            return 0;
+        }
+
+        let (give0, give1) = if top >= need0.wrapping_add(need1) {
+            (need0, need1)
+        } else {
+            let half = top >> 1;
+            let mut g0 = need0.min(half);
+            let mut g1 = need1.min(top.saturating_sub(g0));
+            let rem = top.saturating_sub(g0.wrapping_add(g1));
+            if rem > 0 {
+                let add0 = rem.min(need0.saturating_sub(g0));
+                g0 = g0.wrapping_add(add0);
+                let add1 = rem.saturating_sub(add0).min(need1.saturating_sub(g1));
+                g1 = g1.wrapping_add(add1);
+            }
+            (g0, g1)
+        };
+
+        let central_base = self.base.wrapping_add(Self::H3_CENTRAL_DATA_OFF);
+        let mut moved = 0u32;
+
+        if give0 > 0 {
+            hal.rmb();
+            let q0_base = self.base.wrapping_add(Self::Q0_DATA_OFF);
+            let mut i = 0u32;
+            while i < give0 {
+                top -= 1;
+                let tok = hal.read16(central_base.wrapping_add(top << 1));
+                let idx = tail0.wrapping_add(i) & TX_Q_MASK;
+                hal.write16(q0_base.wrapping_add(idx << 1), tok);
+                i += 1;
+            }
+            hal.wmb();
+            hal.write32(
+                self.base.wrapping_add(Self::Q0_TAIL_OFF),
+                tail0.wrapping_add(give0),
+            );
+            moved = moved.wrapping_add(give0);
+        }
+
+        if give1 > 0 {
+            hal.rmb();
+            let q1_base = self.base.wrapping_add(Self::Q1_DATA_OFF);
+            let mut i = 0u32;
+            while i < give1 {
+                top -= 1;
+                let tok = hal.read16(central_base.wrapping_add(top << 1));
+                let idx = tail1.wrapping_add(i) & TX_Q_MASK;
+                hal.write16(q1_base.wrapping_add(idx << 1), tok);
+                i += 1;
+            }
+            hal.wmb();
+            hal.write32(
+                self.base.wrapping_add(Self::Q1_TAIL_OFF),
+                tail1.wrapping_add(give1),
+            );
+            moved = moved.wrapping_add(give1);
+        }
+
+        if moved > 0 {
+            hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), top);
+        }
+        moved
+    }
+
+    /// Hart 3 private pop of one token directly from `H3_CENTRAL` for rare `host_in_non_sw`
+    /// frames (0 static frozen reserve, 0 `HW_MUTEX`).
+    #[inline]
+    pub fn h3_pop_central_one<H: MmioOps>(&self, hal: &H) -> Option<u16> {
+        if self.base == 0 {
+            return None;
+        }
+        let top = hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF));
+        if top == 0 || top > TX_CENTRAL_SLOTS {
+            return None;
+        }
+        let new_top = top - 1;
+        let tok = hal.read16(
+            self.base
+                .wrapping_add(Self::H3_CENTRAL_DATA_OFF)
+                .wrapping_add(new_top << 1),
+        );
+        hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), new_top);
+        Some(tok)
+    }
+
+    /// Number of tokens currently queued for `band` (`0` or `1`).
+    #[inline]
+    pub fn available_band<H: MmioOps>(&self, hal: &H, band: usize) -> u32 {
+        if self.base == 0 || band >= 2 {
+            return 0;
+        }
+        let (head_off, tail_off, _) = Self::band_offsets(band);
+        let head = hal.read32(self.base.wrapping_add(head_off));
+        let tail = hal.read32(self.base.wrapping_add(tail_off));
+        tail.wrapping_sub(head).min(TX_Q_SLOTS)
+    }
+
+    /// Number of tokens currently held in Hart 3's private `H3_CENTRAL` stack (`0..=7168`).
+    #[inline]
+    pub fn central_len<H: MmioOps>(&self, hal: &H) -> u32 {
+        if self.base == 0 {
+            return 0;
+        }
+        hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF))
+            .min(TX_CENTRAL_SLOTS)
+    }
+}
+
 /// Bitmap-backed MSDU PG page pool (`8,192` × `128 B` pages, `256 × u32` bitmap, HW mutex 19).
 ///
 /// Bit = `1` means page is free; bit = `0` means allocated.
@@ -1004,6 +1432,49 @@ impl MsduPgPool {
         }
         hal.write32(addr, word | mask);
         true
+    }
+
+    /// Batch-free up to `ids.len()` MSDU PG pages under a single HW mutex 19 acquisition,
+    /// coalescing consecutive IDs that share a 32-bit bitmap word.
+    /// Out-of-range or already-free IDs are skipped (double-free guard).
+    pub fn free_batch<H: MmioOps + HwMutexOps>(&self, hal: &H, ids: &[u16]) -> usize {
+        let word_cap = self.word_count.min(MSDU_PG_COUNT >> 5);
+        if word_cap == 0 || ids.is_empty() {
+            return 0;
+        }
+        let _guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        let mut freed = 0usize;
+        let mut cached_w = u32::MAX;
+        let mut cached_addr = 0u32;
+        let mut cached_word = 0u32;
+        let mut dirty = false;
+        let mut i = 0usize;
+        while i < ids.len() {
+            let pg_id = ids[i];
+            let w = (pg_id as u32) >> 5;
+            if w < word_cap {
+                if w != cached_w {
+                    if dirty {
+                        hal.write32(cached_addr, cached_word);
+                        dirty = false;
+                    }
+                    cached_w = w;
+                    cached_addr = self.bitmap_base.wrapping_add(w << 2);
+                    cached_word = hal.read32(cached_addr);
+                }
+                let mask = 1u32 << ((pg_id as u32) & 31);
+                if (cached_word & mask) == 0 {
+                    cached_word |= mask;
+                    dirty = true;
+                    freed += 1;
+                }
+            }
+            i += 1;
+        }
+        if dirty {
+            hal.write32(cached_addr, cached_word);
+        }
+        freed
     }
 }
 
@@ -1191,5 +1662,152 @@ mod tests {
         assert!(hal.rmbs.get() >= r0 + 2);
         assert!(hal.fences.get() >= f0 + 1);
         assert!(hal.wmbs.get() >= w0 + 1);
+    }
+
+    #[test]
+    fn test_tx_token_elastic_pool_full_8192_single_band_burst_and_l1_ser() {
+        use std::cell::Cell;
+        use std::collections::BTreeSet;
+        use npu_hal_iface::CacheOps;
+
+        struct ElasticHal {
+            inner: MockHal,
+            rmbs: Cell<u32>,
+            wmbs: Cell<u32>,
+            fences: Cell<u32>,
+        }
+        impl MmioOps for ElasticHal {
+            fn read8(&self, addr: u32) -> u8 { self.inner.read8(addr) }
+            fn write8(&self, addr: u32, val: u8) { self.inner.write8(addr, val) }
+            fn read16(&self, addr: u32) -> u16 { self.inner.read16(addr) }
+            fn write16(&self, addr: u32, val: u16) { self.inner.write16(addr, val) }
+            fn read32(&self, addr: u32) -> u32 { self.inner.read32(addr) }
+            fn write32(&self, addr: u32, val: u32) { self.inner.write32(addr, val) }
+        }
+        impl CacheOps for ElasticHal {
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+            fn fence_rw(&self) { self.fences.set(self.fences.get() + 1); }
+            fn rmb(&self) { self.rmbs.set(self.rmbs.get() + 1); }
+            fn wmb(&self) { self.wmbs.set(self.wmbs.get() + 1); }
+        }
+
+        let hal = ElasticHal {
+            inner: MockHal::new(),
+            rmbs: Cell::new(0),
+            wmbs: Cell::new(0),
+            fences: Cell::new(0),
+        };
+        let pool = TxTokenElasticPool::new(0x3E83_0000, TX_TOKEN_COUNT);
+
+        // 1. Cold boot / nputx0 full 8,192 capacity: Q0=512 + Q1=512 + H3_CENTRAL=7168, 0 overflow.
+        assert_eq!(pool.init_elastic(&hal, TX_TOKEN_COUNT), 8_192);
+        assert!(pool.is_elastic(&hal));
+        assert_eq!(pool.available_band(&hal, 0), 512);
+        assert_eq!(pool.available_band(&hal, 1), 512);
+        assert_eq!(pool.central_len(&hal), 7_168);
+        assert_eq!(pool.available_total(&hal), 8_192);
+
+        // 2. Hart 0 pre-fills 2,048 TDMA RX descriptors from H3_CENTRAL (Q0/Q1 stay full at 512).
+        let mut parked = BTreeSet::new();
+        for _ in 0..2_048 {
+            let tok = pool.pop_init_central(&hal).expect("central pop");
+            assert!(parked.insert(tok), "duplicate parked token {tok}");
+        }
+        assert_eq!(pool.available_band(&hal, 0), 512);
+        assert_eq!(pool.available_band(&hal, 1), 512);
+        assert_eq!(pool.central_len(&hal), 5_120);
+
+        // 3. Single-band 5,632 burst on Band 0 (Hart 2) with Hart 3 zero-TXDONE refill!
+        let mut b0_held = std::vec::Vec::new();
+        let mut batch = [0u16; 8];
+        loop {
+            let n = pool.alloc_band_spsc(&hal, 0, &mut batch);
+            if n > 0 {
+                for &t in &batch[..n] {
+                    assert!(!parked.contains(&t));
+                    b0_held.push(t);
+                }
+            }
+            // Hart 3 refills Q0 even with 0 TXDONE reports.
+            let moved = pool.h3_refill_spsc_queues(&hal);
+            if n == 0 && moved == 0 {
+                break;
+            }
+        }
+        assert_eq!(b0_held.len(), 5_632, "Band 0 must burst 512 + 5120 = 5632 tokens");
+        assert_eq!(pool.available_band(&hal, 0), 0);
+        assert_eq!(pool.available_band(&hal, 1), 512);
+        assert_eq!(pool.central_len(&hal), 0);
+
+        // 4. Bidirectional elasticity: Band 0 returns all 5,632 -> Band 1 bursts 5,632!
+        for chunk in b0_held.chunks(16) {
+            assert_eq!(pool.h3_push_central_batch(&hal, chunk), chunk.len());
+        }
+        let _ = pool.h3_refill_spsc_queues(&hal);
+        assert_eq!(pool.available_band(&hal, 0), 512);
+        assert_eq!(pool.available_band(&hal, 1), 512);
+        assert_eq!(pool.central_len(&hal), 5_120);
+
+        let mut b1_held = std::vec::Vec::new();
+        loop {
+            let n = pool.alloc_band_spsc(&hal, 1, &mut batch);
+            if n > 0 {
+                b1_held.extend_from_slice(&batch[..n]);
+            }
+            let moved = pool.h3_refill_spsc_queues(&hal);
+            if n == 0 && moved == 0 {
+                break;
+            }
+        }
+        assert_eq!(b1_held.len(), 5_632, "Band 1 must also burst 5,632 tokens");
+
+        // 5. Return all + verify h3_pop_central_one for host_in_non_sw (0 HW_MUTEX).
+        for chunk in b1_held.chunks(16) {
+            assert_eq!(pool.h3_push_central_batch(&hal, chunk), chunk.len());
+        }
+        // Reject invalid / jumbo / host-SW / term tokens on push.
+        assert_eq!(
+            pool.h3_push_central_batch(&hal, &[8_192, TX_TOKEN_HOST_SW, TX_TOKEN_TERM]),
+            0
+        );
+        let non_sw = pool.h3_pop_central_one(&hal).expect("non_sw pop");
+        assert!(non_sw < TX_JUMBO_FIRST);
+        assert_eq!(pool.h3_push_central_batch(&hal, &[non_sw]), 1);
+        assert!(hal.inner.locks.borrow().is_empty(), "elastic pool must acquire 0 HW_MUTEX");
+
+        // 6. L1 SER rebuild excluding 2,048 parked TDMA RX tokens.
+        let mut excluded = [0u32; 256];
+        for &tok in &parked {
+            excluded[(tok as usize) >> 5] |= 1u32 << (tok & 31);
+        }
+        assert_eq!(pool.init_elastic_excluding_bitset(&hal, TX_TOKEN_COUNT, &excluded), 6_144);
+        assert_eq!(pool.available_total(&hal), 6_144);
+        let mut seen = BTreeSet::new();
+        while let Some(tok) = pool.pop_init_central(&hal) {
+            assert!(!parked.contains(&tok), "excluded token {tok} reappeared after L1 SER");
+            assert!(seen.insert(tok), "duplicate token {tok} after L1 SER");
+        }
+        assert_eq!(seen.len(), 6_144);
+    }
+
+    #[test]
+    fn test_msdu_pg_free_batch_single_lock_and_double_free_guard() {
+        let hal = MockHal::new();
+        let pool = MsduPgPool::new(0x3E85_0000, 0x8900_0000, 256);
+        pool.init(&hal);
+        let mut cursor = 0u32;
+        let mut got = [0u16; 16];
+        assert_eq!(pool.alloc_batch(&hal, &mut cursor, &mut got), 16);
+        hal.locks.borrow_mut().clear();
+
+        // Free 16 pages (same word) + duplicate + OOB in ONE mutex 19 acquisition.
+        let mut req = [0u16; 18];
+        req[..16].copy_from_slice(&got);
+        req[16] = got[0]; // duplicate
+        req[17] = 9_000; // OOB
+        assert_eq!(pool.free_batch(&hal, &req), 16);
+        assert_eq!(hal.locks.borrow().as_slice(), &[hw_mutex_id::MSDU_PG_BITMAP]);
+        // All 16 bits restored -> double-free returns 0.
+        assert_eq!(pool.free_batch(&hal, &got), 0);
     }
 }

@@ -323,7 +323,7 @@ impl WifiInitContext {
                 if self.tdma_rx_initialized && self.tx_pkt_buf_base != 0 {
                     let _ = self.rebuild_tx_token_pool_excluding_tdma_rx(hal, normal_tokens);
                 } else {
-                    self.tx_token_pool.init(hal, normal_tokens);
+                    let _ = self.tx_token_elastic.init_elastic(hal, normal_tokens);
                 }
                 self.init_tx_jumbo(hal);
                 Ok(1)

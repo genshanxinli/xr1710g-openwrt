@@ -5,12 +5,13 @@
  * xr1710g-flow-classifier FlowSense eBPF consumer.
  *
  * Every RingBuf event is formatted once as an NDJSON line and then:
- *   - appended to <run_dir>/events.ndjson, which rotates to
- *     events.ndjson.1 .. events.ndjson.<max_files-1> so the total on-disk
- *     footprint is bounded by max_log_files * max_log_bytes;
+ *   - appended to <run_dir>/events.ndjson (unless --no-log is set), which
+ *     rotates to events.ndjson.1 .. events.ndjson.<max_files-1> so the total
+ *     on-disk footprint is bounded by max_log_files * max_log_bytes;
  *   - broadcast to clients connected to <run_dir>/flow.sock (AF_UNIX
- *     SOCK_STREAM).  Slow clients are dropped instead of buffering without
- *     bound, so the daemon never blocks the RingBuf poll loop.
+ *     SOCK_STREAM).  Transient EAGAIN/EWOULDBLOCK on a client increments
+ *     that client's per-client drop counter without disconnecting it; only
+ *     fatal errors or partial-line writes close the client.
  */
 
 #include <arpa/inet.h>
@@ -218,6 +219,8 @@ static int xr_log_write(struct xr_flowsense_output *out, const char *line,
 	size_t off = 0;
 	int err;
 
+	if (log->disabled)
+		return 0;
 	if (log->fd < 0)
 		return -EBADF;
 	if (len > log->max_bytes)
@@ -251,8 +254,10 @@ static int xr_sock_open(struct xr_flowsense_sock *sock, const char *run_dir)
 	struct sockaddr_un addr;
 	int fd, i;
 
-	for (i = 0; i < XR_FLOWSENSE_MAX_SOCKET_CLIENTS; i++)
+	for (i = 0; i < XR_FLOWSENSE_MAX_SOCKET_CLIENTS; i++) {
 		sock->clients[i] = -1;
+		sock->client_drops[i] = 0;
+	}
 	sock->listen_fd = -1;
 	snprintf(sock->path, sizeof(sock->path), "%s/%s", run_dir,
 		 XR_FLOWSENSE_SOCKET_NAME);
@@ -286,11 +291,14 @@ static int xr_sock_open(struct xr_flowsense_sock *sock, const char *run_dir)
 	return 0;
 }
 
-static void xr_sock_accept(struct xr_flowsense_output *out)
+void xr_flowsense_accept_clients(struct xr_flowsense_output *out)
 {
-	struct xr_flowsense_sock *sock = &out->sock;
+	struct xr_flowsense_sock *sock;
 	int i;
 
+	if (!out)
+		return;
+	sock = &out->sock;
 	if (sock->listen_fd < 0)
 		return;
 
@@ -306,6 +314,7 @@ static void xr_sock_accept(struct xr_flowsense_output *out)
 		for (i = 0; i < XR_FLOWSENSE_MAX_SOCKET_CLIENTS; i++) {
 			if (sock->clients[i] < 0) {
 				sock->clients[i] = fd;
+				sock->client_drops[i] = 0;
 				fd = -1;
 				break;
 			}
@@ -317,11 +326,19 @@ static void xr_sock_accept(struct xr_flowsense_output *out)
 	}
 }
 
+int xr_flowsense_listen_fd(const struct xr_flowsense_output *out)
+{
+	if (!out)
+		return -1;
+	return out->sock.listen_fd;
+}
+
 static void xr_sock_drop_client(struct xr_flowsense_sock *sock, int slot)
 {
 	if (sock->clients[slot] >= 0) {
 		close(sock->clients[slot]);
 		sock->clients[slot] = -1;
+		sock->client_drops[slot] = 0;
 	}
 }
 
@@ -334,7 +351,7 @@ static void xr_sock_stream(struct xr_flowsense_output *out, const char *line,
 	if (sock->listen_fd < 0)
 		return;
 
-	xr_sock_accept(out);
+	xr_flowsense_accept_clients(out);
 	for (i = 0; i < XR_FLOWSENSE_MAX_SOCKET_CLIENTS; i++) {
 		ssize_t n;
 		int fd = sock->clients[i];
@@ -342,11 +359,21 @@ static void xr_sock_stream(struct xr_flowsense_output *out, const char *line,
 		if (fd < 0)
 			continue;
 		n = send(fd, line, len, MSG_NOSIGNAL | MSG_DONTWAIT);
-		if (n != (ssize_t)len) {
-			/* Never buffer without bound for a slow reader. */
-			xr_sock_drop_client(sock, i);
+		if (n == (ssize_t)len)
+			continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			/*
+			 * Transient backpressure: keep the client connected
+			 * and record the dropped frame in its per-client
+			 * counter instead of kicking it off immediately.
+			 */
+			sock->client_drops[i]++;
 			out->socket_drops++;
+			continue;
 		}
+		/* Fatal peer error or partial line write that broke framing. */
+		xr_sock_drop_client(sock, i);
+		out->socket_drops++;
 	}
 }
 
@@ -363,9 +390,12 @@ int xr_flowsense_output_open(struct xr_flowsense_output *out,
 
 	memset(out, 0, sizeof(*out));
 	out->log.fd = -1;
+	out->log.disabled = cfg->no_log;
 	out->sock.listen_fd = -1;
-	for (i = 0; i < XR_FLOWSENSE_MAX_SOCKET_CLIENTS; i++)
+	for (i = 0; i < XR_FLOWSENSE_MAX_SOCKET_CLIENTS; i++) {
 		out->sock.clients[i] = -1;
+		out->sock.client_drops[i] = 0;
+	}
 
 	run_dir = (cfg->run_dir && cfg->run_dir[0]) ? cfg->run_dir :
 						      XR_FLOWSENSE_RUN_DIR;
@@ -381,20 +411,24 @@ int xr_flowsense_output_open(struct xr_flowsense_output *out,
 	out->log.max_files = max_files;
 	snprintf(out->log.path, sizeof(out->log.path), "%s/%s", run_dir,
 		 XR_FLOWSENSE_LOG_NAME);
-	err = xr_log_open_fd(&out->log);
-	if (err)
-		return err;
-	if (out->log.current_bytes >= out->log.max_bytes) {
-		err = xr_log_rotate(&out->log);
-		if (err) {
-			close(out->log.fd);
-			out->log.fd = -1;
+	if (!cfg->no_log) {
+		err = xr_log_open_fd(&out->log);
+		if (err)
 			return err;
+		if (out->log.current_bytes >= out->log.max_bytes) {
+			err = xr_log_rotate(&out->log);
+			if (err) {
+				close(out->log.fd);
+				out->log.fd = -1;
+				return err;
+			}
 		}
 	}
 
 	err = xr_sock_open(&out->sock, run_dir);
 	if (err) {
+		if (cfg->no_log)
+			return err;
 		/* The bounded log still works; report socket as unavailable. */
 		out->sock.listen_fd = -1;
 		out->socket_drops++;
@@ -442,7 +476,7 @@ int xr_flowsense_publish(struct xr_flowsense_output *out,
 		return n;
 
 	out->events++;
-	if (xr_log_write(out, line, (size_t)n))
+	if (!out->log.disabled && xr_log_write(out, line, (size_t)n))
 		out->log_drops++;
 	xr_sock_stream(out, line, (size_t)n);
 	return n;

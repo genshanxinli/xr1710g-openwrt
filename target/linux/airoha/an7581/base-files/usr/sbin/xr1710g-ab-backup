@@ -6,9 +6,11 @@
 
 set -eu
 
-UBI_DEV="/dev/ubi0"
-SYS_UBI="/sys/class/ubi/ubi0"
-MIN_FREE_BYTES=$((32 * 1024 * 1024))
+UBI_DEV="${XR_UBI_DEV:-/dev/ubi0}"
+SYS_UBI="${XR_SYS_UBI:-/sys/class/ubi/ubi0}"
+SYS_MTD="${XR_SYS_MTD:-/sys/class/mtd}"
+DEV_ROOT="${XR_DEV_ROOT:-/dev}"
+MIN_FREE_BYTES="${XR_AB_MIN_FREE_BYTES:-$((32 * 1024 * 1024))}"
 
 die() {
 	echo "xr1710g-ab-backup: ERROR: $*" >&2
@@ -19,7 +21,7 @@ check_board_and_ubi() {
 	local mtd_num mtd_name
 	[ -d "$SYS_UBI" ] || die "$SYS_UBI not found"
 	mtd_num="$(cat "$SYS_UBI/mtd_num")"
-	mtd_name="$(cat "/sys/class/mtd/mtd${mtd_num}/name")"
+	mtd_name="$(cat "$SYS_MTD/mtd${mtd_num}/name")"
 	[ "$mtd_name" = "ubi" ] || die "ubi0 is attached to '$mtd_name', expected 'ubi'"
 }
 
@@ -29,7 +31,7 @@ find_vol_dev() {
 		[ -f "$d/name" ] || continue
 		name="$(cat "$d/name")"
 		if [ "$name" = "$target" ]; then
-			echo "/dev/$(basename "$d")"
+			echo "$DEV_ROOT/$(basename "$d")"
 			return 0
 		fi
 	done
@@ -54,7 +56,8 @@ cmd_status() {
 }
 
 cmd_snapshot() {
-	local fit_dev fit_sys fit_bytes leb_size avail_lebs avail_bytes bak_dev tmp_hash_a tmp_hash_b
+	local fit_dev fit_sys fit_bytes leb_size avail_lebs avail_bytes
+	local bak_dev bak_sys bak_reserved needed_extra tmp_hash_a tmp_hash_b
 	check_board_and_ubi
 	command -v ubimkvol >/dev/null 2>&1 || die "ubimkvol not found"
 	command -v ubiupdatevol >/dev/null 2>&1 || die "ubiupdatevol not found"
@@ -64,16 +67,37 @@ cmd_snapshot() {
 	fit_bytes="$(cat "$fit_sys/data_bytes")"
 	[ "$fit_bytes" -gt 0 ] || die "volume 'fit' has 0 data_bytes"
 
+	leb_size="$(cat "$SYS_UBI/eraseblock_size")"
+	avail_lebs="$(cat "$SYS_UBI/avail_eraseblocks")"
+	avail_bytes=$((avail_lebs * leb_size))
+
 	bak_dev="$(find_vol_dev fit_backup || true)"
 	if [ -z "$bak_dev" ]; then
-		leb_size="$(cat "$SYS_UBI/eraseblock_size")"
-		avail_lebs="$(cat "$SYS_UBI/avail_eraseblocks")"
-		avail_bytes=$((avail_lebs * leb_size))
 		if [ $((avail_bytes - fit_bytes)) -lt "$MIN_FREE_BYTES" ]; then
 			die "insufficient free UBI space (${avail_bytes} bytes free; need ${fit_bytes} + ${MIN_FREE_BYTES})"
 		fi
 		ubimkvol "$UBI_DEV" -N fit_backup -s "$fit_bytes"
 		bak_dev="$(find_vol_dev fit_backup)" || die "failed to locate newly created fit_backup"
+	else
+		bak_sys="$SYS_UBI/$(basename "$bak_dev")"
+		bak_reserved="$(cat "$bak_sys/reserved_bytes")"
+		if [ "$bak_reserved" -lt "$fit_bytes" ]; then
+			needed_extra=$((fit_bytes - bak_reserved))
+			if [ $((avail_bytes - needed_extra)) -lt "$MIN_FREE_BYTES" ]; then
+				die "insufficient free UBI space to grow fit_backup from ${bak_reserved} to ${fit_bytes} bytes (${avail_bytes} free; need extra ${needed_extra} + ${MIN_FREE_BYTES} reserve)"
+			fi
+			if command -v ubirsvol >/dev/null 2>&1 && ubirsvol "$UBI_DEV" -N fit_backup -s "$fit_bytes"; then
+				:
+			else
+				command -v ubirmvol >/dev/null 2>&1 || die "fit_backup reserved_bytes (${bak_reserved}) < fit_bytes (${fit_bytes}) and neither working ubirsvol nor ubirmvol is available"
+				ubirmvol "$UBI_DEV" -N fit_backup
+				ubimkvol "$UBI_DEV" -N fit_backup -s "$fit_bytes"
+				bak_dev="$(find_vol_dev fit_backup)" || die "failed to locate recreated fit_backup"
+			fi
+			bak_sys="$SYS_UBI/$(basename "$bak_dev")"
+			bak_reserved="$(cat "$bak_sys/reserved_bytes")"
+			[ "$bak_reserved" -ge "$fit_bytes" ] || die "fit_backup reserved_bytes (${bak_reserved}) still < fit_bytes (${fit_bytes}) after resize"
+		fi
 	fi
 
 	ubiupdatevol "$bak_dev" -s "$fit_bytes" - < "$fit_dev"
@@ -86,17 +110,13 @@ cmd_snapshot() {
 cmd_arm() {
 	check_board_and_ubi
 	find_vol_dev fit_backup >/dev/null 2>&1 || die "fit_backup volume missing; run 'snapshot' first"
-	fw_setenv ab_slot fit
-	fw_setenv bootcount 0
-	fw_setenv upgrade_available 1
+	printf 'ab_slot fit\nbootcount 0\nupgrade_available 1\n' | fw_setenv -s -
 	echo "OK: armed bootcount rollback (bootlimit=3 -> fit_backup)"
 }
 
 cmd_reset_slot() {
 	check_board_and_ubi
-	fw_setenv ab_slot fit
-	fw_setenv bootcount 0
-	fw_setenv upgrade_available 0
+	printf 'ab_slot fit\nbootcount 0\nupgrade_available 0\n' | fw_setenv -s -
 	echo "OK: reset ab_slot=fit bootcount=0 upgrade_available=0"
 }
 

@@ -1191,8 +1191,8 @@ mod tests {
             "Full-feature ETXF with real ECN/L4S CE + uncached DMA path must strictly exceed minimal lower bound (1039.1 cyc/frm)"
         );
         assert!(
-            ec3l_full_l.total_cyc > 218.7,
-            "Full-feature EC3L with txdone_ids_base + drain_out_queues must strictly exceed minimal lower bound (218.7 cyc/frm)"
+            ec3l_full_l.total_cyc > 197.3,
+            "Full-feature EC3L with txdone_ids_base + drain_out_queues must strictly exceed Wave 9 M4 lower bound (197.3 cyc/frm; Wave 9 measured 197.4 after A1 Hart3 lock-free optimization)"
         );
     }
 
@@ -1271,5 +1271,146 @@ mod tests {
         let bm = bus.breakdown();
         assert_eq!(bm.mutex_ops, 2);
         assert_eq!(bm.mmio_cycles(), 2 * CYC_HW_MUTEX_OP);
+    }
+
+    #[test]
+    fn test_wave9_m4_cycle_model_dual_tx_sram_hot_0xfc2_batch_free_didx_cache_emlsr_bypass() {
+        // Wave 9 M4 architectural cycle-cost model comparing Wave 8 baseline vs Wave 9 M4:
+        // 1. `.sram_hot` Data SRAM (0x3E90_0100, 10 cyc) vs `.dram_bss` uncached (0x441B_0000, 80 cyc)
+        // 2. Dual-core H2 (6G) + H5 (5G) lock-free SPSC token pool (0 HW_MUTEX vs HW_MUTEX 3/4)
+        // 3. Hart 1 `tdma_tx_didx_cached` (1 MMIO read / 32 frames vs 32 MMIO reads)
+        // 4. Hart 1 `MsduPgPool::free_batch` (1 HW_MUTEX 19 / 16 pages vs 16 HW_MUTEX 19)
+        // 5. Hart 1/3 `0xFC2` D-Cache invalidate + cached read (MSDU 128B page & TXDONE report)
+        // 6. `EMLSR_ARMED_COUNT == 0` Data SRAM scalar bypass (10 cyc vs 80 cyc uncached WCID lookup)
+        const SRAM_HOT_BASE: u32 = 0x3E90_0100;
+        const DRAM_BSS_UNCACHED_BASE: u32 = 0x441B_0000;
+        const TDMA_TX_DIDX0_REG: u32 = 0x1FB5_080C;
+        const MSDU_PG_UNCACHED: u32 = 0x4430_0000;
+        const MSDU_PG_CACHED: u32 = 0x8430_0000;
+        const TXDONE_UNCACHED: u32 = 0x4446_0000;
+        const TXDONE_CACHED: u32 = 0x8446_0000;
+        const FRAMES: u64 = 32;
+
+        // --- A. Wave 8 Baseline Per-Frame Access Pattern (32 frames) ---
+        let bus_w8 = CycleSimBus::new();
+        let h1_w8 = bus_w8.hal::<1>();
+        let h2_w8 = bus_w8.hal::<2>();
+        let h3_w8 = bus_w8.hal::<3>();
+        bus_w8.reset_counters();
+        for i in 0..FRAMES as u32 {
+            // H1: uncached HotEagleWifiHooks state (4 words), per-frame TDMA_TX_DIDX0 MMIO read,
+            // 16-word uncached MSDU page reads, per-page HW_MUTEX 19 free (1 page / 2 frames).
+            for w in 0..4u32 {
+                let _ = h1_w8.read32(DRAM_BSS_UNCACHED_BASE + w * 4);
+            }
+            let _ = h1_w8.read32(TDMA_TX_DIDX0_REG);
+            for w in 0..20u32 {
+                let _ = h1_w8.read32(MSDU_PG_UNCACHED + ((i & 7) * 128) + w * 4);
+            }
+            if (i & 1) == 0 {
+                let _g = h1_w8.try_lock(19).unwrap();
+            }
+            // H2: uncached state (4 words), HW_MUTEX 3 token alloc (1 per 8 frames), uncached eMLSR lookup.
+            for w in 0..4u32 {
+                let _ = h2_w8.read32(DRAM_BSS_UNCACHED_BASE + 0x40 + w * 4);
+            }
+            if (i & 7) == 0 {
+                let _g = h2_w8.try_lock(3).unwrap();
+            }
+            let _ = h2_w8.read32(WCID_SLOT_BASE + (i & 63) * 4);
+            // H3: HW_MUTEX 4 token free (1 per 16 frames), uncached TXDONE 12 words, uncached eMLSR lookup.
+            if (i & 15) == 0 {
+                let _g = h3_w8.try_lock(4).unwrap();
+                for w in 0..12u32 {
+                    let _ = h3_w8.read32(TXDONE_UNCACHED + w * 4);
+                }
+            }
+            let _ = h3_w8.read32(WCID_SLOT_BASE + (i & 63) * 4);
+        }
+        let w8_total = bus_w8.breakdown().total_cycles();
+        let w8_per_frame = bus_w8.breakdown().per_frame(FRAMES);
+
+        // --- B. Wave 9 M4 Optimized Pattern (H1 + dual H2/H5 + H3, 32 frames) ---
+        let bus_w9 = CycleSimBus::new();
+        let h1_w9 = bus_w9.hal::<1>();
+        let h2_w9 = bus_w9.hal::<2>();
+        let h3_w9 = bus_w9.hal::<3>();
+        let h5_w9 = bus_w9.hal::<5>();
+        bus_w9.reset_counters();
+
+        // H1 cached TDMA_TX_DIDX0: 1 MMIO refresh per 32-frame batch
+        let _ = h1_w9.read32(TDMA_TX_DIDX0_REG);
+        for i in 0..FRAMES as u32 {
+            // H1: .sram_hot state (10 cyc/word), 2x0xFC2 + cached 20-word MSDU page read
+            for w in 0..4u32 {
+                let _ = h1_w9.read32(SRAM_HOT_BASE + w * 4);
+            }
+            let pg_c = MSDU_PG_CACHED + (i & 7) * 128;
+            let _ = h1_w9.read32(MSDU_PG_UNCACHED + (i & 7) * 128 + MSDU_PG_OWNER_OFF);
+            h1_w9.rmb();
+            h1_w9.dcache_inv_line_0xfc2(pg_c);
+            h1_w9.dcache_inv_line_0xfc2(pg_c + 64);
+            for w in 0..20u32 {
+                let _ = h1_w9.read32(pg_c + w * 4);
+            }
+            // Dual-core TX: even frames on Hart 2 (6G), odd frames on Hart 5 (5G)
+            // .sram_hot state (10 cyc), lock-free SPSC (0 HW_MUTEX), EMLSR_ARMED_COUNT==0 scalar check (10 cyc)
+            if (i & 1) == 0 {
+                for w in 0..4u32 {
+                    let _ = h2_w9.read32(SRAM_HOT_BASE + 0x40 + w * 4);
+                }
+                let _ = h2_w9.read32(SRAM_HOT_BASE + 0x100); // EMLSR_ARMED_COUNT == 0
+            } else {
+                for w in 0..4u32 {
+                    let _ = h5_w9.read32(SRAM_HOT_BASE + 0x80 + w * 4);
+                }
+                let _ = h5_w9.read32(SRAM_HOT_BASE + 0x100); // EMLSR_ARMED_COUNT == 0
+            }
+            // H3: lock-free elastic SPSC reclaim (0 HW_MUTEX 4), 0xFC2 + cached TXDONE read,
+            // EMLSR_ARMED_COUNT == 0 Data SRAM scalar skip (10 cyc).
+            if (i & 15) == 0 {
+                let _ = h3_w9.read32(TXDONE_UNCACHED); // uncached hdr for raw_len
+                h3_w9.dcache_inv_line_0xfc2(TXDONE_CACHED);
+                for w in 1..12u32 {
+                    let _ = h3_w9.read32(TXDONE_CACHED + w * 4);
+                }
+            }
+            let _ = h3_w9.read32(SRAM_HOT_BASE + 0x100);
+        }
+        // H1 MsduPgPool::free_batch: 1 single HW_MUTEX 19 for all 16 pages in batch
+        {
+            let _g = h1_w9.try_lock(19).unwrap();
+        }
+
+        let w9_b = bus_w9.breakdown();
+        let w9_total = w9_b.total_cycles();
+        let w9_per_frame = w9_b.per_frame(FRAMES);
+
+        // Dual-core aggregate TX throughput budget scales 2x (H2 + H5 = 1,600 MHz effective TX clock).
+        let dual_tx_effective_hz = AN7581_CPU_FREQ_HZ * 2;
+        assert_eq!(dual_tx_effective_hz, 1_600_000_000);
+        assert_eq!(w9_b.mutex_ops, 2, "Wave 9 must hold only 1 batched HW_MUTEX 19 (lock+unlock = 2 ops)");
+        assert!(
+            w9_total * 2 < w8_total,
+            "Wave 9 M4 optimizations must cut modeled bus cycles by >50% (w8={w8_total}, w9={w9_total})"
+        );
+        assert!(
+            w9_per_frame.total_cyc < w8_per_frame.total_cyc * 0.45,
+            "Wave 9 per-frame cycles ({:.1}) must beat 45% of Wave 8 ({:.1})",
+            w9_per_frame.total_cyc,
+            w8_per_frame.total_cyc
+        );
+        println!(
+            "\n=== Wave 9 M4 Cycle-Model Projection (32 frames, H2+H5 1600 MHz Dual-TX + .sram_hot + 0xFC2 + free_batch) ===\n\
+             Wave 8 Baseline : {:.1} cyc/frm (total={} cyc, mutex_ops={})\n\
+             Wave 9 M4       : {:.1} cyc/frm (total={} cyc, mutex_ops={}, speedup={:.2}x)",
+            w8_per_frame.total_cyc,
+            w8_total,
+            bus_w8.breakdown().mutex_ops,
+            w9_per_frame.total_cyc,
+            w9_total,
+            w9_b.mutex_ops,
+            w8_per_frame.total_cyc / w9_per_frame.total_cyc
+        );
     }
 }

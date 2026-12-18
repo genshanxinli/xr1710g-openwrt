@@ -5,9 +5,14 @@
 //! and `npu-sram`.
 
 use npu_sram::{
-    align_up_32, buffer_sram_block_size, BufferSramRegion, BUFFER_SRAM_BASE, BUFFER_SRAM_SIZE,
-    BUFFER_SRAM_TAIL_140_OFF, BUFFER_SRAM_TAIL_41_OFF, EAGLE_BUFFER_SRAM_BLOCKS,
+    align_up_32, buffer_sram_block_size, buffer_sram_total_aligned, BufferSramRegion,
+    BUFFER_SRAM_BASE, BUFFER_SRAM_SIZE, BUFFER_SRAM_TAIL_140_OFF, BUFFER_SRAM_TAIL_41_OFF,
+    EAGLE_BUFFER_SRAM_BLOCKS,
 };
+
+/// Live Buffer SRAM allocation telemetry exported for Hart 0 `ndbg` reporting.
+pub const BUFFER_SRAM_ALLOC_COUNT: u32 = EAGLE_BUFFER_SRAM_BLOCKS.len() as u32;
+pub const BUFFER_SRAM_USED_BYTES: u32 = buffer_sram_total_aligned(&EAGLE_BUFFER_SRAM_BLOCKS);
 
 /// AN7581 PCIe 0/1/2 inbound window registers (`ClankerNPU/npu_regs.h:112-117`).
 pub const PCIE0_WIN_BASE: u32 = 0x1FC0_8030;
@@ -21,6 +26,7 @@ pub const PCIE2_WIN_END: u32 = 0x1FC4_8034;
 pub const TDMA_TX_RING0_BASE: u32 = 0x1FB5_0800;
 pub const TDMA_TX_RING0_CFG: u32 = 0x1FB5_0804;
 pub const TDMA_TX_RING0_IDX: u32 = 0x1FB5_0808;
+pub const TDMA_TX_RING0_DIDX: u32 = 0x1FB5_080C;
 pub const TDMA_GLB_CFG: u32 = 0x1FB5_0A04;
 pub const TDMA_INT_CFG0: u32 = 0x1FB5_0A28;
 pub const TDMA_INT_CFG1: u32 = 0x1FB5_0A2C;
@@ -249,12 +255,19 @@ const _: () = {
     assert!(TDMA_TX_RING0_DESCS * 32 == 0x10000);
     assert!(m.rx_bufid_pool_base >= BUFFER_SRAM_BASE && m.rx_bufid_pool_base < end);
     // Disjointness & L1 SER clear-span proofs:
-    // - normal token pool (12 B header + 8,192 x u16 = 0x400C B) fits block type 18 (0x4020 B)
-    //   and does not touch the ICV table,
+    // - Wave 9 elastic SPSC TX token pool (`32 + 1024 + 1024 + 14336 == 0x4020 B`,
+    //   512 Q0 + 512 Q1 + 7,168 H3_CENTRAL = 8,192 tokens) fits block type 18 (0x4020 B)
+    //   with 0-SRAM delta and does not touch the ICV table,
     // - type 31 jumbo stack is retired (`sram_block_addr(31) == 0`),
     // - TX staging rings (type 16/17) hold 512 x 16 B = 0x2000 B each without overlapping,
     // - TX buf_state (type 28) holds 8,192 x u16 = 0x4000 B without touching MSDU PG bitmap.
-    assert!(m.tx_token_pool_base + 12 + EAGLE_TX_TOKEN_SRAM_SLOTS * 2 <= m.tx_token_pool_base + 0x4020);
+    assert!(32 + 1024 + 1024 + 14336 == 0x4020);
+    assert!(
+        32 + npu_eagle_wifi::TX_Q_SLOTS * 2
+            + npu_eagle_wifi::TX_Q_SLOTS * 2
+            + npu_eagle_wifi::TX_CENTRAL_SLOTS * 2
+            == 0x4020
+    );
     assert!(m.tx_token_pool_base + 0x4020 <= m.icv_err_table);
     assert!(m.tx_jumbo_stack_base == 0);
     assert!(m.tx_stage_base[0] + 512 * 16 <= m.tx_stage_base[1]);

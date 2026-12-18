@@ -1,0 +1,310 @@
+From: XR1710G Wave 9 Agent 3 <wave9-agent3@xr1710g.local>
+Subject: [PATCH] wifi: mt76: mt7996: Plan 2 MLO/eMLSR/PCIe2/MRRS fixes
+
+Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
+- mt7996/main.c: In mt7996_net_fill_forward_path(), when sta->mlo and deflink
+  is on MT_BAND0 (2.4G) or npu_emlsr_degraded is set, automatically switch to a
+  healthy MT_BAND2/MT_BAND1 seclink (or return -ENODEV for host SW TX fallback).
+  Disable obsolete npu_bypass_5g_with_6g under Plan 2 (dev->hif2 && is_mt7996).
+- mt7996/npu.c: Guard mt7996_npu_emlsr_ba_work() against MT76_RESET /
+  MT76_MCU_RESET / hw_full_reset, skip 2.4G (MT_BAND0) links, and stop setting
+  broken MT7996_NPU_EM_REQUEST_REROUTE (single-authority host link switch).
+- mt7996/dma.c: Restore PCIe2 Gen2x1 AXI read outstanding limit (0x1) by
+  removing the Plan 2 skip condition, and restore 2.4G host DMA ring 21 depth
+  to MT7996_TX_RING_SIZE (2048).
+- mt7996/pci.c: Add configurable pcie0_mrrs module param (default 2048, valid
+  0/512/1024/2048/4096) applied via pcie_set_readrq() on PCIe0 (!hif2) during
+  probe and slot_reset without touching RC MPS=128B.
+
+---
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1720,6 +1720,12 @@
+  */
+ static bool mt7996_npu_bypass_5g_active(struct mt7996_dev *dev)
+ {
++	/* Under Plan 2 (dual-HIF MT7996), 5 GHz (WDMA1) and 6 GHz (WDMA0)
++	 * use separate WDMA channels so the legacy 5 GHz bypass is obsolete.
++	 */
++	if (dev->hif2 && is_mt7996(&dev->mt76))
++		return false;
++
+ 	return READ_ONCE(npu_bypass_5g_with_6g) && READ_ONCE(dev->npu_bypass_5g);
+ }
+ 
+@@ -1768,6 +1774,9 @@
+ {
+ 	bool bypass;
+ 
++	if (dev->hif2 && is_mt7996(&dev->mt76))
++		return;
++
+ 	if (!READ_ONCE(npu_bypass_5g_with_6g))
+ 		return;
+ 
+@@ -3566,6 +3575,7 @@
+ 	struct mt7996_sta_link *msta_link;
+ 	struct mt7996_vif_link *link;
+ 	struct mtk_wed_device *wed;
++	bool plan2_npu;
+ 
+ 	link = mt7996_vif_link(dev, vif, msta->deflink_id);
+ 	if (!link)
+@@ -3578,6 +3588,75 @@
+ 	if (!msta_link->wcid.sta || msta_link->wcid.idx > MT7996_WTBL_STA)
+ 		return -EIO;
+ 
++	plan2_npu = dev->hif2 && is_mt7996(&dev->mt76) &&
++		    mt76_npu_device_active(&dev->mt76);
++
++	if (sta->mlo && plan2_npu &&
++	    (msta_link->wcid.phy_idx == MT_BAND0 ||
++	     READ_ONCE(msta_link->npu_emlsr_degraded))) {
++		struct mt7996_sta_link *best_sta = NULL;
++		struct mt7996_vif_link *best_vif = NULL;
++		unsigned long valid = sta->valid_links;
++		u8 sec_id = READ_ONCE(msta->seclink_id);
++		unsigned int link_id;
++
++		if (sec_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++		    sec_id != msta->deflink_id) {
++			struct mt7996_sta_link *cand_sta;
++			struct mt7996_vif_link *cand_vif;
++
++			cand_sta = mt7996_sta_link(msta, sec_id);
++			cand_vif = mt7996_vif_link(dev, vif, sec_id);
++			if (cand_sta && cand_vif &&
++			    cand_sta->wcid.sta /* bit-field */ &&
++			    READ_ONCE(cand_sta->wcid.link_valid) &&
++			    READ_ONCE(cand_sta->wcid.idx) <= MT7996_WTBL_STA &&
++			    !READ_ONCE(cand_sta->npu_emlsr_degraded) &&
++			    (cand_sta->wcid.phy_idx == MT_BAND2 ||
++			     cand_sta->wcid.phy_idx == MT_BAND1 /* bit-field */)) {
++				best_sta = cand_sta;
++				best_vif = cand_vif;
++			}
++		}
++
++		if (!best_sta) {
++			for_each_set_bit(link_id, &valid,
++					 IEEE80211_MLD_MAX_NUM_LINKS) {
++				struct mt7996_sta_link *cand_sta;
++				struct mt7996_vif_link *cand_vif;
++				u8 cand_phy;
++
++				if (link_id == msta->deflink_id)
++					continue;
++				cand_sta = mt7996_sta_link(msta, link_id);
++				cand_vif = mt7996_vif_link(dev, vif, link_id);
++				if (!cand_sta || !cand_vif ||
++				    !cand_sta->wcid.sta /* bit-field */ ||
++				    !READ_ONCE(cand_sta->wcid.link_valid) ||
++				    READ_ONCE(cand_sta->wcid.idx) > MT7996_WTBL_STA ||
++				    READ_ONCE(cand_sta->npu_emlsr_degraded))
++					continue;
++				cand_phy = cand_sta->wcid.phy_idx; /* bit-field */
++				if (cand_phy == MT_BAND2) {
++					best_sta = cand_sta;
++					best_vif = cand_vif;
++					break;
++				}
++				if (cand_phy == MT_BAND1 &&
++				    !best_sta) {
++					best_sta = cand_sta;
++					best_vif = cand_vif;
++				}
++			}
++		}
++
++		if (!best_sta)
++			return -ENODEV;
++
++		msta_link = best_sta;
++		link = best_vif;
++	}
++
+ 	wed = mt7996_sta_wed(dev, msta_link);
+ 
+ 	if (!mtk_wed_device_active(wed) &&
+@@ -3587,11 +3666,12 @@
+ 	/* Plan 2: 2.4 GHz leaves the NPU/PPE flowtable path and uses plain
+ 	 * Host DMA (Ring 21), so no flow can be offloaded for this band.
+ 	 */
+-	if (dev->hif2 && is_mt7996(&dev->mt76) &&
+-	    mt76_npu_device_active(&dev->mt76) &&
+-	    msta_link->wcid.phy_idx == MT_BAND0)
++	if (plan2_npu && msta_link->wcid.phy_idx == MT_BAND0)
+ 		return -EOPNOTSUPP;
+ 
++	if (plan2_npu && READ_ONCE(msta_link->npu_emlsr_degraded))
++		return -ENODEV;
++
+ 	if (!mtk_wed_device_active(wed) &&
+ 	    mt7996_npu_bypass_5g_active(dev) &&
+ 	    msta_link->wcid.phy_idx == MT_BAND1)
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -951,6 +951,16 @@
+ 	if (!mt76_npu_device_active(&dev->mt76))
+ 		return;
+ 
++	if (test_bit(MT76_RESET, &dev->mphy.state) ||
++	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++	    READ_ONCE(dev->recovery.hw_full_reset)) {
++		if (READ_ONCE(dev->npu_emlsr_registered))
++			queue_delayed_work(system_percpu_wq,
++					   &dev->npu_emlsr_ba_work,
++					   msecs_to_jiffies(MT7996_NPU_EMLSR_POLL_MS));
++		return;
++	}
++
+ 	while (idx < MT7996_WTBL_STA) {
+ 		struct mt7996_npu_emlsr_upd upd[16];
+ 		unsigned int count = 0, i;
+@@ -986,7 +996,7 @@
+ 
+ 			wcid = rcu_dereference(dev->mt76.wcid[idx]);
+ 			if (!wcid || !wcid->sta || !wcid->link_valid ||
+-			    wcid->idx != idx)
++			    wcid->idx != idx || wcid->phy_idx == MT_BAND0)
+ 				continue;
+ 
+ 			sta = wcid_to_sta(wcid);
+@@ -1070,8 +1080,10 @@
+ 			if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
+ 			    wcid->sta_disabled)
+ 				ctl |= MT7996_NPU_EM_EXPECT_PAUSE;
+-			if (READ_ONCE(msta_link->npu_emlsr_degraded))
+-				ctl |= MT7996_NPU_EM_REQUEST_REROUTE;
++			/* Host mt7996_net_fill_forward_path() is the single
++			 * authority for Plan 2 link selection; never set
++			 * MT7996_NPU_EM_REQUEST_REROUTE here.
++			 */
+ 
+ 			upd[count].wcid = wcid->idx;
+ 			upd[count].meta = meta;
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -528,32 +528,29 @@
+ 		mt76_rmw(dev, MT_WFDMA_AXI_R2A_CTRL,
+ 			 MT_WFDMA_AXI_R2A_CTRL_OUTSTAND_MASK, 0x14);
+ 
+-		if (!is_mt7996(&dev->mt76) ||
+-		    !mt76_npu_device_active(&dev->mt76)) {
+-			if (dev->hif2->speed < PCIE_SPEED_5_0GT ||
+-			    (dev->hif2->speed == PCIE_SPEED_5_0GT &&
+-			     dev->hif2->width < PCIE_LNK_X2)) {
+-				mt76_rmw(dev,
+-					 WF_WFDMA0_GLO_CFG_EXT0 + hif1_ofs,
+-					 WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
+-					 FIELD_PREP(WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
+-						    0x1));
+-				mt76_rmw(dev, MT_WFDMA_AXI_R2A_CTRL2,
+-					 MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
+-					 FIELD_PREP(MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
+-						    0x1));
+-			} else if (dev->hif2->speed < PCIE_SPEED_8_0GT ||
+-				   (dev->hif2->speed == PCIE_SPEED_8_0GT &&
+-				    dev->hif2->width < PCIE_LNK_X2)) {
+-				mt76_rmw(dev, WF_WFDMA0_GLO_CFG_EXT0 + hif1_ofs,
+-					 WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
+-					 FIELD_PREP(WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
+-						    0x2));
+-				mt76_rmw(dev, MT_WFDMA_AXI_R2A_CTRL2,
+-					 MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
+-					 FIELD_PREP(MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
+-						    0x2));
+-			}
++		if (dev->hif2->speed < PCIE_SPEED_5_0GT ||
++		    (dev->hif2->speed == PCIE_SPEED_5_0GT &&
++		     dev->hif2->width < PCIE_LNK_X2)) {
++			mt76_rmw(dev,
++				 WF_WFDMA0_GLO_CFG_EXT0 + hif1_ofs,
++				 WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
++				 FIELD_PREP(WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
++					    0x1));
++			mt76_rmw(dev, MT_WFDMA_AXI_R2A_CTRL2,
++				 MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
++				 FIELD_PREP(MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
++					    0x1));
++		} else if (dev->hif2->speed < PCIE_SPEED_8_0GT ||
++			   (dev->hif2->speed == PCIE_SPEED_8_0GT &&
++			    dev->hif2->width < PCIE_LNK_X2)) {
++			mt76_rmw(dev, WF_WFDMA0_GLO_CFG_EXT0 + hif1_ofs,
++				 WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
++				 FIELD_PREP(WF_WFDMA0_GLO_CFG_EXT0_OUTSTAND_MASK,
++					    0x2));
++			mt76_rmw(dev, MT_WFDMA_AXI_R2A_CTRL2,
++				 MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
++				 FIELD_PREP(MT_WFDMA_AXI_R2A_CTRL2_OUTSTAND_MASK,
++					    0x2));
+ 		}
+ 
+ 		/* WFDMA rx threshold */
+@@ -750,7 +747,9 @@
+ 	/* init tx queue */
+ 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76))
+ 		ret = mt7996_init_tx_queues(&dev->phy, MT_TXQ_ID(0),
+-					    mt7996_tx_ring_size(MT7996_NPU_TX_RING_SIZE),
++					    mt7996_tx_ring_size(dev->hif2 ?
++								MT7996_TX_RING_SIZE :
++								MT7996_NPU_TX_RING_SIZE),
+ 					    MT_TXQ_RING_BASE(0) + hif1_ofs,
+ 					    wed);
+ 	else
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -17,6 +17,36 @@
+ static DEFINE_SPINLOCK(hif_lock);
+ static u32 hif_idx;
+ 
++static unsigned int pcie0_mrrs = 2048;
++module_param(pcie0_mrrs, uint, 0644);
++MODULE_PARM_DESC(pcie0_mrrs,
++		 "PCIe0 primary endpoint Max Read Request Size in bytes (0=skip, 512/1024/2048/4096, default=2048)");
++
++static void mt7996_pci_apply_pcie0_mrrs(struct pci_dev *pdev)
++{
++	unsigned int mrrs = READ_ONCE(pcie0_mrrs);
++	int ret;
++
++	if (!mrrs)
++		return;
++
++	if (mrrs != 512 && mrrs != 1024 && mrrs != 2048 && mrrs != 4096) {
++		dev_warn_once(&pdev->dev,
++			      "ignoring invalid pcie0_mrrs=%u (valid: 0/512/1024/2048/4096)\n",
++			      mrrs);
++		return;
++	}
++
++	/* Adjust only the endpoint MRRS on PCIe0; never modify RC MPS=128B. */
++	ret = pcie_set_readrq(pdev, mrrs);
++	if (ret)
++		dev_warn(&pdev->dev,
++			 "failed to set PCIe0 MRRS to %u bytes: %d\n",
++			 mrrs, ret);
++	else
++		dev_info(&pdev->dev, "PCIe0 MRRS set to %u bytes\n", mrrs);
++}
++
+ static const struct pci_device_id mt7996_pci_device_table[] = {
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, MT7996_DEVICE_ID) },
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, MT7992_DEVICE_ID) },
+@@ -139,6 +169,8 @@
+ 	    id->device == MT7990_DEVICE_ID_2)
+ 		return mt7996_pci_hif2_probe(pdev);
+ 
++	mt7996_pci_apply_pcie0_mrrs(pdev);
++
+ 	dev = mt7996_mmio_probe(&pdev->dev, pcim_iomap_table(pdev)[0],
+ 				id->device);
+ 	if (IS_ERR(dev))
+@@ -449,6 +481,7 @@
+ 	}
+ 
+ 	pci_set_master(pdev);
++	mt7996_pci_apply_pcie0_mrrs(pdev);
+ 
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);

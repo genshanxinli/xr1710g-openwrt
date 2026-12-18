@@ -124,7 +124,6 @@ define Device/gemtek_xr1710g-ubi
 		    kmod-hwmon-nct7802 kmod-mt7996-firmware kmod-nft-fullcone \
 		    rtl826x-firmware dumpimage procd-seccomp \
 		    kmod-nft-bridge kmod-tls kmod-crypto-chacha20poly1305 \
-		    kmod-crypto-hw-eip93 \
 		    kmod-sched-cake kmod-sched-dualpi2 kmod-sched-ets kmod-sched-bpf \
 		    kmod-sched-ctinfo kmod-sched-act-police kmod-sched-flower \
 		    kmod-ifb qosify tc-bpf -tc-tiny \

@@ -129,6 +129,24 @@ pub const DATA_SRAM_SIZE: u32 = 0x0000_8000; // 32 KiB
 pub const DATA_SRAM_ALIAS_BASE: u32 = 0x3E90_8000;
 
 pub const DATA_SRAM_GLOBALS_LIMIT: u32 = 0x3E90_4000; // __bss_end < 0x3E904000
+/// Wave 9 `.sram_hot` partition bounds inside low Data SRAM (`0x3E90_00E0..0x3E90_3800`).
+pub const DATA_SRAM_HOT_MIN_BASE: u32 = 0x3E90_00E0;
+pub const DATA_SRAM_HOT_MAX_END: u32 = 0x3E90_3800;
+pub const DATA_SRAM_HOT_BUDGET: u32 = 12 * 1024; // 12,288 B
+
+const _: () = {
+    assert!(DATA_SRAM_HOT_MIN_BASE >= DATA_SRAM_BASE);
+    assert!(DATA_SRAM_HOT_MAX_END <= DATA_SRAM_GLOBALS_LIMIT);
+    assert!(DATA_SRAM_HOT_MIN_BASE + DATA_SRAM_HOT_BUDGET <= DATA_SRAM_HOT_MAX_END);
+};
+
+/// Validate a linked `.sram_hot` span against the Wave 9 12 KiB Data SRAM hot budget.
+pub const fn verify_sram_hot_bounds(start: u32, end: u32) -> bool {
+    start >= DATA_SRAM_HOT_MIN_BASE
+        && end >= start
+        && end <= DATA_SRAM_HOT_MAX_END
+        && (end - start) <= DATA_SRAM_HOT_BUDGET
+}
 pub const OP_SCRATCH_BASE: u32 = 0x3E90_4000;
 pub const OP_SCRATCH_SIZE: u32 = 0x0000_2000;
 pub const OP_SCRATCH_END: u32 = OP_SCRATCH_BASE + OP_SCRATCH_SIZE;

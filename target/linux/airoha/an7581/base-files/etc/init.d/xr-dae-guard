@@ -8,6 +8,7 @@
 START=99
 USE_PROCD=1
 DAE_GUARD_BIN="${XR_DAE_GUARD_BIN:-/usr/sbin/npu-moonshot-dae-guard}"
+CONNTRACK_BIN="${XR_CONNTRACK_BIN:-conntrack}"
 STATE_DIR="${XR_DAE_STATE_DIR:-/var/run/xr-dae-guard}"
 DAE_CONFIG="${XR_DAE_CONFIG:-/etc/dae/config.dae}"
 LOG_TAG="xr-dae-guard"
@@ -17,8 +18,14 @@ dae_guard_enabled() {
 	[ "$(uci -q get firewall.@defaults[0].dae_guard 2>/dev/null || true)" = "1" ]
 }
 
+flush_conntrack_now() {
+	if command -v "$CONNTRACK_BIN" >/dev/null 2>&1; then
+		"$CONNTRACK_BIN" -F >/dev/null 2>&1 || true
+	fi
+}
+
 refresh_if_needed() {
-	local pids mtime sig last now last_run
+	local pids mtime sig last now
 
 	[ -x "$DAE_GUARD_BIN" ] || return 0
 	dae_guard_enabled || return 0
@@ -31,16 +38,13 @@ refresh_if_needed() {
 	last="$(cat "$STATE_DIR/signature" 2>/dev/null || true)"
 	[ "$sig" != "$last" ] || return 0
 	now="$(date +%s 2>/dev/null || echo 0)"
-	last_run="$(cat "$STATE_DIR/last_run" 2>/dev/null || echo 0)"
-	if [ "$now" -gt 0 ] && [ "$last_run" -gt 0 ] && \
-		[ $((now - last_run)) -lt 2 ]; then
-		return 0
-	fi
 	mkdir -p "$STATE_DIR" 2>/dev/null || true
 	printf '%s\n' "$sig" > "$STATE_DIR/signature" 2>/dev/null || true
 	printf '%s\n' "$now" > "$STATE_DIR/last_run" 2>/dev/null || true
+	# Close the stale-flow leak window immediately before fw4/guard refresh.
+	flush_conntrack_now
 	"$DAE_GUARD_BIN" refresh >/dev/null 2>&1 || true
-	logger -t "$LOG_TAG" "dae start/reload detected; conntrack flushed and fw4 refreshed" 2>/dev/null || true
+	logger -t "$LOG_TAG" "dae start/reload detected; conntrack flushed immediately and fw4 refreshed" 2>/dev/null || true
 }
 
 start_service() {
@@ -52,6 +56,6 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_raw_trigger "instance.update" 2500 /etc/init.d/xr-dae-guard reload
-	procd_add_raw_trigger "interface.*" 2500 /etc/init.d/xr-dae-guard reload
+	procd_add_raw_trigger "instance.update" 500 /etc/init.d/xr-dae-guard reload
+	procd_add_raw_trigger "interface.*" 500 /etc/init.d/xr-dae-guard reload
 }

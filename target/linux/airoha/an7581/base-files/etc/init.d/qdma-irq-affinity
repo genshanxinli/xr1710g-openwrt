@@ -4,7 +4,7 @@
 START=39
 
 QDMA_IRQ_NAME="${QDMA_IRQ_NAME:-airoha_eth}"
-OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-mt76-npu mt7996e-hif mt7996e 1fb70000.crypto 1fc00000.pcie 1fc40000.pcie}"
+OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-mt76-npu mt7996e-hif mt7996e airoha-soe 1fc00000.pcie 1fc40000.pcie}"
 CPU_ONLINE_FILE="${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
 PROC_INTERRUPTS="${PROC_INTERRUPTS:-/proc/interrupts}"
 SYS_PCI_DEVICES="${SYS_PCI_DEVICES:-/sys/bus/pci/devices}"
@@ -211,7 +211,7 @@ deterministic_cpu() {
 		1) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
 		esac
 		;;
-	1fb70000.crypto)
+	airoha-soe)
 		[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
 		;;
 	1fc00000.pcie)
@@ -238,10 +238,10 @@ deterministic_cpu() {
 		;;
 	airoha_eth)
 		case "${suffix#.}" in
-		1) [ "$ncpu" -ge 2 ] && { cpu_at 1; return 0; } ;;
+		1) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
 		2) [ "$ncpu" -ge 1 ] && { cpu_at 0; return 0; } ;;
 		3) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
-		5) [ "$ncpu" -ge 2 ] && { cpu_at 1; return 0; } ;;
+		5) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
 		6) [ "$ncpu" -ge 1 ] && { cpu_at 0; return 0; } ;;
 		7) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
 		esac
@@ -251,7 +251,8 @@ deterministic_cpu() {
 }
 
 main() {
-	local ncpu irq name suffix qdma cpu rc extra=0 first_shared=2 spare slot irqs
+	local ncpu irq name suffix qdma cpu rc extra=0 first_shared=2
+	local idx slot irqs fallback_idxs fallback_count fallback_pos
 
 	CPU_LIST=$(online_cpu_list | tr '\n' ' ')
 	ncpu=$(echo "$CPU_LIST" | wc -w)
@@ -270,8 +271,19 @@ main() {
 		pin_irq "$irq" "$(cpu_at "$qdma")"
 	done
 
-	spare=$((ncpu - first_shared))
-	[ "$spare" -gt 0 ] || spare=$ncpu
+	# Mirror Agent 5 `irq.rs`: CPU2 is reserved exclusively for
+	# `1fc00000.pcie`; exclude it from the round-robin fallback whenever at
+	# least three CPUs are online so unmatched IRQs never land on CPU2.
+	fallback_idxs=""
+	idx=0
+	while [ "$idx" -lt "$ncpu" ]; do
+		if [ "$ncpu" -lt 3 ] || [ "$idx" -ne 2 ]; then
+			fallback_idxs="$fallback_idxs $idx"
+		fi
+		idx=$((idx + 1))
+	done
+	fallback_idxs=${fallback_idxs# }
+	fallback_count=$(echo "$fallback_idxs" | wc -w)
 	echo "$irqs" | while read -r irq name suffix; do
 		if [ "$name" = "$QDMA_IRQ_NAME" ]; then
 			qdma=$(qdma_bank0 "${suffix#.}")
@@ -284,9 +296,9 @@ main() {
 			rc=$?
 			[ "$rc" -eq 2 ] && continue
 		fi
-		slot=$extra
-		[ "$((ncpu - first_shared))" -gt 0 ] && slot=$((first_shared + extra % spare))
-		cpu=$(cpu_at $((slot % ncpu)))
+		fallback_pos=$((extra % fallback_count))
+		slot=$(echo "$fallback_idxs" | cut -d' ' -f$((fallback_pos + 1)))
+		cpu=$(cpu_at "$slot")
 		pin_irq "$irq" "$cpu"
 		extra=$((extra + 1))
 	done

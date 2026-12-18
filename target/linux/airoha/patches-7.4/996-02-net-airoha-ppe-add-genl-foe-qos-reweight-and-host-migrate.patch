@@ -1,0 +1,890 @@
+From: XR1710G Wave 9 Agent 3 <wave9-agent3@xr1710g.local>
+Subject: [PATCH] net: airoha: ppe: add Generic Netlink FOE QoS reweight and host migrate
+
+Adds the Generic Netlink family "airoha_ppe" (v1, GENL_ADMIN_PERM on write
+commands) implementing Contract B for Wave 9 M4 AI QoS control plane:
+- AIROHA_PPE_CMD_REWEIGHT_BATCH (up to 32 entries per message): updates both
+  unbound software templates (e->hash == 0xffff, when F_INCLUDE_PENDING is set)
+  and bound hardware SRAM FOE entries (read-back 80 B to preserve live
+  BIND_TIMESTAMP, verify STATE_BIND + airoha_ppe_foe_compare_entry(), apply
+  4 safety guardrails, sync e->data, commit via airoha_ppe_foe_commit_sram_entry).
+- AIROHA_PPE_CMD_MIGRATE_HOST: migrates wired QDMA egress channel across
+  FLOW_TYPE_L4 and FLOW_TYPE_L2 -> e->l2_flows (FLOW_TYPE_L2_SUBFLOW) for a
+  target LAN host IP, skipping SOE/tunnel/CDM4/foe_stats_enabled entries.
+- AIROHA_PPE_CMD_GET_STATS: returns 48 B struct airoha_ppe_reweight_stats and
+  exposes the same 6 read-only atomic64 counters in /sys/kernel/debug/ppe/summary.
+
+Preserves full 16,384 SRAM FOE capacity (no CONFIG_NET_AIROHA_FLOW_STATS, no
+fictitious REG_PPE_CAH_CTRL, IB2_DSCP rewrite strictly opt-in via F_SET_DSCP
+preserving low 2-bit ECN).
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -810,6 +810,12 @@
+ 	atomic64_t refuse_vlan_v6;
+ 	atomic64_t refuse_l2_dual;
+ 	atomic64_t refuse_8021ad;
++	atomic64_t reweight_ok;
++	atomic64_t reweight_pending_ok;
++	atomic64_t reweight_miss;
++	atomic64_t reweight_err;
++	atomic64_t migrate_host_ok;
++	atomic64_t migrate_host_skipped;
+ 
+ 	struct dentry *debugfs_dir;
+ 	struct dentry *fe_debugfs_dir;
+@@ -1063,6 +1069,80 @@
+ void airoha_ppe_soe_bind_cancel(struct airoha_eth *eth,
+ 				struct airoha_soe_ppe_flow *flow);
+ 
++#define AIROHA_PPE_GENL_NAME		"airoha_ppe"
++#define AIROHA_PPE_GENL_VERSION		1
++#define AIROHA_PPE_REWEIGHT_MAX_BATCH	32
++#define AIROHA_PPE_MIGRATE_DEFAULT_MAX	64
++#define AIROHA_PPE_MIGRATE_MAX_ENTRIES	256
++
++#define AIROHA_PPE_EGRESS_ANY_WIRED	0
++#define AIROHA_PPE_EGRESS_WAN_QDMA1	2
++#define AIROHA_PPE_EGRESS_LAN2_QDMA0	4
++
++enum airoha_ppe_genl_cmd {
++	AIROHA_PPE_CMD_UNSPEC,
++	AIROHA_PPE_CMD_REWEIGHT_BATCH,
++	AIROHA_PPE_CMD_MIGRATE_HOST,
++	AIROHA_PPE_CMD_GET_STATS,
++	__AIROHA_PPE_CMD_MAX,
++};
++
++enum airoha_ppe_genl_attr {
++	AIROHA_PPE_ATTR_UNSPEC,
++	AIROHA_PPE_ATTR_FLOW_ENTRY,
++	AIROHA_PPE_ATTR_FLOW_LIST,
++	AIROHA_PPE_ATTR_HOST_REQ,
++	AIROHA_PPE_ATTR_STATS,
++	AIROHA_PPE_ATTR_APPLIED,
++	AIROHA_PPE_ATTR_MISSED,
++	__AIROHA_PPE_ATTR_MAX,
++};
++#define AIROHA_PPE_ATTR_MAX		(__AIROHA_PPE_ATTR_MAX - 1)
++
++#define AIROHA_PPE_RW_F_BIDIR		(1U << 0)
++#define AIROHA_PPE_RW_F_SET_CHAN	(1U << 1)
++#define AIROHA_PPE_RW_F_SET_DSCP	(1U << 2)
++#define AIROHA_PPE_RW_F_INCLUDE_PENDING	(1U << 3)
++
++struct airoha_ppe_reweight_req {
++	__u8 family;
++	__u8 proto;
++	__u8 qid;
++	__u8 chan;
++	__u8 dscp;
++	__u8 pad0;
++	__u16 flags;
++	__be16 sport;
++	__be16 dport;
++	__u32 reserved0;
++	__be32 saddr[4];
++	__be32 daddr[4];
++	__u32 reserved1[4];
++};
++static_assert(sizeof(struct airoha_ppe_reweight_req) == 64);
++
++struct airoha_ppe_migrate_host_req {
++	__u8 family;
++	__u8 target_chan;
++	__u8 egress_port;
++	__u8 pad0;
++	__u16 max_entries;
++	__u16 flags;
++	__be32 host_ip[4];
++	__u32 reserved[2];
++};
++static_assert(sizeof(struct airoha_ppe_migrate_host_req) == 32);
++
++struct airoha_ppe_reweight_stats {
++	__u64 reweight_ok;
++	__u64 reweight_pending_ok;
++	__u64 reweight_miss;
++	__u64 reweight_err;
++	__u64 migrate_host_ok;
++	__u64 migrate_host_skipped;
++};
++static_assert(sizeof(struct airoha_ppe_reweight_stats) == 48);
++
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+ #else
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -13,6 +13,7 @@
+ #include <linux/rhashtable.h>
+ #include <linux/vmalloc.h>
+ #include <net/dst_metadata.h>
++#include <net/genetlink.h>
+ #include <net/ipv6.h>
+ #include <net/pkt_cls.h>
+ #include <net/route.h>
+@@ -3745,6 +3746,707 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
++static struct airoha_ppe *airoha_ppe_genl_inst;
++static bool airoha_ppe_genl_registered;
++
++static bool airoha_ppe_foe_match_v4_tuple(const struct airoha_foe_ipv4_tuple *t,
++					  u32 sip, u32 dip, u16 sp, u16 dp,
++					  bool bidir)
++{
++	if (t->src_ip == sip && t->dest_ip == dip &&
++	    t->src_port == sp && t->dest_port == dp)
++		return true;
++
++	if (bidir && t->src_ip == dip && t->dest_ip == sip &&
++	    t->src_port == dp && t->dest_port == sp)
++		return true;
++
++	return false;
++}
++
++static bool airoha_ppe_foe_match_v6_addrs(const u32 a[4], const u32 b[4])
++{
++	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
++}
++
++static bool
++airoha_ppe_foe_match_reweight(const struct airoha_foe_entry *hwe,
++			      const struct airoha_ppe_reweight_req *req)
++{
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++	bool bidir = !!(req->flags & AIROHA_PPE_RW_F_BIDIR);
++	bool is_udp = !!(hwe->ib1 & AIROHA_FOE_IB1_BIND_UDP);
++
++	if (is_udp != (req->proto == IPPROTO_UDP))
++		return false;
++
++	if (req->family == AF_INET) {
++		u32 sip = be32_to_cpu(req->saddr[0]);
++		u32 dip = be32_to_cpu(req->daddr[0]);
++		u16 sp = be16_to_cpu(req->sport);
++		u16 dp = be16_to_cpu(req->dport);
++
++		switch (type) {
++		case PPE_PKT_TYPE_IPV4_HNAPT:
++			return airoha_ppe_foe_match_v4_tuple(&hwe->ipv4.orig_tuple,
++							     sip, dip, sp, dp,
++							     bidir) ||
++			       airoha_ppe_foe_match_v4_tuple(&hwe->ipv4.new_tuple,
++							     sip, dip, sp, dp,
++							     bidir);
++		case PPE_PKT_TYPE_IPV4_DSLITE:
++			return airoha_ppe_foe_match_v4_tuple(&hwe->dslite.ip4,
++							     sip, dip, sp, dp,
++							     bidir);
++		default:
++			return false;
++		}
++	}
++
++	if (req->family == AF_INET6) {
++		u32 sip[4], dip[4];
++		u16 sp = be16_to_cpu(req->sport);
++		u16 dp = be16_to_cpu(req->dport);
++		const u32 *h_sip, *h_dip;
++		u16 h_sp, h_dp;
++		int i;
++
++		for (i = 0; i < 4; i++) {
++			sip[i] = be32_to_cpu(req->saddr[i]);
++			dip[i] = be32_to_cpu(req->daddr[i]);
++		}
++
++		if (type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++			h_sip = hwe->ipv6.src_ip;
++			h_dip = hwe->ipv6.dest_ip;
++			h_sp = hwe->ipv6.src_port;
++			h_dp = hwe->ipv6.dest_port;
++		} else if (type == PPE_PKT_TYPE_IPV6_6RD) {
++			h_sip = hwe->ipv6_6rd.src_ip;
++			h_dip = hwe->ipv6_6rd.dest_ip;
++			h_sp = hwe->ipv6_6rd.src_port;
++			h_dp = hwe->ipv6_6rd.dest_port;
++		} else {
++			return false;
++		}
++
++		if (airoha_ppe_foe_match_v6_addrs(h_sip, sip) &&
++		    airoha_ppe_foe_match_v6_addrs(h_dip, dip) &&
++		    h_sp == sp && h_dp == dp)
++			return true;
++
++		if (bidir &&
++		    airoha_ppe_foe_match_v6_addrs(h_sip, dip) &&
++		    airoha_ppe_foe_match_v6_addrs(h_dip, sip) &&
++		    h_sp == dp && h_dp == sp)
++			return true;
++	}
++
++	return false;
++}
++
++static bool
++airoha_ppe_foe_match_host(const struct airoha_foe_entry *hwe,
++			  const struct airoha_ppe_migrate_host_req *req)
++{
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++
++	if (req->family == AF_INET) {
++		u32 ip = be32_to_cpu(req->host_ip[0]);
++
++		switch (type) {
++		case PPE_PKT_TYPE_IPV4_HNAPT:
++			return hwe->ipv4.orig_tuple.src_ip == ip ||
++			       hwe->ipv4.orig_tuple.dest_ip == ip ||
++			       hwe->ipv4.new_tuple.src_ip == ip ||
++			       hwe->ipv4.new_tuple.dest_ip == ip;
++		case PPE_PKT_TYPE_IPV4_ROUTE:
++			return hwe->ipv4.orig_tuple.src_ip == ip ||
++			       hwe->ipv4.orig_tuple.dest_ip == ip;
++		case PPE_PKT_TYPE_IPV4_DSLITE:
++			return hwe->dslite.ip4.src_ip == ip ||
++			       hwe->dslite.ip4.dest_ip == ip;
++		default:
++			return false;
++		}
++	}
++
++	if (req->family == AF_INET6) {
++		u32 ip[4];
++		int i;
++
++		for (i = 0; i < 4; i++)
++			ip[i] = be32_to_cpu(req->host_ip[i]);
++
++		if (type == PPE_PKT_TYPE_IPV6_ROUTE_3T ||
++		    type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
++			return airoha_ppe_foe_match_v6_addrs(hwe->ipv6.src_ip, ip) ||
++			       airoha_ppe_foe_match_v6_addrs(hwe->ipv6.dest_ip, ip);
++
++		if (type == PPE_PKT_TYPE_IPV6_6RD)
++			return airoha_ppe_foe_match_v6_addrs(hwe->ipv6_6rd.src_ip, ip) ||
++			       airoha_ppe_foe_match_v6_addrs(hwe->ipv6_6rd.dest_ip, ip);
++	}
++
++	return false;
++}
++
++static int
++airoha_ppe_foe_apply_qos(struct airoha_ppe *ppe, struct airoha_foe_entry *hwe,
++			 bool set_qid, u8 qid, bool set_chan, u8 chan,
++			 bool set_dscp, u8 dscp, bool wired_only,
++			 u8 egress_port_filter)
++{
++	struct airoha_foe_mac_info_common *l2;
++	u32 *data, *ib2, pse_port;
++
++	airoha_foe_entry_fields(hwe, &data, &ib2, &l2);
++
++	/* Guardrail 1: never modify SOE or tunnel entries. */
++	if (*data & AIROHA_FOE_TUNNEL)
++		return -EACCES;
++
++	pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2);
++
++	if (wired_only) {
++		if (READ_ONCE(ppe->foe_stats_enabled) ||
++		    pse_port == FE_PSE_PORT_CDM4 ||
++		    pse_port == FE_PSE_PORT_CDM3 ||
++		    pse_port == FE_PSE_PORT_PPE1 ||
++		    pse_port == FE_PSE_PORT_PPE2 ||
++		    pse_port == FE_PSE_PORT_DROP)
++			return -EACCES;
++		if (egress_port_filter == AIROHA_PPE_EGRESS_WAN_QDMA1 &&
++		    pse_port != FE_PSE_PORT_GDM2)
++			return -ENOENT;
++		if (egress_port_filter == AIROHA_PPE_EGRESS_LAN2_QDMA0 &&
++		    pse_port != FE_PSE_PORT_GDM4)
++			return -ENOENT;
++	}
++
++	if (pse_port == FE_PSE_PORT_CDM4) {
++		/* Guardrail 3: Wi-Fi CDM4 entries only update l2->etype
++		 * WDMA QoS; never touch qdata channel/qid bits.
++		 */
++		if (set_qid) {
++			l2->etype &= ~AIROHA_FOE_MAC_WDMA_QOS;
++			l2->etype |= FIELD_PREP(AIROHA_FOE_MAC_WDMA_QOS, qid);
++		}
++	} else {
++		if (pse_port == FE_PSE_PORT_CDM3 &&
++		    READ_ONCE(ppe->foe_stats_enabled))
++			return -EACCES;
++		if (set_qid) {
++			*data &= ~AIROHA_FOE_QID;
++			*data |= FIELD_PREP(AIROHA_FOE_QID, qid);
++		}
++		if (set_chan) {
++			*data &= ~AIROHA_FOE_CHANNEL;
++			*data |= FIELD_PREP(AIROHA_FOE_CHANNEL, chan);
++		}
++		*ib2 |= AIROHA_FOE_IB2_PSE_QOS;
++	}
++
++	/* Guardrail 4: IB2_DSCP rewrite is strictly opt-in and preserves
++	 * the low 2-bit ECN field.
++	 */
++	if (set_dscp) {
++		u8 old_dsfield = FIELD_GET(AIROHA_FOE_IB2_DSCP, *ib2);
++		u8 new_dsfield = ((dscp & 0x3f) << 2) | (old_dsfield & 0x3);
++
++		*ib2 &= ~AIROHA_FOE_IB2_DSCP;
++		*ib2 |= FIELD_PREP(AIROHA_FOE_IB2_DSCP, new_dsfield);
++	}
++
++	return 0;
++}
++
++/* Returns: 0 = bound entry updated, 1 = pending entry updated, <0 = skip/err. */
++static int
++airoha_ppe_genl_update_entry_locked(struct airoha_ppe *ppe,
++				    struct airoha_flow_table_entry *e,
++				    bool set_qid, u8 qid,
++				    bool set_chan, u8 chan,
++				    bool set_dscp, u8 dscp,
++				    bool include_pending, bool wired_only,
++				    u8 egress_port_filter)
++{
++	struct airoha_foe_mac_info_common *h_l2;
++	u32 *h_data, *h_ib2, orig_data, orig_ib2;
++	struct airoha_foe_entry *hwe;
++	u16 orig_etype;
++	int err;
++
++	lockdep_assert_held(&ppe_lock);
++
++	if (e->type == FLOW_TYPE_SOE_INPUT_OWNER ||
++	    e->soe_flow.sa || !list_empty(&e->soe_bind_node))
++		return -EACCES;
++
++	if (e->hash == 0xffff) {
++		if (!include_pending)
++			return -EAGAIN;
++
++		err = airoha_ppe_foe_apply_qos(ppe, &e->data, set_qid, qid,
++					       set_chan, chan, set_dscp, dscp,
++					       wired_only, egress_port_filter);
++		return err ? err : 1;
++	}
++
++	hwe = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++	if (!hwe)
++		return -EIO;
++
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) !=
++	    AIROHA_FOE_STATE_BIND ||
++	    ((hwe->ib1 ^ e->data.ib1) & AIROHA_FOE_IB1_BIND_PACKET_TYPE) ||
++	    !airoha_ppe_foe_compare_entry(e, hwe))
++		return -EAGAIN;
++
++	airoha_foe_entry_fields(hwe, &h_data, &h_ib2, &h_l2);
++	orig_data = *h_data;
++	orig_ib2 = *h_ib2;
++	orig_etype = h_l2->etype;
++
++	err = airoha_ppe_foe_apply_qos(ppe, hwe, set_qid, qid,
++				       set_chan, chan, set_dscp, dscp,
++				       wired_only, egress_port_filter);
++	if (err)
++		return err;
++
++	if (e->hash < airoha_ppe_get_total_sram_num_entries(ppe)) {
++		wmb();
++		err = airoha_ppe_foe_commit_sram_entry(ppe, e->hash);
++		if (err) {
++			*h_data = orig_data;
++			*h_ib2 = orig_ib2;
++			h_l2->etype = orig_etype;
++			wmb();
++			return -EIO;
++		}
++	} else {
++		dma_wmb();
++	}
++
++	airoha_ppe_foe_apply_qos(ppe, &e->data, set_qid, qid,
++				 set_chan, chan, set_dscp, dscp,
++				 wired_only, egress_port_filter);
++	return 0;
++}
++
++static const struct nla_policy airoha_ppe_genl_policy[AIROHA_PPE_ATTR_MAX + 1] = {
++	[AIROHA_PPE_ATTR_FLOW_ENTRY] =
++		NLA_POLICY_EXACT_LEN(sizeof(struct airoha_ppe_reweight_req)),
++	[AIROHA_PPE_ATTR_FLOW_LIST] = { .type = NLA_NESTED },
++	[AIROHA_PPE_ATTR_HOST_REQ] =
++		NLA_POLICY_EXACT_LEN(sizeof(struct airoha_ppe_migrate_host_req)),
++	[AIROHA_PPE_ATTR_STATS] =
++		NLA_POLICY_EXACT_LEN(sizeof(struct airoha_ppe_reweight_stats)),
++	[AIROHA_PPE_ATTR_APPLIED] = { .type = NLA_U32 },
++	[AIROHA_PPE_ATTR_MISSED] = { .type = NLA_U32 },
++};
++
++static struct genl_family airoha_ppe_genl_family;
++
++static int airoha_ppe_genl_reply_counts(struct genl_info *info, u8 cmd,
++					u32 applied, u32 missed)
++{
++	struct sk_buff *msg;
++	void *hdr;
++
++	msg = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
++	if (!msg)
++		return -ENOMEM;
++
++	hdr = genlmsg_put_reply(msg, info, &airoha_ppe_genl_family, 0, cmd);
++	if (!hdr) {
++		nlmsg_free(msg);
++		return -EMSGSIZE;
++	}
++
++	if (nla_put_u32(msg, AIROHA_PPE_ATTR_APPLIED, applied) ||
++	    nla_put_u32(msg, AIROHA_PPE_ATTR_MISSED, missed)) {
++		nlmsg_free(msg);
++		return -EMSGSIZE;
++	}
++
++	genlmsg_end(msg, hdr);
++	return genlmsg_reply(msg, info);
++}
++
++static int airoha_ppe_genl_validate_reweight(const struct airoha_ppe_reweight_req *req)
++{
++	const u16 valid_flags = AIROHA_PPE_RW_F_BIDIR |
++				AIROHA_PPE_RW_F_SET_CHAN |
++				AIROHA_PPE_RW_F_SET_DSCP |
++				AIROHA_PPE_RW_F_INCLUDE_PENDING;
++
++	if (req->family != AF_INET && req->family != AF_INET6)
++		return -EINVAL;
++	if (req->proto != IPPROTO_TCP && req->proto != IPPROTO_UDP)
++		return -EINVAL;
++	if (req->qid >= AIROHA_NUM_QOS_QUEUES)
++		return -EINVAL;
++	if ((req->flags & AIROHA_PPE_RW_F_SET_CHAN) &&
++	    req->chan >= AIROHA_NUM_QOS_CHANNELS)
++		return -EINVAL;
++	if ((req->flags & AIROHA_PPE_RW_F_SET_DSCP) && req->dscp > 63)
++		return -EINVAL;
++	if (req->flags & ~valid_flags)
++		return -EINVAL;
++
++	return 0;
++}
++
++static void
++airoha_ppe_genl_apply_batch_entry_locked(struct airoha_ppe *ppe,
++					 struct airoha_flow_table_entry *e,
++					 const struct airoha_ppe_reweight_req *reqs,
++					 bool *matched, int nreqs,
++					 u32 *applied)
++{
++	int i;
++
++	lockdep_assert_held(&ppe_lock);
++
++	for (i = 0; i < nreqs; i++) {
++		const struct airoha_ppe_reweight_req *req = &reqs[i];
++		int ret;
++
++		if (!airoha_ppe_foe_match_reweight(&e->data, req))
++			continue;
++
++		ret = airoha_ppe_genl_update_entry_locked(
++			ppe, e, true, req->qid,
++			!!(req->flags & AIROHA_PPE_RW_F_SET_CHAN), req->chan,
++			!!(req->flags & AIROHA_PPE_RW_F_SET_DSCP), req->dscp,
++			!!(req->flags & AIROHA_PPE_RW_F_INCLUDE_PENDING),
++			false, 0);
++
++		if (ret == 0) {
++			atomic64_inc(&ppe->reweight_ok);
++			matched[i] = true;
++			(*applied)++;
++		} else if (ret == 1) {
++			atomic64_inc(&ppe->reweight_pending_ok);
++			matched[i] = true;
++			(*applied)++;
++		} else if (ret == -EIO) {
++			atomic64_inc(&ppe->reweight_err);
++		}
++	}
++}
++
++static int airoha_ppe_genl_reweight_batch(struct sk_buff *skb,
++					  struct genl_info *info)
++{
++	struct airoha_ppe_reweight_req *reqs;
++	struct airoha_flow_table_entry *e;
++	bool matched[AIROHA_PPE_REWEIGHT_MAX_BATCH] = {};
++	struct rhashtable_iter iter;
++	struct airoha_ppe *ppe;
++	struct nlattr *attr;
++	u32 applied = 0, missed = 0;
++	int rem, nreqs = 0, i, err = 0;
++	unsigned int visited = 0;
++
++	reqs = kmalloc_array(AIROHA_PPE_REWEIGHT_MAX_BATCH, sizeof(*reqs),
++			     GFP_KERNEL);
++	if (!reqs)
++		return -ENOMEM;
++
++	nlmsg_for_each_attr(attr, info->nlhdr, GENL_HDRLEN, rem) {
++		int type = nla_type(attr);
++
++		if (type == AIROHA_PPE_ATTR_FLOW_ENTRY) {
++			if (nla_len(attr) != sizeof(*reqs)) {
++				err = -EINVAL;
++				goto out_free;
++			}
++			if (nreqs >= AIROHA_PPE_REWEIGHT_MAX_BATCH) {
++				err = -E2BIG;
++				goto out_free;
++			}
++			memcpy(&reqs[nreqs++], nla_data(attr), sizeof(*reqs));
++		} else if (type == AIROHA_PPE_ATTR_FLOW_LIST) {
++			struct nlattr *nested;
++			int nrem;
++
++			nla_for_each_nested(nested, attr, nrem) {
++				if (nla_type(nested) != AIROHA_PPE_ATTR_FLOW_ENTRY ||
++				    nla_len(nested) != sizeof(*reqs)) {
++					err = -EINVAL;
++					goto out_free;
++				}
++				if (nreqs >= AIROHA_PPE_REWEIGHT_MAX_BATCH) {
++					err = -E2BIG;
++					goto out_free;
++				}
++				memcpy(&reqs[nreqs++], nla_data(nested),
++				       sizeof(*reqs));
++			}
++		}
++	}
++
++	if (!nreqs) {
++		err = -EINVAL;
++		goto out_free;
++	}
++
++	for (i = 0; i < nreqs; i++) {
++		err = airoha_ppe_genl_validate_reweight(&reqs[i]);
++		if (err)
++			goto out_free;
++	}
++
++	mutex_lock(&flow_offload_mutex);
++	ppe = airoha_ppe_genl_inst;
++	if (!ppe || ppe->deinit) {
++		mutex_unlock(&flow_offload_mutex);
++		err = -ENODEV;
++		goto out_free;
++	}
++
++	rhashtable_walk_enter(&ppe->eth->flow_table, &iter);
++	rhashtable_walk_start(&iter);
++	while ((e = rhashtable_walk_next(&iter)) != NULL) {
++		if (IS_ERR(e))
++			continue;
++
++		if (e->type == FLOW_TYPE_L4) {
++			spin_lock_bh(&ppe_lock);
++			airoha_ppe_genl_apply_batch_entry_locked(ppe, e, reqs,
++								 matched, nreqs,
++								 &applied);
++			spin_unlock_bh(&ppe_lock);
++		} else if (e->type == FLOW_TYPE_L2) {
++			struct airoha_flow_table_entry *sub;
++
++			spin_lock_bh(&ppe_lock);
++			hlist_for_each_entry(sub, &e->l2_flows, l2_subflow_node)
++				airoha_ppe_genl_apply_batch_entry_locked(
++					ppe, sub, reqs, matched, nreqs,
++					&applied);
++			spin_unlock_bh(&ppe_lock);
++		}
++
++		if (++visited >= 16) {
++			visited = 0;
++			rhashtable_walk_stop(&iter);
++			cond_resched();
++			rhashtable_walk_start(&iter);
++		}
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++
++	for (i = 0; i < nreqs; i++) {
++		if (!matched[i]) {
++			atomic64_inc(&ppe->reweight_miss);
++			missed++;
++		}
++	}
++	mutex_unlock(&flow_offload_mutex);
++
++	err = airoha_ppe_genl_reply_counts(info, AIROHA_PPE_CMD_REWEIGHT_BATCH,
++					   applied, missed);
++out_free:
++	kfree(reqs);
++	return err;
++}
++
++static void
++airoha_ppe_genl_migrate_one_locked(struct airoha_ppe *ppe,
++				   struct airoha_flow_table_entry *e,
++				   const struct airoha_ppe_migrate_host_req *req,
++				   u16 max_entries, u32 *applied, u32 *missed)
++{
++	int ret;
++
++	lockdep_assert_held(&ppe_lock);
++
++	if (*applied >= max_entries)
++		return;
++
++	if (!airoha_ppe_foe_match_host(&e->data, req))
++		return;
++
++	ret = airoha_ppe_genl_update_entry_locked(
++		ppe, e, false, 0, true, req->target_chan, false, 0,
++		true, true, req->egress_port);
++
++	if (ret == 0 || ret == 1) {
++		atomic64_inc(&ppe->migrate_host_ok);
++		(*applied)++;
++	} else if (ret == -EACCES) {
++		atomic64_inc(&ppe->migrate_host_skipped);
++	} else if (ret == -EAGAIN) {
++		(*missed)++;
++	} else if (ret == -EIO) {
++		atomic64_inc(&ppe->reweight_err);
++	}
++}
++
++static int airoha_ppe_genl_migrate_host(struct sk_buff *skb,
++					struct genl_info *info)
++{
++	struct airoha_ppe_migrate_host_req req;
++	struct airoha_flow_table_entry *e;
++	struct rhashtable_iter iter;
++	struct airoha_ppe *ppe;
++	u32 applied = 0, missed = 0;
++	unsigned int visited = 0;
++	u16 max_entries;
++
++	if (!info->attrs[AIROHA_PPE_ATTR_HOST_REQ])
++		return -EINVAL;
++
++	memcpy(&req, nla_data(info->attrs[AIROHA_PPE_ATTR_HOST_REQ]),
++	       sizeof(req));
++
++	if (req.family != AF_INET && req.family != AF_INET6)
++		return -EINVAL;
++	if (req.target_chan >= AIROHA_NUM_QOS_CHANNELS)
++		return -EINVAL;
++	if (req.egress_port != AIROHA_PPE_EGRESS_ANY_WIRED &&
++	    req.egress_port != AIROHA_PPE_EGRESS_WAN_QDMA1 &&
++	    req.egress_port != AIROHA_PPE_EGRESS_LAN2_QDMA0)
++		return -EINVAL;
++	if (req.max_entries > AIROHA_PPE_MIGRATE_MAX_ENTRIES)
++		return -EINVAL;
++	if (req.flags)
++		return -EINVAL;
++
++	max_entries = req.max_entries ? req.max_entries :
++					AIROHA_PPE_MIGRATE_DEFAULT_MAX;
++
++	mutex_lock(&flow_offload_mutex);
++	ppe = airoha_ppe_genl_inst;
++	if (!ppe || ppe->deinit) {
++		mutex_unlock(&flow_offload_mutex);
++		return -ENODEV;
++	}
++
++	rhashtable_walk_enter(&ppe->eth->flow_table, &iter);
++	rhashtable_walk_start(&iter);
++	while ((e = rhashtable_walk_next(&iter)) != NULL) {
++		if (IS_ERR(e))
++			continue;
++
++		if (e->type == FLOW_TYPE_L4) {
++			spin_lock_bh(&ppe_lock);
++			airoha_ppe_genl_migrate_one_locked(ppe, e, &req,
++							   max_entries,
++							   &applied, &missed);
++			spin_unlock_bh(&ppe_lock);
++		} else if (e->type == FLOW_TYPE_L2) {
++			struct airoha_flow_table_entry *sub;
++
++			spin_lock_bh(&ppe_lock);
++			hlist_for_each_entry(sub, &e->l2_flows,
++					     l2_subflow_node) {
++				airoha_ppe_genl_migrate_one_locked(ppe, sub,
++								   &req,
++								   max_entries,
++								   &applied,
++								   &missed);
++				if (applied >= max_entries)
++					break;
++			}
++			spin_unlock_bh(&ppe_lock);
++		} else if (e->type == FLOW_TYPE_SOE_INPUT_OWNER) {
++			atomic64_inc(&ppe->migrate_host_skipped);
++		}
++
++		if (applied >= max_entries)
++			break;
++
++		if (++visited >= 16) {
++			visited = 0;
++			rhashtable_walk_stop(&iter);
++			cond_resched();
++			rhashtable_walk_start(&iter);
++		}
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++	mutex_unlock(&flow_offload_mutex);
++
++	return airoha_ppe_genl_reply_counts(info, AIROHA_PPE_CMD_MIGRATE_HOST,
++					    applied, missed);
++}
++
++static int airoha_ppe_genl_get_stats(struct sk_buff *skb,
++				     struct genl_info *info)
++{
++	struct airoha_ppe_reweight_stats stats;
++	struct airoha_ppe *ppe;
++	struct sk_buff *msg;
++	void *hdr;
++
++	mutex_lock(&flow_offload_mutex);
++	ppe = airoha_ppe_genl_inst;
++	if (!ppe || ppe->deinit) {
++		mutex_unlock(&flow_offload_mutex);
++		return -ENODEV;
++	}
++
++	stats.reweight_ok = atomic64_read(&ppe->reweight_ok);
++	stats.reweight_pending_ok = atomic64_read(&ppe->reweight_pending_ok);
++	stats.reweight_miss = atomic64_read(&ppe->reweight_miss);
++	stats.reweight_err = atomic64_read(&ppe->reweight_err);
++	stats.migrate_host_ok = atomic64_read(&ppe->migrate_host_ok);
++	stats.migrate_host_skipped = atomic64_read(&ppe->migrate_host_skipped);
++	mutex_unlock(&flow_offload_mutex);
++
++	msg = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
++	if (!msg)
++		return -ENOMEM;
++
++	hdr = genlmsg_put_reply(msg, info, &airoha_ppe_genl_family, 0,
++				AIROHA_PPE_CMD_GET_STATS);
++	if (!hdr) {
++		nlmsg_free(msg);
++		return -EMSGSIZE;
++	}
++
++	if (nla_put(msg, AIROHA_PPE_ATTR_STATS, sizeof(stats), &stats)) {
++		nlmsg_free(msg);
++		return -EMSGSIZE;
++	}
++
++	genlmsg_end(msg, hdr);
++	return genlmsg_reply(msg, info);
++}
++
++static const struct genl_small_ops airoha_ppe_genl_ops[] = {
++	{
++		.cmd = AIROHA_PPE_CMD_REWEIGHT_BATCH,
++		.doit = airoha_ppe_genl_reweight_batch,
++		.flags = GENL_ADMIN_PERM,
++	},
++	{
++		.cmd = AIROHA_PPE_CMD_MIGRATE_HOST,
++		.doit = airoha_ppe_genl_migrate_host,
++		.flags = GENL_ADMIN_PERM,
++	},
++	{
++		.cmd = AIROHA_PPE_CMD_GET_STATS,
++		.doit = airoha_ppe_genl_get_stats,
++	},
++};
++
++static struct genl_family airoha_ppe_genl_family = {
++	.name = AIROHA_PPE_GENL_NAME,
++	.version = AIROHA_PPE_GENL_VERSION,
++	.maxattr = AIROHA_PPE_ATTR_MAX,
++	.policy = airoha_ppe_genl_policy,
++	.module = THIS_MODULE,
++	.parallel_ops = 1,
++	.small_ops = airoha_ppe_genl_ops,
++	.n_small_ops = ARRAY_SIZE(airoha_ppe_genl_ops),
++};
++
+ int airoha_ppe_init(struct airoha_eth *eth)
+ {
+ 	int foe_size, err;
+@@ -3806,6 +4508,22 @@
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
+ 
++	mutex_lock(&flow_offload_mutex);
++	airoha_ppe_genl_inst = ppe;
++	mutex_unlock(&flow_offload_mutex);
++
++	err = genl_register_family(&airoha_ppe_genl_family);
++	if (err) {
++		mutex_lock(&flow_offload_mutex);
++		airoha_ppe_genl_inst = NULL;
++		mutex_unlock(&flow_offload_mutex);
++		debugfs_remove(ppe->pse_debugfs_file);
++		debugfs_remove(ppe->fe_debugfs_dir);
++		debugfs_remove(ppe->debugfs_dir);
++		goto error_l2_flow_table_destroy;
++	}
++	airoha_ppe_genl_registered = true;
++
+ 	return 0;
+ 
+ error_l2_flow_table_destroy:
+@@ -3826,6 +4544,16 @@
+ 	struct airoha_npu *npu, *wdt_npu = NULL;
+ 	bool npu_failed;
+ 
++	mutex_lock(&flow_offload_mutex);
++	if (airoha_ppe_genl_inst == ppe)
++		airoha_ppe_genl_inst = NULL;
++	mutex_unlock(&flow_offload_mutex);
++
++	if (airoha_ppe_genl_registered) {
++		genl_unregister_family(&airoha_ppe_genl_family);
++		airoha_ppe_genl_registered = false;
++	}
++
+ 	mutex_lock(&ppe->wdt_lock);
+ 	ppe->deinit = true;
+ 	if (ppe->wdt_nb_registered && ppe->wdt_npu) {
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -230,6 +230,12 @@
+ 	seq_printf(m, "refuse_vlan_v6: %lld\n", (long long)atomic64_read(&ppe->refuse_vlan_v6));
+ 	seq_printf(m, "refuse_l2_dual: %lld\n", (long long)atomic64_read(&ppe->refuse_l2_dual));
+ 	seq_printf(m, "refuse_8021ad: %lld\n", (long long)atomic64_read(&ppe->refuse_8021ad));
++	seq_printf(m, "reweight_ok: %lld\n", (long long)atomic64_read(&ppe->reweight_ok));
++	seq_printf(m, "reweight_pending_ok: %lld\n", (long long)atomic64_read(&ppe->reweight_pending_ok));
++	seq_printf(m, "reweight_miss: %lld\n", (long long)atomic64_read(&ppe->reweight_miss));
++	seq_printf(m, "reweight_err: %lld\n", (long long)atomic64_read(&ppe->reweight_err));
++	seq_printf(m, "migrate_host_ok: %lld\n", (long long)atomic64_read(&ppe->migrate_host_ok));
++	seq_printf(m, "migrate_host_skipped: %lld\n", (long long)atomic64_read(&ppe->migrate_host_skipped));
+ 
+ 	return 0;
+ }

@@ -20,14 +20,20 @@
 //! - Host adaptor OUT (`512 × 24 B`): drains `txq`/`mseg` entries into `host_out` ring.
 
 use npu_hal_iface::{
-    hw_mutex_id, regs, CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps,
+    dma_copy_ch, regs, CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps,
 };
 use npu_qos_aqm::StaQEngine;
 
-use crate::bufid::{RxBufIdPool, TxTokenPool, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW, TX_TOKEN_TERM};
-use crate::emlsr::EmlsrTable;
-use crate::hart1_erxd::{MSEG_MAX_SEGS, MSEG_RING_MASK, TXQ_RING_MASK};
+use crate::bufid::{
+    RxBufIdPool, TxTokenElasticPool, TxTokenPool, TX_TOKEN_COUNT, TX_TOKEN_HOST_SW, TX_TOKEN_TERM,
+};
+use crate::emlsr::{entry_off, EmlsrTable, WCID_SLOT_INVALID};
+use crate::hart1_erxd::{MSEG_MAX_SEGS, MSEG_RING_MASK, TXQ_RING_MASK, TXQ_RING_SIZE};
 use crate::hart2_etxf::{EAGLE_PKT_BUF_SHIFT, HOST_STAGED_RING_MASK};
+
+/// Slots reserved at the tail of `txq[0]` strictly for Host-SW TXFREE forwarding
+/// (`forward_txdone_to_host`), preventing PPE-miss RX frames from head-of-line blocking TXFREE.
+pub const TXQ0_TXFREE_RESERVE_SLOTS: u32 = 64;
 
 /// TXDONE ring size (`512`, power-of-2 mask `0x1FF`).
 pub const TXDONE_RING_SIZE: u32 = 512;
@@ -81,7 +87,7 @@ pub struct Ec3lConfig {
     pub txdone_ring_size: u32,
     /// DRAM base of TXDONE `u16[512]` BufID shadow table (SRAM type 23; `0` falls back to `desc+0`).
     pub txdone_ids_base: u32,
-    /// Maximum NPU-owned token ID (`min(token_id_size, 0x3400 = 13_312)`).
+    /// Maximum NPU-owned token ID (`min(token_id_size, 8_192)`).
     pub npu_token_limit: u16,
     /// Base address of RX packet buffer pool (`rx_pkt_buf_base`, 2 KiB stride per `buf_id`).
     pub rx_pkt_buf_base: u32,
@@ -89,11 +95,11 @@ pub struct Ec3lConfig {
     pub tx_pkt_buf_base: u32,
     /// Compact 24 KiB STA-QLimit (`type 41`) base (`0` disables).
     pub sta_q41_base: u32,
-    /// Type 28 token-to-WCID overlay base.
+    /// Type 28 token-to-WCID overlay base (`8,192 × u16`).
     pub buf_state_base: u32,
     /// Shared eMLSR lookup table.
     pub emlsr: EmlsrTable,
-    /// TX token pool (`13,312` tokens + isolated jumbo stack).
+    /// TX token pool (`8,192` tokens; Wave 9 Buffer SRAM `type 18` elastic SPSC `"TPE2"`).
     pub token_pool: TxTokenPool,
     /// RX BufID pool (`12,282` entries, returned after HostAdaptor OUT copy & swapped on TXDONE).
     pub rx_bufid_pool: RxBufIdPool,
@@ -136,7 +142,7 @@ pub struct Ec3lStats {
 #[derive(Copy, Clone)]
 struct TxdoneReportMeta {
     idx: u32,
-    report_uncached: u32,
+    report_read_base: u32,
     word_count: u32,
     tok_count: u32,
     old_bid: u16,
@@ -158,6 +164,9 @@ pub struct Ec3lState {
     pub in_ring_size: [u32; 2],
     pub in_ridx: [u32; 2],
     txdone_pending: [u16; EC3L_BUFFERED_TOK_MAX],
+    /// Hart 3 private batch scratch buffer reused across `poll_txdone`, `drain_ppe_wifi_buf`,
+    /// `drain_out_txq_band`, and `drain_out_mseg` to eliminate stack `[0u16; 16]` `<memset>` calls.
+    scratch_ids: [u16; EC3L_BUFFERED_TOK_MAX],
     pub stats: Ec3lStats,
 }
 
@@ -176,6 +185,7 @@ impl Ec3lState {
             in_ring_size: [0, 0],
             in_ridx: [0, 0],
             txdone_pending: [0; EC3L_BUFFERED_TOK_MAX],
+            scratch_ids: [0; EC3L_BUFFERED_TOK_MAX],
             stats: Ec3lStats {
                 txdone_reports: 0,
                 tokens_reclaimed: 0,
@@ -289,19 +299,59 @@ impl Ec3lState {
     ///   host-SW token without mutation; forwards to `txq[0]` first; Pass 2 reclaims all tokens.
     /// - When `!check_host_fwd`: single-pass direct token reclaim.
     #[inline(never)]
+    fn reclaim_tx_tokens<H: MmioOps + CacheOps + HwMutexOps>(
+        hal: &H,
+        cfg: &Ec3lConfig,
+        is_elastic: bool,
+        toks: &[u16],
+    ) {
+        if toks.is_empty() {
+            return;
+        }
+        if is_elastic {
+            let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
+            let _ = elastic.h3_push_central_batch(hal, toks);
+        } else {
+            let _ = cfg.token_pool.free_batch_fenced(hal, toks);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emlsr_on_tx_done_cached_slow<H: MmioOps>(
+        hal: &H,
+        emlsr: &EmlsrTable,
+        wcid: u16,
+        last_non_emlsr_wcid: &mut u16,
+    ) {
+        if wcid == *last_non_emlsr_wcid {
+            return;
+        }
+        let slot = emlsr.lookup_slot(hal, wcid);
+        if slot == WCID_SLOT_INVALID {
+            *last_non_emlsr_wcid = wcid;
+            return;
+        }
+        let addr = emlsr.slot_addr(slot).wrapping_add(entry_off::FW_DONE);
+        let v = hal.read32(addr);
+        hal.write32(addr, v.wrapping_add(1));
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn process_txdone_report<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
         &mut self,
         hal: &H,
         cfg: &Ec3lConfig,
         meta: &TxdoneReportMeta,
         check_host_fwd: bool,
-        free_buf: &mut [u16; 16],
+        is_elastic: bool,
         free_len: &mut usize,
+        last_non_emlsr_wcid: &mut u16,
     ) -> Option<u16> {
         let mut pending_len = 0usize;
         let mut host_sw_cnt = 0u32;
 
-        // mode 0 = direct reclaim, 1 = buffered single-pass, 2 = scan-only pass 1 (large report)
         let mut mode: u8 = if !check_host_fwd {
             0
         } else if meta.tok_count <= EC3L_BUFFERED_TOK_MAX as u32 {
@@ -317,7 +367,7 @@ impl Ec3lState {
             let mut seen = 0u32;
             'words: while w < meta.word_count && seen < meta.tok_count {
                 let packed =
-                    hal.read32(meta.report_uncached.wrapping_add(12).wrapping_add(w << 2));
+                    hal.read32(meta.report_read_base.wrapping_add(12).wrapping_add(w << 2));
                 if packed != 0xFFFF_FFFF && (packed & 0xC000_0000) == 0 {
                     let mut lane = 0u32;
                     while lane < 2 {
@@ -336,8 +386,9 @@ impl Ec3lState {
                                     cfg,
                                     tok,
                                     meta.npu_limit,
-                                    free_buf,
+                                    is_elastic,
                                     free_len,
+                                    last_non_emlsr_wcid,
                                 );
                             } else if Self::is_host_sw_token(tok, meta.npu_limit) {
                                 has_host_tok = true;
@@ -371,9 +422,6 @@ impl Ec3lState {
                     meta.pkt_len,
                 ) {
                     Some(new_bid) => cur_bid = new_bid,
-                    // Never stall the TXDONE ring on txq[0] full / rx_bufid_pool empty:
-                    // drop the host forward, keep `old_bid` for descriptor rearm, and still
-                    // reclaim NPU tokens + advance `txdone_idx` (`ClankerNPU:1880-1921`).
                     None => {
                         self.stats.txdone_fwd_drops =
                             self.stats.txdone_fwd_drops.wrapping_add(1);
@@ -395,30 +443,30 @@ impl Ec3lState {
                         cfg,
                         tok,
                         meta.npu_limit,
-                        free_buf,
+                        is_elastic,
                         free_len,
+                        last_non_emlsr_wcid,
                     );
                     i += 1;
                 }
                 return Some(cur_bid);
             }
 
-            // Large report Pass 1 finished (and forwarded if needed): run Pass 2 direct reclaim.
             mode = 0;
         }
     }
 
-    /// Process a single 15-bit token extracted from a TXDONE report.
-    /// Kept out of `.text.hot` (`#[inline(never)]`) so `poll_txdone` stays compact in I-cache.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_token<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
         &mut self,
         hal: &H,
         cfg: &Ec3lConfig,
         tok: u16,
         npu_limit: u16,
-        free_buf: &mut [u16; 16],
+        is_elastic: bool,
         free_len: &mut usize,
+        last_non_emlsr_wcid: &mut u16,
     ) -> bool {
         if tok == TX_TOKEN_TERM {
             return false;
@@ -428,14 +476,14 @@ impl Ec3lState {
             return true;
         }
 
-        // Complete STA-Q inflight counter + delay probe, and update eMLSR `fw_done`.
         if let Some(wcid) =
             StaQEngine::record_done_tok(hal, cfg.sta_q41_base, cfg.buf_state_base, tok)
         {
-            cfg.emlsr.on_tx_done(hal, wcid);
+            if crate::emlsr_armed_count() != 0 {
+                Self::emlsr_on_tx_done_cached_slow(hal, &cfg.emlsr, wcid, last_non_emlsr_wcid);
+            }
         }
 
-        // Jumbo tokens (13,056..13,312) return strictly to the isolated jumbo stack.
         if TxTokenPool::is_jumbo(tok) {
             self.stats.jumbo_tokens = self.stats.jumbo_tokens.wrapping_add(1);
             if cfg.token_pool.free_jumbo(hal, tok) {
@@ -444,12 +492,11 @@ impl Ec3lState {
             return true;
         }
 
-        // Normal token: batch-free (flush at 16).
-        free_buf[*free_len & 15] = tok;
+        self.scratch_ids[*free_len & 15] = tok;
         *free_len += 1;
         self.stats.tokens_reclaimed = self.stats.tokens_reclaimed.wrapping_add(1);
-        if *free_len >= free_buf.len() {
-            cfg.token_pool.free_batch_fenced(hal, free_buf);
+        if *free_len >= self.scratch_ids.len() {
+            Self::reclaim_tx_tokens(hal, cfg, is_elastic, &self.scratch_ids);
             *free_len = 0;
         }
         true
@@ -473,10 +520,22 @@ impl Ec3lState {
         }
     }
 
-    /// Enqueue one PPE-returned unbound RX buffer into `txq[0]` under `EAGLE_TXQ`
-    /// (`ClankerNPU/npu_wifi_eagle_dp.c:578-616`, `eagle_pkt_enqueue`).
+    #[inline(always)]
+    fn txq0_free_slots<H: MmioOps>(&self, hal: &H, txq0: u32) -> u32 {
+        let used = self.txq0_widx.wrapping_sub(self.txq_ridx[0]) & TXQ_RING_MASK;
+        if used == 0 {
+            let widx = self.txq0_widx & TXQ_RING_MASK;
+            let e = txq0.wrapping_add((widx << 3).wrapping_add(widx << 2));
+            if (hal.read8(e.wrapping_add(10)) & 1) != 0 {
+                return 0;
+            }
+            return TXQ_RING_SIZE;
+        }
+        TXQ_RING_SIZE.wrapping_sub(used)
+    }
+
     #[inline(never)]
-    fn ppe_wifi_buf_enqueue<H: MmioOps + CacheOps + HwMutexOps>(
+    fn ppe_wifi_buf_enqueue<H: MmioOps + CacheOps>(
         &mut self,
         hal: &H,
         cfg: &Ec3lConfig,
@@ -489,7 +548,9 @@ impl Ec3lState {
         if txq0 == 0 || (id as u32) >= crate::bufid::RX_BUFID_COUNT {
             return false;
         }
-        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+        if self.txq0_free_slots(hal, txq0) <= TXQ0_TXFREE_RESERVE_SLOTS {
+            return false;
+        }
         let widx = self.txq0_widx & TXQ_RING_MASK;
         let e = txq0.wrapping_add((widx << 3).wrapping_add(widx << 2));
         if (hal.read8(e.wrapping_add(10)) & 1) != 0 {
@@ -506,9 +567,6 @@ impl Ec3lState {
         true
     }
 
-    /// Drain the AN7581 PPE-returned Wi-Fi RX buffer FIFO (`PPE_WIFI_BUF_ID`, PLIC 95):
-    /// batch-free `PPE_WIFI_BUF_FREE` entries and forward unbound frames to `txq[0]`
-    /// (`ClankerNPU/npu_wifi_eagle_dp.c:711-769`), up to 256 entries per pass.
     #[inline(never)]
     pub fn drain_ppe_wifi_buf<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
@@ -516,10 +574,10 @@ impl Ec3lState {
         cfg: &Ec3lConfig,
     ) -> u32 {
         let mut done = 0u32;
-        let mut free_ids = [0u16; 16];
         let mut nf = 0usize;
+        let mut reserve_paused = false;
         loop {
-            if crate::wifi_is_stopping() {
+            if crate::wifi_is_stopping() || reserve_paused {
                 break;
             }
             let n = hal.read32(regs::PPE_WIFI_BUF_CNT) & 0xFFFF;
@@ -532,6 +590,14 @@ impl Ec3lState {
                 let id = (v & 0xFFFF) as u16;
                 let mut free_id = (v & regs::PPE_WIFI_BUF_FREE) != 0;
                 if !free_id {
+                    let txq0 = cfg.txq_base[0];
+                    if txq0 != 0
+                        && (id as u32) < crate::bufid::RX_BUFID_COUNT
+                        && self.txq0_free_slots(hal, txq0) <= TXQ0_TXFREE_RESERVE_SLOTS
+                    {
+                        reserve_paused = true;
+                        break;
+                    }
                     let info = hal.read32(regs::PPE_WIFI_BUF_INFO);
                     let mut seg_len = 0u16;
                     if cfg.rx_pkt_buf_base != 0 && (id as u32) < crate::bufid::RX_BUFID_COUNT {
@@ -550,12 +616,12 @@ impl Ec3lState {
                     }
                 }
                 if free_id {
-                    free_ids[nf & 15] = id;
+                    self.scratch_ids[nf & 15] = id;
                     nf += 1;
-                    if nf >= free_ids.len() {
+                    if nf >= self.scratch_ids.len() {
                         let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
                             hal,
-                            &free_ids,
+                            &self.scratch_ids,
                             &mut self.stats.invalid_bufid_drops,
                         );
                         nf = 0;
@@ -574,7 +640,7 @@ impl Ec3lState {
             }
         }
         if nf > 0 {
-            if let Some(slice) = free_ids.get(..nf) {
+            if let Some(slice) = self.scratch_ids.get(..nf) {
                 let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
                     hal,
                     slice,
@@ -585,11 +651,6 @@ impl Ec3lState {
         done
     }
 
-    /// Forward a TXDONE buffer (host SW token or non-6/24 event) to band 0 `txq[0]` (`npu_rx0`)
-    /// and swap a fresh RX BufID into `txdone_ids_base[idx]` (`ClankerNPU:1880-1913`).
-    ///
-    /// Returns `Some(new_bid)` if enqueued; on `txq[0]` full or `rx_bufid_pool` empty, leaves
-    /// `txdone_ids_base[idx]` and `old_bid` untouched and returns `None` so caller can retry.
     #[inline(never)]
     fn forward_txdone_to_host<H: MmioOps + CacheOps + HwMutexOps>(
         &mut self,
@@ -610,7 +671,6 @@ impl Ec3lState {
         let new_bid = new_ids[0];
         let mut enqueued = false;
         {
-            let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
             let widx = self.txq0_widx & TXQ_RING_MASK;
             let e = txq0.wrapping_add((widx << 3).wrapping_add(widx << 2));
             if (hal.read32(e.wrapping_add(8)) & 0x0001_0000) == 0 {
@@ -632,7 +692,6 @@ impl Ec3lState {
             }
         }
         if !enqueued {
-            // Keep `old_bid` in `txdone_ids_base[idx]` and return the unused `new_bid`.
             let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
                 hal,
                 &[new_bid],
@@ -644,6 +703,7 @@ impl Ec3lState {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn process_txdone_entry<H: MmioOps + CacheOps + CycleCounter + HwMutexOps + DmaRingOps>(
         &mut self,
         hal: &H,
@@ -652,8 +712,9 @@ impl Ec3lState {
         desc: u32,
         word1: u32,
         npu_limit: u16,
-        free_buf: &mut [u16; 16],
+        is_elastic: bool,
         free_len: &mut usize,
+        last_non_emlsr_wcid: &mut u16,
     ) -> Option<u16> {
         let old_bid = if cfg.txdone_ids_base != 0 {
             hal.read16(cfg.txdone_ids_base.wrapping_add(idx << 1))
@@ -714,12 +775,48 @@ impl Ec3lState {
                         // cap (`ClankerNPU/npu_wifi_eagle_dp.c:550, 1838-1842`).
                         let payload_len = raw_len.wrapping_sub(12).min(EAGLE_TXDONE_REPORT_MAX);
                         let word_count = payload_len >> 2;
-                        // `old_bid_valid` can only hold when `txdone_ids_base != 0`
-                        // (the `else` branch yields 0xFFFF, which is out of range).
+                        let report_read_base = {
+                            #[cfg(feature = "dcache-txdone-0xfc2")]
+                            {
+                                if old_bid_valid
+                                    && cfg.rx_pkt_buf_base != 0
+                                    && (cfg.rx_pkt_buf_base & 0x3F) == 0
+                                    && report_uncached >= 0x4000_0000
+                                    && report_uncached < 0x8000_0000
+                                {
+                                    let report_cached = crate::to_dma_phys_addr(report_uncached);
+                                    let total_len = 12u32.wrapping_add(payload_len);
+                                    let mut off = 0u32;
+                                    while off < total_len {
+                                        hal.dcache_inv_line_0xfc2(report_cached.wrapping_add(off));
+                                        off = off.wrapping_add(64);
+                                    }
+                                    hal.fence_rw();
+                                    #[cfg(target_arch = "riscv32")]
+                                    {
+                                        report_cached
+                                    }
+                                    #[cfg(not(target_arch = "riscv32"))]
+                                    {
+                                        if hal.read32(report_cached) == hdr {
+                                            report_cached
+                                        } else {
+                                            report_uncached
+                                        }
+                                    }
+                                } else {
+                                    report_uncached
+                                }
+                            }
+                            #[cfg(not(feature = "dcache-txdone-0xfc2"))]
+                            {
+                                report_uncached
+                            }
+                        };
                         let check_host_fwd = old_bid_valid;
                         let meta = TxdoneReportMeta {
                             idx,
-                            report_uncached,
+                            report_read_base,
                             word_count,
                             tok_count,
                             old_bid,
@@ -731,8 +828,9 @@ impl Ec3lState {
                             cfg,
                             &meta,
                             check_host_fwd,
-                            free_buf,
+                            is_elastic,
                             free_len,
+                            last_non_emlsr_wcid,
                         )
                     } else {
                         Some(old_bid)
@@ -771,7 +869,12 @@ impl Ec3lState {
         cfg: &Ec3lConfig,
         budget: u32,
     ) -> u32 {
+        let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
+        let is_elastic = elastic.is_elastic(hal);
         if cfg.txdone_desc_base == 0 || budget == 0 {
+            if is_elastic {
+                let _ = elastic.h3_refill_spsc_queues(hal);
+            }
             return 0;
         }
 
@@ -782,8 +885,8 @@ impl Ec3lState {
             cfg.npu_token_limit
         };
 
-        let mut free_buf = [0u16; 16];
         let mut free_len = 0usize;
+        let mut last_non_emlsr_wcid = u16::MAX;
         let mut reports = 0u32;
         let mut pending_kick = 0u32;
         let ring_size = if cfg.txdone_ring_size == 0 {
@@ -814,13 +917,13 @@ impl Ec3lState {
                 desc,
                 word1,
                 npu_limit,
-                &mut free_buf,
+                is_elastic,
                 &mut free_len,
+                &mut last_non_emlsr_wcid,
             ) else {
                 break;
             };
 
-            // Rearm TXDONE descriptor (reuse `cur_bid` without re-reading `txdone_ids_base`).
             if cfg.txdone_ids_base != 0 && cfg.rx_pkt_buf_base != 0 {
                 if (cur_bid as u32) < crate::bufid::RX_BUFID_COUNT {
                     hal.write32(
@@ -848,10 +951,13 @@ impl Ec3lState {
             }
         }
 
-        if let Some(rem) = free_buf.get(..free_len) {
-            if !rem.is_empty() {
-                cfg.token_pool.free_batch_fenced(hal, rem);
+        if free_len > 0 {
+            if let Some(rem) = self.scratch_ids.get(..free_len) {
+                Self::reclaim_tx_tokens(hal, cfg, is_elastic, rem);
             }
+        }
+        if is_elastic {
+            let _ = elastic.h3_refill_spsc_queues(hal);
         }
         if pending_kick > 0 {
             self.kick_txdone(hal, cfg);
@@ -866,7 +972,7 @@ impl Ec3lState {
             return;
         }
         let txd_src_phys = crate::to_dma_phys_addr(src_txd);
-        if !hal.dma_copy(0, txd_src_phys, stage_txd_dst, EAGLE_TXD_BYTES) {
+        if !hal.dma_copy(dma_copy_ch::HOST_IN, txd_src_phys, stage_txd_dst, EAGLE_TXD_BYTES) {
             let dst_u = crate::to_uncached_addr(stage_txd_dst);
             let mut w = 0u32;
             while w < EAGLE_TXD_WORDS {
@@ -965,22 +1071,31 @@ impl Ec3lState {
         if cfg.tx_pkt_buf_base == 0 {
             return None;
         }
-        let mut tok_arr = [0u16; 1];
-        if cfg.token_pool.alloc_batch_fenced(hal, &mut tok_arr) == 0 {
-            return None;
-        }
-        let t = tok_arr[0];
+        let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
+        let is_elastic = elastic.is_elastic(hal);
+        let t = if is_elastic {
+            match elastic.h3_pop_central_one(hal) {
+                Some(tok) => tok,
+                None => return None,
+            }
+        } else {
+            let mut tok_arr = [0u16; 1];
+            if cfg.token_pool.alloc_batch_fenced(hal, &mut tok_arr) == 0 {
+                return None;
+            }
+            tok_arr[0]
+        };
         let npu_buf = crate::to_dma_phys_addr(
             cfg.tx_pkt_buf_base.wrapping_add((t as u32) << EAGLE_PKT_BUF_SHIFT),
         );
         if !crate::gate::gate_pkt_buf_range_ok(npu_buf, len, 1) {
-            cfg.token_pool.free_batch_fenced(hal, &[t]);
+            Self::reclaim_tx_tokens(hal, cfg, is_elastic, &[t]);
             self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
             self.stats.last_rejected_addr = npu_buf;
             return Some((false, 0xFFFF, 0));
         }
-        if !hal.dma_copy(0, pkt_phys, npu_buf, len) {
-            cfg.token_pool.free_batch_fenced(hal, &[t]);
+        if !hal.dma_copy(dma_copy_ch::HOST_IN, pkt_phys, npu_buf, len) {
+            Self::reclaim_tx_tokens(hal, cfg, is_elastic, &[t]);
             self.stats.dma_copy_timeouts = self.stats.dma_copy_timeouts.wrapping_add(1);
             return None;
         }
@@ -1127,7 +1242,7 @@ impl Ec3lState {
                     };
                 return false;
             }
-            if !hal.dma_copy(3, buf_phys, dst_buf, dma_len) {
+            if !hal.dma_copy(dma_copy_ch::HOST_OUT, buf_phys, dst_buf, dma_len) {
                 self.stats.dma_copy_timeouts = self.stats.dma_copy_timeouts.wrapping_add(1);
                 return false;
             }
@@ -1246,7 +1361,7 @@ impl Ec3lState {
                         };
                     return false;
                 }
-                if !hal.dma_copy(3, src_phys, dst_buf, seg_len) {
+                if !hal.dma_copy(dma_copy_ch::HOST_OUT, src_phys, dst_buf, seg_len) {
                     self.stats.dma_copy_timeouts = self.stats.dma_copy_timeouts.wrapping_add(1);
                     return false;
                 }
@@ -1300,7 +1415,6 @@ impl Ec3lState {
             return 0;
         }
         let mut idx = self.txq_ridx[band] & TXQ_RING_MASK;
-        let mut ids = [0u16; 16];
         let mut n_ids = 0usize;
         let mut left = 16u32;
         let mut total = 0u32;
@@ -1330,6 +1444,7 @@ impl Ec3lState {
             {
                 let src_phys = crate::eagle_buf_phys(cfg.rx_pkt_buf_base, buf_id);
                 let info = hal.read32(crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, buf_id));
+                let prev_rejects = self.stats.dma_addr_rejects;
                 let submitted = self.host_ring_submit(
                     hal,
                     band,
@@ -1342,14 +1457,14 @@ impl Ec3lState {
                     ((flags >> 1) & 1) != 0,
                     info,
                 );
-                if !submitted && band == 0 {
-                    // `txq[0]` carries forwarded host-SW TXDONE completions:
-                    // never drop or free `buf_id` when HostAdaptor OUT is momentarily full;
-                    // retain entry and retry on the next poll to prevent mt7996 token stall.
+                // HostAdaptor OUT full (`host_out_full`) on BOTH bands retains the `txq`
+                // entry and retries on the next poll (no silent drop / no early `buf_id`
+                // free). DMA address rejects are still safely cleared & freed below.
+                if !submitted && self.stats.dma_addr_rejects == prev_rejects {
                     break;
                 }
-                if n_ids < ids.len() {
-                    ids[n_ids] = buf_id as u16;
+                if n_ids < self.scratch_ids.len() {
+                    self.scratch_ids[n_ids] = buf_id as u16;
                     n_ids += 1;
                 }
                 submitted
@@ -1370,7 +1485,7 @@ impl Ec3lState {
             }
         }
         self.txq_ridx[band] = idx;
-        if let Some(slice) = ids.get(..n_ids) {
+        if let Some(slice) = self.scratch_ids.get(..n_ids) {
             if !slice.is_empty() {
                 let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
                     hal,
@@ -1448,7 +1563,6 @@ impl Ec3lState {
             let _ = self.host_out_chain_from_mseg(hal, cfg.rx_pkt_buf_base, 1, mseg, start_idx, segs);
         }
 
-        let mut ids = [0u16; MSEG_MAX_SEGS as usize];
         let mut n_valid_ids = 0usize;
         let mut idx = start_idx;
         let mut i = 0usize;
@@ -1456,7 +1570,7 @@ impl Ec3lState {
             let e = mseg.wrapping_add((idx << 3).wrapping_add(idx << 2));
             let buf_id = hal.read32(e);
             if buf_id < crate::bufid::RX_BUFID_COUNT {
-                if let Some(slot) = ids.get_mut(n_valid_ids) {
+                if let Some(slot) = self.scratch_ids.get_mut(n_valid_ids) {
                     *slot = buf_id as u16;
                     n_valid_ids += 1;
                 }
@@ -1468,7 +1582,7 @@ impl Ec3lState {
             i += 1;
         }
 
-        if let Some(id_slice) = ids.get(..n_valid_ids) {
+        if let Some(id_slice) = self.scratch_ids.get(..n_valid_ids) {
             if !id_slice.is_empty() {
                 let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
                     hal,
@@ -2317,5 +2431,82 @@ mod tests {
         assert!(!ec3l_init.hostadpt_out_ready);
         assert_eq!(ec3l_init.in_ring_size[0], 0);
         assert_eq!(ec3l_init.stats.dma_addr_rejects, 2);
+    }
+
+    #[test]
+    fn test_wave9_ec3l_zero_txdone_refill_txq0_64_reserve_and_band1_retry() {
+        let hal = MockHal::new();
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let elastic_base = 0x4440_0000u32;
+        let elastic = TxTokenElasticPool::new(elastic_base, TX_TOKEN_COUNT);
+        assert_eq!(elastic.init_elastic(&hal, 2_048), 2_048);
+
+        let rx_pool = RxBufIdPool::new(0x4442_0000, 128);
+        rx_pool.init(&hal, 64);
+
+        let txq0 = 0x4443_0000u32;
+        let txq1 = 0x4444_0000u32;
+        let out0 = 0x4445_0000u32;
+        let out1 = 0x4446_0000u32;
+        let rx_pkt_buf = 0x4800_0000u32;
+
+        let cfg = Ec3lConfig {
+            hif_base: hif,
+            txdone_reg_off: 0x0200,
+            txdone_desc_base: 0x4447_0000,
+            txdone_ring_size: 16,
+            txdone_ids_base: 0x4448_0000,
+            npu_token_limit: TX_TOKEN_COUNT as u16,
+            rx_pkt_buf_base: rx_pkt_buf,
+            tx_pkt_buf_base: 0x8CC0_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::new(0, 0),
+            token_pool: TxTokenPool::new(elastic_base, TX_TOKEN_COUNT, 0),
+            rx_bufid_pool: rx_pool,
+            txq_base: [txq0, txq1],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
+        };
+
+        let mut st = Ec3lState::new();
+        st.hostadpt_out_ready = true;
+        st.out_ring_base = [out0, out1];
+
+        let mut tmp = [0u16; 8];
+        assert_eq!(elastic.alloc_band_spsc(&hal, 0, &mut tmp), 8);
+        assert_eq!(elastic.available_band(&hal, 0), 504);
+        assert_eq!(st.poll_txdone(&hal, &cfg, 16), 0);
+        assert_eq!(elastic.available_band(&hal, 0), 512, "poll_txdone must refill Q0 even with 0 TXDONE reports");
+
+        st.txq_ridx[0] = 0;
+        st.txq0_widx = TXQ_RING_SIZE - TXQ0_TXFREE_RESERVE_SLOTS;
+        hal.write32(regs::PPE_WIFI_BUF_CNT, 1);
+        hal.ppe_ids.borrow_mut().push(7u32);
+        assert_eq!(st.drain_ppe_wifi_buf(&hal, &cfg), 0);
+        assert_eq!(hal.ppe_pops.get(), 0, "unbound frame must stay in PPE_WIFI_BUF FIFO when free <= 64");
+        assert_eq!(st.txq0_widx, 448);
+        let new_bid = st.forward_txdone_to_host(&hal, &cfg, 0, 5, 64);
+        assert!(new_bid.is_some(), "forward_txdone_to_host must use reserved 64 slots");
+        assert_eq!(st.txq0_widx, 449);
+
+        let e1 = txq1;
+        hal.write32(e1, 10);
+        hal.write32(e1 + 4, (128u32 << 16) | 3);
+        hal.write32(e1 + 8, (3u32 << 16) | 128);
+        hal.write32(regs::hostadpt_rx_dma_idx(1), 0);
+        hal.write32(out1 + 2 * 24, 1);
+        let avail_before = rx_pool.available(&hal);
+        assert_eq!(st.drain_out_txq_band(&hal, &cfg, 1), 0);
+        assert_eq!(st.stats.host_out_full, 1);
+        assert_eq!(st.txq_ridx[1], 0, "band 1 must NOT advance txq_ridx on host_out_full");
+        assert_eq!(hal.read32(e1), 10, "band 1 must retain entry on host_out_full");
+        assert_eq!(rx_pool.available(&hal), avail_before, "band 1 must NOT free buf_id on host_out_full");
+
+        hal.write32(out1 + 2 * 24, 0);
+        hal.write32(out1 + 12, 0x8500_0000);
+        assert_eq!(st.drain_out_txq_band(&hal, &cfg, 1), 1);
+        assert_eq!(st.txq_ridx[1], 1);
+        assert_eq!(rx_pool.available(&hal), avail_before + 1);
     }
 }

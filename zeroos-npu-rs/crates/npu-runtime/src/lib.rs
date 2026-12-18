@@ -69,6 +69,10 @@ pub trait Neon4WifiHooks {
     fn poll_hart2_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32;
     fn poll_hart3_ec3l<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32;
     fn poll_hart4_erfl<H: MmioOps + CacheOps + CycleCounter>(&mut self, hal: &H) -> u32;
+    #[inline]
+    fn poll_hart5_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, _hal: &H) -> u32 {
+        0
+    }
 }
 
 /// Default no-op Neon 4 hooks when running Stage N2/N3 standalone before Neon 4 merge.
@@ -83,6 +87,8 @@ impl Neon4WifiHooks for NullNeon4Hooks {
     fn poll_hart3_ec3l<H: MmioOps + CacheOps + CycleCounter>(&mut self, _hal: &H) -> u32 { 0 }
     #[inline]
     fn poll_hart4_erfl<H: MmioOps + CacheOps + CycleCounter>(&mut self, _hal: &H) -> u32 { 0 }
+    #[inline]
+    fn poll_hart5_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, _hal: &H) -> u32 { 0 }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

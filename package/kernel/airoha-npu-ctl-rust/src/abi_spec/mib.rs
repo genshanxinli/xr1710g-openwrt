@@ -44,8 +44,11 @@ pub const MIB30_MAGIC_MASK: u32 = 0xFFFF_0000;
 pub const MIB30_FLAG_DP_ARENA_EN: u32 = 1 << 0;
 pub const MIB30_FLAG_Q8_COALESCE_EN: u32 = 1 << 1;
 pub const MIB30_FLAG_WIFI_RX_PPE_BYPASS: u32 = 1 << 2;
-pub const MIB30_VALID_FLAGS_MASK: u32 =
-    MIB30_FLAG_DP_ARENA_EN | MIB30_FLAG_Q8_COALESCE_EN | MIB30_FLAG_WIFI_RX_PPE_BYPASS;
+pub const MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK: u32 = 1 << 3;
+pub const MIB30_VALID_FLAGS_MASK: u32 = MIB30_FLAG_DP_ARENA_EN
+    | MIB30_FLAG_Q8_COALESCE_EN
+    | MIB30_FLAG_WIFI_RX_PPE_BYPASS
+    | MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK;
 
 /// Explicit blacklist: `{0, 8, 9, 10, 11, 12, 14, 21, 23}` MUST never appear
 /// in any read or write whitelist.
@@ -287,7 +290,14 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            check_mib_write_v2(30, (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT) | 0x8),
+            check_mib_write_v2(
+                30,
+                (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT) | MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_mib_write_v2(30, (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT) | 0x10),
             Err(MibError::BadMib30ReservedBits)
         );
         assert_eq!(check_mib_write_v2(30, 0xDEAD_0001), Err(MibError::BadMib30Magic));

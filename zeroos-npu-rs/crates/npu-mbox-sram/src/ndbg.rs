@@ -29,6 +29,7 @@ pub mod loop_tag {
     pub const TUNL: u32 = ndbg_tag(b'T', b'U', b'N', b'L');
     pub const ERXD: u32 = ndbg_tag(b'E', b'R', b'X', b'D');
     pub const ETXF: u32 = ndbg_tag(b'E', b'T', b'X', b'F');
+    pub const ETX1: u32 = ndbg_tag(b'E', b'T', b'X', b'1');
     pub const EC3L: u32 = ndbg_tag(b'E', b'C', b'3', b'L');
     pub const ERFL: u32 = ndbg_tag(b'E', b'R', b'F', b'L');
     pub const DBA5: u32 = ndbg_tag(b'D', b'B', b'A', b'5');
@@ -112,6 +113,14 @@ pub enum NdbgCounter {
     H3TotalCycles = 69,
     H4BusyCycles = 70,
     H4TotalCycles = 71,
+    // Wave 9 M4 single-writer per-hart counters (slots 72..78)
+    H5WorkCycles = 72,
+    H5WorkFrames = 73,
+    H5BusyCycles = 74,
+    H5TotalCycles = 75,
+    H1PpeTxEnq = 76,
+    H1PpeTxKicks = 77,
+    H1PpeFallbackTxq = 78,
 }
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

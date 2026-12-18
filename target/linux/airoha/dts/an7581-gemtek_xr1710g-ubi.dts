@@ -54,10 +54,14 @@
 	 * now that SOE handles IPsec hardware offload on XR1710G.
 	 *
 	 * Batch 1 (audio, unused on XR1710G): hold PCM1, PCM2 ZSI/ISI and I2S in
-	 * reset. Batch 2 (serial: UART2/UART4/UART5, HSUART, I2C2) is intentionally
+	 * reset. Batch 2 (serial: UART2/UART4/UART5, HSUART) is intentionally
 	 * left out here and will be enabled only after bench validation.
-	 * HL-07: never assert EN7581_USB_HOST_P1_U3_PHY_RST (usb1_phy is the
-	 * PCIe2 PHY).
+	 *
+	 * PERMANENT HARDWARE SAFETY EXCLUSIONS (NEVER add to assert-resets):
+	 * - HL-07: EN7581_USB_HOST_P1_U3_PHY_RST (usb1_phy is the PCIe2 PHY).
+	 * - EN7581_I2C2_RST: upstream en7581.dtsi maps this reset to i2c0@1fbf8000,
+	 *   which drives the XR1710G nct7802 hardware fan/thermal controller!
+	 *   Asserting it kills hardware fan control and thermal protection.
 	 */
 	airoha,assert-resets = <EN7581_EMMC_RST EN7581_USB_HOST_P0_RST>,
 			       <EN7581_PCM1_RST EN7581_PCM2_ZSI_ISI_RST EN7581_I2S_RST>,
@@ -215,4 +219,30 @@
 &spi_nand {
 	/* 100 MHz Dual-RX with SIDLY phase calibration and automatic 66.67 MHz fallback (HL-05: quad stays disabled). */
 	spi-max-frequency = <100000000>;
+};
+
+/*
+ * Wave 9 M4 ZeroOS-NPU-rs board-local DRAM reclamation (+20 MiB):
+ * Keep shared an7581.dtsi / an7581-npu-wlan.dtsi untouched for other boards.
+ * Do NOT shrink npu-dma (12 MiB), qdma0-buf (32 MiB), qdma1-buf (16 MiB),
+ * or npu-binary (4 MiB).
+ */
+&npu_pkt {
+	/* 24 MiB: exact ZeroOS-NPU-rs RX_BUFID_COUNT = 12,288 x 2 KiB (+4 MiB reclaimed). */
+	reg = <0x0 0x8a000000 0x0 0x1800000>;
+};
+
+&npu_txpkt {
+	/* 16 MiB: exact ZeroOS-NPU-rs TX_TOKEN_COUNT = 8,192 x 2 KiB (+16 MiB reclaimed). */
+	reg = <0x0 0x8cc00000 0x0 0x1000000>;
+};
+
+&{/thermal-zones/lan2-phy-thermal} {
+	/* Reduce idle MDIO thermal polling by 80% (no cooling-maps attached). */
+	polling-delay = <5000>;
+};
+
+&{/thermal-zones/wan-phy-thermal} {
+	/* Reduce idle MDIO thermal polling by 80% (no cooling-maps attached). */
+	polling-delay = <5000>;
 };

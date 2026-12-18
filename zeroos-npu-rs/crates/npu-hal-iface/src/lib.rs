@@ -193,6 +193,15 @@ pub mod hw_mutex_id {
     pub const MSDU_PG_BITMAP: u8 = 19;
 }
 
+/// Dedicated AN7581 DMA copy engine channels (0..7), strictly 1 channel per hart/path
+/// so concurrent harts never collide on channel registers or `DMA_COPY_STATUS` W1C bits.
+pub mod dma_copy_ch {
+    pub const HOST_IN: u32 = 0;
+    pub const TX_BAND0: u32 = 1;
+    pub const TX_BAND1: u32 = 2;
+    pub const HOST_OUT: u32 = 3;
+}
+
 /// AN7581 hardware register and fixed memory window constants (verified against `npu_regs.h`).
 pub mod regs {
     pub const MAX_CORE_NUM: u8 = 8;

@@ -186,7 +186,8 @@ impl EmlsrTable {
 
         let sent = hal.read32(b.wrapping_add(entry_off::FW_SENT));
         let done = hal.read32(b.wrapping_add(entry_off::FW_DONE));
-        let inflight = sent.wrapping_sub(done);
+        let raw_diff = sent.wrapping_sub(done);
+        let inflight = if raw_diff > 0x7FFF_FFFF { 0 } else { raw_diff };
         let prev_prog = hal.read32(b.wrapping_add(entry_off::FW_PROGRESS));
         let next_tick = (prev_prog & 0xFFFF).wrapping_add(1) & 0xFFFF;
         let prev_ba_seen = (prev_prog >> 16) & 0xFFFF;
@@ -264,4 +265,63 @@ pub fn emlsr_lookup_fast<H: MmioOps>(hal: &H, table: &EmlsrTable, wcid: u16) -> 
         return EmlsrRoute::Pause { slot };
     }
     EmlsrRoute::Pass
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    struct MemHal(RefCell<BTreeMap<u32, u32>>);
+    impl MmioOps for MemHal {
+        fn read32(&self, addr: u32) -> u32 {
+            *self.0.borrow().get(&addr).unwrap_or(&0)
+        }
+        fn write32(&self, addr: u32, val: u32) {
+            self.0.borrow_mut().insert(addr, val);
+        }
+        fn read8(&self, addr: u32) -> u8 {
+            let w = self.read32(addr & !3);
+            ((w >> ((addr & 3) * 8)) & 0xFF) as u8
+        }
+        fn write8(&self, addr: u32, val: u8) {
+            let a = addr & !3;
+            let shift = (addr & 3) * 8;
+            let mut w = self.read32(a);
+            w = (w & !(0xFF << shift)) | ((val as u32) << shift);
+            self.write32(a, w);
+        }
+    }
+    impl CacheOps for MemHal {
+        fn wmb(&self) {}
+        fn rmb(&self) {}
+        fn fence_rw(&self) {}
+        fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+    }
+
+    #[test]
+    fn test_emlsr_tick_underflow_clamp_prevents_false_tx_stall() {
+        let hal = MemHal(RefCell::new(BTreeMap::new()));
+        let tbl = EmlsrTable::default_hw();
+        let slot = 3u8;
+        let b = tbl.slot_addr(slot);
+        hal.write32(
+            b + entry_off::HOST_CTL,
+            emlsr_flags::ARMED | emlsr_flags::EMLSR | emlsr_flags::ACTIVE | emlsr_flags::NO_BA_OBSERVER,
+        );
+        // Simulate done > sent (wrapping underflow): must clamp inflight to 0, never TX_STALL.
+        hal.write32(b + entry_off::FW_SENT, 10);
+        hal.write32(b + entry_off::FW_DONE, 11);
+        let mut prev_done = 11u32;
+        for _ in 0..10 {
+            assert!(
+                !tbl.tick_stall_detect(&hal, slot, &mut prev_done),
+                "done > sent underflow must clamp to 0 and never latch TX_STALL"
+            );
+        }
+        let st = hal.read32(b + entry_off::FW_STATE);
+        assert_eq!(st & emlsr_fw_flags::TX_STALL, 0);
+    }
 }

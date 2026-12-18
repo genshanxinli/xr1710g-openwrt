@@ -817,5 +817,207 @@ let q = '"'; unsafe { z(); }
         self.assertEqual(cg_depth, 4096 + gates.TRAP_FRAME_BYTES)
 
 
+class TestWave9M4StrictGates(unittest.TestCase):
+    def _clean_wave9_syms_and_disasm(self) -> tuple[str, str]:
+        syms = """
+84000100 g     F .text.hot 00000400 poll_hart1_erxd_disjoint
+84000500 g     F .text.hot 00000400 erxd_helper
+84000900 g     F .text.hot 00000400 poll_hart2_etxf_disjoint
+84000d00 g     F .text.hot 00000400 poll_hart5_etxf_disjoint
+84001100 g     F .text.hot 00000300 poll_hart3_ec3l_disjoint
+84001400 g     F .text.hot 00000300 poll_hart4_erfl_disjoint
+84009000 g     F .text     00000800 cold_hart3_host_queues
+84009800 g     F .text     00000400 cold_hart4_pg_rings
+8400a000 g     F .text     00000100 run_hart1_erxd
+8400a100 g     F .text     00000100 delay_cycles
+"""
+        disasm = """
+84000100 <poll_hart1_erxd_disjoint>:
+84000100: 000000ef      jal     ra, 0x84000500 <erxd_helper>
+84000104: 00008067      ret
+
+84000500 <erxd_helper>:
+84000500: 00150513      addi    a0, a0, 1
+84000504: 00008067      ret
+
+84000900 <poll_hart2_etxf_disjoint>:
+84000900: 00008067      ret
+
+84000d00 <poll_hart5_etxf_disjoint>:
+84000d00: 00008067      ret
+
+84001100 <poll_hart3_ec3l_disjoint>:
+84001100: 000000ef      jal     ra, 0x84009000 <cold_hart3_host_queues>
+84001104: 00008067      ret
+
+84001400 <poll_hart4_erfl_disjoint>:
+84001400: 000000ef      jal     ra, 0x84009800 <cold_hart4_pg_rings>
+84001404: 00008067      ret
+
+84009000 <cold_hart3_host_queues>:
+84009000: 00008067      ret
+
+84009800 <cold_hart4_pg_rings>:
+84009800: 00008067      ret
+
+8400a000 <run_hart1_erxd>:
+8400a000: 000000ef      jal     ra, 0x84000100 <poll_hart1_erxd_disjoint>
+8400a004: 000000ef      jal     ra, 0x8400a100 <delay_cycles>
+8400a008: 00008067      ret
+
+8400a100 <delay_cycles>:
+8400a100: 00008067      ret
+"""
+        return syms, disasm
+
+    def test_wave9_clean_per_hart_icache_and_outer_loop_pass(self) -> None:
+        syms, disasm = self._clean_wave9_syms_and_disasm()
+        stats, fails, union_set, union_bytes = gates.audit_wave9_per_hart_icache(
+            "nputx1", disasm, syms
+        )
+        self.assertEqual(fails, [])
+        self.assertEqual(stats["H1"]["bytes"], 0x800)
+        self.assertEqual(stats["H1"]["span"], 0x800)
+        self.assertEqual(stats["H3_hot"]["bytes"], 0x300)
+        self.assertEqual(stats["H4_hot"]["bytes"], 0x300)
+        self.assertGreater(union_bytes, 0)
+        self.assertIn("erxd_helper", union_set)
+        self.assertEqual(gates.audit_outer_loop_anti_escape("nputx1", disasm, syms), [])
+
+    def test_wave9_outliner_and_memset_trigger_fail(self) -> None:
+        syms, disasm = self._clean_wave9_syms_and_disasm()
+        syms_bad = syms + "\n84001800 l     F .text 00000040 OUTLINED_FUNCTION_0\n84001840 l     F .text 00000068 .hidden memset\n"
+        disasm_bad = disasm.replace(
+            "84000500: 00150513      addi    a0, a0, 1",
+            "84000500: 000002ef      jal     t0, 0x84001800 <OUTLINED_FUNCTION_0>\n84000504: 000000ef      jal     ra, 0x84001840 <memset>",
+        ) + "\n84001800 <OUTLINED_FUNCTION_0>:\n84001800: 00028067      jr      t0\n\n84001840 <memset>:\n84001840: 00008067      ret\n"
+        _, fails, _, _ = gates.audit_wave9_per_hart_icache("nputx1", disasm_bad, syms_bad)
+        self.assertTrue(any("OUTLINED_FUNCTION_*" in f for f in fails), f"Expected Outliner fail, got {fails}")
+        self.assertTrue(any("<memset>" in f for f in fails), f"Expected memset fail, got {fails}")
+
+    def test_wave9_single_hart_over_8kib_and_span_over_8kib_trigger_fail(self) -> None:
+        syms, disasm = self._clean_wave9_syms_and_disasm()
+        # Push H1 closure size to 0x2200 (8,704 B > 8,192 B hard cap)
+        syms_over = syms.replace(
+            "84000500 g     F .text.hot 00000400 erxd_helper",
+            "84000500 g     F .text.hot 00001e00 erxd_helper",
+        )
+        _, fails_sz, _, _ = gates.audit_wave9_per_hart_icache("nputx1", disasm, syms_over)
+        self.assertTrue(any("H1 closure" in f and "8192 B" in f for f in fails_sz), f"got {fails_sz}")
+
+        # Keep H1 size small (0x800 B), but place erxd_helper +16 KiB away (span > 8,192 B)
+        syms_span = syms.replace(
+            "84000500 g     F .text.hot 00000400 erxd_helper",
+            "84004500 g     F .text     00000400 erxd_helper",
+        )
+        _, fails_span, _, _ = gates.audit_wave9_per_hart_icache("nputx1", disasm, syms_span)
+        self.assertTrue(any("H1 hot physical span" in f for f in fails_span), f"got {fails_span}")
+
+    def test_wave9_outer_loop_anti_escape_and_indirect_allowlist(self) -> None:
+        syms, disasm = self._clean_wave9_syms_and_disasm()
+        syms_esc = syms + "\n8400b000 g     F .text 00000800 sneaky_hidden_hot_fn\n"
+        disasm_esc = disasm.replace(
+            "8400a004: 000000ef      jal     ra, 0x8400a100 <delay_cycles>",
+            "8400a004: 000000ef      jal     ra, 0x8400b000 <sneaky_hidden_hot_fn>",
+        ) + "\n8400b000 <sneaky_hidden_hot_fn>:\n8400b000: 00008067      ret\n"
+        esc_fails = gates.audit_outer_loop_anti_escape("nputx1", disasm_esc, syms_esc)
+        self.assertEqual(len(esc_fails), 1)
+        self.assertIn("sneaky_hidden_hot_fn", esc_fails[0])
+
+        # Substring bypass (`sneaky_beat_hot`) MUST also be rejected by outer-loop anti-escape.
+        syms_sub = syms + "\n8400b200 g     F .text 00000400 sneaky_beat_hot\n"
+        disasm_sub = disasm.replace(
+            "8400a004: 000000ef      jal     ra, 0x8400a100 <delay_cycles>",
+            "8400a004: 000000ef      jal     ra, 0x8400b200 <sneaky_beat_hot>",
+        ) + "\n8400b200 <sneaky_beat_hot>:\n8400b200: 00008067      ret\n"
+        sub_fails = gates.audit_outer_loop_anti_escape("nputx1", disasm_sub, syms_sub)
+        self.assertEqual(len(sub_fails), 1)
+        self.assertIn("sneaky_beat_hot", sub_fails[0])
+
+        # Every helper/utility token must match EXACTLY: `token_*` suffix
+        # bypasses (`beat_stealth`, `delay_cycles_stealth`) and root `_helper`
+        # look-alikes (`poll_hart1_erxd_helper`) must be rejected. Only real
+        # roots may use the compiler-generated `_disjoint` suffix.
+        for sneaky in ("beat_stealth", "delay_cycles_stealth", "poll_hart1_erxd_helper"):
+            syms_st = syms + f"\n8400b400 g     F .text 00000400 {sneaky}\n"
+            disasm_st = disasm.replace(
+                "8400a004: 000000ef      jal     ra, 0x8400a100 <delay_cycles>",
+                f"8400a004: 000000ef      jal     ra, 0x8400b400 <{sneaky}>",
+            ) + f"\n8400b400 <{sneaky}>:\n8400b400: 00008067      ret\n"
+            st_fails = gates.audit_outer_loop_anti_escape("nputx1", disasm_st, syms_st)
+            self.assertEqual(len(st_fails), 1, f"{sneaky} must be rejected, got {st_fails}")
+            self.assertIn(sneaky, st_fails[0])
+        self.assertFalse(gates.is_outer_loop_allowed_callee("beat_stealth"))
+        self.assertFalse(gates.is_outer_loop_allowed_callee("delay_cycles_stealth"))
+        self.assertFalse(gates.is_outer_loop_allowed_callee("poll_hart1_erxd_helper"))
+        # Helper/utility tokens must be the FINAL segment: intermediate namespace
+        # segments (`mod beat { fn evil }`) must not bypass the allowlist.
+        self.assertFalse(gates.is_outer_loop_allowed_callee("npu_firmware::beat::evil"))
+        self.assertFalse(gates.is_outer_loop_allowed_callee("npu_firmware::sram_hot::evil"))
+        self.assertFalse(gates.is_outer_loop_allowed_callee("x::memcpy::y"))
+        self.assertFalse(gates.is_outer_loop_allowed_callee("NdbgWindow::definitely_hidden"))
+        self.assertTrue(gates.is_outer_loop_allowed_callee("beat"))
+        self.assertTrue(gates.is_outer_loop_allowed_callee("delay_cycles"))
+        self.assertTrue(gates.is_outer_loop_allowed_callee("poll_hart1_erxd_disjoint"))
+        self.assertTrue(gates.is_outer_loop_allowed_callee("npu_firmware::beat::<npu_firmware::DynHartHal>"))
+        self.assertTrue(gates.is_outer_loop_allowed_callee("<npu_mbox_sram::ndbg::NdbgWindow>::beat"))
+
+        syms_ns = syms + "\n8400b600 g     F .text 00000100 npu_firmware::beat::evil\n"
+        disasm_ns = disasm.replace(
+            "8400a004: 000000ef      jal     ra, 0x8400a100 <delay_cycles>",
+            "8400a004: 000000ef      jal     ra, 0x8400b600 <npu_firmware::beat::evil>",
+        ) + "\n8400b600 <npu_firmware::beat::evil>:\n8400b600: 00008067      ret\n"
+        ns_fails = gates.audit_outer_loop_anti_escape("nputx1", disasm_ns, syms_ns)
+        self.assertEqual(len(ns_fails), 1, f"namespace-segment bypass must fail, got {ns_fails}")
+        self.assertIn("npu_firmware::beat::evil", ns_fails[0])
+
+        # Indirect jump allowlist must bind source_file + positive line + reason
+        bad_allow = [{"symbol": "erxd_helper", "source_file": "", "line": 0, "reason": ""}]
+        self.assertGreaterEqual(len(gates.validate_indirect_jump_allowlist(bad_allow)), 3)
+        good_allow = [{"symbol": "erxd_helper", "source_file": "hart1_erxd.rs", "line": 42, "reason": "jump table"}]
+        self.assertEqual(gates.validate_indirect_jump_allowlist(good_allow), [])
+
+    def test_wave9_sram_hot_bounds_and_dram_bss_scan_with_aot_exemption(self) -> None:
+        good_sym_map = {
+            "__sram_hot_start": 0x3E900100,
+            "__sram_hot_end": 0x3E901000,
+            "__bss_end": 0x3E902000,
+        }
+        self.assertEqual(gates.audit_sram_hot_bounds("nputx1", good_sym_map), [])
+
+        bad_sym_map = {
+            "__sram_hot_start": 0x3E9000C0,  # < 0x3E9000E0
+            "__sram_hot_end": 0x3E903900,    # > 0x3E903800 and > 12288 B
+            "__bss_end": 0x3E904000,         # >= 0x3E904000
+        }
+        sram_fails = gates.audit_sram_hot_bounds("nputx1", bad_sym_map)
+        self.assertGreaterEqual(len(sram_fails), 3)
+
+        # .dram_bss uncached scan catches [0x441B0000, 0x441C2D00) and strictly exempts AOT [0x441D0000, 0x441F0000)
+        syms = "84000100 g     F .text.hot 00000040 hot_fn_bad\n84000200 g     F .text.hot 00000040 hot_fn_aot_ok\n"
+        disasm = """
+84000100 <hot_fn_bad>:
+84000100: 441b0537      lui     a0, 0x441b0
+84000104: 04052583      lw      a1, 64(a0)
+84000108: 00008067      ret
+
+84000200 <hot_fn_aot_ok>:
+84000200: 441d0537      lui     a0, 0x441d0
+84000204: 04052583      lw      a1, 64(a0)
+84000208: 00008067      ret
+"""
+        dram_fails = gates.audit_hot_dram_bss_access(
+            "nputx1",
+            disasm,
+            syms,
+            {"hot_fn_bad", "hot_fn_aot_ok"},
+            dram_bss_start=0x841B0000,
+            dram_bss_end=0x841F0000,
+        )
+        self.assertEqual(len(dram_fails), 1)
+        self.assertIn("hot_fn_bad", dram_fails[0])
+        self.assertIn("0x441b0040", dram_fails[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,120 @@
+From: xr1710g-ai-qos <ai-qos@xr1710g.local>
+Subject: [PATCH] firewall4: add ai_qos_gate delay-gate and SOE secpath exemption
+
+Add UCI defaults option ai_qos_gate (default 0, fail-open). When enabled:
+- Exempt IPsec/SOE packets (meta secpath exists) directly into @ft before
+  the AI QoS delay gate so SOE hardware offload is never blocked.
+- Gate TCP/UDP flow offload on meta mark & 0x20000000 == 0x20000000
+  (or combined 0x60000000 when dae_guard is also enabled).
+---
+
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -1,7 +1,7 @@
+ {%
+ 	let flowtable_devices = fw4.resolve_offload_devices();
+ 	let bridge_flowtable_devices = fw4.resolve_bridge_offload_devices();
+-	let dae_offload_match = fw4.dae_offload_match();
++	let offload_gate = fw4.flow_offload_gate();
+ 	let available_helpers = filter(fw4.helpers(), h => h.available);
+ 	let defined_ipsets = fw4.ipsets();
+ 	let zones_with_limits = filter(fw4.zones(), z => z.log_limit);
+@@ -26,9 +26,13 @@
+ 
+ 	chain forward {
+ 		type filter hook forward priority filter; policy accept;
+-{%  if (dae_offload_match): %}
+-		meta l4proto { tcp, udp } meta mark & {{ dae_offload_match.mask }} == {{ dae_offload_match.mark }} flow offload @ft;
+-		meta l4proto { tcp, udp } ct mark & {{ dae_offload_match.mask }} == {{ dae_offload_match.mark }} flow offload @ft;
++{%  if (offload_gate): %}
++		meta mark & {{ offload_gate.mask }} == {{ offload_gate.mark }} meta l4proto { tcp, udp } flow offload @ft;
++{%   if (offload_gate.dae_ct_mask && offload_gate.ai_mask): %}
++		meta mark & {{ offload_gate.ai_mask }} == {{ offload_gate.ai_mark }} ct mark & {{ offload_gate.dae_ct_mask }} == {{ offload_gate.dae_ct_mark }} meta l4proto { tcp, udp } flow offload @ft;
++{%   elif (offload_gate.dae_ct_mask): %}
++		meta l4proto { tcp, udp } ct mark & {{ offload_gate.dae_ct_mask }} == {{ offload_gate.dae_ct_mark }} flow offload @ft;
++{%   endif %}
+ {%  else %}
+ 		meta l4proto { tcp, udp } flow offload @ft;
+ {%  endif %}
+@@ -173,9 +177,16 @@
+ 		type filter hook forward priority filter; policy {{ fw4.forward_policy(true) }};
+ 
+ {% if (length(flowtable_devices) > 0): %}
+-{% if (dae_offload_match): %}
+-		meta l4proto { tcp, udp } meta mark & {{ dae_offload_match.mask }} == {{ dae_offload_match.mark }} flow offload @ft;
+-		meta l4proto { tcp, udp } ct mark & {{ dae_offload_match.mask }} == {{ dae_offload_match.mark }} flow offload @ft;
++{% if (offload_gate): %}
++{%  if (offload_gate.soe_exempt): %}
++		meta secpath exists meta l4proto { tcp, udp } flow offload @ft;
++{%  endif %}
++		meta mark & {{ offload_gate.mask }} == {{ offload_gate.mark }} meta l4proto { tcp, udp } flow offload @ft;
++{%  if (offload_gate.dae_ct_mask && offload_gate.ai_mask): %}
++		meta mark & {{ offload_gate.ai_mask }} == {{ offload_gate.ai_mark }} ct mark & {{ offload_gate.dae_ct_mask }} == {{ offload_gate.dae_ct_mark }} meta l4proto { tcp, udp } flow offload @ft;
++{%  elif (offload_gate.dae_ct_mask): %}
++		meta l4proto { tcp, udp } ct mark & {{ offload_gate.dae_ct_mask }} == {{ offload_gate.dae_ct_mark }} flow offload @ft;
++{%  endif %}
+ {% else %}
+ 		meta l4proto { tcp, udp } flow offload @ft;
+ {% endif %}
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -767,6 +767,51 @@
+ 		return { mask: this.hex(nmask), mark: this.hex(nmark) };
+ 	},
+ 
++	flow_offload_gate: function() {
++		let dae = this.dae_offload_match();
++		let ai_gate = !!this.default_option("ai_qos_gate");
++
++		if (!dae && !ai_gate)
++			return null;
++
++		if (dae && !ai_gate) {
++			return {
++				soe_exempt: false,
++				mask: dae.mask,
++				mark: dae.mark,
++				dae_ct_mask: dae.mask,
++				dae_ct_mark: dae.mark,
++				ai_mask: null,
++				ai_mark: null
++			};
++		}
++
++		if (!dae && ai_gate) {
++			return {
++				soe_exempt: true,
++				mask: "0x20000000",
++				mark: "0x20000000",
++				dae_ct_mask: null,
++				dae_ct_mark: null,
++				ai_mask: "0x20000000",
++				ai_mark: "0x20000000"
++			};
++		}
++
++		let nmask = (+dae.mask) | 0x20000000;
++		let nmark = (+dae.mark) | 0x20000000;
++
++		return {
++			soe_exempt: true,
++			mask: this.hex(nmask),
++			mark: this.hex(nmark),
++			dae_ct_mask: dae.mask,
++			dae_ct_mark: dae.mark,
++			ai_mask: "0x20000000",
++			ai_mark: "0x20000000"
++		};
++	},
++
+ 	read_state: function() {
+ 		let fd = fs.open(STATEFILE, "r");
+ 		let state = null;
+@@ -2299,6 +2344,7 @@
+ 			dae_l2_intercept: [ "bool", "0" ],
+ 			dae_offload_mark: [ "string", "0x40000000" ],
+ 			dae_offload_mask: [ "string", "0x40000000" ],
++			ai_qos_gate: [ "bool", "0" ],
+ 
+ 			auto_includes: [ "bool", "1" ]
+ 		});

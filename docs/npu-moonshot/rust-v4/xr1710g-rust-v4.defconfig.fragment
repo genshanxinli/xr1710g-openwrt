@@ -1,4 +1,4 @@
-# XR1710G Rust-NPU v4 defconfig fragment (Wave 8 Agent 5)
+# XR1710G Rust-NPU v4 defconfig fragment (Wave 8 Agent 5 + Wave 9 M4 Agent 6)
 #
 # Purpose: make the experimental `xr1710g-npu-moonshot` package selection
 # reproducible on top of the main `xr1710g-openwrt` tree so a build from that
@@ -7,12 +7,12 @@
 # Usage (from the OpenWrt/moonshot tree root):
 #   cat docs/npu-moonshot/rust-v4/xr1710g-rust-v4.defconfig.fragment >> .config
 #   make defconfig
-#   bash docs/npu-moonshot/rust-v4/verify-xr1710g-dotconfig.sh
+#   bash docs/npu-moonshot/rust-v4/verify-xr1710g-dotconfig.sh --strict-diff
 #
-# The fragment only contains package/toolchain selections. The kernel-level
-# cleanup (MMC off, CE off, SWIOTLB 2 MiB, UCLAMP_TASK, BPF_JIT_ALWAYS_ON,
-# WIREGUARD/XFRM_INTERFACE/NFT_XFRM=m) lives in
-# target/linux/airoha/an7581/config-7.4.
+# The fragment contains package/toolchain and top-level OpenWrt kernel policy
+# selections. Board/target kernel cleanup (MMC off, CE off, EXT4/JBD2 off,
+# SWIOTLB 2 MiB, UCLAMP_TASK, BPF_JIT_ALWAYS_ON, WIREGUARD/XFRM_INTERFACE/
+# NFT_XFRM=m) lives in target/linux/airoha/an7581/config-7.4.
 
 # --- Rust toolchain (required by xr-box / xr-cgroup2 / kmod-airoha-npu-ctl-rust) ---
 CONFIG_RUST_TOOLCHAINOPTS=y
@@ -38,11 +38,12 @@ CONFIG_PACKAGE_airoha-en7581-mt7996-zeroos-npu-firmware=y
 # CONFIG_PACKAGE_airoha-en7581-mt7996-clanker-npu-firmware is not set
 # CONFIG_ZEROOS_NPU_NPUTX0 is not set
 
-# --- Rust control plane / userspace stack ---
+# --- Rust control plane / userspace stack + Wave 9 M4 FlowSense v2 ---
 CONFIG_PACKAGE_kmod-airoha-npu=y
 CONFIG_PACKAGE_kmod-airoha-npu-ctl-rust=y
 CONFIG_PACKAGE_xr-box=y
 CONFIG_PACKAGE_xr-cgroup2=y
+CONFIG_PACKAGE_xr1710g-flow-classifier=y
 
 # --- Wave 8-B hardware offload invariants (SOE IPsec + AF_XDP zero-copy) ---
 # kmod-airoha-eth depends on +kmod-ipsec4-offload; keep all five =y so
@@ -53,6 +54,11 @@ CONFIG_PACKAGE_kmod-dsa-mt7530-mmio=y
 CONFIG_PACKAGE_kmod-ipsec=y
 CONFIG_PACKAGE_kmod-ipsec4=y
 CONFIG_PACKAGE_kmod-ipsec4-offload=y
+
+# --- Wave 9 M4 top-level kernel RAM/dead-feature cleanup ---
+# XR1710G has no swap device and Cortex-A53 r0p4 has no ARMv9.2 BRBE hardware.
+# CONFIG_KERNEL_SWAP is not set
+# CONFIG_KERNEL_ARM64_BRBE is not set
 
 # --- Recommended optional modules (built as modules, not loaded until used) ---
 # Kernel symbols CONFIG_WIREGUARD / CONFIG_XFRM_INTERFACE / CONFIG_NFT_XFRM are
