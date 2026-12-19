@@ -1,0 +1,23 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Fri, 18 Dec 2026 16:45:00 +0100
+Subject: [PATCH] net: sched: sch_cake: remove the cake_mq debugfs directory on unload
+
+cake_module_init() creates the cake_mq directory into a local variable
+that shadows the static one, so cake_module_exit() removes nothing: the
+directory and its sync_time_ns file outlive the module, and a reload
+cannot create them again. Assign the static.
+
+Origin: upstream, openwrt/openwrt#27039 (4f7e69a967079b087ebaa8938ada4bf6ff3a6e81)
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -3442,7 +3442,7 @@
+ 	if (ret) {
+ 		unregister_qdisc(&cake_qdisc_ops);
+ 	} else {
+-		struct dentry *cake_mq_debugfs = debugfs_create_dir("cake_mq", NULL);
++		cake_mq_debugfs = debugfs_create_dir("cake_mq", NULL);
+ 
+ 		debugfs_create_u64("sync_time_ns", 0644, cake_mq_debugfs, &g_sync_time_ns);
+ 	}
