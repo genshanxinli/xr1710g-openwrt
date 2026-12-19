@@ -13,7 +13,6 @@ LUCI_DEPENDS:=+luci-base +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mo
 
 define Package/luci-app-airoha-flowsense/conffiles
 /etc/config/npu-monitor
-/etc/flowsense/router-mode.backup.json
 endef
 
 include $(TOPDIR)/feeds/luci/luci.mk

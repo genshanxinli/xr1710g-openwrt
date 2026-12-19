@@ -1176,7 +1176,10 @@ function renderNpuHartsCard(nh) {
 		}
 		_prevHartBeats[h.id] = h.beat;
 		var hasTrap = (h.traps || 0) > 0 || h.trap_unstable;
-		tiles.push(E('div', { 'class': 'w89-hart' + (hasTrap ? ' w89-hart-trap' : '') }, [
+		var trapTip = hasTrap
+			? ('mcause=' + (h.mcause || '0x0') + ' mepc=' + (h.mepc || '0x0') + ' mtval=' + (h.mtval || '0x0') + ' ra=' + (h.ra || '0x0') + ' sp=' + (h.sp || '0x0'))
+			: '';
+		var tileKids = [
 			E('div', { 'style': 'display:flex;justify-content:space-between;font-weight:700;color:' + (hasTrap ? '#ff6b6b' : '#00c8ff') }, [
 				E('span', {}, [ 'H' + h.id + ' ' + (h.loop || '----') ]),
 				E('span', { 'style': 'color:' + (hasTrap ? '#ff6b6b' : '#2cff72') }, [ hasTrap ? ('T:' + h.traps) : rateStr ])
@@ -1185,7 +1188,13 @@ function renderNpuHartsCard(nh) {
 			E('div', { 'style': 'color:#7a808b;font-size:9px;margin-top:1px' }, [
 				'ISR:' + fmtK(h.isr) + ' M:' + fmtK(h.mails)
 			])
-		]));
+		];
+		if (hasTrap) {
+			tileKids.push(E('div', { 'style': 'color:#ff8080;font-size:8px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis' }, [
+				'mc:' + (h.mcause || '0x0') + ' pc:' + (h.mepc || '0x0')
+			]));
+		}
+		tiles.push(E('div', { 'class': 'w89-hart' + (hasTrap ? ' w89-hart-trap' : ''), 'title': trapTip }, tileKids));
 	}
 	if (harts.length > 0) _prevHartTs = now;
 
@@ -1229,6 +1238,10 @@ function renderAiQosCard(aq) {
 		? (pg.ppe_bind_rate + ' pps | TCP ' + (pg.ppe_bnd_age_tcp || 0) + 's / UDP ' + (pg.ppe_bnd_age_udp || 0) + 's')
 		: _('N/A');
 
+	var rwOk = (pg.reweight_ok || 0) + (pg.reweight_pending_ok || 0);
+	var rwTot = rwOk + (pg.reweight_miss || 0) + (pg.reweight_err || 0);
+	var rwRate = rwTot > 0 ? (' (' + (rwOk * 100 / rwTot).toFixed(1) + '%)') : '';
+
 	return E('div', { 'class': 'w89-card' }, [
 		E('div', { 'class': 'w89-hdr' }, [
 			E('span', { 'class': 'w89-title' }, [ _('xr-ai-qos & PPE Genl') ]),
@@ -1237,7 +1250,7 @@ function renderAiQosCard(aq) {
 		w89Kv(_('Active / Isolated Hosts'), (rt.active_hosts || 0) + ' / ' + (rt.isolated_hosts || 0), (rt.isolated_hosts || 0) > 0 ? '#ffb32c' : null),
 		w89Kv(_('AQM Congested / MIB13'), (rt.aqm_congested ? _('YES') : _('NO')) + ' / ' + (rt.mib13 || '0x0'), rt.aqm_congested ? '#ff6b6b' : '#2cff72'),
 		w89Kv(_('BPF Seen / Class / DSCP'), fmtK(bm.pkts_seen) + ' / ' + fmtK(bm.classified) + ' / ' + fmtK(bm.dscp_rewrites)),
-		w89Kv(_('PPE Genl Reweight (ok/pend/miss/err)'), (pg.reweight_ok || 0) + ' / ' + (pg.reweight_pending_ok || 0) + ' / ' + (pg.reweight_miss || 0) + ' / ' + (pg.reweight_err || 0), (pg.reweight_err || 0) > 0 ? '#ff6b6b' : null),
+		w89Kv(_('PPE Genl Reweight (ok/pend/miss/err)'), (pg.reweight_ok || 0) + '/' + (pg.reweight_pending_ok || 0) + '/' + (pg.reweight_miss || 0) + '/' + (pg.reweight_err || 0) + rwRate, (pg.reweight_err || 0) > 0 ? '#ff6b6b' : null),
 		w89Kv(_('PPE Host Migrate (ok/skip)'), (pg.migrate_host_ok || 0) + ' / ' + (pg.migrate_host_skipped || 0)),
 		w89Kv(_('PPE Bind Rate & Aging'), bindParams)
 	]);
@@ -1338,7 +1351,7 @@ function openApRollbackModal(res) {
 		rem--;
 		if (rem <= 0) {
 			stopTimer();
-			countdownEl.textContent = '0s (auto-reverting...)';
+			countdownEl.textContent = '0s (' + _('auto-reverting...') + ')';
 			callRevertApMode().finally(function() { ui.hideModal(); });
 		} else {
 			countdownEl.textContent = rem + 's';

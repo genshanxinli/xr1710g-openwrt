@@ -41,6 +41,16 @@ const AP_ROLLBACK_SEC = 90;
 const DEFAULT_MAX_READ = 65536;
 
 let ubus_conn;
+let uloop_mod = null;
+try { uloop_mod = require('uloop'); } catch (e) { uloop_mod = null; }
+let ap_rollback_timer = null;
+
+function cancel_ap_rollback_timer() {
+	if (ap_rollback_timer) {
+		try { ap_rollback_timer.cancel(); } catch (e) {}
+		ap_rollback_timer = null;
+	}
+}
 
 function ubus_call(obj, method, args) {
 	if (!ubus_conn)
@@ -2085,6 +2095,13 @@ function restore_ap_backup_now() {
 	else
 		uci.delete('network', 'wan', 'disabled');
 
+	if (bak.wan6_present === true) {
+		if (bak.wan6_disabled != null)
+			uci.set('network', 'wan6', 'disabled', bak.wan6_disabled);
+		else
+			uci.delete('network', 'wan6', 'disabled');
+	}
+
 	const br_sec = find_br_lan_section(uci);
 	if (br_sec && bak.br_lan_ports)
 		uci.set('network', br_sec, 'ports', bak.br_lan_ports);
@@ -2100,12 +2117,36 @@ function restore_ap_backup_now() {
 	if (!uci.commit('network') || !uci.commit('dhcp'))
 		return { error: 'failed to commit restored UCI config' };
 
+	cancel_ap_rollback_timer();
 	unlink(AP_PENDING_FILE);
 	unlink(AP_LOCK_FILE);
 	snapshot_cache_val = null;
 	ubus_call('service', 'event', { type: 'config.change', data: { package: 'network' } });
 	ubus_call('service', 'event', { type: 'config.change', data: { package: 'dhcp' } });
 	return { result: 'reverted', target_mode: 'router' };
+}
+
+function schedule_ap_rollback_timer(delay_sec) {
+	cancel_ap_rollback_timer();
+	if (!uloop_mod || !uloop_mod.timer)
+		return false;
+	const ms = (delay_sec > 0 ? delay_sec : AP_ROLLBACK_SEC) * 1000;
+	ap_rollback_timer = uloop_mod.timer(ms, function() {
+		ap_rollback_timer = null;
+		const pend = read_json_file(AP_PENDING_FILE, 4096);
+		if (pend)
+			restore_ap_backup_now();
+	});
+	return ap_rollback_timer != null;
+}
+
+function resolve_wan_merge_port(wan_dev) {
+	const raw = trim('' + (wan_dev ?? ''));
+	if (!raw)
+		return 'wan';
+	const dot = index(raw, '.');
+	const base = (dot > 0) ? substr(raw, 0, dot) : raw;
+	return valid_ifname(base) ? base : null;
 }
 
 function check_pending_ap_rollback(now) {
@@ -2209,6 +2250,9 @@ function apply_ap_mode(args) {
 	const uci = cursor();
 	const br_sec = find_br_lan_section(uci);
 	const cur_ports = br_sec ? (uci.get('network', br_sec, 'ports') ?? []) : [];
+	const wan_dev_cfg = uci.get('network', 'wan', 'device') ?? 'wan';
+	const merge_port = merge_wan ? resolve_wan_merge_port(wan_dev_cfg) : null;
+	const wan6_present = (uci.get('network', 'wan6') != null);
 
 	const backup = {
 		saved_at: now,
@@ -2220,7 +2264,10 @@ function apply_ap_mode(args) {
 			dns: uci.get('network', 'lan', 'dns') ?? ''
 		},
 		wan_disabled: uci.get('network', 'wan', 'disabled'),
+		wan6_present,
+		wan6_disabled: wan6_present ? uci.get('network', 'wan6', 'disabled') : null,
 		br_lan_ports: cur_ports,
+		merged_wan_port: merge_port ?? '',
 		dhcp_lan: {
 			ignore: uci.get('dhcp', 'lan', 'ignore'),
 			dhcpv6: uci.get('dhcp', 'lan', 'dhcpv6'),
@@ -2252,14 +2299,16 @@ function apply_ap_mode(args) {
 	}
 
 	uci.set('network', 'wan', 'disabled', '1');
-	if (merge_wan && br_sec) {
+	if (wan6_present)
+		uci.set('network', 'wan6', 'disabled', '1');
+	if (merge_wan && br_sec && merge_port) {
 		const new_ports = [];
-		let has_wan = false;
+		let has_port = false;
 		for (let p in cur_ports) {
 			push(new_ports, p);
-			if (p == 'wan') has_wan = true;
+			if (p == merge_port) has_port = true;
 		}
-		if (!has_wan) push(new_ports, 'wan');
+		if (!has_port) push(new_ports, merge_port);
 		uci.set('network', br_sec, 'ports', new_ports);
 	}
 
@@ -2275,6 +2324,7 @@ function apply_ap_mode(args) {
 		backup_file: AP_BACKUP_FILE
 	};
 	write_json_atomic(AP_PENDING_FILE, pending, 0600);
+	const server_timer_armed = schedule_ap_rollback_timer(AP_ROLLBACK_SEC);
 	snapshot_cache_val = null;
 	ubus_call('service', 'event', { type: 'config.change', data: { package: 'network' } });
 	ubus_call('service', 'event', { type: 'config.change', data: { package: 'dhcp' } });
@@ -2284,11 +2334,14 @@ function apply_ap_mode(args) {
 		target_mode: 'ap',
 		target_ip: pending.target_ip,
 		rollback_sec: AP_ROLLBACK_SEC,
+		server_timer_armed,
+		merged_wan_port: merge_port ?? '',
 		backup_saved: true
 	};
 }
 
 function confirm_ap_mode() {
+	cancel_ap_rollback_timer();
 	unlink(AP_PENDING_FILE);
 	unlink(AP_LOCK_FILE);
 	snapshot_cache_val = null;
