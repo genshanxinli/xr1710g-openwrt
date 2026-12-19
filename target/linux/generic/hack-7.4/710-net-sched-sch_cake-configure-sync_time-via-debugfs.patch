@@ -1,4 +1,3 @@
-From 4eb720d360d3fc227eedbc76993719e1906c418c Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Jonas=20K=C3=B6ppeler?= <j.koeppeler@tu-berlin.de>
 Date: Wed, 11 Mar 2026 17:42:44 +0100
 Subject: [PATCH] net/sched: sch_cake: configure sync_time via debugfs
@@ -11,6 +10,9 @@ value without recompilation. sync_time is specified in nanoseconds;
 setting it to 0 triggers synchronization on every packet.
 
 Signed-off-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
+Origin: openwrt/generic/hack-7.4 (refreshed for linux-7.4-rc7 after 730-00)
+[7.4-rc7: cake_dequeue hunk context refreshed for the locals that 730-00
+ adds; no functional change.]
 ---
  net/sched/sch_cake.c | 13 +++++++++++--
  1 file changed, 11 insertions(+), 2 deletion(-)
@@ -34,8 +36,8 @@ Signed-off-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
  
  /* struct cobalt_params - contains codel and blue parameters
   * @interval:	codel initial drop rate
-@@ -2026,7 +2029,7 @@ static struct sk_buff *cake_dequeue(stru
- 	u32 len;
+@@ -2071,7 +2074,7 @@ static struct sk_buff *cake_dequeue(struct Qdisc *sch)
+ 	ingress = READ_ONCE(q->config->rate_flags) & CAKE_FLAG_INGRESS;
  
  	if (q->config->is_shared && q->rate_ns &&
 -	    now - q->last_checked_active >= q->config->sync_time) {
