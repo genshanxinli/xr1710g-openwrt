@@ -1,6 +1,5 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: mt7996: add eMLSR NPU stall observer and reroute hooks
-Origin: local, xr1710g npu-moonshot
 
 Add the host-side eMLSR hooks for the Airoha NPU W3/Q8 event notifier:
 

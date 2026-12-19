@@ -1,4 +1,4 @@
-From: Gemtek XR1710G OpenWrt <dev@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] PCI: mediatek-gen3: fix EN7581 x2 link-up sequence and retry
 
 The Airoha EN7581 PCIe reset procedure requires the clocks (refclk) to be
@@ -20,7 +20,8 @@ retry count is per-SoC (EN7581 only) so other MediaTek Gen3 SoCs keep
 their single-attempt probe behaviour, and the shared PHY reset
 deassert_count baseline is restored between attempts.
 
-Signed-off-by: Gemtek XR1710G OpenWrt <dev@xr1710g.local>
+Origin: local, xr1710g npu-moonshot
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/drivers/pci/controller/pcie-mediatek-gen3.c
 +++ b/drivers/pci/controller/pcie-mediatek-gen3.c

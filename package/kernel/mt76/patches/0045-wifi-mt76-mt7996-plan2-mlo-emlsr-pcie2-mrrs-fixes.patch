@@ -1,6 +1,5 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: mt7996: Plan 2 MLO/eMLSR/PCIe2/MRRS fixes
-Origin: local, xr1710g wave9
 
 Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
 - mt7996/main.c: In mt7996_net_fill_forward_path(), when sta->mlo and deflink
