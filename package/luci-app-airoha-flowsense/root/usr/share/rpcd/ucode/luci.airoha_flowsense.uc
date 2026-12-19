@@ -23,12 +23,39 @@ const JITTER_DIR = '/var/run/flowsense-jitter';
 const JITTER_USER = 'npu-jitter';
 const JITTER_FILE = `${JITTER_DIR}/npu-jitter.json`;
 
+// Wave 8/9 telemetry & Pure AP state paths (all read-only except atomic AP backup/pending state)
+const NPU_NDBG = '/sys/kernel/debug/airoha_npu/ndbg';
+const NPU_SELFHEAL = '/sys/kernel/debug/airoha_npu/selfheal';
+const NPU_EMLSR = '/sys/kernel/debug/airoha_npu/emlsr';
+const NPU_TELEMETRY = '/sys/kernel/debug/airoha_npu/telemetry';
+const AI_QOS_STATUS = '/var/run/xr-ai-qos/status.json';
+const AI_QOS_STOPPED = '/var/run/xr-ai-qos/stopped';
+const AIROHA_ETH_PARAMS = '/sys/module/airoha_eth/parameters';
+const SOE_STATE_FILE = '/var/run/npu-moonshot-soe-ipsec.state';
+const XFRM_STAT = '/proc/net/xfrm_stat';
+const AP_BACKUP_DIR = '/etc/flowsense';
+const AP_BACKUP_FILE = `${AP_BACKUP_DIR}/router-mode.backup.json`;
+const AP_PENDING_FILE = `${STATE_DIR}/ap-switch-pending.json`;
+const AP_LOCK_FILE = `${STATE_DIR}/ap-switch.lock`;
+const AP_ROLLBACK_SEC = 90;
+const DEFAULT_MAX_READ = 65536;
+
 let ubus_conn;
 
 function ubus_call(obj, method, args) {
 	if (!ubus_conn)
 		ubus_conn = connect();
 	return ubus_conn?.call(obj, method, args ?? {});
+}
+
+function readfile_bounded(path, max_bytes) {
+	const limit = max_bytes ?? DEFAULT_MAX_READ;
+	const f = open(path, 'r');
+	if (!f)
+		return null;
+	const data = f.read(limit);
+	f.close();
+	return data;
 }
 
 function slurp_lines(path) {
@@ -202,7 +229,13 @@ function ppe_summary_snapshot() {
 		unb_pending: 0,
 		foe_stats_enabled: 0,
 		commit_ok: 0,
-		commit_fail: 0
+		commit_fail: 0,
+		reweight_ok: 0,
+		reweight_pending_ok: 0,
+		reweight_miss: 0,
+		reweight_err: 0,
+		migrate_host_ok: 0,
+		migrate_host_skipped: 0
 	};
 	for (let line in split(raw, '\n')) {
 		const m = match(line, /^([a-z0-9_]+):\s*(\S+)/);
@@ -1060,8 +1093,12 @@ function collect_token_info(ctx) {
 	}
 
 	const tokens_free = tokens_total > tokens_used ? (tokens_total - tokens_used) : 0;
+	const ple_available = (ple_free > 0 || hif_reserved > 0 || hif_used > 0);
+	const ple_low_watermark = (ple_available && ple_free > 0 && ple_free < 128);
 	return {
 		ple_free,
+		ple_available,
+		ple_low_watermark,
 		hif_used,
 		hif_reserved,
 		tokens_used,
@@ -1544,6 +1581,724 @@ function collect_eth_stats() {
 	return { ports };
 }
 
+// WAVE89_PARSERS_START
+// Pure Wave 8/9 telemetry parsers & validators (0 I/O, 0 forks, unit-testable).
+
+const NPU_HART_ROLES = {
+	'W3H0': 'Supervisor / W3',
+	'ERXD': 'Wi-Fi RXD / RRO',
+	'ETXF': 'Wi-Fi TX Fast (6G+2.4G)',
+	'ETX0': 'Wi-Fi RX-Only',
+	'EC3L': 'TXDone + L4S/AQM',
+	'ERFL': 'RX Refill',
+	'ETX1': 'Wi-Fi TX1 (5G)',
+	'IDLE': 'Idle',
+	'OPR6': 'Telemetry / Sandbox',
+	'TUNL': 'Tunnel / ACL'
+};
+
+function valid_ipv4(ip) {
+	if (!ip)
+		return false;
+	const s = trim('' + ip);
+	const m = match(s, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+	if (!m)
+		return false;
+	for (let i = 1; i <= 4; i++) {
+		const oct = num(m[i], -1);
+		if (oct < 0 || oct > 255)
+			return false;
+		if (length(m[i]) > 1 && substr(m[i], 0, 1) == '0')
+			return false;
+	}
+	return true;
+}
+
+function parse_ndbg_text(raw) {
+	if (!raw)
+		return { available: false, reason: 'missing', harts: [], total_traps: 0 };
+	const lines = split(raw, '\n');
+	const out = {
+		available: false,
+		reason: '',
+		layout: 0,
+		size: 0,
+		hart_count: 0,
+		version: '',
+		sram_allocs: 0,
+		sram_used: 0,
+		tdma_tx_full: 0,
+		total_traps: 0,
+		harts: []
+	};
+	const by_id = {};
+	for (let line in lines) {
+		line = trim(line);
+		if (!line)
+			continue;
+		if (index(line, 'ndbg: not present') == 0) {
+			out.reason = 'not_present';
+			return out;
+		}
+		if (index(line, 'ndbg: invalid') == 0) {
+			out.reason = 'invalid_layout';
+			return out;
+		}
+		let m;
+		if ((m = match(line, /^magic:\s+NDBG\s+\(0x[0-9a-fA-F]+\)\s+layout:\s+([0-9]+)\s+size:\s+(0x[0-9a-fA-F]+)\s+harts:\s+([0-9]+)/))) {
+			out.available = true;
+			out.layout = num(m[1], 0);
+			out.size = hexval(m[2]);
+			out.hart_count = num(m[3], 0);
+		} else if ((m = match(line, /^version:\s*(.+)$/))) {
+			out.version = trim(m[1]);
+		} else if ((m = match(line, /^sram_allocs:\s*([0-9]+)\s+sram_used:\s*([0-9]+)\s+tdma_tx_full:\s*([0-9]+)/))) {
+			out.sram_allocs = num(m[1], 0);
+			out.sram_used = num(m[2], 0);
+			out.tdma_tx_full = num(m[3], 0);
+		} else if ((m = match(line, /^hart([0-9]+):\s+loop=([^\s]+)\s+beat=([0-9]+)\s+isr=([0-9]+)\s+mails=([0-9]+)\s+last=(0x[0-9a-fA-F]+)\s+traps=([0-9]+)\s+mcause=(0x[0-9a-fA-F]+)\s+mepc=(0x[0-9a-fA-F]+)\s+mtval=(0x[0-9a-fA-F]+)\s+ra=(0x[0-9a-fA-F]+)\s+sp=(0x[0-9a-fA-F]+)/))) {
+			out.available = true;
+			const hid = num(m[1], 0);
+			const loop = m[2];
+			const traps = num(m[7], 0);
+			out.total_traps += traps;
+			const h = {
+				id: hid,
+				loop,
+				role: NPU_HART_ROLES[loop] ?? `Hart ${hid}`,
+				beat: num(m[3], 0),
+				isr: num(m[4], 0),
+				mails: num(m[5], 0),
+				last: m[6],
+				traps,
+				mcause: m[8],
+				mepc: m[9],
+				mtval: m[10],
+				ra: m[11],
+				sp: m[12],
+				trap_unstable: false
+			};
+			push(out.harts, h);
+			by_id[hid] = h;
+		} else if ((m = match(line, /^hart([0-9]+):\s+trap snapshot unstable/))) {
+			const hid = num(m[1], 0);
+			if (by_id[hid])
+				by_id[hid].trap_unstable = true;
+		}
+	}
+	if (!out.available && !out.reason)
+		out.reason = 'empty';
+	return out;
+}
+
+function parse_selfheal_text(raw) {
+	if (!raw)
+		return { available: false, w3_present: false, harts: [] };
+	const out = {
+		available: false,
+		w3_present: false,
+		mib15: '0x00000000',
+		mib16: '0x00000000',
+		bypass_mask: 0,
+		stall_mask: 0,
+		w3_flags: 0,
+		fw_version: 0,
+		tick_ms: 0,
+		wd_beat: 0,
+		overrun: 0,
+		host_ack_seq: 0,
+		prod_seq: 0,
+		host_seen: 0,
+		host_dropped: 0,
+		ring_posted: 0,
+		ring_drop: 0,
+		ring_coalesce: 0,
+		q8_timeout: 0,
+		harts: []
+	};
+	for (let line in split(raw, '\n')) {
+		line = trim(line);
+		if (!line)
+			continue;
+		let m;
+		if ((m = match(line, /^mib15:\s*(0x[0-9a-fA-F]+)\s+mib16:\s*(0x[0-9a-fA-F]+)\s+bypass_mask=(0x[0-9a-fA-F]+)\s+w3_flags=(0x[0-9a-fA-F]+)\s+fw_version=([0-9]+)/))) {
+			out.available = true;
+			out.mib15 = m[1];
+			out.mib16 = m[2];
+			out.bypass_mask = hexval(m[3]);
+			out.w3_flags = hexval(m[4]);
+			out.fw_version = num(m[5], 0);
+		} else if (index(line, 'w3: not present') == 0) {
+			out.w3_present = false;
+		} else if ((m = match(line, /^w3:\s+magic=0x[0-9a-fA-F]+\s+version=[0-9]+\s+size=0x[0-9a-fA-F]+\s+flags=(0x[0-9a-fA-F]+)\s+tick_ms=([0-9]+)\s+next_tick=[0-9]+\s+bypass_mask=(0x[0-9a-fA-F]+)\s+stall_mask=(0x[0-9a-fA-F]+)/))) {
+			out.available = true;
+			out.w3_present = true;
+			out.w3_flags = hexval(m[1]);
+			out.tick_ms = num(m[2], 0);
+			out.bypass_mask = hexval(m[3]);
+			out.stall_mask = hexval(m[4]);
+		} else if ((m = match(line, /^w3:\s+wd_beat=([0-9]+)\s+overrun=([0-9]+)\s+host_ack_seq=([0-9]+)\s+prod_seq=([0-9]+)\s+host_seen=(-?[0-9]+)\s+host_dropped=(-?[0-9]+)/))) {
+			out.w3_present = true;
+			out.wd_beat = num(m[1], 0);
+			out.overrun = num(m[2], 0);
+			out.host_ack_seq = num(m[3], 0);
+			out.prod_seq = num(m[4], 0);
+			out.host_seen = num(m[5], 0);
+			out.host_dropped = num(m[6], 0);
+		} else if ((m = match(line, /^ring:\s+head=[0-9]+\s+tail=[0-9]+\s+posted=([0-9]+)\s+drop=([0-9]+)\s+coalesce=([0-9]+)\s+q8_timeout=([0-9]+)/))) {
+			out.ring_posted = num(m[1], 0);
+			out.ring_drop = num(m[2], 0);
+			out.ring_coalesce = num(m[3], 0);
+			out.q8_timeout = num(m[4], 0);
+		} else if ((m = match(line, /^hart([0-9]+):\s+state=([0-9]+)\s+reason=(0x[0-9a-fA-F]+)/))) {
+			const hm = { id: num(m[1], 0), state: num(m[2], 0), reason: m[3], miss: 0, bypass_seq: 0 };
+			const mm = match(line, /miss=([0-9]+)/);
+			if (mm) hm.miss = num(mm[1], 0);
+			const bm = match(line, /bypass_seq=([0-9]+)/);
+			if (bm) hm.bypass_seq = num(bm[1], 0);
+			push(out.harts, hm);
+		}
+	}
+	return out;
+}
+
+function parse_emlsr_text(raw) {
+	if (!raw)
+		return { available: false, slots: 0, entries: 0, armed: 0 };
+	const out = { available: false, slots: 0, wcid_map: 0, entries: 0, armed: 0 };
+	for (let line in split(raw, '\n')) {
+		line = trim(line);
+		if (!line)
+			continue;
+		if (index(line, 'emlsr: W3 header unavailable') == 0)
+			return out;
+		let m;
+		if ((m = match(line, /^emlsr:\s+slots=([0-9]+)\s+wcid_map=([0-9]+)/))) {
+			out.available = true;
+			out.slots = num(m[1], 0);
+			out.wcid_map = num(m[2], 0);
+		} else if ((m = match(line, /^emlsr:\s+entries=([0-9]+)\s+armed=([0-9]+)/))) {
+			out.available = true;
+			out.entries = num(m[1], 0);
+			out.armed = num(m[2], 0);
+		}
+	}
+	return out;
+}
+
+function parse_telemetry_text(raw) {
+	if (!raw)
+		return { available: false, rx: 0, rx_bytes: 0, tx: 0, tx_bytes: 0, lost_total: 0, heartbeat: 0 };
+	const out = {
+		available: false,
+		gen: 0,
+		stable: false,
+		clock_hz: 0,
+		rx: 0,
+		rx_bytes: 0,
+		tx: 0,
+		tx_bytes: 0,
+		lost_total: 0,
+		heartbeat: 0
+	};
+	for (let line in split(raw, '\n')) {
+		line = trim(line);
+		if (!line)
+			continue;
+		if (index(line, 'telemetry: not present') == 0 || index(line, 'telemetry: unavailable') == 0)
+			return out;
+		let m;
+		if ((m = match(line, /^telemetry:\s+NTEL\s+.*gen=([0-9]+)\s+stable=([0-9]+)/))) {
+			out.available = true;
+			out.gen = num(m[1], 0);
+			out.stable = (num(m[2], 0) == 1);
+		} else if ((m = match(line, /^clock_hz:\s*([0-9]+)/))) {
+			out.clock_hz = num(m[1], 0);
+		} else if ((m = match(line, /^packets:\s+rx=([0-9]+)\s+rx_bytes=([0-9]+)\s+tx=([0-9]+)\s+tx_bytes=([0-9]+)/))) {
+			out.available = true;
+			out.rx = num(m[1], 0);
+			out.rx_bytes = num(m[2], 0);
+			out.tx = num(m[3], 0);
+			out.tx_bytes = num(m[4], 0);
+		} else if ((m = match(line, /^rings:\s+lost_total=([0-9]+)\s+heartbeat=([0-9]+)/))) {
+			out.lost_total = num(m[1], 0);
+			out.heartbeat = num(m[2], 0);
+		}
+	}
+	return out;
+}
+
+function parse_ai_qos_status(data, now, mtime, stopped, dry_run) {
+	let state = 'not_running';
+	const age_sec = (mtime > 0 && now >= mtime) ? (now - mtime) : -1;
+	if (stopped) {
+		state = 'stopped';
+	} else if (data) {
+		if (age_sec > 10)
+			state = 'stale';
+		else if (dry_run)
+			state = 'dry_run';
+		else
+			state = 'running';
+	}
+	const isolated_list = [];
+	if (data && data.isolated) {
+		let lim = 0;
+		for (let item in data.isolated) {
+			if (lim >= 16)
+				break;
+			push(isolated_list, {
+				chan: num(item?.chan, 0),
+				ip: '' + (item?.ip ?? '')
+			});
+			lim++;
+		}
+	}
+	const bm = data?.bpf_metrics ?? {};
+	return {
+		available: data != null,
+		state,
+		age_sec,
+		tick: num(data?.tick, 0),
+		active_hosts: num(data?.active_hosts, 0),
+		isolated_hosts: num(data?.isolated_hosts, 0),
+		isolated: isolated_list,
+		ppe_reweights: num(data?.ppe_reweights, 0),
+		ppe_migrations: num(data?.ppe_migrations, 0),
+		qdma_updates: num(data?.qdma_updates, 0),
+		mib13: '' + (data?.mib13 ?? '0x00000000'),
+		aqm_congested: data?.aqm_congested === true,
+		fe_drops: num(data?.fe_drops, 0),
+		bpf_metrics: {
+			pkts_seen: num(bm.pkts_seen, 0),
+			classified: num(bm.classified, 0),
+			dscp_rewrites: num(bm.dscp_rewrites, 0),
+			gated_held: num(bm.gated_held, 0),
+			failopen_bypass: num(bm.failopen_bypass, 0),
+			rb_emitted: num(bm.rb_emitted, 0),
+			rb_drops: num(bm.rb_drops, 0)
+		}
+	};
+}
+
+function parse_soe_state_text(raw) {
+	const out = {
+		tunnel_active: false,
+		dev: '',
+		local: '',
+		remote: '',
+		spi_out: '',
+		spi_in: ''
+	};
+	if (!raw)
+		return out;
+	for (let line in split(raw, '\n')) {
+		const m = match(trim(line), /^([A-Z0-9_]+)=(.+)$/);
+		if (!m)
+			continue;
+		const k = m[1], v = trim(m[2]);
+		if (k == 'DEV') out.dev = v;
+		else if (k == 'LOCAL') out.local = v;
+		else if (k == 'REMOTE') out.remote = v;
+		else if (k == 'SPI_OUT') out.spi_out = v;
+		else if (k == 'SPI_IN') out.spi_in = v;
+	}
+	if (out.dev != '' && (out.spi_out != '' || out.spi_in != ''))
+		out.tunnel_active = true;
+	return out;
+}
+
+function parse_xfrm_stat_text(raw) {
+	const out = {
+		available: false,
+		in_errors: 0,
+		out_errors: 0,
+		in_no_states: 0,
+		out_no_states: 0,
+		in_state_seq_err: 0,
+		out_state_seq_err: 0,
+		total_errors: 0
+	};
+	if (!raw)
+		return out;
+	for (let line in split(raw, '\n')) {
+		const m = match(trim(line), /^(Xfrm[A-Za-z0-9]+)\s+([0-9]+)$/);
+		if (!m)
+			continue;
+		out.available = true;
+		const k = m[1], v = num(m[2], 0);
+		out.total_errors += v;
+		if (k == 'XfrmInError') out.in_errors = v;
+		else if (k == 'XfrmOutError') out.out_errors = v;
+		else if (k == 'XfrmInNoStates') out.in_no_states = v;
+		else if (k == 'XfrmOutNoStates') out.out_no_states = v;
+		else if (k == 'XfrmInStateSeqError') out.in_state_seq_err = v;
+		else if (k == 'XfrmOutStateSeqError') out.out_state_seq_err = v;
+	}
+	return out;
+}
+// WAVE89_PARSERS_END
+
+function collect_npu_harts(ctx) {
+	const ndbg = parse_ndbg_text(readfile_bounded(NPU_NDBG, 16384));
+	const selfheal = parse_selfheal_text(readfile_bounded(NPU_SELFHEAL, 16384));
+	const emlsr = parse_emlsr_text(readfile_bounded(NPU_EMLSR, 8192));
+	const telemetry = parse_telemetry_text(readfile_bounded(NPU_TELEMETRY, 16384));
+	return {
+		available: ndbg.available || selfheal.available || telemetry.available,
+		ndbg,
+		selfheal,
+		emlsr,
+		telemetry
+	};
+}
+
+function collect_ai_qos(ctx) {
+	ctx = ctx ?? make_ctx();
+	const uci = ctx.uci;
+	const cfg = {
+		enabled: uci.get('xr-ai-qos', 'main', 'enabled') == '1',
+		mode: uci.get('xr-ai-qos', 'main', 'mode') ?? 'fused',
+		dry_run: uci.get('xr-ai-qos', 'main', 'dry_run') == '1',
+		wan_dev: uci.get('xr-ai-qos', 'main', 'wan_dev') ?? 'wan',
+		wan_up_mbit: num(uci.get('xr-ai-qos', 'main', 'wan_up_mbit'), 0),
+		wan_down_mbit: num(uci.get('xr-ai-qos', 'main', 'wan_down_mbit'), 0),
+		ai_qos_gate: uci.get('xr-ai-qos', 'main', 'ai_qos_gate') == '1',
+		ppe_genl: uci.get('xr-ai-qos', 'main', 'ppe_genl') == '1',
+		qdma_shaping: uci.get('xr-ai-qos', 'main', 'qdma_shaping') == '1',
+		npu_aqm_dynamic: uci.get('xr-ai-qos', 'main', 'npu_aqm_dynamic') == '1'
+	};
+
+	const stopped = (stat(AI_QOS_STOPPED) != null);
+	const st = stat(AI_QOS_STATUS);
+	let parsed = null;
+	if (st?.type == 'file') {
+		const raw = readfile_bounded(AI_QOS_STATUS, 16384);
+		if (raw) {
+			try { parsed = json(raw); } catch (e) { parsed = null; }
+		}
+	}
+	const runtime = parse_ai_qos_status(parsed, ctx.now, st?.mtime ?? 0, stopped, cfg.dry_run);
+	const ps = ctx.ppe_sum;
+	const ppe_genl = {
+		available: ps.available === true,
+		reweight_ok: ps.reweight_ok ?? 0,
+		reweight_pending_ok: ps.reweight_pending_ok ?? 0,
+		reweight_miss: ps.reweight_miss ?? 0,
+		reweight_err: ps.reweight_err ?? 0,
+		migrate_host_ok: ps.migrate_host_ok ?? 0,
+		migrate_host_skipped: ps.migrate_host_skipped ?? 0,
+		ppe_bind_rate: readfile_bounded(`${AIROHA_ETH_PARAMS}/ppe_bind_rate`, 64) != null
+			? read_num(`${AIROHA_ETH_PARAMS}/ppe_bind_rate`, 0) : null,
+		ppe_bnd_age_tcp: readfile_bounded(`${AIROHA_ETH_PARAMS}/ppe_bnd_age_tcp`, 64) != null
+			? read_num(`${AIROHA_ETH_PARAMS}/ppe_bnd_age_tcp`, 0) : null,
+		ppe_bnd_age_udp: readfile_bounded(`${AIROHA_ETH_PARAMS}/ppe_bnd_age_udp`, 64) != null
+			? read_num(`${AIROHA_ETH_PARAMS}/ppe_bnd_age_udp`, 0) : null
+	};
+
+	return { config: cfg, runtime, ppe_genl };
+}
+
+function collect_soe_ipsec(ctx) {
+	const soe_devs = glob('/sys/bus/platform/devices/*soe*') ?? [];
+	const hw_present = (length(soe_devs) > 0) || (length(glob('/sys/firmware/devicetree/base/soc/soe*') ?? []) > 0);
+	const st = parse_soe_state_text(readfile_bounded(SOE_STATE_FILE, 4096));
+	const xfrm = parse_xfrm_stat_text(readfile_bounded(XFRM_STAT, 8192));
+	return {
+		available: hw_present || st.tunnel_active || xfrm.available,
+		hw_present,
+		tunnel_active: st.tunnel_active,
+		dev: st.dev,
+		local: st.local,
+		remote: st.remote,
+		spi_out: st.spi_out,
+		spi_in: st.spi_in,
+		xfrm_stats: xfrm
+	};
+}
+
+function ensure_ap_backup_dir() {
+	let st = lstat(AP_BACKUP_DIR);
+	if (st?.type == 'directory') {
+		if (st.uid != null && st.uid != 0)
+			return false;
+		chmod(AP_BACKUP_DIR, 0700);
+		return true;
+	}
+	if (st != null)
+		return false;
+	mkdir(AP_BACKUP_DIR, 0700);
+	st = lstat(AP_BACKUP_DIR);
+	if (st?.type != 'directory' || (st.uid != null && st.uid != 0))
+		return false;
+	chmod(AP_BACKUP_DIR, 0700);
+	return true;
+}
+
+function write_json_atomic(path, obj, mode) {
+	const tmp = `${path}.tmp`;
+	if (lstat(tmp)?.type == 'symlink' || lstat(path)?.type == 'symlink')
+		return false;
+	const f = open(tmp, 'w');
+	if (!f)
+		return false;
+	f.write(sprintf('%J', obj));
+	f.close();
+	chmod(tmp, mode ?? 0600);
+	if (!rename(tmp, path)) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function read_json_file(path, max_bytes) {
+	const raw = readfile_bounded(path, max_bytes ?? 16384);
+	if (!raw)
+		return null;
+	try { return json(raw); } catch (e) { return null; }
+}
+
+function find_br_lan_section(uci) {
+	let found = null;
+	uci.foreach('network', 'device', function(s) {
+		if (s.name == 'br-lan' && !found)
+			found = s['.name'];
+	});
+	return found;
+}
+
+function restore_ap_backup_now() {
+	const bak = read_json_file(AP_BACKUP_FILE, 16384);
+	if (!bak)
+		return { error: 'no router-mode backup found' };
+	const uci = cursor();
+	const lan = bak.lan ?? {};
+	for (let k in [ 'proto', 'ipaddr', 'netmask', 'gateway', 'dns' ]) {
+		if (lan[k] != null && lan[k] != '')
+			uci.set('network', 'lan', k, lan[k]);
+		else
+			uci.delete('network', 'lan', k);
+	}
+	if (bak.wan_disabled != null)
+		uci.set('network', 'wan', 'disabled', bak.wan_disabled);
+	else
+		uci.delete('network', 'wan', 'disabled');
+
+	const br_sec = find_br_lan_section(uci);
+	if (br_sec && bak.br_lan_ports)
+		uci.set('network', br_sec, 'ports', bak.br_lan_ports);
+
+	const dhcp_lan = bak.dhcp_lan ?? {};
+	for (let k in [ 'ignore', 'dhcpv6', 'ra' ]) {
+		if (dhcp_lan[k] != null && dhcp_lan[k] != '')
+			uci.set('dhcp', 'lan', k, dhcp_lan[k]);
+		else
+			uci.delete('dhcp', 'lan', k);
+	}
+
+	if (!uci.commit('network') || !uci.commit('dhcp'))
+		return { error: 'failed to commit restored UCI config' };
+
+	unlink(AP_PENDING_FILE);
+	unlink(AP_LOCK_FILE);
+	snapshot_cache_val = null;
+	ubus_call('service', 'event', { type: 'config.change', data: { package: 'network' } });
+	ubus_call('service', 'event', { type: 'config.change', data: { package: 'dhcp' } });
+	return { result: 'reverted', target_mode: 'router' };
+}
+
+function check_pending_ap_rollback(now) {
+	const pend = read_json_file(AP_PENDING_FILE, 4096);
+	if (!pend)
+		return null;
+	if (pend.deadline_ts && now > pend.deadline_ts) {
+		restore_ap_backup_now();
+		return null;
+	}
+	return {
+		target_mode: pend.target_mode ?? '',
+		target_ip: pend.target_ip ?? '',
+		deadline_ts: num(pend.deadline_ts, 0),
+		remaining_sec: (pend.deadline_ts && pend.deadline_ts > now) ? (pend.deadline_ts - now) : 0
+	};
+}
+
+function collect_ap_mode_state(ctx) {
+	ctx = ctx ?? make_ctx();
+	const uci = ctx.uci;
+	const pending = check_pending_ap_rollback(ctx.now);
+	const dm = detect_device_mode(uci, ctx.wan);
+	const br_sec = find_br_lan_section(uci);
+	const br_ports = br_sec ? (uci.get('network', br_sec, 'ports') ?? []) : [];
+	const wan_proto = uci.get('network', 'wan', 'proto') ?? '';
+	const wan_dev = uci.get('network', 'wan', 'device') ?? '';
+	const wan_disabled = uci.get('network', 'wan', 'disabled') == '1';
+
+	const warnings = [];
+	if (wan_proto == 'pppoe')
+		push(warnings, 'pppoe_wan');
+	if (index(wan_dev, '.') >= 0)
+		push(warnings, 'vlan_wan');
+	let wan_iface_cnt = 0;
+	uci.foreach('network', 'interface', function(s) {
+		if (match(s['.name'] ?? '', /^wan/))
+			wan_iface_cnt++;
+	});
+	if (wan_iface_cnt > 2)
+		push(warnings, 'multi_wan');
+
+	return {
+		current_mode: dm.mode,
+		reason: dm.reason,
+		lan_proto: uci.get('network', 'lan', 'proto') ?? 'static',
+		lan_ipaddr: uci.get('network', 'lan', 'ipaddr') ?? '',
+		lan_netmask: uci.get('network', 'lan', 'netmask') ?? '255.255.255.0',
+		lan_gateway: uci.get('network', 'lan', 'gateway') ?? '',
+		lan_dns: uci.get('network', 'lan', 'dns') ?? '',
+		dhcp_lan_ignore: uci.get('dhcp', 'lan', 'ignore') == '1',
+		wan_disabled,
+		wan_proto,
+		br_lan_ports: br_ports,
+		backup_exists: (stat(AP_BACKUP_FILE)?.type == 'file'),
+		pending,
+		warnings
+	};
+}
+
+function apply_ap_mode(args) {
+	const target_mode = trim('' + (args?.target_mode ?? ''));
+	if (target_mode != 'ap' && target_mode != 'router')
+		return { error: 'target_mode must be ap or router' };
+
+	if (!ensure_state_dir())
+		return { error: 'cannot initialize runtime state directory' };
+
+	const now = time();
+	const lock_st = stat(AP_LOCK_FILE);
+	if (lock_st && (now - (lock_st.mtime ?? 0)) < 120)
+		return { error: 'another mode switch is already in progress' };
+
+	if (target_mode == 'router')
+		return restore_ap_backup_now();
+
+	const lan_proto = trim('' + (args?.lan_proto ?? 'static'));
+	if (lan_proto != 'static' && lan_proto != 'dhcp')
+		return { error: 'lan_proto must be static or dhcp' };
+
+	const ipaddr = trim('' + (args?.ipaddr ?? ''));
+	const netmask = trim('' + (args?.netmask ?? '255.255.255.0'));
+	const gateway = trim('' + (args?.gateway ?? ''));
+	const dns = trim('' + (args?.dns ?? ''));
+	const merge_wan = (num(args?.merge_wan, 0) == 1);
+
+	if (lan_proto == 'static') {
+		if (!valid_ipv4(ipaddr))
+			return { error: 'invalid static IPv4 address' };
+		if (!valid_ipv4(netmask))
+			return { error: 'invalid IPv4 netmask' };
+		if (gateway != '' && !valid_ipv4(gateway))
+			return { error: 'invalid gateway IPv4 address' };
+		if (dns != '' && !valid_ipv4(dns))
+			return { error: 'invalid DNS IPv4 address' };
+	}
+
+	if (!ensure_ap_backup_dir())
+		return { error: 'cannot initialize backup directory' };
+
+	const uci = cursor();
+	const br_sec = find_br_lan_section(uci);
+	const cur_ports = br_sec ? (uci.get('network', br_sec, 'ports') ?? []) : [];
+
+	const backup = {
+		saved_at: now,
+		lan: {
+			proto: uci.get('network', 'lan', 'proto') ?? 'static',
+			ipaddr: uci.get('network', 'lan', 'ipaddr') ?? '',
+			netmask: uci.get('network', 'lan', 'netmask') ?? '255.255.255.0',
+			gateway: uci.get('network', 'lan', 'gateway') ?? '',
+			dns: uci.get('network', 'lan', 'dns') ?? ''
+		},
+		wan_disabled: uci.get('network', 'wan', 'disabled'),
+		br_lan_ports: cur_ports,
+		dhcp_lan: {
+			ignore: uci.get('dhcp', 'lan', 'ignore'),
+			dhcpv6: uci.get('dhcp', 'lan', 'dhcpv6'),
+			ra: uci.get('dhcp', 'lan', 'ra')
+		}
+	};
+	if (!write_json_atomic(AP_BACKUP_FILE, backup, 0600))
+		return { error: 'failed to write router-mode backup' };
+
+	write_json_atomic(AP_LOCK_FILE, { pid_ts: now }, 0600);
+
+	uci.set('dhcp', 'lan', 'ignore', '1');
+	uci.set('dhcp', 'lan', 'dhcpv6', 'disabled');
+	uci.set('dhcp', 'lan', 'ra', 'disabled');
+
+	uci.set('network', 'lan', 'proto', lan_proto);
+	if (lan_proto == 'static') {
+		uci.set('network', 'lan', 'ipaddr', ipaddr);
+		uci.set('network', 'lan', 'netmask', netmask);
+		if (gateway != '') uci.set('network', 'lan', 'gateway', gateway);
+		else uci.delete('network', 'lan', 'gateway');
+		if (dns != '') uci.set('network', 'lan', 'dns', dns);
+		else uci.delete('network', 'lan', 'dns');
+	} else {
+		uci.delete('network', 'lan', 'ipaddr');
+		uci.delete('network', 'lan', 'netmask');
+		uci.delete('network', 'lan', 'gateway');
+		uci.delete('network', 'lan', 'dns');
+	}
+
+	uci.set('network', 'wan', 'disabled', '1');
+	if (merge_wan && br_sec) {
+		const new_ports = [];
+		let has_wan = false;
+		for (let p in cur_ports) {
+			push(new_ports, p);
+			if (p == 'wan') has_wan = true;
+		}
+		if (!has_wan) push(new_ports, 'wan');
+		uci.set('network', br_sec, 'ports', new_ports);
+	}
+
+	if (!uci.commit('network') || !uci.commit('dhcp')) {
+		unlink(AP_LOCK_FILE);
+		return { error: 'failed to commit Pure AP UCI config' };
+	}
+
+	const pending = {
+		target_mode: 'ap',
+		target_ip: (lan_proto == 'static') ? ipaddr : '',
+		deadline_ts: now + AP_ROLLBACK_SEC,
+		backup_file: AP_BACKUP_FILE
+	};
+	write_json_atomic(AP_PENDING_FILE, pending, 0600);
+	snapshot_cache_val = null;
+	ubus_call('service', 'event', { type: 'config.change', data: { package: 'network' } });
+	ubus_call('service', 'event', { type: 'config.change', data: { package: 'dhcp' } });
+
+	return {
+		result: 'pending_confirm',
+		target_mode: 'ap',
+		target_ip: pending.target_ip,
+		rollback_sec: AP_ROLLBACK_SEC,
+		backup_saved: true
+	};
+}
+
+function confirm_ap_mode() {
+	unlink(AP_PENDING_FILE);
+	unlink(AP_LOCK_FILE);
+	snapshot_cache_val = null;
+	return { result: 'confirmed' };
+}
+
+function revert_ap_mode() {
+	return restore_ap_backup_now();
+}
+
 // 1-second in-memory snapshot cache to coalesce burst/multi-tab UI polls.
 let snapshot_cache_ts = 0;
 let snapshot_cache_val = null;
@@ -1568,7 +2323,11 @@ function collect_snapshot() {
 		wifi_stats: collect_wifi_stats(ctx, ppe),
 		bridge_stats: collect_bridge_stats(),
 		flow_offload: collect_flow_offload(ctx),
-		eth_stats: collect_eth_stats()
+		eth_stats: collect_eth_stats(),
+		npu_harts: collect_npu_harts(ctx),
+		ai_qos: collect_ai_qos(ctx),
+		soe_ipsec: collect_soe_ipsec(ctx),
+		ap_mode: collect_ap_mode_state(ctx)
 	};
 
 	snapshot_cache_ts = ctx.now;
@@ -1681,6 +2440,57 @@ const methods = {
 	getEthStats: {
 		call: function() {
 			return collect_eth_stats();
+		}
+	},
+
+	getNpuHarts: {
+		call: function() {
+			return collect_npu_harts(null);
+		}
+	},
+
+	getAiQos: {
+		call: function() {
+			return collect_ai_qos(null);
+		}
+	},
+
+	getSoeIpsec: {
+		call: function() {
+			return collect_soe_ipsec(null);
+		}
+	},
+
+	getApModeState: {
+		call: function() {
+			return collect_ap_mode_state(null);
+		}
+	},
+
+	applyApMode: {
+		args: {
+			target_mode: 'ap',
+			lan_proto: 'static',
+			ipaddr: '',
+			netmask: '255.255.255.0',
+			gateway: '',
+			dns: '',
+			merge_wan: 0
+		},
+		call: function(req) {
+			return apply_ap_mode(req.args ?? {});
+		}
+	},
+
+	confirmApMode: {
+		call: function() {
+			return confirm_ap_mode();
+		}
+	},
+
+	revertApMode: {
+		call: function() {
+			return revert_ap_mode();
 		}
 	}
 };

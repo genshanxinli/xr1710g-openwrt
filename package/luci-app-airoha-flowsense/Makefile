@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_VERSION:=1.1.9
-PKG_RELEASE:=14
+PKG_RELEASE:=15
 PKG_LICENSE:=Apache-2.0
 
 LUCI_TITLE:=LuCI Airoha FlowSense — Offload & PPE Monitor
@@ -13,6 +13,7 @@ LUCI_DEPENDS:=+luci-base +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mo
 
 define Package/luci-app-airoha-flowsense/conffiles
 /etc/config/npu-monitor
+/etc/flowsense/router-mode.backup.json
 endef
 
 include $(TOPDIR)/feeds/luci/luci.mk
