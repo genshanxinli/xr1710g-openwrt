@@ -45,7 +45,7 @@ REQUIRED_PKGS = (
     "fitblk",
     "kmod-hwmon-nct7802",
     "airoha-fan-monitor",
-    "airoha-en7581-mt7996-npu-firmware",
+    "airoha-en7581-mt7996-zeroos-npu-firmware",
     "kmod-mt7996-firmware",
     "rtl826x-firmware",
     "px5g-mbedtls",
@@ -63,6 +63,15 @@ BANNED_PKGS = (
     "luci-app-appflow",
     "netifyd",
     "fastfetch",
+    "airoha-en7581-mt7996-npu-firmware",
+    "airoha-en7581-mt7996-clanker-npu-firmware",
+    "dockerd",
+    "kmod-br-netfilter",
+    "kmod-ipt-core",
+    "kmod-ipt-ipset",
+    "iptables-nft",
+    "iptables-zz-legacy",
+    "kmod-ebtables",
 )
 
 

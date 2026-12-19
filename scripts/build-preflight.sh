@@ -154,6 +154,14 @@ check_scripts() {
 			case "$(head -n 1 "$f" 2>/dev/null || true)" in '#!'*sh*) printf '%s\n' "$f" >> "$list" ;; esac
 		done
 	done
+	for f in \
+		"$TOPDIR"/package/utils/xr-cgroup2/files/etc/init.d/* \
+		"$TOPDIR"/package/utils/xr-cgroup2/files/etc/hotplug.d/*/* \
+		"$TOPDIR"/package/utils/xr-box/files/etc/hotplug.d/*/* \
+		"$TOPDIR"/package/network/utils/xr1710g-flow-classifier/files/*.init; do
+		[ -f "$f" ] || continue
+		[ "$(interp_for "$f")" = sh ] && printf '%s\n' "$f" >> "$list"
+	done
 
 	checked=0
 	while read -r f; do
