@@ -6,6 +6,8 @@ Reclaim timed-out non-pktid tokens from mt7996_mac_work() on the primary
 running PHY under local_bh_disable() so lost NO_ACK txfree events do not
 leak AQL airtime or deadlock dev->lock. Bail out on reset and track atomic
 txq_gen/txwi_gen across DMA/NPU enqueue and reap to prevent UAF/ABA races.
+Keep the primary-running-PHY helper local to this patch so the periodic
+token check only runs on the active band.
 
 Origin: backport, archive/xr1710g-v1
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
@@ -120,7 +122,7 @@ diff --git a/mt7996/mac.c b/mt7996/mac.c
 index d447519..b85fd2f 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -3470,14 +3470,67 @@ static void mt7996_mac_airtime_request(struct mt7996_phy *phy)
+@@ -3470,14 +3470,80 @@ static void mt7996_mac_airtime_request(struct mt7996_phy *phy)
  	mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_AIR_TIME);
  }
  
@@ -174,6 +176,19 @@ index d447519..b85fd2f 100644
 +	}
 +}
 +
++static bool mt7996_is_primary_running_phy(struct mt7996_phy *phy)
++{
++	struct mt7996_dev *dev = phy->dev;
++	struct mt7996_phy *p;
++
++	mt7996_for_each_phy(dev, p) {
++		if (test_bit(MT76_STATE_RUNNING, &p->mt76->state))
++			return p == phy;
++	}
++
++	return phy == &dev->phy;
++}
++
  void mt7996_mac_work(struct work_struct *work)
  {
 +	struct mt7996_dev *dev;
@@ -188,7 +203,7 @@ index d447519..b85fd2f 100644
  
  	mutex_lock(&mphy->dev->mutex);
  
-@@ -3499,10 +3552,15 @@ void mt7996_mac_work(struct work_struct *work)
+@@ -3499,10 +3565,15 @@ void mt7996_mac_work(struct work_struct *work)
  		}
  	}
  

@@ -27,7 +27,7 @@ diff --git a/mt7996/mac.c b/mt7996/mac.c
 index 0530505..0e918ff 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -3984,7 +3984,8 @@ void mt7996_mac_work(struct work_struct *work)
+@@ -3997,7 +3997,8 @@ void mt7996_mac_work(struct work_struct *work)
  	if (++mphy->mac_work_count == 5) {
  		mphy->mac_work_count = 0;
  

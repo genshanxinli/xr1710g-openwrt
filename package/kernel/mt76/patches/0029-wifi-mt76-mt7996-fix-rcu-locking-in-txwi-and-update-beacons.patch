@@ -86,22 +86,6 @@ index ac83769..3a41f37 100644
  	mt76_token_release(mdev, id, NULL);
  	return -EINVAL;
  }
-diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index ed040ea..9f92cfa 100644
---- a/mt7996/mt7996.h
-+++ b/mt7996/mt7996.h
-@@ -1130,6 +1130,11 @@ int mt7996_mcu_add_rx_ba(struct mt7996_dev *dev,
- int mt7996_mcu_update_bss_color(struct mt7996_dev *dev,
- 				struct mt76_vif_link *mlink,
- 				struct cfg80211_he_bss_color *he_bss_color);
-+int __mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-+			    struct mt7996_vif_link *link, u8 link_id,
-+			    bool nontransmitted, bool csa_active,
-+			    bool color_change_active, u8 bssid_indicator,
-+			    bool enabled);
- int mt7996_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
- 			  struct ieee80211_bss_conf *link_conf, bool enabled);
- void mt7996_mcu_crit_update_clear(struct mt7996_dev *dev,
 diff --git a/mt7996/npu.c b/mt7996/npu.c
 index a7ca20d..73c76d2 100644
 --- a/mt7996/npu.c

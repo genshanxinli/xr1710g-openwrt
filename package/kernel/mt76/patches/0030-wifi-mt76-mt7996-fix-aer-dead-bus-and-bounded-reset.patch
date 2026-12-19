@@ -558,7 +558,7 @@ index 9f92cfa..752a7e6 100644
  	} recovery;
  
  	struct {
-@@ -1310,7 +1311,9 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
+@@ -1305,7 +1306,9 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
  		mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, mask, 0);
  }
  
