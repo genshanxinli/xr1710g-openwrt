@@ -17,10 +17,11 @@ from the Association Response.
 
 Fixes: ccb964b4ab16 ("wifi: cfg80211: validate MLO connections better")
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Origin: upstream, openwrt/openwrt d5dd363e8fb29a6e5dd80167a8b04df9aebc27ed
 ---
 --- a/net/wireless/mlme.c
 +++ b/net/wireless/mlme.c
-@@ -390,8 +390,14 @@ cfg80211_mlme_check_mlo_compat(const struct ieee80211_multi_link_elem *mle_a,
+@@ -390,8 +390,14 @@ cfg80211_mlme_check_mlo_compat(const str
  		return -EINVAL;
  	}
  

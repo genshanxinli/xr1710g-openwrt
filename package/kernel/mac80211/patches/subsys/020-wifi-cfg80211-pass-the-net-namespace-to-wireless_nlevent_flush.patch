@@ -14,13 +14,16 @@ cfg80211_netdev_notifier_call(), which fails to compile against the 7.4
 headers ("too few arguments to function 'wireless_nlevent_flush'").
 Call it with dev_net(dev) behind LINUX_VERSION_IS_GEQ(7,4,0) to match
 the in-tree code, keeping the no-argument call for older kernels.
+Also accept LINUX_VERSION_IS_GEQ(6,18,66), the threshold used by the
+equivalent upstream OpenWrt build/230 patch, so the same fix covers
+both the 6.18.66+ backport target and Linux 7.4.
 
 net/wireless/core.c is the only compiled object referencing the function
 in this configuration: CONFIG_WEXT_CORE and CPTCFG_CFG80211_WEXT are
 both unset, so backports wext-core.o and wext-compat.o/wext-sme.o are
 not built.
 
-Origin: local, Linux 7.4 compatibility (renumbered from 016 to avoid upstream 016 monitor refcount leak)
+Origin: local, Linux 7.4 compatibility (renumbered from 019 to avoid upstream 019 BSS reference leak; supersedes upstream build/230)
 Signed-off-by: fanboy <fanboy@openwrt.org>
 ---
  net/wireless/core.c | 4 ++++
@@ -32,7 +35,7 @@ Signed-off-by: fanboy <fanboy@openwrt.org>
  		return NOTIFY_DONE;
  	}
  
-+#if LINUX_VERSION_IS_GEQ(7,4,0)
++#if LINUX_VERSION_IS_GEQ(7,4,0) || LINUX_VERSION_IS_GEQ(6,18,66)
 +	wireless_nlevent_flush(dev_net(dev));
 +#else
  	wireless_nlevent_flush();

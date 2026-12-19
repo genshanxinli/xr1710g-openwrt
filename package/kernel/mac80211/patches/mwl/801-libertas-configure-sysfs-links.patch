@@ -1,6 +1,10 @@
+From: John Crispin <john@phrozen.org>
+Subject: [PATCH] libertas: configure sysfs links
+
+Origin: upstream, openwrt/openwrt bcfa594ab387ea4e28375164146c1127cb76586b
 --- a/drivers/net/wireless/marvell/libertas/cfg.c
 +++ b/drivers/net/wireless/marvell/libertas/cfg.c
-@@ -2105,6 +2105,8 @@ struct wireless_dev *lbs_cfg_alloc(struc
+@@ -2107,6 +2107,8 @@ struct wireless_dev *lbs_cfg_alloc(struc
  		goto err_wiphy_new;
  	}
  

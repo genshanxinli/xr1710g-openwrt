@@ -1,4 +1,3 @@
-From 9eda41e32263806a66835e275efdcc0c5f46bbc4 Mon Sep 17 00:00:00 2001
 From: Stanislaw Gruszka <stf_xl@wp.pl>
 Date: Sat, 19 Sep 2026 11:24:54 +0200
 Subject: [PATCH] wifi: cfg80211: fix RTS threshold setting for single-radio
@@ -13,13 +12,14 @@ Fixes: 264637941cf4 ("wifi: cfg80211: Add Support to Set RTS Threshold for each 
 Signed-off-by: Stanislaw Gruszka <stf_xl@wp.pl>
 Link: https://patch.msgid.link/20260919092454.50266-1-stf_xl@wp.pl
 Signed-off-by: Johannes Berg <johannes.berg@intel.com>
+Origin: upstream, openwrt/openwrt 4c16ecc40094fd1e90975ac62de7b63af77f9993
 ---
  net/wireless/nl80211.c | 11 ++++++-----
  1 file changed, 6 insertions(+), 5 deletions(-)
 
 --- a/net/wireless/nl80211.c
 +++ b/net/wireless/nl80211.c
-@@ -4608,12 +4608,13 @@ static int nl80211_set_wiphy(struct sk_b
+@@ -4607,12 +4607,13 @@ static int nl80211_set_wiphy(struct sk_b
  			rdev->wiphy.retry_long = retry_long;
  		if (changed & WIPHY_PARAM_FRAG_THRESHOLD)
  			rdev->wiphy.frag_threshold = frag_threshold;

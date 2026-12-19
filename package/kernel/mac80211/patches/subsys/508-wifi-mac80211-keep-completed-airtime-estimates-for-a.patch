@@ -22,10 +22,11 @@ at each interval, also with an airtime of 0.
 Also show the counter in the aql file of the station debugfs.
 
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Origin: upstream, openwrt/openwrt 45e71a7c417baa0a08ddad35af4e148eb34a010c
 ---
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
-@@ -3082,6 +3082,15 @@ struct ieee80211_txq {
+@@ -3085,6 +3085,15 @@ struct ieee80211_txq {
   * @IEEE80211_HW_SUPPORTS_NDP_BLOCKACK: HW can transmit/receive S1G NDP
   *	BlockAck frames.
   *
@@ -41,7 +42,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
   * @NUM_IEEE80211_HW_FLAGS: number of hardware flags, used for sizing arrays
   */
  enum ieee80211_hw_flags {
-@@ -3143,6 +3152,7 @@ enum ieee80211_hw_flags {
+@@ -3146,6 +3155,7 @@ enum ieee80211_hw_flags {
  	IEEE80211_HW_HANDLES_QUIET_CSA,
  	IEEE80211_HW_STRICT,
  	IEEE80211_HW_SUPPORTS_NDP_BLOCKACK,
@@ -49,7 +50,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
  	/* keep last, obviously */
  	NUM_IEEE80211_HW_FLAGS
-@@ -7082,6 +7092,10 @@ void ieee80211_sta_recalc_aggregates(str
+@@ -7120,6 +7130,10 @@ void ieee80211_sta_recalc_aggregates(str
   * TX and RX airtime can be reported together, or separately by setting one of
   * them to 0.
   *

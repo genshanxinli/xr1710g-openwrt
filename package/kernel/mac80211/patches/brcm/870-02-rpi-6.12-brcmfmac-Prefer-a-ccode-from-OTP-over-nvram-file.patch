@@ -1,4 +1,3 @@
-From 3ac592da09acb47b728ef320e9fecde55c8e0824 Mon Sep 17 00:00:00 2001
 From: Phil Elwell <phil@raspberrypi.com>
 Date: Fri, 26 Jun 2020 11:51:05 +0100
 Subject: [PATCH] brcmfmac: Prefer a ccode from OTP over nvram file
@@ -7,6 +6,7 @@ Allow the nvram file to set a default ccode (regulatory domain) without
 overriding one set in OTP.
 
 Signed-off-by: Phil Elwell <phil@raspberrypi.com>
+Origin: upstream, openwrt/openwrt bcfa594ab387ea4e28375164146c1127cb76586b
 ---
  .../broadcom/brcm80211/brcmfmac/cfg80211.c    | 39 +++++++++++++------
  .../broadcom/brcm80211/brcmfmac/firmware.c    | 21 +++++++++-
@@ -22,7 +22,7 @@ Signed-off-by: Phil Elwell <phil@raspberrypi.com>
  #include <net/cfg80211.h>
  #include <net/netlink.h>
  #include <uapi/linux/if_arp.h>
-@@ -8272,31 +8273,45 @@ static void brcmf_cfg80211_reg_notifier(
+@@ -8275,31 +8276,45 @@ static void brcmf_cfg80211_reg_notifier(
  	struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
  	struct brcmf_pub *drvr = cfg->pub;
  	struct brcmf_fil_country_le ccreq;

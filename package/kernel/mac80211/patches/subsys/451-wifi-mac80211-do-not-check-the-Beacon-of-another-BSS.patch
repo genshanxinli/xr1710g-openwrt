@@ -23,9 +23,10 @@ now raises a colour collision, as an unprotected one does.
 
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
+Origin: upstream, openwrt/openwrt 2ef7ff026b9e0132f0e66f30583f3fdbea59cda3
 --- a/net/mac80211/rx.c
 +++ b/net/mac80211/rx.c
-@@ -2107,6 +2107,15 @@ ieee80211_rx_h_decrypt(struct ieee80211_
+@@ -2112,6 +2112,15 @@ ieee80211_rx_h_decrypt(struct ieee80211_
  		    (status->flag & RX_FLAG_IV_STRIPPED))
  			return RX_CONTINUE;
  

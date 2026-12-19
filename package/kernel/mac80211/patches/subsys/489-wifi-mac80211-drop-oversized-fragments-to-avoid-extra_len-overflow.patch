@@ -1,4 +1,3 @@
-From 5e4f3509793b4db2c0835340224743db680e861f Mon Sep 17 00:00:00 2001
 From: Yuchao Zhang <ndaugoing@gmail.com>
 Date: Fri, 18 Sep 2026 11:40:04 +0800
 Subject: [PATCH] wifi: mac80211: drop oversized fragments to avoid extra_len
@@ -54,6 +53,7 @@ Signed-off-by: Yuchao Zhang <ndaugoing@gmail.com>
 Link: https://patch.msgid.link/20260918034004.85078-2-ndaugoing@gmail.com
 [assign a separate drop reason]
 Signed-off-by: Johannes Berg <johannes.berg@intel.com>
+Origin: upstream, openwrt/openwrt 2ef7ff026b9e0132f0e66f30583f3fdbea59cda3
 ---
  net/mac80211/drop.h | 1 +
  net/mac80211/rx.c   | 6 ++++++
@@ -71,7 +71,7 @@ Signed-off-by: Johannes Berg <johannes.berg@intel.com>
  /* having two enums allows for checking ieee80211_rx_result use with sparse */
 --- a/net/mac80211/rx.c
 +++ b/net/mac80211/rx.c
-@@ -2508,6 +2508,12 @@ ieee80211_rx_h_defragment(struct ieee802
+@@ -2513,6 +2513,12 @@ ieee80211_rx_h_defragment(struct ieee802
  	}
  
  	skb_pull(rx->skb, ieee80211_hdrlen(fc));

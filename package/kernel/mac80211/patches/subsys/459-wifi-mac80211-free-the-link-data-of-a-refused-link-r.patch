@@ -21,10 +21,11 @@ references.
 
 Fixes: 36e05b0b8390 ("wifi: mac80211: Support dynamic link addition and removal")
 Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Origin: upstream, openwrt/openwrt 2407402101ed3dfef962789260a519c4e0c47eba
 ---
 --- a/net/mac80211/mlme.c
 +++ b/net/mac80211/mlme.c
-@@ -4517,8 +4517,8 @@ static void ieee80211_ml_reconf_reset(st
+@@ -4516,8 +4516,8 @@ static void ieee80211_ml_reconf_reset(st
  		sdata->u.mgd.reconf.add_links_data;
  
  	if (!ieee80211_vif_is_mld(&sdata->vif) ||

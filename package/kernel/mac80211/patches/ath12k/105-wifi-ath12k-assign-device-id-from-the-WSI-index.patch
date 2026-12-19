@@ -1,4 +1,3 @@
-From 751fb727c53b6418f17c0416d50c5cae4edf242d Mon Sep 17 00:00:00 2001
 From: Benoit Masson <yahoo@perenite.com>
 Date: Mon, 28 Sep 2026 18:30:00 +0200
 Subject: [PATCH v3] wifi: ath12k: assign device id from the WSI index
@@ -25,13 +24,14 @@ Fixes: 6f245ea0ec6c ("wifi: ath12k: introduce device group abstraction")
 Cc: stable@vger.kernel.org # 6.14+
 Link: https://lore.kernel.org/linux-wireless/20260928213322.98949-1-yahoo@perenite.com/
 Signed-off-by: Benoit Masson <yahoo@perenite.com>
+Origin: upstream, openwrt/openwrt d5dd363e8fb29a6e5dd80167a8b04df9aebc27ed
 ---
  drivers/net/wireless/ath/ath12k/core.c | 3 ++-
  1 file changed, 2 insertions(+), 1 deletion(-)
 
 --- a/drivers/net/wireless/ath/ath12k/core.c
 +++ b/drivers/net/wireless/ath/ath12k/core.c
-@@ -2048,7 +2048,8 @@ exit:
+@@ -2071,7 +2071,8 @@ exit:
  		goto invalid_group;
  	}
  
