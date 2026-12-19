@@ -1,5 +1,6 @@
-From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH 992-57] net: phy: realtek: add RTL8261BE rate matching support
+Origin: local, xr1710g wave8
 
 Add rtl826x_get_rate_matching() returning RATE_MATCH_PAUSE for 10GBASE-R
 (XFI) host links only, register it for the RTL8261BE driver, and refresh
@@ -11,7 +12,7 @@ causes phylink_link_up() to override speed to SPEED_10000 and program the
 Airoha PCS to 10G (1x replication) on sub-10G links, turning every RX
 frame into an rx_jabber drop.
 
-Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/drivers/net/phy/realtek/realtek_main.c	2026-12-16 23:33:18.108431273 +0800
 +++ b/drivers/net/phy/realtek/realtek_main.c	2026-12-18 12:37:09.513604620 +0800

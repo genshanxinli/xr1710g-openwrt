@@ -1,5 +1,6 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] net: airoha: add AF_XDP (XSK) zero-copy support
+Origin: local, xr1710g wave8
 
 Extend the native XDP datapath (992-41) in airoha_eth with AF_XDP (XSK)
 zero-copy support guarded under CONFIG_XDP_SOCKETS. Rebased on top of the

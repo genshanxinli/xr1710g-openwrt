@@ -1,5 +1,6 @@
-From: Gemtek XR1710G OpenWrt <dev@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] net: airoha: ppe: fix CDM4 phantom bind, add O(1) UNBIND hint, make rate/age tunable
+Origin: local, xr1710g wave9
 
 Remove the broken FE_PSE_PORT_CDM4 branch in airoha_ppe_foe_flow_commit_entry()
 introduced by patch 993-25, which wrote entry data directly to the legacy

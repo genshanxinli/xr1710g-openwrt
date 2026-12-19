@@ -1,5 +1,6 @@
-From: xr1710g-ai-qos <ai-qos@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] firewall4: add ai_qos_gate delay-gate and SOE secpath exemption
+Origin: local, xr1710g wave9
 
 Add UCI defaults option ai_qos_gate (default 0, fail-open). When enabled:
 - Exempt IPsec/SOE packets (meta secpath exists) directly into @ft before

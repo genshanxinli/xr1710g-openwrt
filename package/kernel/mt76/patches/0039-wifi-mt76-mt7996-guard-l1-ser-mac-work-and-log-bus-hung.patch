@@ -1,5 +1,6 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: mt7996: guard L1 SER mac_work and log bus-hung confirm
+Origin: local, xr1710g npu-moonshot
 
 During NPU reload / L1 SER recovery, the reset worker unconditionally
 queued phy->mt76->mac_work for every PHY. On PHYs that are not running

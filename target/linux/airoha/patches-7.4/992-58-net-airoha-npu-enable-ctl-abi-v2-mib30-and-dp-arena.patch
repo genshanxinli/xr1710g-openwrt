@@ -1,5 +1,6 @@
 From: XR1710G NPU Moonshot <npu-moonshot@local>
 Subject: [PATCH] net: airoha: npu: enable ctl ABI v2 MIB30 and DP_Arena writes
+Origin: local, xr1710g wave8
 
 Extend the controlled NPU channel (/dev/airoha-npu-ctl bridge) from ABI v1 to
 ABI v2 without relaxing any existing whitelist:

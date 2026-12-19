@@ -1,5 +1,6 @@
-From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH 992-54] net: airoha: fix HTB leaf mapping, unlock 32 QoS channels, default WRR4+SP and FOE invalidation
+Origin: local, xr1710g wave8
 
 Fix QDMA hardware QoS mapping and make all 32 hardware channels usable:
 
@@ -40,7 +41,7 @@ Fix QDMA hardware QoS mapping and make all 32 hardware channels usable:
   port channels behind a DSA conduit peer, and require
   TC_HTB_NODE_MODIFY to target an already owned leaf channel.
 
-Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-18 14:26:59.728435777 +0800
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-18 15:34:48.081581002 +0800

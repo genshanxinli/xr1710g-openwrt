@@ -1,5 +1,6 @@
-From: XR1710G Wave 9 Agent 3 <wave9-agent3@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] net: airoha: fix SOE RX10, WAN LRO, HTB ceil/priority, 6RD, PPE2 and XSK
+Origin: local, xr1710g wave9
 
 Fixes 5 P0 and 3 P1 kernel regressions on Linux 7.4 (EN7581):
 - P0-1: Expose airoha_qdma_rx_irq_all_bank_mask() and include SOE RX ring 10

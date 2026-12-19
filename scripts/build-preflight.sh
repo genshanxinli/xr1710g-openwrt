@@ -216,6 +216,18 @@ check_hygiene() {
 	fi
 	while IFS= read -r p; do
 		case "$p" in
+		docs/npu-moonshot/*)
+			case "$p" in
+			*.bin|*.itb|*.img|*.ko|*.o|*.a|*.so|*.elf|*.tar|*.tar.*|*.gz|*.xz|*.zst|*.bz2|*.zip|*.apk|*.ipk|*.dtb|*.dtbo|*.pdf|*.png|*.jpg|*.jpeg|*.webp)
+				fail "forbidden binary/archive in docs: $p" ;;
+			*)
+				if [ -f "$TOPDIR/$p" ]; then
+					_dsz=$(wc -c < "$TOPDIR/$p" 2>/dev/null | tr -d ' \t\r\n')
+					if [ -n "$_dsz" ] && [ "$_dsz" -gt 524288 ]; then
+						fail "oversized doc (>512 KiB, ${_dsz} B): $p"
+					fi
+				fi ;;
+			esac ;;
 		docs|docs/*|.github/upstream|.github/upstream/*|.scratch|.scratch/*|AGENTS.md|serial|serial/*|bench-*|pppoe-4path*)
 			fail "forbidden path: $p" ;;
 		scripts/wireless|scripts/wireless/*|scripts/claims.yaml|scripts/claims-verify.py|scripts/check-claims.py|scripts/bench-*|scripts/pppoe-4path*|scripts/serial|scripts/serial/*)
