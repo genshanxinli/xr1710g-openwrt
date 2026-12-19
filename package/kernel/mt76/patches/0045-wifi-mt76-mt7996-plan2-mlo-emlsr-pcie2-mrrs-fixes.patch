@@ -235,7 +235,7 @@ index dd8d56a9..1d345480 100644
 +		return;
 +	}
 +
- 	while (idx < MT7996_WTBL_STA) {
+ 	while (idx < mt7996_wtbl_sta_limit(dev)) {
  		struct mt7996_npu_emlsr_upd upd[16];
  		unsigned int count = 0, i;
 @@ -986,7 +996,7 @@ static void mt7996_npu_emlsr_ba_work(struct work_struct *work)

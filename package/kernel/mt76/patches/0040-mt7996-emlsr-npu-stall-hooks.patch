@@ -552,7 +552,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	if (!mt76_npu_device_active(&dev->mt76))
 +		return;
 +
-+	while (idx < MT7996_WTBL_STA) {
++	while (idx < mt7996_wtbl_sta_limit(dev)) {
 +		struct mt7996_npu_emlsr_upd upd[16];
 +		unsigned int count = 0, i;
 +		unsigned long flags;
@@ -570,8 +570,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		}
 +		epoch_guard = READ_ONCE(dev->npu_emlsr_epoch);
 +
-+		for (; idx < MT7996_WTBL_STA && count < ARRAY_SIZE(upd);
-+		     idx++) {
++		for (; idx < mt7996_wtbl_sta_limit(dev) &&
++		     count < ARRAY_SIZE(upd); idx++) {
 +			struct mt7996_sta_link *msta_link;
 +			struct mt7996_sta *msta;
 +			struct ieee80211_sta *sta;

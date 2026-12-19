@@ -176,7 +176,7 @@ index 574d9d37..890e072e 100644
 +	 * long bitmap for_each_set_bit() walks.
 +	 */
 +	for_each_set_bit(idx, (unsigned long *)dev->mt76.wcid_mask,
-+			 MT7996_WTBL_STA) {
++			 mt7996_wtbl_sta_limit(dev)) {
 +		struct ieee80211_sta *sta;
 +		struct mt76_wcid *wcid;
 +
