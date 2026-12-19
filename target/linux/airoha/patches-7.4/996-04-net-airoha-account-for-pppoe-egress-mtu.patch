@@ -1,0 +1,140 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 10:10:00 +0800
+Subject: [PATCH] net: airoha: account for PPPoE session header in PPE and WAN egress MTU
+
+Both REG_PPE_MTU(ppe, port_index) and REG_WAN_MTU0 compare against the
+on-wire L2 frame length without the 4-byte FCS (hardware reset value
+0x05ea = 1514 = ETH_HLEN + 1500). Currently, both
+airoha_ppe_set_xmit_frame_size() and airoha_dev_set_xmit_frame_size()
+only add VLAN_ETH_HLEN (18 bytes) to netdev->mtu, omitting the 8-byte
+PPPoE session header (PPPOE_SES_HLEN: 6-byte PPPoE header + 2-byte PPP
+protocol ID).
+
+This causes hardware egress drops on offloaded PPPoE flows whenever:
+- A physical port is configured with MTU 1492 + 802.1Q VLAN + PPPoE
+  (on-wire 1518 bytes vs programmed 1510 bytes).
+- RFC 4638 1500-byte PPPoE (+ optional 802.1Q VLAN, 1522 or 1526 bytes
+  on-wire) runs over a default 1500-byte Ethernet device (programmed
+  1518 bytes) before or without user-space MTU elevation (e.g. non-wan
+  interface names or dual-WAN).
+- 802.1Q QinQ (1522 bytes on-wire) is offloaded on a 1500-byte port.
+
+In addition:
+- FP_EGRESS_MTU_MASK and WAN_MTU0_MASK are 14-bit fields (max 16383).
+  Without saturation clamping, an oversized MTU + encapsulation headroom
+  would wrap around the 14-bit mask.
+- When GDM3/GDM4 acts as WAN via GDM2 loopback, PPE forwards to
+  FE_PSE_PORT_GDM2 (index 2), so REG_PPE_MTU(i, AIROHA_GDM2_IDX) must
+  also track the egress frame size.
+- airoha_dev_set_xmit_frame_size() programmed REG_WAN_MTU0 from the
+  single calling netdev->mtu rather than the aggregated running port
+  MTU, and airoha_dev_stop() skipped updating REG_WAN_MTU0 when sibling
+  devs remained active.
+
+Account for VLAN_ETH_HLEN + PPPOE_SES_HLEN on all ports (since PPE can
+offload PPPoE/QinQ on any GDM port, including non-PON Ethernet WAN,
+dual-WAN, and DSA ports), clamp to the 14-bit register field maximum,
+keep GDM2 loopback egress MTU in sync when GDM3/GDM4 is in WAN mode,
+and return the clamped length from airoha_ppe_set_xmit_frame_size() so
+REG_WAN_MTU0 always stays consistent across open/stop/change_mtu with
+zero data-path overhead.
+
+Origin: local, xr1710g
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -1044,7 +1044,7 @@
+ 					 lockdep_is_held(&flow_offload_mutex));
+ }
+ 
+-void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev);
++u32 airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev);
+ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4191,12 +4191,14 @@
+ static void airoha_dev_set_xmit_frame_size(struct net_device *netdev)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-
+-	airoha_ppe_set_xmit_frame_size(dev);
+-	if (!airoha_is_lan_gdm_dev(dev))
++	u32 len;
++
++	len = airoha_ppe_set_xmit_frame_size(dev);
++	if (len && !airoha_is_lan_gdm_dev(dev))
+ 		airoha_fe_rmw(dev->eth, REG_WAN_MTU0, WAN_MTU0_MASK,
+ 			      FIELD_PREP(WAN_MTU0_MASK,
+-					 VLAN_ETH_HLEN + netdev->mtu));
++					 min_t(u32, len,
++					       FIELD_MAX(WAN_MTU0_MASK))));
+ }
+ 
+ static int airoha_dev_open(struct net_device *netdev)
+@@ -4267,7 +4269,7 @@
+ 	airoha_set_vip_for_gdm_port(dev, false);
+ 
+ 	if (--port->users)
+-		airoha_ppe_set_xmit_frame_size(dev);
++		airoha_dev_set_xmit_frame_size(netdev);
+ 	else
+ 		airoha_set_gdm_port_fwd_cfg(dev->eth,
+ 					    REG_GDM_FWD_CFG(port->id),
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/if_pppox.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/notifier.h>
+@@ -263,7 +264,7 @@
+ 		      __field_prep(DFT_CPORT_MASK(fport), fe_cpu_port));
+ }
+ 
+-void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
++u32 airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
+ {
+ 	struct airoha_gdm_port *port = dev->port;
+ 	struct airoha_eth *eth = dev->eth;
+@@ -282,14 +283,31 @@
+ 			len = max_t(u32, len, netdev->mtu);
+ 	}
+ 	if (!len)
+-		return;
+-
+-	len += VLAN_ETH_HLEN;
++		return 0;
++
++	/* REG_PPE_MTU compares against the on-wire L2 frame length without
++	 * FCS (hw reset 0x05ea = 1514 = ETH_HLEN + 1500). Account for 802.1Q
++	 * VLAN (VLAN_ETH_HLEN = 18) and PPPoE session header
++	 * (PPPOE_SES_HLEN = 8), and clamp to the 14-bit FP_EGRESS_MTU field
++	 * maximum (16383) to avoid wrap-around on oversized MTUs.
++	 */
++	len = min_t(u32, len + VLAN_ETH_HLEN + PPPOE_SES_HLEN,
++		    FIELD_MAX(FP_EGRESS_MTU_MASK(0)));
+ 	index = port->id == AIROHA_GDM4_IDX ? 7 : port->id;
+-	for (i = 0; i < eth->soc->num_ppe; i++)
++	for (i = 0; i < eth->soc->num_ppe; i++) {
+ 		airoha_fe_rmw(eth, REG_PPE_MTU(i, index),
+ 			      FP_EGRESS_MTU_MASK(index),
+ 			      __field_prep(FP_EGRESS_MTU_MASK(index), len));
++		if (!airoha_is_lan_gdm_dev(dev) &&
++		    (port->id == AIROHA_GDM3_IDX ||
++		     port->id == AIROHA_GDM4_IDX))
++			airoha_fe_rmw(eth, REG_PPE_MTU(i, AIROHA_GDM2_IDX),
++				      FP_EGRESS_MTU_MASK(AIROHA_GDM2_IDX),
++				      __field_prep(FP_EGRESS_MTU_MASK(AIROHA_GDM2_IDX),
++						   len));
++	}
++
++	return len;
+ }
+ 
+ static struct airoha_ppe *airoha_ppe_genl_inst;

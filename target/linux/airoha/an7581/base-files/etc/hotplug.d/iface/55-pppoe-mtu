@@ -1,9 +1,14 @@
 #!/bin/sh
 # Ensure PPPoE lower Ethernet/VLAN devices support >=1508 MTU for RFC 4638 1500B PPPoE.
-# Never modify br-lan (which bridges Wi-Fi 7 phy*-ap* interfaces).
+# Applies to any proto=pppoe interface (wan, wan2, dual-WAN, etc.), while never
+# modifying bridge or Wi-Fi 7 interfaces (br-*, phy*).
 
 [ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
-[ "$INTERFACE" = "wan" ] || exit 0
+case "$INTERFACE" in
+""|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]*)
+	exit 0
+	;;
+esac
 
 command -v ubus >/dev/null 2>&1 || exit 0
 command -v jsonfilter >/dev/null 2>&1 || exit 0
