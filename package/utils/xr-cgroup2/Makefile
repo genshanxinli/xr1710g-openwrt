@@ -23,9 +23,11 @@ define Package/xr-cgroup2/description
   Mounts cgroup2 unified hierarchy at /sys/fs/cgroup on OpenWrt, enables
   cpu/memory/pids/cpuset controllers, configures ctl.slice (cpu.weight=300,
   cpu.max=150000 100000), obs.slice (cpu.max=25000 100000),
-  wifi-ctl.slice (hostapd, cpuset.cpus=0-1, cpu.weight=200) and
-  sys-ctl.slice (dnsmasq/ntpd/uhttpd, cpuset.cpus=0), attaches xr-npud and
-  control-plane daemons, and provides selfcheck and RSS/CPU-s/s metrics.
+  wifi-ctl.slice (hostapd, cpuset.cpus=0-1, cpu.weight=200),
+  sys-ctl.slice (dnsmasq/ntpd/uhttpd, cpuset.cpus=0), and nested
+  app.slice/{proxy,vpn,dns}.slice for isolated third-party network services
+  (forbidding CPU2/CPU3), attaches xr-npud and daemons, and provides
+  selfcheck and RSS/CPU-s/s metrics.
 endef
 
 define Build/Compile
