@@ -14,14 +14,12 @@ Assisted-by: Codex:gpt-5.6
 Origin: backport, https://github.com/hurryman2212/OpenW1700k-test/commit/53b15a77b543864e4b289b5952d5eaaa28d5447a
 Signed-off-by: Jihong Min <hurryman2212@gmail.com>
 ---
- mac80211.c | 3 ++-
- 1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/mac80211.c b/mac80211.c
-index e78e761..083426e 100644
+index a40129b..daa5966 100644
 --- a/mac80211.c
 +++ b/mac80211.c
-@@ -1006,7 +1006,8 @@ static void mt76_rx_release_amsdu(struct mt76_phy *phy, enum mt76_rxq_id q)
+@@ -1011,7 +1011,8 @@ static void mt76_rx_release_amsdu(struct mt76_phy *phy, enum mt76_rxq_id q)
  	/* RRO 3.0 data queue skbs are processed and completed in the context
  	 * of the indicator queue NAPI, which only polls its own skb list
  	 */

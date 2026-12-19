@@ -19,9 +19,12 @@ false-positive dead-bus read can be identified from a single dmesg line.
 Origin: local, xr1710g
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 14e1b4f..4bc346a 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -3077,8 +3077,9 @@
+@@ -3492,8 +3492,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	}
  
  	mt7996_for_each_phy(dev, phy)
@@ -33,9 +36,11 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	dev_info(dev->mt76.dev,"\n%s L1 SER recovery completed.",
  		 wiphy_name(dev->mt76.hw->wiphy));
  	if (npu_wdt) {
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 94fda7d..3700740 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -3699,8 +3699,9 @@
+@@ -5020,8 +5020,9 @@ mt7996_reconfig_complete(struct ieee80211_hw *hw,
  
  	ieee80211_wake_queues(hw);
  	mt7996_for_each_phy(dev, phy)
@@ -44,12 +49,14 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state))
 +			ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
 +						     MT7996_WATCHDOG_TIME);
- }
  
- static int
+ 	if (reconfig_type == IEEE80211_RECONFIG_TYPE_RESTART)
+ 		queue_work(system_highpri_wq, &dev->reconf_work);
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index 86aa9c1..2633c78 100644
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
-@@ -485,11 +485,19 @@
+@@ -485,11 +485,19 @@ static bool mt7996_confirm_bus_hung(struct mt7996_dev *dev,
  				    u32 offset, u32 val)
  {
  	struct mt76_dev *mdev = &dev->mt76;
@@ -72,7 +79,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	/* Confirm 0xdead2117 against fixed-mapped WF_MCU_SYSRAM
  	 * (MT_SWDEF_MODE/MT_SWDEF_SER_STATS at BAR0 0x8143c/0x81440) and
-@@ -500,16 +508,32 @@
+@@ -500,16 +508,32 @@ static bool mt7996_confirm_bus_hung(struct mt7996_dev *dev,
  		check_reg = (offset == MT_SWDEF_MODE) ?
  			    MT_SWDEF_SER_STATS : MT_SWDEF_MODE;
  		check_addr = __mt7996_reg_addr(dev, check_reg);

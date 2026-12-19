@@ -19,11 +19,39 @@ re-runs into full chip reset with retry/rollback handling.
 Origin: local, xr1710g (#420)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 4d67c665..776db4ca 100644
+index a8896c1..d540d7e 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2626,7 +2626,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3007,7 +3007,7 @@ mt7996_mac_reset_reconf_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+ }
+ 
+ static void
+-mt7996_mac_reset_napi_enable(struct mt7996_dev *dev)
++mt7996_mac_reset_napi_enable(struct mt7996_dev *dev, bool skip_npu_rx)
+ {
+ 	int i;
+ 
+@@ -3024,6 +3024,8 @@ mt7996_mac_reset_napi_enable(struct mt7996_dev *dev)
+ 			continue;
+ 
+ 		napi_enable(&dev->mt76.napi[i]);
++		if (skip_npu_rx && mt76_queue_is_npu_rx(&dev->mt76.q_rx[i]))
++			continue;
+ 		local_bh_disable();
+ 		napi_schedule(&dev->mt76.napi[i]);
+ 		local_bh_enable();
+@@ -3043,7 +3045,7 @@ static void
+ mt7996_mac_reset_l1_abort(struct mt7996_dev *dev)
+ {
+ 	__mt7996_npu_hw_init(dev);
+-	mt7996_mac_reset_napi_enable(dev);
++	mt7996_mac_reset_napi_enable(dev, false);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	wiphy_unlock(mt76_hw(dev)->wiphy);
+ 
+@@ -3070,7 +3072,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	struct ieee80211_hw *hw;
  	struct mt7996_dev *dev;
  	struct mt7996_phy *phy;
@@ -32,7 +60,7 @@ index 4d67c665..776db4ca 100644
  
  	dev = container_of(work, struct mt7996_dev, reset_work);
  	hw = mt76_hw(dev);
-@@ -2737,7 +2737,13 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3185,13 +3187,19 @@ void mt7996_mac_reset_work(struct work_struct *work)
  				     MT_INT_TX_RX_DONE_EXT);
  	}
  
@@ -47,16 +75,14 @@ index 4d67c665..776db4ca 100644
  
  	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
  	mt7996_for_each_phy(dev, phy)
-@@ -2756,6 +2762,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
- 			continue;
+ 		clear_bit(MT76_RESET, &phy->mt76->state);
  
- 		napi_enable(&dev->mt76.napi[i]);
-+		if (npu_err && mt76_queue_is_npu_rx(&dev->mt76.q_rx[i]))
-+			continue;
- 		local_bh_disable();
- 		napi_schedule(&dev->mt76.napi[i]);
- 		local_bh_enable();
-@@ -2780,6 +2788,13 @@ void mt7996_mac_reset_work(struct work_struct *work)
+-	mt7996_mac_reset_napi_enable(dev);
++	mt7996_mac_reset_napi_enable(dev, npu_err);
+ 
+ 	mt76_put_kept_links(&dev->mt76);
+ 
+@@ -3211,6 +3219,13 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	mutex_unlock(&dev->mt76.mutex);
  	wiphy_unlock(hw->wiphy);
  

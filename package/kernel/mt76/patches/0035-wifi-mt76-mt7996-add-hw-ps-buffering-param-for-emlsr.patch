@@ -21,9 +21,25 @@ Origin: local, xr1710g Phase 5 Batch 1 (openwrt/mt76 #1195/#1196 workaround)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index a6c553b..5cf19f3 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1528,6 +1528,9 @@ mt7996_mcu_rx_ps_sync(struct mt7996_dev *dev, struct sk_buff *skb)
+ 	struct tlv *tlv;
+ 	int len;
+ 
++	if (!hw_ps_buffering)
++		return;
++
+ 	if (skb->len < sizeof(*event))
+ 		return;
+ 
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index f5893cf..86aa9c1 100644
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
-@@ -22,6 +22,11 @@
+@@ -22,6 +22,11 @@ module_param(npu_bypass_5g_with_6g, bool, 0644);
  MODULE_PARM_DESC(npu_bypass_5g_with_6g,
  		 "Bypass the NPU for 5 GHz flows while a 6 GHz station is active (default: off)");
  
@@ -35,7 +51,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #define INVALID_REG_ADDR	0xffffffff
  
  static const struct __base mt7996_reg_base[] = {
-@@ -1062,11 +1067,19 @@
+@@ -1076,11 +1081,19 @@ struct mt7996_dev *mt7996_mmio_probe(struct device *pdev,
  		.vif_link_add = mt7996_vif_link_add,
  		.vif_link_remove = mt7996_vif_link_remove,
  	};
@@ -56,9 +72,11 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	if (!mdev)
  		return ERR_PTR(-ENOMEM);
  
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 0031ef1..51bf122 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -787,6 +787,7 @@
+@@ -1044,6 +1044,7 @@ static inline bool mt7996_sta_ttlm_active(struct mt7996_sta *msta)
  
  extern bool npu_bypass_5g_with_6g;
  extern bool dynamic_mlo_select;
@@ -66,15 +84,3 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  extern const struct ieee80211_ops mt7996_ops;
  extern struct pci_driver mt7996_pci_driver;
---- a/mt7996/mcu.c
-+++ b/mt7996/mcu.c
-@@ -1266,6 +1266,9 @@
- 	struct tlv *tlv;
- 	int len;
- 
-+	if (!hw_ps_buffering)
-+		return;
-+
- 	if (skb->len < sizeof(*event))
- 		return;
- 

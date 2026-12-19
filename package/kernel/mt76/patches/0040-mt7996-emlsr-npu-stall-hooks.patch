@@ -38,206 +38,12 @@ building against kernels without that notifier.
 Origin: local, xr1710g (Wave 8 eMLSR)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
---- a/mt7996/mt7996.h
-+++ b/mt7996/mt7996.h
-@@ -13,6 +13,25 @@
- #include "../mt76_connac.h"
- #include "regs.h"
- 
-+#if defined(CONFIG_MT7996_NPU)
-+#include <linux/soc/airoha/airoha_offload.h>
-+#endif
-+
-+/*
-+ * Optional Airoha NPU W3/Q8 eMLSR event notifier and W3 table update ABI.
-+ * Kernel trees without the NPU W3 selfheal/event patch do not define these
-+ * hooks, so compile the whole observer out instead of referencing missing
-+ * symbols/headers.
-+ */
-+#if defined(CONFIG_MT7996_NPU) && defined(AIROHA_NPU_W3_EVENT_NOTIFIER)
-+#define MT7996_NPU_EMLSR_HOOKS	1
-+#else
-+#define MT7996_NPU_EMLSR_HOOKS	0
-+#endif
-+
-+#define MT7996_NPU_EMLSR_POLL_MS	50
-+#define MT7996_NPU_EMLSR_EVENT_RING	16
-+
- #define MT7996_MAX_RADIOS		3
- #define MT7996_MAX_INTERFACES		19	/* per-band */
- #define MT7996_MAX_WMM_SETS		4
-@@ -311,6 +330,17 @@
- 
- 	unsigned long changed;
- 
-+	bool npu_emlsr_degraded;
-+	u32 npu_emlsr_reason;
-+	u32 npu_emlsr_stall_ticks;
-+	u32 npu_emlsr_gen;
-+	u32 npu_emlsr_ba_epoch;
-+	u32 npu_emlsr_ba_sig;
-+	u32 npu_emlsr_meta;
-+	u32 npu_emlsr_state_gen;
-+	bool npu_emlsr_armed;
-+	bool npu_emlsr_disarmed;
-+
- 	struct mt76_connac_sta_key_conf bip;
- 
- 	struct {
-@@ -327,6 +357,33 @@
- 	bool amsdu;
- };
- 
-+/* Layout-compatible copy of the NPU W3/Q8 eMLSR event payload. */
-+struct mt7996_npu_emlsr_event {
-+	u32 type;
-+	u32 seq;
-+	u32 hart;
-+	u32 state;
-+	u32 wcid;
-+	u32 link_id;
-+	u32 band;
-+	u32 reason;
-+	u32 gen;
-+	u32 mld;
-+	u32 flags;
-+	u32 bypass_mask;
-+	u32 tx_inflight;
-+	u32 tx_done_delta;
-+	u32 ba_epoch;
-+	u32 stall_ticks;
-+	u32 mcause;
-+	u32 mepc;
-+	u32 mtval;
-+	u32 ra;
-+	u32 sp;
-+	u32 live_pc;
-+	u32 live_sp;
-+};
-+
- struct mt7996_sta {
- 	struct mt7996_sta_link deflink; /* must be first */
- 	struct mt7996_sta_link __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
-@@ -344,6 +401,7 @@
- 	struct mt7996_sta_ba ba_tx[IEEE80211_NUM_TIDS];
- 	struct mt7996_sta_ba ba_rx[IEEE80211_NUM_TIDS];
- 
-+	bool emlsr;
- 	struct mt7996_vif *vif;
- };
- 
-@@ -594,6 +652,17 @@
- 	struct completion npu_wdt_done;
- 	atomic_t npu_wdt_recovering;
- 	bool npu_wdt_registered;
-+	struct notifier_block npu_emlsr_nb;
-+	struct work_struct npu_emlsr_work;
-+	struct delayed_work npu_emlsr_ba_work;
-+	struct mt7996_npu_emlsr_event
-+		npu_emlsr_ring[MT7996_NPU_EMLSR_EVENT_RING];
-+	unsigned int npu_emlsr_head;
-+	unsigned int npu_emlsr_tail;
-+	u32 npu_emlsr_dropped;
-+	u32 npu_emlsr_epoch;
-+	spinlock_t npu_emlsr_lock;
-+	bool npu_emlsr_registered;
- 
- 	bool ibf;
- 	u8 fw_debug_wm;
-@@ -800,6 +869,7 @@
- irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
- u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
- void mt7996_npu_bypass_work(struct work_struct *work);
-+void mt7996_npu_flush_flows(struct mt7996_dev *dev);
- int mt7996_register_device(struct mt7996_dev *dev);
- void mt7996_unregister_device(struct mt7996_dev *dev);
- int mt7996_global_wcid_init(struct mt7996_dev *dev);
-@@ -1127,6 +1197,8 @@
- void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx, u16 wcid_idx);
- int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev);
- void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev);
-+int mt7996_npu_emlsr_register(struct mt7996_dev *dev);
-+void mt7996_npu_emlsr_unregister(struct mt7996_dev *dev);
- #else
- static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
- {
-@@ -1166,6 +1238,15 @@
- static inline void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev)
- {
- }
-+
-+static inline int mt7996_npu_emlsr_register(struct mt7996_dev *dev)
-+{
-+	return 0;
-+}
-+
-+static inline void mt7996_npu_emlsr_unregister(struct mt7996_dev *dev)
-+{
-+}
- #endif /* CONFIG_MT7996_NPU */
- 
- #endif
---- a/mt7996/main.c
-+++ b/mt7996/main.c
-@@ -1473,6 +1473,16 @@
- 	INIT_LIST_HEAD(&msta_link->wcid.poll_list);
- 	msta_link->sta = msta;
- 	msta_link->connected = false;
-+	msta_link->npu_emlsr_degraded = false;
-+	msta_link->npu_emlsr_reason = 0;
-+	msta_link->npu_emlsr_stall_ticks = 0;
-+	msta_link->npu_emlsr_gen = 0;
-+	msta_link->npu_emlsr_ba_epoch = 0;
-+	msta_link->npu_emlsr_ba_sig = 0;
-+	msta_link->npu_emlsr_meta = 0;
-+	msta_link->npu_emlsr_state_gen = 0;
-+	msta_link->npu_emlsr_armed = false;
-+	msta_link->npu_emlsr_disarmed = false;
- 	msta_link->wcid.tx_info = 0;
- 	msta_link->wcid.sta = 1;
- 	msta_link->wcid.idx = idx;
-@@ -1681,6 +1691,15 @@
- }
- #endif
- 
-+/* Reroute hook: called from the eMLSR stall work after the NPU flags a
-+ * stalled wcid. Flush the flowtables so the affected offloaded flows fall
-+ * back to the host TX path and can be steered onto the healthy sibling link.
-+ */
-+void mt7996_npu_flush_flows(struct mt7996_dev *dev)
-+{
-+	mt7996_npu_bypass_flush_flows(dev);
-+}
-+
- /* The NPU keeps the flows it offloaded until the PPE entry is torn down,
-  * so every bypass transition has to flush the flowtables of the radio. Defer
-  * it to a work item: nf_flow_table_cleanup() runs a full GC flush for every
-@@ -1793,6 +1812,7 @@
- 	msta->peer_mld_links = 0;
- 	msta->ba_tx_mask = 0;
- 	msta->ba_rx_mask = 0;
-+	WRITE_ONCE(msta->emlsr, false);
- 	msta->vif = mvif;
- 	err = mt7996_mac_sta_add_links(dev, vif, sta, links);
- 	if (!err)
-@@ -3710,10 +3730,14 @@
- 		       struct ieee80211_eml_params *eml_params)
- {
- 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
-+	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
- 	int ret;
- 
- 	mutex_lock(&dev->mt76.mutex);
- 	ret = mt7996_mcu_set_emlsr_mode(dev, vif, sta, eml_params);
-+	if (!ret)
-+		WRITE_ONCE(msta->emlsr,
-+			   !!(eml_params->control & IEEE80211_EML_CTRL_EMLSR_MODE));
- 	mutex_unlock(&dev->mt76.mutex);
- 
- 	return ret;
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 4bc346a..0530505 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -985,7 +985,8 @@
+@@ -1239,7 +1239,8 @@ static u8 mt7996_mlo_select_link(struct mt7996_dev *dev, struct mt7996_sta *msta
  			continue;
  
  		msta_link = mt7996_sta_link(msta, link_id);
@@ -247,7 +53,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  			continue;
  
  		load = mt7996_mlo_link_load(dev, &msta_link->wcid);
-@@ -1002,6 +1003,49 @@
+@@ -1256,6 +1257,49 @@ static u8 mt7996_mlo_select_link(struct mt7996_dev *dev, struct mt7996_sta *msta
  	return best;
  }
  
@@ -297,7 +103,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
  			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
  			  struct ieee80211_sta *sta,
-@@ -1057,6 +1101,9 @@
+@@ -1349,6 +1393,9 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
  	    IEEE80211_LINK_UNSPECIFIED)
  		link_id = mt7996_mlo_select_link(dev, msta, sta, tx_info->skb);
  
@@ -307,6 +113,209 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	if (link_id != wcid->link_id && link_id != IEEE80211_LINK_UNSPECIFIED) {
  		if (msta) {
  			struct mt7996_sta_link *msta_link =
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 3700740..56bef4e 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1975,6 +1975,16 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 	INIT_LIST_HEAD(&msta_link->wcid.poll_list);
+ 	msta_link->sta = msta;
+ 	msta_link->connected = false;
++	msta_link->npu_emlsr_degraded = false;
++	msta_link->npu_emlsr_reason = 0;
++	msta_link->npu_emlsr_stall_ticks = 0;
++	msta_link->npu_emlsr_gen = 0;
++	msta_link->npu_emlsr_ba_epoch = 0;
++	msta_link->npu_emlsr_ba_sig = 0;
++	msta_link->npu_emlsr_meta = 0;
++	msta_link->npu_emlsr_state_gen = 0;
++	msta_link->npu_emlsr_armed = false;
++	msta_link->npu_emlsr_disarmed = false;
+ 	msta_link->wcid.tx_info = 0;
+ 	msta_link->wcid.sta = 1;
+ 	msta_link->wcid.idx = idx;
+@@ -2348,6 +2358,15 @@ static void mt7996_npu_bypass_flush_flows(struct mt7996_dev *dev)
+ }
+ #endif
+ 
++/* Reroute hook: called from the eMLSR stall work after the NPU flags a
++ * stalled wcid. Flush the flowtables so the affected offloaded flows fall
++ * back to the host TX path and can be steered onto the healthy sibling link.
++ */
++void mt7996_npu_flush_flows(struct mt7996_dev *dev)
++{
++	mt7996_npu_bypass_flush_flows(dev);
++}
++
+ /* The NPU keeps the flows it offloaded until the PPE entry is torn down,
+  * so every bypass transition has to flush the flowtables of the radio. Defer
+  * it to a work item: nf_flow_table_cleanup() runs a full GC flush for every
+@@ -2461,6 +2480,7 @@ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	msta->tx_released_links = 0;
+ 	msta->ba_tx_mask = 0;
+ 	msta->ba_rx_mask = 0;
++	WRITE_ONCE(msta->emlsr, false);
+ 	msta->vif = mvif;
+ 	INIT_LIST_HEAD(&msta->scs_list);
+ 	err = mt7996_mac_sta_add_links(dev, vif, sta, links);
+@@ -5034,10 +5054,14 @@ mt7996_set_eml_op_mode(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		       struct ieee80211_eml_params *eml_params)
+ {
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	int ret;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7996_mcu_set_emlsr_mode(dev, vif, sta, eml_params);
++	if (!ret)
++		WRITE_ONCE(msta->emlsr,
++			   !!(eml_params->control & IEEE80211_EML_CTRL_EMLSR_MODE));
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return ret;
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 51bf122..d7342eb 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -13,6 +13,25 @@
+ #include "../mt76_connac.h"
+ #include "regs.h"
+ 
++#if defined(CONFIG_MT7996_NPU)
++#include <linux/soc/airoha/airoha_offload.h>
++#endif
++
++/*
++ * Optional Airoha NPU W3/Q8 eMLSR event notifier and W3 table update ABI.
++ * Kernel trees without the NPU W3 selfheal/event patch do not define these
++ * hooks, so compile the whole observer out instead of referencing missing
++ * symbols/headers.
++ */
++#if defined(CONFIG_MT7996_NPU) && defined(AIROHA_NPU_W3_EVENT_NOTIFIER)
++#define MT7996_NPU_EMLSR_HOOKS	1
++#else
++#define MT7996_NPU_EMLSR_HOOKS	0
++#endif
++
++#define MT7996_NPU_EMLSR_POLL_MS	50
++#define MT7996_NPU_EMLSR_EVENT_RING	16
++
+ #define MT7996_MAX_RADIOS		3
+ #define MT7996_MAX_INTERFACES		19	/* per-band */
+ #define MT7996_MAX_WMM_SETS		4
+@@ -309,6 +328,17 @@ struct mt7996_sta_link {
+ 
+ 	unsigned long changed;
+ 
++	bool npu_emlsr_degraded;
++	u32 npu_emlsr_reason;
++	u32 npu_emlsr_stall_ticks;
++	u32 npu_emlsr_gen;
++	u32 npu_emlsr_ba_epoch;
++	u32 npu_emlsr_ba_sig;
++	u32 npu_emlsr_meta;
++	u32 npu_emlsr_state_gen;
++	bool npu_emlsr_armed;
++	bool npu_emlsr_disarmed;
++
+ 	struct mt76_connac_sta_key_conf bip;
+ 
+ 	struct {
+@@ -393,6 +423,33 @@ enum mt7996_sta_flags {
+ 	MT7996_STA_FLAG_DISCONNECT_QUEUED,
+ };
+ 
++/* Layout-compatible copy of the NPU W3/Q8 eMLSR event payload. */
++struct mt7996_npu_emlsr_event {
++	u32 type;
++	u32 seq;
++	u32 hart;
++	u32 state;
++	u32 wcid;
++	u32 link_id;
++	u32 band;
++	u32 reason;
++	u32 gen;
++	u32 mld;
++	u32 flags;
++	u32 bypass_mask;
++	u32 tx_inflight;
++	u32 tx_done_delta;
++	u32 ba_epoch;
++	u32 stall_ticks;
++	u32 mcause;
++	u32 mepc;
++	u32 mtval;
++	u32 ra;
++	u32 sp;
++	u32 live_pc;
++	u32 live_sp;
++};
++
+ struct mt7996_sta {
+ 	struct mt7996_sta_link deflink; /* must be first */
+ 	struct mt7996_sta_link __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
+@@ -436,6 +493,7 @@ struct mt7996_sta {
+ 	 */
+ 	bool epcs_resync;
+ 
++	bool emlsr;
+ 	struct mt7996_vif *vif;
+ };
+ 
+@@ -803,6 +861,17 @@ struct mt7996_dev {
+ 	struct completion npu_wdt_done;
+ 	atomic_t npu_wdt_recovering;
+ 	bool npu_wdt_registered;
++	struct notifier_block npu_emlsr_nb;
++	struct work_struct npu_emlsr_work;
++	struct delayed_work npu_emlsr_ba_work;
++	struct mt7996_npu_emlsr_event
++		npu_emlsr_ring[MT7996_NPU_EMLSR_EVENT_RING];
++	unsigned int npu_emlsr_head;
++	unsigned int npu_emlsr_tail;
++	u32 npu_emlsr_dropped;
++	u32 npu_emlsr_epoch;
++	spinlock_t npu_emlsr_lock;
++	bool npu_emlsr_registered;
+ 
+ 	bool ibf;
+ 	u8 fw_debug_wm;
+@@ -1057,6 +1126,7 @@ void mt7996_wfsys_reset(struct mt7996_dev *dev);
+ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
+ u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
+ void mt7996_npu_bypass_work(struct work_struct *work);
++void mt7996_npu_flush_flows(struct mt7996_dev *dev);
+ int mt7996_register_device(struct mt7996_dev *dev);
+ void mt7996_unregister_device(struct mt7996_dev *dev);
+ int mt7996_global_wcid_init(struct mt7996_dev *dev);
+@@ -1474,6 +1544,8 @@ int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
+ void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx, u16 wcid_idx);
+ int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev);
+ void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev);
++int mt7996_npu_emlsr_register(struct mt7996_dev *dev);
++void mt7996_npu_emlsr_unregister(struct mt7996_dev *dev);
+ #else
+ static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+ {
+@@ -1513,6 +1585,15 @@ static inline int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev)
+ static inline void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev)
+ {
+ }
++
++static inline int mt7996_npu_emlsr_register(struct mt7996_dev *dev)
++{
++	return 0;
++}
++
++static inline void mt7996_npu_emlsr_unregister(struct mt7996_dev *dev)
++{
++}
+ #endif /* CONFIG_MT7996_NPU */
+ 
+ #endif
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index 21fba4f..baa6066 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
 @@ -6,9 +6,22 @@
@@ -332,7 +341,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int mt7992_npu_txrx_offload_init(struct mt7996_dev *dev,
  					struct airoha_npu *npu)
  {
-@@ -249,6 +262,34 @@
+@@ -249,6 +262,34 @@ void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx, u16 wcid_idx)
  	if (!mt76_npu_device_active(mdev))
  		return;
  
@@ -367,7 +376,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	/* Skip mailbox wait when a reset has already stopped the NPU. */
  	if (test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
  	    dev->recovery.hw_full_reset)
-@@ -703,6 +744,396 @@
+@@ -706,6 +747,396 @@ int mt7996_npu_hw_stop(struct mt7996_dev *dev)
  	return err;
  }
  
@@ -764,7 +773,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
  					unsigned long action, void *data)
  {
-@@ -800,8 +1231,12 @@
+@@ -803,8 +1234,12 @@ int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev)
  	dev->npu_wdt_nb.notifier_call = mt7996_npu_wdt_notifier_cb;
  	dev->npu_wdt_nb.priority = 0;
  	err = airoha_npu_register_wdt_notifier(npu, &dev->npu_wdt_nb);
@@ -778,7 +787,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	return err;
  }
-@@ -813,6 +1248,7 @@
+@@ -816,6 +1251,7 @@ void mt7996_npu_unregister_wdt_notifier(struct mt7996_dev *dev)
  	if (!dev->npu_wdt_registered)
  		return;
  

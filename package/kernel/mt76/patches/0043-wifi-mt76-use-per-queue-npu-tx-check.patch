@@ -17,11 +17,12 @@ native SG-TX.
 Origin: local, xr1710g Wave 8 M3 plan 2/1
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/dma.c b/dma.c
-index 33eeb4d..6747504 100644
+index 652578d..a335c64 100644
 --- a/dma.c
 +++ b/dma.c
-@@ -716,7 +716,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -720,7 +720,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  	if (test_bit(MT76_RESET, &phy->state))
  		goto free_skb;
  
@@ -30,7 +31,7 @@ index 33eeb4d..6747504 100644
  	    skb_linearize(skb))
  		goto free_skb;
  
-@@ -771,7 +771,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -782,7 +782,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  	if (ret < 0)
  		goto unmap;
  

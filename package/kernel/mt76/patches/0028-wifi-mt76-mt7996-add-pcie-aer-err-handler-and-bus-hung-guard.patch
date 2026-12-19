@@ -42,28 +42,29 @@ Fix this end to end:
 Origin: local, xr1710g (#404)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/init.c b/mt7996/init.c
-index a1d0091b..86452db1 100644
+index 7c42712..895643a 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -1857,7 +1857,6 @@ int mt7996_register_device(struct mt7996_dev *dev)
+@@ -1894,7 +1894,6 @@ int mt7996_register_device(struct mt7996_dev *dev)
  	INIT_LIST_HEAD(&dev->sta_rc_list);
  	INIT_LIST_HEAD(&dev->twt_list);
  
 -	init_waitqueue_head(&dev->reset_wait);
  	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
  	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
- 	mutex_init(&dev->dump_mutex);
+ 	INIT_WORK(&dev->reconf_work, mt7996_mcu_mld_reconf_work);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index dcedd69e..c02a226a 100644
+index 1c60b92..ac83769 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2108,9 +2108,13 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
- 	bool ret;
+@@ -2374,9 +2374,13 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
  
  	ret = wait_event_timeout(dev->reset_wait,
--				 (READ_ONCE(dev->recovery.state) & state),
-+				 (READ_ONCE(dev->recovery.state) & state) ||
+ 				 (READ_ONCE(dev->recovery.state) & state) ||
+-				 dev->recovery.restart,
++				 dev->recovery.restart ||
 +				 atomic_read(&dev->mt76.bus_hung),
  				 MT7996_RESET_TIMEOUT);
  
@@ -71,9 +72,9 @@ index dcedd69e..c02a226a 100644
 +		return false;
 +
  	WARN(!ret, "Timeout waiting for MCU reset state %x\n", state);
- 	return ret;
+ 	return ret && !dev->recovery.restart;
  }
-@@ -2524,6 +2528,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2896,6 +2900,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	struct ieee80211_hw *hw = mt76_hw(dev);
  	struct mt7996_twt_flow *flow, *tmp;
  	struct mt7996_phy *phy;
@@ -81,9 +82,9 @@ index dcedd69e..c02a226a 100644
  	LIST_HEAD(list);
  	int i;
  
-@@ -2544,12 +2549,25 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
- 
+@@ -2921,12 +2926,25 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	mutex_lock(&dev->mt76.mutex);
+ 	mt76_put_kept_links(&dev->mt76);
  	for (i = 0; i < 10; i++) {
 -		if (!mt7996_mac_restart(dev))
 +		if (atomic_read(&dev->mt76.bus_hung))
@@ -110,7 +111,7 @@ index dcedd69e..c02a226a 100644
  
  	if (dev->rdd2_phy)
  		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
-@@ -2613,6 +2631,9 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
+@@ -3059,6 +3077,9 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
  {
  	lockdep_assert_held(&dev->mt76.lock);
  
@@ -120,7 +121,7 @@ index dcedd69e..c02a226a 100644
  	set_bit(MT76_MCU_RESET, &dev->mphy.state);
  	dev->recovery.restart = true;
  	wake_up(&dev->mt76.mcu.wait);
-@@ -2644,19 +2665,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3090,19 +3111,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
  
  		mt7996_mac_full_reset(dev);
  
@@ -150,7 +151,7 @@ index dcedd69e..c02a226a 100644
  		return;
  
  	dev_info(dev->mt76.dev,"\n%s L1 SER recovery start.",
-@@ -2875,7 +2900,7 @@ void mt7996_reset(struct mt7996_dev *dev)
+@@ -3310,7 +3335,7 @@ void mt7996_reset(struct mt7996_dev *dev)
  {
  	spin_lock_bh(&dev->mt76.lock);
  
@@ -160,10 +161,10 @@ index dcedd69e..c02a226a 100644
  
  	if (dev->recovery.hw_full_reset)
 diff --git a/mt7996/mcu.c b/mt7996/mcu.c
-index 02018ddd..7cdb8026 100644
+index c0b795b..d8021e6 100644
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -4193,9 +4193,13 @@ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+@@ -8446,9 +8446,13 @@ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
  
  static int mt7996_driver_own(struct mt7996_dev *dev, u8 band)
  {
@@ -178,7 +179,7 @@ index 02018ddd..7cdb8026 100644
  		dev_err(dev->mt76.dev, "Timeout for driver own\n");
  		return -EIO;
  	}
-@@ -4425,8 +4429,12 @@ mt7996_firmware_state(struct mt7996_dev *dev, u8 fw_state)
+@@ -8682,8 +8686,12 @@ mt7996_firmware_state(struct mt7996_dev *dev, u8 fw_state)
  {
  	u32 state = FIELD_PREP(MT_TOP_MISC_FW_STATE, fw_state);
  
@@ -193,7 +194,7 @@ index 02018ddd..7cdb8026 100644
  		return -EIO;
  	}
 diff --git a/mt7996/mmio.c b/mt7996/mmio.c
-index a2e1b3ff..23536c60 100644
+index 9e39a36..60c7b9e 100644
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
 @@ -282,7 +282,8 @@ static const struct __map mt7990_reg_map[] = {
@@ -537,7 +538,7 @@ index a2e1b3ff..23536c60 100644
  	spin_unlock_bh(&dev->reg_lock);
  
  	return val;
-@@ -648,6 +824,7 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
+@@ -661,6 +837,7 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
  	dev = container_of(mdev, struct mt7996_dev, mt76);
  	mt76_mmio_init(&dev->mt76, mem_base);
  	spin_lock_init(&dev->reg_lock);
@@ -545,7 +546,7 @@ index a2e1b3ff..23536c60 100644
  
  	switch (device_id) {
  	case MT7996_DEVICE_ID:
-@@ -673,6 +850,7 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
+@@ -686,6 +863,7 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
  	}
  
  	dev->bus_ops = dev->mt76.bus;
@@ -553,7 +554,7 @@ index a2e1b3ff..23536c60 100644
  	bus_ops = devm_kmemdup(dev->mt76.dev, dev->bus_ops, sizeof(*bus_ops),
  			       GFP_KERNEL);
  	if (!bus_ops)
-@@ -681,7 +859,8 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
+@@ -694,7 +872,8 @@ static int mt7996_mmio_init(struct mt76_dev *mdev,
  	bus_ops->rr = mt7996_rr;
  	bus_ops->wr = mt7996_wr;
  	bus_ops->rmw = mt7996_rmw;
@@ -563,7 +564,7 @@ index a2e1b3ff..23536c60 100644
  
  	mdev->rev = (device_id << 16) | (mt76_rr(dev, MT_HW_REV) & 0xff);
  
-@@ -743,6 +922,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+@@ -756,6 +935,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
  	struct mtk_wed_device *wed_hif2 = &dev->mt76.mmio.wed_hif2;
  	u32 i, intr, mask, intr1 = 0;
  
@@ -573,7 +574,7 @@ index a2e1b3ff..23536c60 100644
  	if (dev->hif2 && mtk_wed_device_active(wed_hif2)) {
  		mtk_wed_device_irq_set_mask(wed_hif2, 0);
  		intr1 = mtk_wed_device_irq_get(wed_hif2,
-@@ -777,6 +959,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+@@ -790,6 +972,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
  		}
  	}
  
@@ -583,7 +584,7 @@ index a2e1b3ff..23536c60 100644
  	trace_dev_irq(&dev->mt76, intr, dev->mt76.mmio.irqmask);
  
  	mask = intr & MT_INT_RX_DONE_ALL;
-@@ -807,6 +992,9 @@ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance)
+@@ -820,6 +1005,9 @@ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance)
  {
  	struct mt7996_dev *dev = dev_instance;
  
@@ -594,10 +595,10 @@ index a2e1b3ff..23536c60 100644
  		mtk_wed_device_irq_set_mask(&dev->mt76.mmio.wed, 0);
  	else
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 3a2667fb..514aed2f 100644
+index 4db2066..ed040ea 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -384,6 +384,7 @@ struct mt7996_hif {
+@@ -573,6 +573,7 @@ struct mt7996_hif {
  	struct list_head list;
  
  	struct device *dev;
@@ -605,7 +606,7 @@ index 3a2667fb..514aed2f 100644
  	void __iomem *regs;
  	int irq;
  
-@@ -504,6 +505,9 @@ struct mt7996_dev {
+@@ -700,6 +701,9 @@ struct mt7996_dev {
  	u64 mld_remap_idx_mask;
  
  	const struct mt76_bus_ops *bus_ops;
@@ -615,7 +616,7 @@ index 3a2667fb..514aed2f 100644
  	struct mt7996_phy phy;
  
  	/* monitor rx chain configured channel */
-@@ -993,8 +997,12 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
+@@ -1301,8 +1305,12 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
  		mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, mask, 0);
  }
  
@@ -629,7 +630,7 @@ index 3a2667fb..514aed2f 100644
  static inline u16 mt7996_rx_chainmask(struct mt7996_phy *phy)
  {
 diff --git a/mt7996/pci.c b/mt7996/pci.c
-index 0bcc2636..4c053d60 100644
+index e8e7daa..3aaf276 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
 @@ -7,6 +7,7 @@
@@ -640,7 +641,7 @@ index 0bcc2636..4c053d60 100644
  
  #include "mt7996.h"
  #include "mac.h"
-@@ -99,6 +100,7 @@ static int mt7996_pci_hif2_probe(struct pci_dev *pdev)
+@@ -96,6 +97,7 @@ static int mt7996_pci_hif2_probe(struct pci_dev *pdev)
  	list_add(&hif->list, &hif_list);
  	spin_unlock_bh(&hif_lock);
  	pci_set_drvdata(pdev, hif);
@@ -648,13 +649,13 @@ index 0bcc2636..4c053d60 100644
  
  	return 0;
  }
-@@ -143,8 +145,14 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+@@ -140,8 +142,14 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
  		return PTR_ERR(dev);
  
  	mdev = &dev->mt76;
 +	pci_set_drvdata(pdev, mdev);
  	mt7996_wfsys_reset(dev);
- 	hif2 = mt7996_pci_init_hif2(pdev);
+ 	hif2 = mt7996_pci_init_hif2(pdev, &dev->hif2_dev);
 +	if (hif2) {
 +		spin_lock_bh(&hif_lock);
 +		WRITE_ONCE(hif2->mdev, mdev);
@@ -663,7 +664,7 @@ index 0bcc2636..4c053d60 100644
  	dev->hif2 = hif2;
  
  	ret = mt76_npu_init(mdev, pci_resource_start(pdev, 0),
-@@ -184,6 +192,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+@@ -181,6 +189,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
  	if (ret)
  		goto free_wed_or_irq_vector;
  
@@ -672,7 +673,7 @@ index 0bcc2636..4c053d60 100644
  	mt76_wr(dev, MT_INT_MASK_CSR, 0);
  	/* master switch of PCIe interrupt enable */
  	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
-@@ -211,6 +221,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+@@ -208,6 +218,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
  		if (ret)
  			goto free_hif2_wed_irq_vector;
  
@@ -681,54 +682,40 @@ index 0bcc2636..4c053d60 100644
  		mt76_wr(dev, MT_INT1_MASK_CSR, 0);
  		/* master switch of PCIe tnterrupt enable */
  		mt76_wr(dev, MT_PCIE1_MAC_INT_ENABLE, 0xff);
-@@ -233,8 +245,6 @@ free_hif2_wed_irq_vector:
- 			pci_free_irq_vectors(hif2_dev);
- 	}
- free_hif2:
--	if (dev->hif2)
--		put_device(dev->hif2->dev);
- 	devm_free_irq(mdev->dev, irq, dev);
- free_wed_or_irq_vector:
- 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
-@@ -243,8 +253,15 @@ free_wed_or_irq_vector:
+@@ -238,7 +250,14 @@ free_wed_or_irq_vector:
  		pci_free_irq_vectors(pdev);
  	goto free_device;
- free_hif2_put:
--	mt7996_put_hif2(dev->hif2);
  free_device:
 +	if (dev->hif2) {
 +		spin_lock_bh(&hif_lock);
 +		WRITE_ONCE(dev->hif2->mdev, NULL);
 +		spin_unlock_bh(&hif_lock);
-+		mt7996_put_hif2(dev->hif2);
 +		dev->hif2 = NULL;
 +	}
+ 	put_device(dev->hif2_dev);
 +	pci_set_drvdata(pdev, NULL);
  	mt76_free_device(&dev->mt76);
  
  	return ret;
-@@ -254,7 +271,10 @@ static void mt7996_hif_remove(struct pci_dev *pdev)
- {
+@@ -249,6 +268,7 @@ static void mt7996_hif_remove(struct pci_dev *pdev)
  	struct mt7996_hif *hif = pci_get_drvdata(pdev);
  
-+	spin_lock_bh(&hif_lock);
+ 	spin_lock_bh(&hif_lock);
 +	WRITE_ONCE(hif->mdev, NULL);
  	list_del(&hif->list);
-+	spin_unlock_bh(&hif_lock);
+ 	spin_unlock_bh(&hif_lock);
  }
- 
- static void mt7996_pci_remove(struct pci_dev *pdev)
-@@ -264,15 +284,238 @@ static void mt7996_pci_remove(struct pci_dev *pdev)
- 
+@@ -262,15 +282,238 @@ static void mt7996_pci_remove(struct pci_dev *pdev)
  	mdev = pci_get_drvdata(pdev);
  	dev = container_of(mdev, struct mt7996_dev, mt76);
+ 	hif2_dev = dev->hif2_dev;
 +	if (dev->hif2) {
 +		spin_lock_bh(&hif_lock);
 +		WRITE_ONCE(dev->hif2->mdev, NULL);
 +		spin_unlock_bh(&hif_lock);
 +	}
- 	mt7996_put_hif2(dev->hif2);
  	mt7996_unregister_device(dev);
+ 	put_device(hif2_dev);
 +	pci_set_drvdata(pdev, NULL);
 +}
 +
@@ -763,8 +750,8 @@ index 0bcc2636..4c053d60 100644
 +	spin_lock_bh(&mdev->lock);
 +	mt7996_mac_full_reset_queue(dev);
 +	spin_unlock_bh(&mdev->lock);
-+}
-+
+ }
+ 
 +static pci_ers_result_t mt7996_pci_error_detected(struct pci_dev *pdev,
 +						  pci_channel_state_t state)
 +{
@@ -934,8 +921,8 @@ index 0bcc2636..4c053d60 100644
 +	dev_info(&pdev->dev, "PCIe HIF2 AER recovery resumed\n");
 +	if (mdev)
 +		mt7996_pci_aer_resume_reset(container_of(mdev, struct mt7996_dev, mt76));
- }
- 
++}
++
 +static const struct pci_error_handlers mt7996_hif_err_handler = {
 +	.error_detected	= mt7996_hif_error_detected,
 +	.slot_reset	= mt7996_hif_slot_reset,
@@ -957,7 +944,7 @@ index 0bcc2636..4c053d60 100644
  };
  
  struct pci_driver mt7996_pci_driver = {
-@@ -280,6 +523,7 @@ struct pci_driver mt7996_pci_driver = {
+@@ -278,6 +521,7 @@ struct pci_driver mt7996_pci_driver = {
  	.id_table	= mt7996_pci_device_table,
  	.probe		= mt7996_pci_probe,
  	.remove		= mt7996_pci_remove,
@@ -966,7 +953,7 @@ index 0bcc2636..4c053d60 100644
  
  MODULE_DEVICE_TABLE(pci, mt7996_pci_device_table);
 diff --git a/util.c b/util.c
-index 505b69c0..47dedfee 100644
+index 505b69c..47dedfe 100644
 --- a/util.c
 +++ b/util.c
 @@ -13,7 +13,12 @@ bool __mt76_poll(struct mt76_dev *dev, u32 offset, u32 mask, u32 val,

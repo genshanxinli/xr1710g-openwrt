@@ -12,13 +12,14 @@ link state, skipping the mailbox when MT76_MCU_RESET or hw_full_reset is set.
 Origin: backport, archive/xr1710g-v1
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 1201c18..8bf92f1 100644
+index 0f56fd3..e972d43 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1507,6 +1507,9 @@ void mt7996_mac_sta_remove_link(struct mt7996_dev *dev,
- 	if (!msta_link)
- 		return;
+@@ -2166,6 +2166,9 @@ void mt7996_mac_sta_remove_link(struct mt7996_dev *dev,
+ 	if (WARN_ON_ONCE(msta_link->epcs))
+ 		mt7996_sta_epcs_disable(dev, msta, msta_link);
  
 +	/* Notify NPU before tearing down WTBL/BA/key state so reused WCIDs drop stale offload state. */
 +	mt7996_npu_del_sta(dev, msta_link->wcid.phy_idx, msta_link->wcid.idx);
@@ -27,10 +28,10 @@ index 1201c18..8bf92f1 100644
  		rcu_assign_pointer(msta->link[link_id], NULL);
  		rcu_assign_pointer(dev->mt76.wcid[msta_link->wcid.idx], NULL);
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 769f4db..903823e 100644
+index ead62a6..1dd2819 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -577,6 +577,7 @@ struct mt7996_dev {
+@@ -787,6 +787,7 @@ struct mt7996_dev {
  	} wed_rro;
  
  	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
@@ -38,7 +39,7 @@ index 769f4db..903823e 100644
  
  	bool ibf;
  	u8 fw_debug_wm;
-@@ -1086,6 +1087,7 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev);
+@@ -1434,6 +1435,7 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev);
  int __mt7996_npu_hw_stop(struct mt7996_dev *dev);
  int mt7996_npu_hw_stop(struct mt7996_dev *dev);
  int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
@@ -46,7 +47,7 @@ index 769f4db..903823e 100644
  #else
  static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
  {
-@@ -1111,6 +1113,11 @@ static inline int mt7996_npu_rx_queues_init(struct mt7996_dev *dev)
+@@ -1459,6 +1461,11 @@ static inline int mt7996_npu_rx_queues_init(struct mt7996_dev *dev)
  {
  	return 0;
  }
@@ -59,7 +60,7 @@ index 769f4db..903823e 100644
  
  #endif
 diff --git a/mt7996/npu.c b/mt7996/npu.c
-index 6262115..4a70457 100644
+index d853baa..04ceb7a 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
 @@ -239,6 +239,36 @@ static int mt7996_npu_offload_init(struct mt7996_dev *dev,

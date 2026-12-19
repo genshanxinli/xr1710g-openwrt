@@ -42,8 +42,9 @@ above when set.
 Origin: local, xr1710g XR-34
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/dma.c b/mt7996/dma.c
-index 4450d35..996c025 100644
+index 46d213c..642d0ca 100644
 --- a/mt7996/dma.c
 +++ b/mt7996/dma.c
 @@ -4,10 +4,49 @@
@@ -122,10 +123,10 @@ index 4450d35..996c025 100644
  	if (ret)
  		return ret;
 diff --git a/mt7996/init.c b/mt7996/init.c
-index 07c11c8..a129ebd 100644
+index 0c7f9d7..ac161de 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -818,7 +818,8 @@ static int mt7996_register_phy(struct mt7996_dev *dev, enum mt76_band_id band)
+@@ -851,7 +851,8 @@ static int mt7996_register_phy(struct mt7996_dev *dev, enum mt76_band_id band)
  	} else {
  		int size = is_mt7996(&dev->mt76) &&
  			   mt76_npu_device_active(&dev->mt76)
@@ -136,19 +137,19 @@ index 07c11c8..a129ebd 100644
  		ret = mt7996_init_tx_queues(mphy->priv, MT_TXQ_ID(band), size,
  					    MT_TXQ_RING_BASE(band) + hif1_ofs,
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 51a443b..a9cb8ad 100644
+index d238606..31a1cea 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -4,6 +4,7 @@
-  */
+@@ -5,6 +5,7 @@
  
  #include <linux/etherdevice.h>
+ #include <linux/if_vlan.h>
 +#include <linux/moduleparam.h>
  #include <linux/timekeeping.h>
  #include "coredump.h"
  #include "mt7996.h"
-@@ -934,6 +935,73 @@ mt7996_tx_use_mgmt(struct mt7996_dev *dev, struct sk_buff *skb)
- 	return false;
+@@ -1188,6 +1189,73 @@ mt7996_tx_group_stopped(struct mt7996_vif *mvif, struct mt76_wcid *wcid)
+ 	return mlink && mlink->wcid == wcid;
  }
  
 +static bool dynamic_mlo_select;
@@ -221,7 +222,7 @@ index 51a443b..a9cb8ad 100644
  int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
  			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
  			  struct ieee80211_sta *sta,
-@@ -980,6 +1048,15 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+@@ -1272,6 +1340,15 @@ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
  		link_id = wcid->link_id;
  
  	rcu_read_lock();
@@ -238,11 +239,11 @@ index 51a443b..a9cb8ad 100644
  		if (msta) {
  			struct mt7996_sta_link *msta_link =
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 85bd9c3..dd3c585 100644
+index 752a7e6..f4ee0ad 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -28,6 +28,8 @@
- #define MT7996_TSF_WRITE_TRIES		2
+@@ -37,6 +37,8 @@
+ #define to_rssi(field, rcpi)		((FIELD_GET(field, rcpi) - 220) / 2)
  
  #define MT7996_TX_RING_SIZE		2048
 +#define MT7996_TX_RING_SIZE_MIN		512
@@ -250,7 +251,7 @@ index 85bd9c3..dd3c585 100644
  #define MT7996_TX_MCU_RING_SIZE		256
  #define MT7996_TX_FWDL_RING_SIZE	128
  
-@@ -803,6 +805,8 @@ int mt7996_eeprom_get_target_power(struct mt7996_dev *dev,
+@@ -1060,6 +1062,8 @@ int mt7996_eeprom_get_target_power(struct mt7996_dev *dev,
  				   struct ieee80211_channel *chan);
  s8 mt7996_eeprom_get_power_delta(struct mt7996_dev *dev, int band);
  bool mt7996_eeprom_has_background_radar(struct mt7996_dev *dev);
@@ -260,10 +261,10 @@ index 85bd9c3..dd3c585 100644
  void mt7996_dma_reset(struct mt7996_dev *dev, bool force);
  void mt7996_dma_prefetch(struct mt7996_dev *dev);
 diff --git a/mt7996/npu.c b/mt7996/npu.c
-index f7abe62..5ea14d3 100644
+index 73c76d2..2065885 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
-@@ -629,9 +629,9 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
+@@ -632,9 +632,9 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
  	for (i = 0; i < ARRAY_SIZE(dev->npu_txd_addr); i += 3) {
  		int band = i && is_mt7996(&dev->mt76) ? MT_BAND2 : MT_BAND0;
  		u32 size = is_mt7996(&dev->mt76) ? band == MT_BAND2

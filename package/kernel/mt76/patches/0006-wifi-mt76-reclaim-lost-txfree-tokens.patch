@@ -10,8 +10,9 @@ txq_gen/txwi_gen across DMA/NPU enqueue and reap to prevent UAF/ABA races.
 Origin: backport, archive/xr1710g-v1
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/dma.c b/dma.c
-index f5203f39..b3351e17 100644
+index 6685863..032b1c2 100644
 --- a/dma.c
 +++ b/dma.c
 @@ -108,6 +108,7 @@ mt76_put_txwi(struct mt76_dev *dev, struct mt76_txwi_cache *t)
@@ -49,7 +50,7 @@ index f5203f39..b3351e17 100644
  			if (!(dev->drv->drv_flags & MT_DRV_TXWI_NO_FREE))
  				mt76_put_txwi(dev, entry.txwi);
  		}
-@@ -665,6 +670,11 @@ error:
+@@ -667,6 +672,11 @@ error:
  	return -ENOMEM;
  }
  
@@ -61,7 +62,7 @@ index f5203f39..b3351e17 100644
  static int
  mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  		      enum mt76_txq_id qid, struct sk_buff *skb,
-@@ -682,6 +692,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -684,6 +694,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  	struct mt76_txwi_cache *t;
  	struct sk_buff *iter;
  	dma_addr_t addr;
@@ -69,7 +70,7 @@ index f5203f39..b3351e17 100644
  	u8 *txwi;
  
  	if (test_bit(MT76_RESET, &phy->state))
-@@ -732,6 +743,8 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -740,6 +751,8 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  		goto unmap;
  	}
  
@@ -79,10 +80,10 @@ index f5203f39..b3351e17 100644
  				DMA_TO_DEVICE);
  	ret = dev->drv->tx_prepare_skb(dev, txwi, qid, wcid, sta, &tx_info);
 diff --git a/mt76.h b/mt76.h
-index 8f804a40..98a403d1 100644
+index 567e3f3..757a259 100644
 --- a/mt76.h
 +++ b/mt76.h
-@@ -228,6 +228,7 @@ struct mt76_queue_entry {
+@@ -229,6 +229,7 @@ struct mt76_queue_entry {
  	dma_addr_t dma_addr[2];
  	u16 dma_len[2];
  	u16 wcid;
@@ -90,7 +91,7 @@ index 8f804a40..98a403d1 100644
  	bool skip_buf0:1;
  	bool skip_buf1:1;
  	bool done:1;
-@@ -481,6 +482,7 @@ struct mt76_txwi_cache {
+@@ -504,6 +505,7 @@ struct mt76_txwi_cache {
  
  	u8 qid;
  	u8 phy_idx;
@@ -98,7 +99,7 @@ index 8f804a40..98a403d1 100644
  };
  
  struct mt76_rx_tid {
-@@ -1023,6 +1025,7 @@ struct mt76_dev {
+@@ -1091,6 +1093,7 @@ struct mt76_dev {
  
  	spinlock_t token_lock;
  	struct idr token;
@@ -106,7 +107,7 @@ index 8f804a40..98a403d1 100644
  	u16 wed_token_count;
  	u16 token_count;
  	u16 token_start;
-@@ -2201,6 +2204,8 @@ static inline bool mt76_queue_is_npu_txfree(struct mt76_queue *q)
+@@ -2280,6 +2283,8 @@ static inline bool mt76_queue_is_npu_txfree(struct mt76_queue *q)
  
  struct mt76_txwi_cache *
  mt76_token_release(struct mt76_dev *dev, int token, bool *wake);
@@ -116,11 +117,11 @@ index 8f804a40..98a403d1 100644
  void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked);
  struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 75ce9bc8..7b49b5e5 100644
+index d447519..b85fd2f 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -3014,14 +3014,67 @@ static bool mt7996_is_primary_running_phy(struct mt7996_phy *phy)
- 	return phy == &dev->phy;
+@@ -3470,14 +3470,67 @@ static void mt7996_mac_airtime_request(struct mt7996_phy *phy)
+ 	mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_AIR_TIME);
  }
  
 +static void
@@ -187,7 +188,7 @@ index 75ce9bc8..7b49b5e5 100644
  
  	mutex_lock(&mphy->dev->mutex);
  
-@@ -3042,10 +3095,15 @@ void mt7996_mac_work(struct work_struct *work)
+@@ -3499,10 +3552,15 @@ void mt7996_mac_work(struct work_struct *work)
  		}
  	}
  
@@ -204,30 +205,30 @@ index 75ce9bc8..7b49b5e5 100644
  	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
  				     MT7996_WATCHDOG_TIME);
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 872ae85f..c0594de8 100644
+index 8a79f7f..4277082 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -21,6 +21,7 @@
- #define MT7996_DUP_WTBL_NUM		80
+@@ -22,6 +22,7 @@
  
  #define MT7996_WATCHDOG_TIME		(HZ / 10)
+ #define MT7996_AIRTIME_MISSED_MAX	4
 +#define MT7996_TOKEN_SKB_TIMEOUT	(5 * HZ)
  #define MT7996_RESET_TIMEOUT		(30 * HZ)
  #define MT7996_TSF_READ_TRIES		3
  #define MT7996_TSF_READ_SPAN_US		1000
-@@ -508,6 +509,7 @@ struct mt7996_dev {
+@@ -706,6 +707,7 @@ struct mt7996_dev {
  	u16 chainmask;
  	u8 chainshift[__MT_MAX_BAND];
  	u32 hif_idx;
 +	u8 token_check_count;
  
- 	struct work_struct init_work;
  	struct work_struct rc_work;
+ 	struct work_struct dump_work;
 diff --git a/npu.c b/npu.c
-index c5169352..8fa1a2f9 100644
+index bacc11a..34614b5 100644
 --- a/npu.c
 +++ b/npu.c
-@@ -221,6 +221,8 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -246,6 +246,8 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
  {
  	u16 txwi_len = min_t(u16, phy->dev->drv->txwi_size, NPU_TXWI_LEN);
  	struct airoha_npu_tx_dma_desc *desc = (void *)q->desc;
@@ -236,7 +237,7 @@ index c5169352..8fa1a2f9 100644
  	int ret;
  
  	/* TODO: Take into account unlinear skbs */
-@@ -233,7 +235,8 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -258,7 +260,8 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
  	ret = q->head;
  	q->entry[q->head].skip_buf0 = true;
  	q->entry[q->head].skip_buf1 = true;
@@ -247,10 +248,10 @@ index c5169352..8fa1a2f9 100644
  	q->entry[q->head].wcid = 0xffff;
  
 diff --git a/tx.c b/tx.c
-index 683136f8..d1a5ff5c 100644
+index ed073b9..55fe965 100644
 --- a/tx.c
 +++ b/tx.c
-@@ -129,6 +129,8 @@ mt76_tx_status_skb_add(struct mt76_dev *dev, struct mt76_wcid *wcid,
+@@ -144,6 +144,8 @@ mt76_tx_status_skb_add(struct mt76_dev *dev, struct mt76_wcid *wcid,
  
  	memset(cb, 0, sizeof(*cb));
  
@@ -259,7 +260,7 @@ index 683136f8..d1a5ff5c 100644
  	if (!wcid)
  		return MT_PACKET_ID_NO_ACK;
  
-@@ -1120,6 +1122,59 @@ mt76_token_release(struct mt76_dev *dev, int token, bool *wake)
+@@ -1240,6 +1242,59 @@ mt76_token_release(struct mt76_dev *dev, int token, bool *wake)
  }
  EXPORT_SYMBOL_GPL(mt76_token_release);
  

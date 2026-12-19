@@ -30,20 +30,31 @@ Ethernet/offload handshake (matching mt7996_mmio_wed_reset()):
 Origin: local, xr1710g XR-28
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index f9530a3c..0fa8ae36 100644
+index 31a1cea..d00aec1 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2833,7 +2833,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3189,6 +3189,9 @@ mt7996_mac_reset_napi_enable(struct mt7996_dev *dev, bool skip_npu_rx)
+ 		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
+ 			continue;
+ 
++		if (!dev->mt76.q_rx[i].ndesc)
++			continue;
++
+ 		napi_enable(&dev->mt76.napi[i]);
+ 		if (skip_npu_rx && mt76_queue_is_npu_rx(&dev->mt76.q_rx[i]))
+ 			continue;
+@@ -3246,7 +3249,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	struct mt7996_dev *dev;
  	struct mt7996_phy *phy;
  	int i, npu_err = 0;
--	bool restart;
-+	bool npu_wdt, restart;
+-	bool restart, wait_ok;
++	bool npu_wdt, restart, wait_ok;
  
  	dev = container_of(work, struct mt7996_dev, reset_work);
  	hw = mt76_hw(dev);
-@@ -2881,11 +2881,14 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3294,11 +3297,14 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	    !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA))
  		return;
  
@@ -59,7 +70,7 @@ index f9530a3c..0fa8ae36 100644
  	ieee80211_stop_queues(mt76_hw(dev));
  
  	set_bit(MT76_RESET, &dev->mphy.state);
-@@ -2916,7 +2919,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3330,7 +3336,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
  			continue;
  
@@ -69,7 +80,7 @@ index f9530a3c..0fa8ae36 100644
  	}
  	napi_disable(&dev->mt76.tx_napi);
  
-@@ -2956,7 +2960,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3371,7 +3378,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  			if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
  				continue;
  
@@ -79,7 +90,7 @@ index f9530a3c..0fa8ae36 100644
  		}
  
  		mt76_worker_enable(&dev->mt76.tx_worker);
-@@ -2964,6 +2969,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3379,6 +3387,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		mutex_unlock(&dev->mt76.mutex);
  		wiphy_unlock(hw->wiphy);
  		ieee80211_wake_queues(hw);
@@ -88,7 +99,7 @@ index f9530a3c..0fa8ae36 100644
  		return;
  	}
  
-@@ -2993,11 +3000,39 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3411,11 +3421,39 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	}
  
  	if (mt76_npu_device_active(&dev->mt76)) {
@@ -131,17 +142,7 @@ index f9530a3c..0fa8ae36 100644
  	}
  
  	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
-@@ -3016,6 +3051,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
- 		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
- 			continue;
- 
-+		if (!dev->mt76.q_rx[i].ndesc)
-+			continue;
-+
- 		napi_enable(&dev->mt76.napi[i]);
- 		if (npu_err && mt76_queue_is_npu_rx(&dev->mt76.q_rx[i]))
- 			continue;
-@@ -3044,6 +3082,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3443,6 +3481,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	wiphy_unlock(hw->wiphy);
  
  	if (npu_err) {
@@ -152,7 +153,7 @@ index f9530a3c..0fa8ae36 100644
  		spin_lock_bh(&dev->mt76.lock);
  		mt7996_mac_full_reset_queue(dev);
  		spin_unlock_bh(&dev->mt76.lock);
-@@ -3055,6 +3097,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3454,6 +3496,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
  					     MT7996_WATCHDOG_TIME);
  	dev_info(dev->mt76.dev,"\n%s L1 SER recovery completed.",
  		 wiphy_name(dev->mt76.hw->wiphy));
@@ -160,11 +161,11 @@ index f9530a3c..0fa8ae36 100644
 +		atomic_set(&dev->npu_wdt_recovering, 0);
 +		complete_all(&dev->npu_wdt_done);
 +	}
- }
+ 	return;
  
- /* firmware coredump */
+ abort:
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 03e78700..2ded8401 100644
+index f4ee0ad..86e7a44 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
 @@ -6,6 +6,7 @@
@@ -175,7 +176,7 @@ index 03e78700..2ded8401 100644
  #include <linux/interrupt.h>
  #include <linux/ktime.h>
  #include <linux/notifier.h>
-@@ -589,6 +590,8 @@ struct mt7996_dev {
+@@ -797,6 +798,8 @@ struct mt7996_dev {
  	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
  	bool npu_del_sta_error;
  	struct notifier_block npu_wdt_nb;
@@ -185,7 +186,7 @@ index 03e78700..2ded8401 100644
  
  	bool ibf;
 diff --git a/mt7996/npu.c b/mt7996/npu.c
-index 5ea14d30..7cec622c 100644
+index 2065885..21fba4f 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
 @@ -7,6 +7,7 @@
@@ -196,7 +197,7 @@ index 5ea14d30..7cec622c 100644
  
  static int mt7992_npu_txrx_offload_init(struct mt7996_dev *dev,
  					struct airoha_npu *npu)
-@@ -715,7 +716,9 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
+@@ -718,7 +719,9 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
  
  	switch (action) {
  	case AIROHA_NPU_WDT_PREPARE:
@@ -206,7 +207,7 @@ index 5ea14d30..7cec622c 100644
  		mt76_npu_disable_irqs(&dev->mt76);
  		if (npu) {
  			for (i = 0; i < 2; i++) {
-@@ -732,7 +735,11 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
+@@ -735,7 +738,11 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
  	case AIROHA_NPU_WDT_FAILED:
  		dev_err(dev->mt76.dev,
  			"NPU WDT cluster reboot failed; leaving NPU IRQs disabled\n");
@@ -218,7 +219,7 @@ index 5ea14d30..7cec622c 100644
  		return NOTIFY_OK;
  	case AIROHA_NPU_WDT_RECOVER:
  		err = airoha_npu_wlan_init_reserved_memory(npu);
-@@ -740,13 +747,39 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
+@@ -743,13 +750,39 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
  			dev_err(dev->mt76.dev,
  				"NPU WDT reserved memory re-init failed: %d\n",
  				err);
@@ -258,7 +259,7 @@ index 5ea14d30..7cec622c 100644
  		return NOTIFY_OK;
  	default:
  		return NOTIFY_DONE;
-@@ -762,6 +795,8 @@ int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev)
+@@ -765,6 +798,8 @@ int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev)
  	if (!npu)
  		return 0;
  
@@ -268,10 +269,10 @@ index 5ea14d30..7cec622c 100644
  	dev->npu_wdt_nb.priority = 0;
  	err = airoha_npu_register_wdt_notifier(npu, &dev->npu_wdt_nb);
 diff --git a/mt7996/pci.c b/mt7996/pci.c
-index 3c396c0e..cec75f6d 100644
+index a0619f9..a8fe8f3 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
-@@ -581,6 +581,19 @@ static pci_ers_result_t mt7996_hif_slot_reset(struct pci_dev *pdev)
+@@ -579,6 +579,19 @@ static pci_ers_result_t mt7996_hif_slot_reset(struct pci_dev *pdev)
  		cancel_work_sync(&dev->dump_work);
  		cancel_work_sync(&dev->reset_work);
  		atomic_set(&dev->recovery.reset_fail_count, 0);

@@ -21,8 +21,9 @@ references:
 Origin: local, xr1710g XR-28
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/airoha_offload.h b/airoha_offload.h
-index 4d23cbb7..f63bb5dc 100644
+index 4d23cbb..f63bb5d 100644
 --- a/airoha_offload.h
 +++ b/airoha_offload.h
 @@ -6,6 +6,8 @@
@@ -81,10 +82,10 @@ index 4d23cbb7..f63bb5dc 100644
  {
  	return -EOPNOTSUPP;
 diff --git a/mt7996/init.c b/mt7996/init.c
-index 7718cea7..a1d0091b 100644
+index 2b2bfa1..7c42712 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -1880,12 +1880,18 @@ int mt7996_register_device(struct mt7996_dev *dev)
+@@ -1924,6 +1924,10 @@ int mt7996_register_device(struct mt7996_dev *dev)
  	if (ret)
  		goto stop_hw;
  
@@ -94,6 +95,9 @@ index 7718cea7..a1d0091b 100644
 +
  	mt7996_dma_rro_start(dev);
  
+ 	ret = mt7996_mcu_set_eeprom(dev);
+@@ -1942,8 +1946,10 @@ int mt7996_register_device(struct mt7996_dev *dev)
+ 
  	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
  				   ARRAY_SIZE(mt76_rates));
 -	if (ret)
@@ -102,17 +106,17 @@ index 7718cea7..a1d0091b 100644
  		goto stop_hw;
 +	}
  
- 	mt7996_for_each_phy(dev, phy)
- 		mt7996_thermal_init(phy);
-@@ -1905,6 +1911,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
+ 	mt7996_init_led_mux(dev);
+ 
+@@ -1963,6 +1969,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
  	return 0;
  
  unregister:
 +	mt7996_npu_unregister_wdt_notifier(dev);
  	mt7996_set_hw_init_done(dev, false);
- 	cancel_work_sync(&dev->init_work);
  	cancel_work_sync(&dev->dump_work);
-@@ -1920,6 +1927,7 @@ stop_hw:
+ 	cancel_work_sync(&dev->reset_work);
+@@ -1977,6 +1984,7 @@ stop_hw:
  
  void mt7996_unregister_device(struct mt7996_dev *dev)
  {
@@ -121,7 +125,7 @@ index 7718cea7..a1d0091b 100644
  	cancel_work_sync(&dev->dump_work);
  	cancel_work_sync(&dev->wed_rro.work);
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index b295341f..3a2667fb 100644
+index 838820c..4db2066 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
 @@ -8,6 +8,7 @@
@@ -132,7 +136,7 @@ index b295341f..3a2667fb 100644
  #include "../mt76_connac.h"
  #include "regs.h"
  
-@@ -580,6 +581,8 @@ struct mt7996_dev {
+@@ -788,6 +789,8 @@ struct mt7996_dev {
  
  	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
  	bool npu_del_sta_error;
@@ -141,7 +145,7 @@ index b295341f..3a2667fb 100644
  
  	bool ibf;
  	u8 fw_debug_wm;
-@@ -1107,6 +1110,8 @@ int __mt7996_npu_hw_stop(struct mt7996_dev *dev);
+@@ -1439,6 +1442,8 @@ int __mt7996_npu_hw_stop(struct mt7996_dev *dev);
  int mt7996_npu_hw_stop(struct mt7996_dev *dev);
  int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
  void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx, u16 wcid_idx);
@@ -150,7 +154,7 @@ index b295341f..3a2667fb 100644
  #else
  static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
  {
-@@ -1137,6 +1142,15 @@ static inline void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx,
+@@ -1469,6 +1474,15 @@ static inline void mt7996_npu_del_sta(struct mt7996_dev *dev, u8 band_idx,
  				      u16 wcid_idx)
  {
  }
@@ -167,10 +171,10 @@ index b295341f..3a2667fb 100644
  
  #endif
 diff --git a/mt7996/npu.c b/mt7996/npu.c
-index eab5bc27..f1e3bf8a 100644
+index 6d71f66..a7ca20d 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
-@@ -700,3 +700,85 @@ int mt7996_npu_hw_stop(struct mt7996_dev *dev)
+@@ -703,3 +703,85 @@ int mt7996_npu_hw_stop(struct mt7996_dev *dev)
  
  	return err;
  }

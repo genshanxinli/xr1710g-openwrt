@@ -22,11 +22,12 @@ Origin: local, xr1710g
 Signed-off-by: Ryan Chen <rchen14b@gmail.com>
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
-index c37c882..36a3b0e 100644
+index 081dca2..3d9f28c 100644
 --- a/mt7996/debugfs.c
 +++ b/mt7996/debugfs.c
-@@ -947,6 +947,76 @@ static int mt7996_vow_atf_get(void *data, u64 *val)
+@@ -1263,6 +1263,76 @@ static int mt7996_vow_atf_get(void *data, u64 *val)
  DEFINE_DEBUGFS_ATTRIBUTE(fops_vow_atf, mt7996_vow_atf_get, mt7996_vow_atf_set,
  			 "%lld\n");
  
@@ -103,7 +104,7 @@ index c37c882..36a3b0e 100644
  int mt7996_init_debugfs(struct mt7996_dev *dev)
  {
  	struct dentry *dir;
-@@ -978,6 +1048,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+@@ -1304,6 +1374,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
  			    &fops_radar_trigger);
  	debugfs_create_devm_seqfile(dev->mt76.dev, "rdd_monitor", dir,
  				    mt7996_rdd_monitor);

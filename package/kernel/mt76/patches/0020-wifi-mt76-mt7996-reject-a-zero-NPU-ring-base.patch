@@ -11,8 +11,9 @@ host q->desc_dma on any initialization error.
 Origin: local, xr1710g (#397)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/npu.c b/mt7996/npu.c
-index 4a70457..eab5bc2 100644
+index 04ceb7a..6d71f66 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
 @@ -304,68 +304,73 @@ static int mt7992_npu_rxd_init(struct mt7996_dev *dev, struct airoha_npu *npu)

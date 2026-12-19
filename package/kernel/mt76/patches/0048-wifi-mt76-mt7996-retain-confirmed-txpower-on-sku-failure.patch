@@ -1,0 +1,103 @@
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 12:11:38 +0800
+Subject: [PATCH] wifi: mt76: mt7996: retain confirmed TX power on SKU upload failure
+
+Log failed BSS power updates without skipping other link changes.
+Keep the requested limit for retries and update the reported power
+only once firmware accepts the new SKU table.
+
+Adapted to the XR1710G rate+path SKU upload: the requested limit and
+txpower_sku_pending flag are retained until both required TXPOWER tables
+are accepted, and the pending flag forces a retry on the next BSS TX power
+update. When no channel is configured yet, keep the pending flag and
+return 0 so pre-start antenna/power updates do not fail.
+
+Based on YYH2913/mt76 commit 53235af3886b9285758ed4b44f3d41e09446ec17.
+Origin: backport, naoki66/ImmortalWrt-for-Gemtek-brightspeed 805b723f7c627b2fd80fdc130ef10d16d42c8a55 (999l, 915b71e6)
+Signed-off-by: Codex <codex@openai.com>
+---
+
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 742086e..482f6cf 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1636,7 +1636,7 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 
+ 	if (changed & BSS_CHANGED_TXPOWER &&
+ 	    info->txpower != INT_MIN &&
+-	    info->txpower != phy->txpower) {
++	    (info->txpower != phy->txpower || phy->txpower_sku_pending)) {
+ 		phy->txpower = info->txpower;
+ 
+ 		if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state) &&
+@@ -1646,16 +1646,15 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			ret = mt7996_mcu_set_txpower_sku(phy);
+ 			if (ret) {
+ 				dev_err_ratelimited(dev->mt76.dev,
+-						    "failed to update txpower SKU: %d\n",
+-						    ret);
+-				goto out;
++						    "band %u: failed to update txpower SKU: %d\n",
++						    phy->mt76->band_idx, ret);
++			} else {
++				ret = mt7996_mcu_set_chan_info(phy, UNI_CHANNEL_SWITCH);
++				if (ret)
++					dev_err_ratelimited(dev->mt76.dev,
++							    "failed to update txpower channel info: %d\n",
++							    ret);
+ 			}
+-
+-			ret = mt7996_mcu_set_chan_info(phy, UNI_CHANNEL_SWITCH);
+-			if (ret)
+-				dev_err_ratelimited(dev->mt76.dev,
+-						    "failed to update txpower channel info: %d\n",
+-						    ret);
+ 		}
+ 	}
+ 
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 11f45a8..4db04ca 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -11082,6 +11082,7 @@ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy)
+ 	struct sk_buff *skb;
+ 	int i, ret = -ENOMEM, target_power, tx_power;
+ 
++	phy->txpower_sku_pending = true;
+ 	if (!mphy->chandef.chan)
+ 		return 0;
+ 
+@@ -11097,9 +11098,9 @@ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy)
+ 
+ 		tx_power = mt76_get_rate_power_limits(mphy, mphy->chandef.chan,
+ 						      la, tx_power);
+-		mphy->txpower_cur = tx_power;
+ 	} else {
+ 		mphy->txpower_cur = tx_power;
++		phy->txpower_sku_pending = false;
+ 		return 0;
+ 	}
+ 
+@@ -11171,6 +11172,10 @@ int mt7996_mcu_set_txpower_sku(struct mt7996_phy *phy)
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_WM_UNI_CMD(TXPOWER), true);
+ out:
++	if (!ret) {
++		mphy->txpower_cur = tx_power;
++		phy->txpower_sku_pending = false;
++	}
+ 	kfree(path);
+ 	kfree(la);
+ 	return ret;
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index d7342eb..560bc50 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -722,6 +722,7 @@ struct mt7996_phy {
+ 	u32 rx_ampdu_ts;
+ 	u32 ampdu_ref;
+ 	int txpower;
++	bool txpower_sku_pending;
+ 
+ 	struct mt76_mib_stats mib;
+ 	struct mt76_channel_state state_ts;

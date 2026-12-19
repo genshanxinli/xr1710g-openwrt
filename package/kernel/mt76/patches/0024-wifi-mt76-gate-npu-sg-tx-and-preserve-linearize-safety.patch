@@ -6,22 +6,26 @@ LEN_MASK without a multi-descriptor LAST bit. Until NPU firmware
 consumption of txwi fw_txp scatter-gather entries is bench-validated
 on hardware, gate frag_list scatter-gather TX behind an off-by-default
 npu_sg_tx module_param (default: false) and always linearize when
-!npu_sg_tx, nr_frags > 0, nested frag_lists, or > MT_TXP_MAX_BUF_NUM
-segments.
+!npu_sg_tx, nr_frags > 0, nested frag_lists, > MT_TXP_MAX_BUF_NUM
+segments, or a head/frag length that exceeds the 13-bit NPU TX
+descriptor length field.
 
 When npu_sg_tx is enabled for non-linear frag_list SKBs, pass
 skb_headlen(skb) in the NPU TX descriptor length while fw_txp carries
-each mapped segment for DMA and completion unmap. WTBL HW A-MSDU
-offload remains disabled by default.
+each mapped segment for DMA and completion unmap. Reject any linear or
+SG path whose NPU descriptor length (skb->len for linear, skb_headlen()
+for SG) or any SG frag length exceeds FIELD_MAX(NPU_TX_DMA_DESC_LEN_MASK).
+WTBL HW A-MSDU offload remains disabled by default.
 
 Origin: local, xr1710g XR-31
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/dma.c b/dma.c
-index b3351e1..33eeb4d 100644
+index 032b1c2..652578d 100644
 --- a/dma.c
 +++ b/dma.c
-@@ -675,6 +675,24 @@ static inline u32 mt76_txwi_next_gen(struct mt76_dev *dev)
+@@ -677,6 +677,26 @@ static inline u32 mt76_txwi_next_gen(struct mt76_dev *dev)
  	return (u32)atomic_add_return(2, &dev->txwi_seq) | 1U;
  }
  
@@ -30,11 +34,13 @@ index b3351e1..33eeb4d 100644
 +	struct sk_buff *iter;
 +	int nbuf = 1;
 +
-+	if (!mt76_npu_sg_tx_enabled() || skb_shinfo(skb)->nr_frags > 0)
++	if (!mt76_npu_sg_tx_enabled() || skb_shinfo(skb)->nr_frags > 0 ||
++	    skb_headlen(skb) > FIELD_MAX(NPU_TX_DMA_DESC_LEN_MASK))
 +		return false;
 +
 +	skb_walk_frags(skb, iter) {
-+		if (skb_shinfo(iter)->nr_frags > 0 || skb_has_frag_list(iter))
++		if (skb_shinfo(iter)->nr_frags > 0 || skb_has_frag_list(iter) ||
++		    iter->len > FIELD_MAX(NPU_TX_DMA_DESC_LEN_MASK))
 +			return false;
 +		if (++nbuf > MT_TXP_MAX_BUF_NUM)
 +			return false;
@@ -46,7 +52,7 @@ index b3351e1..33eeb4d 100644
  static int
  mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  		      enum mt76_txq_id qid, struct sk_buff *skb,
-@@ -698,8 +716,8 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -700,8 +720,8 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
  	if (test_bit(MT76_RESET, &phy->state))
  		goto free_skb;
  
@@ -57,11 +63,23 @@ index b3351e1..33eeb4d 100644
  		goto free_skb;
  
  	t = mt76_get_txwi(dev);
+@@ -716,8 +736,9 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
+ 	if (dev->drv->drv_flags & MT_DRV_TX_ALIGNED4_SKBS)
+ 		mt76_insert_hdr_pad(skb);
+ 
+-	if (mt76_npu_device_active(dev) &&
+-	    skb->len > FIELD_MAX(NPU_TX_DMA_DESC_LEN_MASK)) {
++	if (mt76_queue_is_npu_tx(q) &&
++	    (mt76_npu_can_tx_sg(skb) ? skb_headlen(skb) : skb->len) >
++	    FIELD_MAX(NPU_TX_DMA_DESC_LEN_MASK)) {
+ 		ret = -EMSGSIZE;
+ 		goto free;
+ 	}
 diff --git a/mt76.h b/mt76.h
-index 1976e98..0abed6f 100644
+index 757a259..6c27b30 100644
 --- a/mt76.h
 +++ b/mt76.h
-@@ -1787,6 +1787,7 @@ int mt76_npu_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -1902,6 +1902,7 @@ int mt76_npu_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  int mt76_npu_send_txrx_addr(struct mt76_dev *dev, int ifindex,
  			    u32 direction, u32 i_count_addr,
  			    u32 o_status_addr, u32 o_count_addr);
@@ -69,7 +87,7 @@ index 1976e98..0abed6f 100644
  #else
  static inline void mt76_npu_check_ppe(struct mt76_dev *dev,
  				      struct sk_buff *skb, u32 info)
-@@ -1852,6 +1853,11 @@ static inline int mt76_npu_send_txrx_addr(struct mt76_dev *dev, int ifindex,
+@@ -1967,6 +1968,11 @@ static inline int mt76_npu_send_txrx_addr(struct mt76_dev *dev, int ifindex,
  {
  	return -EOPNOTSUPP;
  }
@@ -82,18 +100,18 @@ index 1976e98..0abed6f 100644
  
  static inline bool mt76_npu_device_active(struct mt76_dev *dev)
 diff --git a/npu.c b/npu.c
-index 8fa1a2f..77ff921 100644
+index 34614b5..59018d6 100644
 --- a/npu.c
 +++ b/npu.c
-@@ -4,6 +4,7 @@
-  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+@@ -5,6 +5,7 @@
   */
+ #include <linux/jhash.h>
  #include <linux/kernel.h>
 +#include <linux/moduleparam.h>
  #include <net/flow_offload.h>
  #include <net/pkt_cls.h>
  
-@@ -14,6 +15,16 @@
+@@ -15,6 +16,16 @@
  #define MT76_NPU_RX_BUF_SIZE	(1800 + \
  				 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
  
@@ -110,7 +128,7 @@ index 8fa1a2f..77ff921 100644
  int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
  {
  	int nframes = 0;
-@@ -223,13 +234,13 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -248,13 +259,13 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
  	struct airoha_npu_tx_dma_desc *desc = (void *)q->desc;
  	struct mt76_txwi_cache *t =
  		(struct mt76_txwi_cache *)((u8 *)txwi_ptr + phy->dev->drv->txwi_size);

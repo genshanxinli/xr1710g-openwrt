@@ -7,9 +7,12 @@ forwards rules to the Airoha PPE.
 
 Signed-off-by: Jihong Min <hurryman2212@gmail.com>
 ---
+
+diff --git a/npu.c b/npu.c
+index 324a8b2..201086a 100644
 --- a/npu.c
 +++ b/npu.c
-@@ -330,8 +330,9 @@
+@@ -354,8 +354,9 @@ out:
  }
  EXPORT_SYMBOL_GPL(mt76_npu_rx_queue_init);
  
@@ -21,7 +24,7 @@ Signed-off-by: Jihong Min <hurryman2212@gmail.com>
  {
  	struct mt76_phy *phy = cb_priv;
  
-@@ -341,15 +342,33 @@
+@@ -365,15 +366,33 @@ static int mt76_npu_setup_tc_block_cb(enum tc_setup_type type,
  	if (!mt76_ppe_device_active(phy->dev))
  		return -EOPNOTSUPP;
  
@@ -57,7 +60,7 @@ Signed-off-by: Jihong Min <hurryman2212@gmail.com>
  	static LIST_HEAD(block_cb_list);
  	struct flow_block_cb *block_cb;
  
-@@ -405,8 +424,9 @@
+@@ -429,8 +448,9 @@ int mt76_npu_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  
  	switch (type) {
  	case TC_SETUP_BLOCK:

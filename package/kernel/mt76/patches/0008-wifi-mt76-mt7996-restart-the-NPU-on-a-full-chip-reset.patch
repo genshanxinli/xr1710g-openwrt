@@ -18,11 +18,12 @@ Origin: https://github.com/Gilly1970/Gemtek-W1700K-6.18
 Signed-off-by: Gilly <gilroyscott1970@gmail.com>
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index d294dbc..545e7d9 100644
+index b85fd2f..a8896c1 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2229,6 +2229,8 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2521,6 +2521,8 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  {
  	struct mt76_dev *mdev = &dev->mt76;
  	struct mt7996_phy *phy;
@@ -31,7 +32,7 @@ index d294dbc..545e7d9 100644
  	int i, ret;
  
  	mt7996_wed_stop(dev);
-@@ -2260,6 +2262,13 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2552,6 +2554,13 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
  			continue;
  
@@ -45,7 +46,7 @@ index d294dbc..545e7d9 100644
  		if (mdev->q_rx[i].ndesc)
  			napi_disable(&dev->mt76.napi[i]);
  	}
-@@ -2276,6 +2285,16 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2568,6 +2577,16 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
  			continue;
  
@@ -62,7 +63,7 @@ index d294dbc..545e7d9 100644
  		if (mdev->q_rx[i].ndesc) {
  			napi_enable(&dev->mt76.napi[i]);
  			local_bh_disable();
-@@ -2329,6 +2348,52 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2621,6 +2640,52 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  				     MT_INT_TX_RX_DONE_EXT);
  	}
  
@@ -115,7 +116,7 @@ index d294dbc..545e7d9 100644
  	/* set the necessary init items */
  	ret = mt7996_mcu_set_eeprom(dev);
  	if (ret)
-@@ -2363,6 +2428,19 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2658,6 +2723,19 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  	}
  
  out:
@@ -135,7 +136,7 @@ index d294dbc..545e7d9 100644
  	/* reset done */
  	mt7996_for_each_phy(dev, phy)
  		clear_bit(MT76_RESET, &phy->mt76->state);
-@@ -2438,6 +2516,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2823,6 +2901,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  
  	dev->recovery.hw_full_reset = true;
  
@@ -145,10 +146,10 @@ index d294dbc..545e7d9 100644
  	set_bit(MT76_MCU_RESET, &dev->mphy.state);
  	wake_up(&dev->mt76.mcu.wait);
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index d218b85..9cf628b 100644
+index 4277082..6e781b1 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -1079,6 +1079,7 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev);
+@@ -1427,6 +1427,7 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev);
  #ifdef CONFIG_MT7996_NPU
  int __mt7996_npu_hw_init(struct mt7996_dev *dev);
  int mt7996_npu_hw_init(struct mt7996_dev *dev);
@@ -156,7 +157,7 @@ index d218b85..9cf628b 100644
  int mt7996_npu_hw_stop(struct mt7996_dev *dev);
  int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
  #else
-@@ -1092,6 +1093,11 @@ static inline int mt7996_npu_hw_init(struct mt7996_dev *dev)
+@@ -1440,6 +1441,11 @@ static inline int mt7996_npu_hw_init(struct mt7996_dev *dev)
  	return 0;
  }
  
@@ -169,10 +170,10 @@ index d218b85..9cf628b 100644
  {
  	return 0;
 diff --git a/mt7996/npu.c b/mt7996/npu.c
-index 3fb9f39..6262115 100644
+index 9703347..d853baa 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
-@@ -591,22 +591,21 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
+@@ -594,22 +594,21 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
  	return err;
  }
  
@@ -200,7 +201,7 @@ index 3fb9f39..6262115 100644
  
  	for (i = 0; i < 10; i++) {
  		err = mt76_npu_get_msg(npu, 3, WLAN_FUNC_GET_WAIT_NPU_INFO,
-@@ -624,7 +623,16 @@ int mt7996_npu_hw_stop(struct mt7996_dev *dev)
+@@ -627,7 +626,16 @@ int mt7996_npu_hw_stop(struct mt7996_dev *dev)
  					0, GFP_KERNEL);
  	else
  		dev_err(dev->mt76.dev, "npu stop failed\n");

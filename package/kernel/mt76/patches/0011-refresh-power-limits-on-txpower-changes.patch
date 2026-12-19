@@ -11,9 +11,12 @@ Origin: backport, archive/xr1710g-v1
 Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 3245641..0f56fd3 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -915,9 +915,60 @@ static int mt7996_set_key(struct ieee802
+@@ -1222,9 +1222,60 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  	return err;
  }
  
@@ -74,8 +77,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	return ret;
  }
  
- static int
-@@ -1239,9 +1290,28 @@ mt7996_link_info_changed(struct ieee8021
+ static const u8 mq_to_aci[] = {
+@@ -1580,9 +1631,28 @@ mt7996_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  		mt7996_update_mu_group(hw, link, info);
  
  	if (changed & BSS_CHANGED_TXPOWER &&
@@ -104,4 +107,4 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		}
  	}
  
- out:
+ 	if (changed & BSS_CHANGED_TX_BLOCKED) {

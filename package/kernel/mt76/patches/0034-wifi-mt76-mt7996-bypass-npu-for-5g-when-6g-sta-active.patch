@@ -51,18 +51,18 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 
 diff --git a/mt7996/init.c b/mt7996/init.c
-index 1fc3f2c0..0bc18078 100644
+index ac161de..5fcf587 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -1864,6 +1864,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
- 
- 	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
- 	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
+@@ -1905,6 +1905,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
+ 	INIT_WORK(&dev->attlm_work, mt7996_mcu_mld_attlm_work);
+ 	INIT_WORK(&dev->cntdwn_work, mt7996_mcu_beacon_cntdwn_work);
+ 	INIT_WORK(&dev->rdd_resume_work, mt7996_mcu_rdd_resume_work);
 +	INIT_WORK(&dev->npu_bypass_work, mt7996_npu_bypass_work);
+ 	hrtimer_setup(&dev->cntdwn_timer, mt7996_mcu_beacon_cntdwn_timer,
+ 		      CLOCK_BOOTTIME, HRTIMER_MODE_ABS_SOFT);
  	mutex_init(&dev->dump_mutex);
- 
- 	ret = mt7996_init_hardware(dev);
-@@ -1923,6 +1924,7 @@ unregister:
+@@ -1980,6 +1981,7 @@ unregister:
  	mt7996_for_each_phy(dev, phy)
  		mt7996_unregister_thermal(phy);
  	mt76_unregister_device(&dev->mt76);
@@ -70,7 +70,7 @@ index 1fc3f2c0..0bc18078 100644
  stop_hw:
  	mt7996_stop_hardware(dev);
  
-@@ -1942,6 +1944,10 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
+@@ -1999,6 +2001,10 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
  	mt7996_unregister_thermal(&dev->phy);
  	mt7996_coredump_unregister(dev);
  	mt76_unregister_device(&dev->mt76);
@@ -82,11 +82,11 @@ index 1fc3f2c0..0bc18078 100644
  
  	mt76_free_device(&dev->mt76);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 0fa8ae36..30e8cf22 100644
+index d00aec1..14e1b4f 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -946,7 +946,7 @@ mt7996_tx_use_mgmt(struct mt7996_dev *dev, struct sk_buff *skb)
- 	return false;
+@@ -1189,7 +1189,7 @@ mt7996_tx_group_stopped(struct mt7996_vif *mvif, struct mt76_wcid *wcid)
+ 	return mlink && mlink->wcid == wcid;
  }
  
 -static bool dynamic_mlo_select;
@@ -95,7 +95,7 @@ index 0fa8ae36..30e8cf22 100644
  MODULE_PARM_DESC(dynamic_mlo_select,
  		 "Select normally un-hinted MLO data TX links by queued load");
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 574d9d37..890e072e 100644
+index 13b5b47..94fda7d 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
 @@ -7,6 +7,10 @@
@@ -106,10 +106,10 @@ index 574d9d37..890e072e 100644
 +#include <net/netfilter/nf_flow_table.h>
 +#endif
 +
- int mt7996_run(struct mt7996_phy *phy)
+ static u32 mt7996_phy_rts_threshold(struct mt7996_phy *phy)
  {
- 	struct mt7996_dev *dev = phy->dev;
-@@ -1672,6 +1676,123 @@ error_unlink:
+ 	struct wiphy *wiphy = phy->mt76->hw->wiphy;
+@@ -2319,6 +2323,123 @@ error_unlink:
  	return err;
  }
  
@@ -233,7 +233,7 @@ index 574d9d37..890e072e 100644
  static int
  mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  		   struct ieee80211_sta *sta)
-@@ -1699,6 +1820,8 @@ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+@@ -2348,6 +2469,8 @@ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  
  	mutex_unlock(&dev->mt76.mutex);
  
@@ -242,8 +242,8 @@ index 574d9d37..890e072e 100644
  	return err;
  }
  
-@@ -2139,6 +2262,8 @@ mt7996_mac_sta_change_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
- out:
+@@ -3197,6 +3320,8 @@ out:
+ 	mt7996_sta_epcs_sync(dev, (struct mt7996_sta *)sta->drv_priv);
  	mutex_unlock(&dev->mt76.mutex);
  
 +	mt7996_npu_bypass_check(dev);
@@ -251,16 +251,16 @@ index 574d9d37..890e072e 100644
  	return ret;
  }
  
-@@ -2164,6 +2289,8 @@ mt7996_mac_sta_remove(struct mt7996_dev *dev, struct ieee80211_vif *vif,
- 	for (i = 0; i < ARRAY_SIZE(msta->link); i++)
+@@ -3224,6 +3349,8 @@ mt7996_mac_sta_remove(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  		mt7996_mac_sta_remove_link(dev, sta, i, true);
+ 	mt7996_sta_scs_free(dev, msta);
  	mutex_unlock(&dev->mt76.mutex);
 +
 +	mt7996_npu_bypass_check(dev);
  }
  
  static void
-@@ -3476,6 +3603,11 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -4731,6 +4858,11 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  	    !mt76_npu_device_active(&dev->mt76))
  		return -ENODEV;
  
@@ -273,7 +273,7 @@ index 574d9d37..890e072e 100644
  	path->dev = ctx->dev;
  #ifdef CONFIG_NET_MEDIATEK_SOC_WED
 diff --git a/mt7996/mmio.c b/mt7996/mmio.c
-index cfea8da7..f165a59e 100644
+index 68a01e9..f5893cf 100644
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
 @@ -17,6 +17,11 @@
@@ -289,18 +289,18 @@ index cfea8da7..f165a59e 100644
  
  static const struct __base mt7996_reg_base[] = {
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 2ded8401..e8b6403c 100644
+index 86e7a44..0031ef1 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -526,6 +526,7 @@ struct mt7996_dev {
- 	struct work_struct rc_work;
- 	struct work_struct dump_work;
- 	struct work_struct reset_work;
+@@ -726,6 +726,7 @@ struct mt7996_dev {
+ 	struct work_struct attlm_work;
+ 	struct work_struct cntdwn_work;
+ 	struct work_struct rdd_resume_work;
 +	struct work_struct npu_bypass_work;
+ 	struct hrtimer cntdwn_timer;
  	wait_queue_head_t reset_wait;
  	struct {
- 		u32 state;
-@@ -588,6 +589,7 @@ struct mt7996_dev {
+@@ -796,6 +797,7 @@ struct mt7996_dev {
  	} wed_rro;
  
  	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
@@ -308,7 +308,7 @@ index 2ded8401..e8b6403c 100644
  	bool npu_del_sta_error;
  	struct notifier_block npu_wdt_nb;
  	struct completion npu_wdt_done;
-@@ -784,6 +786,9 @@ mt7996_sta_link_protected(struct mt7996_dev *dev, struct mt7996_sta *msta,
+@@ -1040,6 +1042,9 @@ static inline bool mt7996_sta_ttlm_active(struct mt7996_sta *msta)
  	for (int __i = 0; __i < ARRAY_SIZE((dev)->radio_phy); __i++)	\
  		if (((phy) = (dev)->radio_phy[__i]) != NULL)
  
@@ -318,7 +318,7 @@ index 2ded8401..e8b6403c 100644
  extern const struct ieee80211_ops mt7996_ops;
  extern struct pci_driver mt7996_pci_driver;
  extern struct pci_driver mt7996_hif_driver;
-@@ -794,6 +799,7 @@ void mt7996_rro_hw_init(struct mt7996_dev *dev);
+@@ -1050,6 +1055,7 @@ void mt7996_rro_hw_init(struct mt7996_dev *dev);
  void mt7996_wfsys_reset(struct mt7996_dev *dev);
  irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
  u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);

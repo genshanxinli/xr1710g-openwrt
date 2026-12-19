@@ -14,11 +14,12 @@ which uses HWRRO v3 and never programs MT_RRO_MSDU_PG_SEG_ADDR0.
 Origin: local, xr1710g XR-25
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+
 diff --git a/mt7996/init.c b/mt7996/init.c
-index c6e637f..b82fcdf 100644
+index bf9e1ba..2b2bfa1 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -1081,18 +1081,20 @@ static int mt7996_wed_rro_init(struct mt7996_dev *dev)
+@@ -1097,18 +1097,20 @@ static int mt7996_wed_rro_init(struct mt7996_dev *dev)
  #endif /* CONFIG_NET_MEDIATEK_SOC_WED */
  	}
  
@@ -50,7 +51,7 @@ index c6e637f..b82fcdf 100644
  
  	if (!mtk_wed_device_active(&dev->mt76.mmio.wed) &&
 diff --git a/mt7996/pci.c b/mt7996/pci.c
-index a7c23b3..0bcc263 100644
+index 3c134f9..e8e7daa 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
 @@ -5,6 +5,7 @@
@@ -61,8 +62,8 @@ index a7c23b3..0bcc263 100644
  #include <linux/pci.h>
  
  #include "mt7996.h"
-@@ -146,8 +147,25 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
- 	hif2 = mt7996_pci_init_hif2(pdev);
+@@ -143,8 +144,25 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 	hif2 = mt7996_pci_init_hif2(pdev, &dev->hif2_dev);
  	dev->hif2 = hif2;
  
 -	mt76_npu_init(mdev, pci_resource_start(pdev, 0),
@@ -82,20 +83,18 @@ index a7c23b3..0bcc263 100644
 +					ret = -EPROBE_DEFER;
 +				dev_err_probe(&pdev->dev, ret,
 +					      "NPU initialization failed\n");
-+				goto free_hif2_put;
++				goto free_device;
 +			}
 +		}
 +	}
  
  	ret = mt7996_mmio_wed_init(dev, pdev, false, &irq);
  	if (ret < 0)
-@@ -223,6 +241,9 @@ free_wed_or_irq_vector:
+@@ -218,6 +236,7 @@ free_wed_or_irq_vector:
  		mtk_wed_device_detach(&dev->mt76.mmio.wed);
  	else
  		pci_free_irq_vectors(pdev);
 +	goto free_device;
-+free_hif2_put:
-+	mt7996_put_hif2(dev->hif2);
  free_device:
+ 	put_device(dev->hif2_dev);
  	mt76_free_device(&dev->mt76);
- 

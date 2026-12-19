@@ -1,0 +1,40 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Wed, 9 Dec 2026 22:54:28 -0800
+Subject: [PATCH] wifi: mt76: mt7996: linearize firmware log events before parsing
+
+mt7996_mcu_rx_log_message() reads the event header and log bytes from the
+linear area while only checking the total skb length. A fragmented MCU log
+event can therefore leave the header or log payload outside the linear
+area. Linearize the skb once before validating and parsing it.
+
+The length checks from YYH2913/mt76 6a8a26e9 are already upstream as
+openwrt/mt76 d605c02; only the skb_linearize() part is still missing.
+
+Origin: backport, YYH2913/mt76 6a8a26e93714c4e8befcff5607c25aac6ff205c6
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 2d06fde..cc54ee8 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -965,14 +965,18 @@ static void
+ mt7996_mcu_rx_log_message(struct mt7996_dev *dev, struct sk_buff *skb)
+ {
+ #define UNI_EVENT_FW_LOG_FORMAT 0
+-	struct mt7996_mcu_rxd *rxd = (struct mt7996_mcu_rxd *)skb->data;
++	struct mt7996_mcu_rxd *rxd;
+ 	const char *data, *type;
+ 	struct tlv *tlv;
+ 	int len;
+ 
++	if (skb_linearize(skb))
++		return;
++
+ 	if (skb->len < sizeof(*rxd))
+ 		return;
+ 
++	rxd = (struct mt7996_mcu_rxd *)skb->data;
+ 	if (!(rxd->option & MCU_UNI_CMD_EVENT)) {
+ 		data = (char *)&rxd[1];
+ 		len = skb->len - sizeof(*rxd);
