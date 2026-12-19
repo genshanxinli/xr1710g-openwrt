@@ -1,3 +1,12 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: npu: export controlled NPU channel symbols for Rust bridge
+Origin: local, xr1710g npu-moonshot rust-v4
+
+Export controlled NPU mailbox, MIB, and bounded DRAM read/write helpers
+for the out-of-tree Rust airoha-npu-ctl driver.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
 --- a/include/linux/soc/airoha/airoha_offload.h
 +++ b/include/linux/soc/airoha/airoha_offload.h
 @@ -271,6 +271,17 @@

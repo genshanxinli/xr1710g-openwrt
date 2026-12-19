@@ -1,5 +1,6 @@
 From: XR1710G NPU Moonshot <npu-moonshot@local>
 Subject: [PATCH] net: airoha: npu: add debugfs firmware reload and ndbg telemetry
+Origin: local, xr1710g npu-moonshot
 
 Expose two debugfs files under /sys/kernel/debug/airoha_npu/ to support
 runtime NPU firmware iteration and ClankerNPU live telemetry without

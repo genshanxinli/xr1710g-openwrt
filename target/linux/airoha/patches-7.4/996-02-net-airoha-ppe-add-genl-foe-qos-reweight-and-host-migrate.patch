@@ -1,5 +1,6 @@
-From: XR1710G Wave 9 Agent 3 <wave9-agent3@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] net: airoha: ppe: add Generic Netlink FOE QoS reweight and host migrate
+Origin: local, xr1710g wave9
 
 Adds the Generic Netlink family "airoha_ppe" (v1, GENL_ADMIN_PERM on write
 commands) implementing Contract B for Wave 9 M4 AI QoS control plane:

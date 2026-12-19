@@ -1,4 +1,4 @@
-From: XR1710G Wave 8 Agent 2 <agent2@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: use per-queue NPU TX check instead of device-wide check
 
 mt76_dma_tx_queue_skb() used mt76_npu_device_active(dev) to decide both
@@ -15,7 +15,7 @@ the 2.4 GHz Host DMA queue uses mt76_dma_add_buf() with SW tokens and
 native SG-TX.
 
 Origin: local, xr1710g Wave 8 M3 plan 2/1
-Signed-off-by: XR1710G Wave 8 Agent 2 <agent2@xr1710g.local>
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 diff --git a/dma.c b/dma.c
 index 33eeb4d..6747504 100644

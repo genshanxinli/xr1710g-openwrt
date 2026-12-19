@@ -1,5 +1,6 @@
-From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH 992-55] net: netfilter: flowtable: propagate bidirectional DSCP to offloaded tuples
+Origin: local, xr1710g wave8
 
 Extend nft_flow_set_dscp() so both the triggering direction and the
 reverse tuple receive a valid DSCP and dscp_valid=1. The reverse tuple
@@ -8,7 +9,7 @@ mask, read with READ_ONCE) or mirrors the triggering packet for
 symmetric rules, eliminating reverse-direction PPE FOE entries stuck at
 QID 0.
 
-Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/net/netfilter/nft_flow_offload.c	2026-12-16 23:33:18.082699527 +0800
 +++ b/net/netfilter/nft_flow_offload.c	2026-12-18 14:24:33.974495192 +0800

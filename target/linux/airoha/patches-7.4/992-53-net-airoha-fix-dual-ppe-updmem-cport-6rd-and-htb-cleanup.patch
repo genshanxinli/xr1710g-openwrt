@@ -1,5 +1,6 @@
-From: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH 992-53] net: airoha: fix dual-PPE setup, 6RD, HTB QoS teardown and PPE tuning
+Origin: local, xr1710g wave8
 
 Fix dual-PPE initialization/teardown and add PPE observability/tunables:
 
@@ -19,7 +20,7 @@ Fix dual-PPE initialization/teardown and add PPE observability/tunables:
   and expose refuse_shaper/refuse_vlan_v6/refuse_l2_dual/refuse_8021ad
   counters in ppe/summary (including the CVLAN TPID rejection).
 
-Signed-off-by: XR1710G Wave 8 Agent 3 <agent3@xr1710g.local>
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-16 23:33:18.145840698 +0800
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-18 14:26:59.728435777 +0800
