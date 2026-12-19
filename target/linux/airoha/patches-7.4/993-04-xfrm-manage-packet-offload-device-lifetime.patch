@@ -184,7 +184,7 @@ index f153bf695..c426369e0 100644
 +	const struct xfrmdev_ops *ops;
  	struct dst_entry *dst = skb_dst(skb);
  	struct xfrm_dst *xdst = (struct xfrm_dst *)dst;
--	struct net_device *dev = x->xso.dev;
+-	struct net_device *dev = READ_ONCE(x->xso.dev);
 +	struct net_device *dev;
  	bool check_tunnel_size;
 +	bool offload_ok;
@@ -193,7 +193,7 @@ index f153bf695..c426369e0 100644
 +	int mtu;
  
 -	if (!x->type_offload ||
--	    (x->xso.type == XFRM_DEV_OFFLOAD_UNSPECIFIED && x->encap))
+-	    (x->xso.type == XFRM_DEV_OFFLOAD_UNSPECIFIED ? !!x->encap : !dev))
 +	spin_lock_bh(&x->lock);
 +	if (x->km.state != XFRM_STATE_VALID) {
 +		spin_unlock_bh(&x->lock);
@@ -210,7 +210,7 @@ index f153bf695..c426369e0 100644
 -	    !xdst->child->xfrm) {
 +	offload_ok = false;
 +	if (!x->type_offload ||
-+	    (offload_type == XFRM_DEV_OFFLOAD_UNSPECIFIED && x->encap))
++	    (offload_type == XFRM_DEV_OFFLOAD_UNSPECIFIED ? !!x->encap : !dev))
 +		goto out;
 +
 +	if ((!dev || dev == xfrm_dst_path(dst)->dev) && !xdst->child->xfrm) {
