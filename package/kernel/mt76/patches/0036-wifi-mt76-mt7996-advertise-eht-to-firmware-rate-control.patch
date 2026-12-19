@@ -21,8 +21,6 @@ Signed-off-by: Jihong Min <hurryman2212@gmail.com>
 
 diff --git a/mt7996/mcu.c b/mt7996/mcu.c
 index 62260f1..f106f14 100644
-diff --git a/mt7996/mcu.c b/mt7996/mcu.c
-index 62260f1..f106f14 100644
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
 @@ -3016,6 +3016,9 @@ mt7996_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7996_dev *dev,

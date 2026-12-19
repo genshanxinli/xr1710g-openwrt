@@ -1,4 +1,4 @@
-From: XR1710G Wave 9 Agent 3 <wave9-agent3@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: mt7996: Plan 2 MLO/eMLSR/PCIe2/MRRS fixes
 
 Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
@@ -16,176 +16,14 @@ Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
   0/512/1024/2048/4096) applied via pcie_set_readrq() on PCIe0 (!hif2) during
   probe and slot_reset without touching RC MPS=128B.
 
+Origin: local, xr1710g (Wave 9 Plan 2)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
---- a/mt7996/main.c
-+++ b/mt7996/main.c
-@@ -1720,6 +1720,12 @@
-  */
- static bool mt7996_npu_bypass_5g_active(struct mt7996_dev *dev)
- {
-+	/* Under Plan 2 (dual-HIF MT7996), 5 GHz (WDMA1) and 6 GHz (WDMA0)
-+	 * use separate WDMA channels so the legacy 5 GHz bypass is obsolete.
-+	 */
-+	if (dev->hif2 && is_mt7996(&dev->mt76))
-+		return false;
-+
- 	return READ_ONCE(npu_bypass_5g_with_6g) && READ_ONCE(dev->npu_bypass_5g);
- }
- 
-@@ -1768,6 +1774,9 @@
- {
- 	bool bypass;
- 
-+	if (dev->hif2 && is_mt7996(&dev->mt76))
-+		return;
-+
- 	if (!READ_ONCE(npu_bypass_5g_with_6g))
- 		return;
- 
-@@ -3566,6 +3575,7 @@
- 	struct mt7996_sta_link *msta_link;
- 	struct mt7996_vif_link *link;
- 	struct mtk_wed_device *wed;
-+	bool plan2_npu;
- 
- 	link = mt7996_vif_link(dev, vif, msta->deflink_id);
- 	if (!link)
-@@ -3578,6 +3588,75 @@
- 	if (!msta_link->wcid.sta || msta_link->wcid.idx > MT7996_WTBL_STA)
- 		return -EIO;
- 
-+	plan2_npu = dev->hif2 && is_mt7996(&dev->mt76) &&
-+		    mt76_npu_device_active(&dev->mt76);
-+
-+	if (sta->mlo && plan2_npu &&
-+	    (msta_link->wcid.phy_idx == MT_BAND0 ||
-+	     READ_ONCE(msta_link->npu_emlsr_degraded))) {
-+		struct mt7996_sta_link *best_sta = NULL;
-+		struct mt7996_vif_link *best_vif = NULL;
-+		unsigned long valid = sta->valid_links;
-+		u8 sec_id = READ_ONCE(msta->seclink_id);
-+		unsigned int link_id;
-+
-+		if (sec_id < IEEE80211_MLD_MAX_NUM_LINKS &&
-+		    sec_id != msta->deflink_id) {
-+			struct mt7996_sta_link *cand_sta;
-+			struct mt7996_vif_link *cand_vif;
-+
-+			cand_sta = mt7996_sta_link(msta, sec_id);
-+			cand_vif = mt7996_vif_link(dev, vif, sec_id);
-+			if (cand_sta && cand_vif &&
-+			    cand_sta->wcid.sta /* bit-field */ &&
-+			    READ_ONCE(cand_sta->wcid.link_valid) &&
-+			    READ_ONCE(cand_sta->wcid.idx) <= MT7996_WTBL_STA &&
-+			    !READ_ONCE(cand_sta->npu_emlsr_degraded) &&
-+			    (cand_sta->wcid.phy_idx == MT_BAND2 ||
-+			     cand_sta->wcid.phy_idx == MT_BAND1 /* bit-field */)) {
-+				best_sta = cand_sta;
-+				best_vif = cand_vif;
-+			}
-+		}
-+
-+		if (!best_sta) {
-+			for_each_set_bit(link_id, &valid,
-+					 IEEE80211_MLD_MAX_NUM_LINKS) {
-+				struct mt7996_sta_link *cand_sta;
-+				struct mt7996_vif_link *cand_vif;
-+				u8 cand_phy;
-+
-+				if (link_id == msta->deflink_id)
-+					continue;
-+				cand_sta = mt7996_sta_link(msta, link_id);
-+				cand_vif = mt7996_vif_link(dev, vif, link_id);
-+				if (!cand_sta || !cand_vif ||
-+				    !cand_sta->wcid.sta /* bit-field */ ||
-+				    !READ_ONCE(cand_sta->wcid.link_valid) ||
-+				    READ_ONCE(cand_sta->wcid.idx) > MT7996_WTBL_STA ||
-+				    READ_ONCE(cand_sta->npu_emlsr_degraded))
-+					continue;
-+				cand_phy = cand_sta->wcid.phy_idx; /* bit-field */
-+				if (cand_phy == MT_BAND2) {
-+					best_sta = cand_sta;
-+					best_vif = cand_vif;
-+					break;
-+				}
-+				if (cand_phy == MT_BAND1 &&
-+				    !best_sta) {
-+					best_sta = cand_sta;
-+					best_vif = cand_vif;
-+				}
-+			}
-+		}
-+
-+		if (!best_sta)
-+			return -ENODEV;
-+
-+		msta_link = best_sta;
-+		link = best_vif;
-+	}
-+
- 	wed = mt7996_sta_wed(dev, msta_link);
- 
- 	if (!mtk_wed_device_active(wed) &&
-@@ -3587,11 +3666,12 @@
- 	/* Plan 2: 2.4 GHz leaves the NPU/PPE flowtable path and uses plain
- 	 * Host DMA (Ring 21), so no flow can be offloaded for this band.
- 	 */
--	if (dev->hif2 && is_mt7996(&dev->mt76) &&
--	    mt76_npu_device_active(&dev->mt76) &&
--	    msta_link->wcid.phy_idx == MT_BAND0)
-+	if (plan2_npu && msta_link->wcid.phy_idx == MT_BAND0)
- 		return -EOPNOTSUPP;
- 
-+	if (plan2_npu && READ_ONCE(msta_link->npu_emlsr_degraded))
-+		return -ENODEV;
-+
- 	if (!mtk_wed_device_active(wed) &&
- 	    mt7996_npu_bypass_5g_active(dev) &&
- 	    msta_link->wcid.phy_idx == MT_BAND1)
---- a/mt7996/npu.c
-+++ b/mt7996/npu.c
-@@ -951,6 +951,16 @@
- 	if (!mt76_npu_device_active(&dev->mt76))
- 		return;
- 
-+	if (test_bit(MT76_RESET, &dev->mphy.state) ||
-+	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
-+	    READ_ONCE(dev->recovery.hw_full_reset)) {
-+		if (READ_ONCE(dev->npu_emlsr_registered))
-+			queue_delayed_work(system_percpu_wq,
-+					   &dev->npu_emlsr_ba_work,
-+					   msecs_to_jiffies(MT7996_NPU_EMLSR_POLL_MS));
-+		return;
-+	}
-+
- 	while (idx < MT7996_WTBL_STA) {
- 		struct mt7996_npu_emlsr_upd upd[16];
- 		unsigned int count = 0, i;
-@@ -986,7 +996,7 @@
- 
- 			wcid = rcu_dereference(dev->mt76.wcid[idx]);
- 			if (!wcid || !wcid->sta || !wcid->link_valid ||
--			    wcid->idx != idx)
-+			    wcid->idx != idx || wcid->phy_idx == MT_BAND0)
- 				continue;
- 
- 			sta = wcid_to_sta(wcid);
-@@ -1070,8 +1080,10 @@
- 			if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
- 			    wcid->sta_disabled)
- 				ctl |= MT7996_NPU_EM_EXPECT_PAUSE;
--			if (READ_ONCE(msta_link->npu_emlsr_degraded))
--				ctl |= MT7996_NPU_EM_REQUEST_REROUTE;
-+			/* Host mt7996_net_fill_forward_path() is the single
-+			 * authority for Plan 2 link selection; never set
-+			 * MT7996_NPU_EM_REQUEST_REROUTE here.
-+			 */
- 
- 			upd[count].wcid = wcid->idx;
- 			upd[count].meta = meta;
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index 44166265..5762d77f 100644
 --- a/mt7996/dma.c
 +++ b/mt7996/dma.c
-@@ -528,32 +528,29 @@
+@@ -528,32 +528,29 @@ static void mt7996_dma_enable(struct mt7996_dev *dev, bool reset)
  		mt76_rmw(dev, MT_WFDMA_AXI_R2A_CTRL,
  			 MT_WFDMA_AXI_R2A_CTRL_OUTSTAND_MASK, 0x14);
  
@@ -241,7 +79,7 @@ Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
  		}
  
  		/* WFDMA rx threshold */
-@@ -750,7 +747,9 @@
+@@ -750,7 +747,9 @@ int mt7996_dma_init(struct mt7996_dev *dev)
  	/* init tx queue */
  	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76))
  		ret = mt7996_init_tx_queues(&dev->phy, MT_TXQ_ID(0),
@@ -252,9 +90,181 @@ Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
  					    MT_TXQ_RING_BASE(0) + hif1_ofs,
  					    wed);
  	else
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 066294b7..3fb0271e 100644
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1740,6 +1740,12 @@ void mt7996_npu_bypass_work(struct work_struct *work)
+  */
+ static bool mt7996_npu_bypass_5g_active(struct mt7996_dev *dev)
+ {
++	/* Under Plan 2 (dual-HIF MT7996), 5 GHz (WDMA1) and 6 GHz (WDMA0)
++	 * use separate WDMA channels so the legacy 5 GHz bypass is obsolete.
++	 */
++	if (dev->hif2 && is_mt7996(&dev->mt76))
++		return false;
++
+ 	return READ_ONCE(npu_bypass_5g_with_6g) && READ_ONCE(dev->npu_bypass_5g);
+ }
+ 
+@@ -1788,6 +1794,9 @@ static void mt7996_npu_bypass_check(struct mt7996_dev *dev)
+ {
+ 	bool bypass;
+ 
++	if (dev->hif2 && is_mt7996(&dev->mt76))
++		return;
++
+ 	if (!READ_ONCE(npu_bypass_5g_with_6g))
+ 		return;
+ 
+@@ -3604,6 +3613,7 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	struct mt7996_sta_link *msta_link;
+ 	struct mt7996_vif_link *link;
+ 	struct mtk_wed_device *wed;
++	bool plan2_npu;
+ 
+ 	link = mt7996_vif_link(dev, vif, msta->deflink_id);
+ 	if (!link)
+@@ -3617,6 +3627,75 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	    msta_link->wcid.idx >= mt7996_wtbl_sta_limit(dev))
+ 		return -EIO;
+ 
++	plan2_npu = dev->hif2 && is_mt7996(&dev->mt76) &&
++		    mt76_npu_device_active(&dev->mt76);
++
++	if (sta->mlo && plan2_npu &&
++	    (msta_link->wcid.phy_idx == MT_BAND0 ||
++	     READ_ONCE(msta_link->npu_emlsr_degraded))) {
++		struct mt7996_sta_link *best_sta = NULL;
++		struct mt7996_vif_link *best_vif = NULL;
++		unsigned long valid = sta->valid_links;
++		u8 sec_id = READ_ONCE(msta->seclink_id);
++		unsigned int link_id;
++
++		if (sec_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++		    sec_id != msta->deflink_id) {
++			struct mt7996_sta_link *cand_sta;
++			struct mt7996_vif_link *cand_vif;
++
++			cand_sta = mt7996_sta_link(msta, sec_id);
++			cand_vif = mt7996_vif_link(dev, vif, sec_id);
++			if (cand_sta && cand_vif &&
++			    cand_sta->wcid.sta /* bit-field */ &&
++			    READ_ONCE(cand_sta->wcid.link_valid) &&
++			    READ_ONCE(cand_sta->wcid.idx) < mt7996_wtbl_sta_limit(dev) &&
++			    !READ_ONCE(cand_sta->npu_emlsr_degraded) &&
++			    (cand_sta->wcid.phy_idx == MT_BAND2 ||
++			     cand_sta->wcid.phy_idx == MT_BAND1 /* bit-field */)) {
++				best_sta = cand_sta;
++				best_vif = cand_vif;
++			}
++		}
++
++		if (!best_sta) {
++			for_each_set_bit(link_id, &valid,
++					 IEEE80211_MLD_MAX_NUM_LINKS) {
++				struct mt7996_sta_link *cand_sta;
++				struct mt7996_vif_link *cand_vif;
++				u8 cand_phy;
++
++				if (link_id == msta->deflink_id)
++					continue;
++				cand_sta = mt7996_sta_link(msta, link_id);
++				cand_vif = mt7996_vif_link(dev, vif, link_id);
++				if (!cand_sta || !cand_vif ||
++				    !cand_sta->wcid.sta /* bit-field */ ||
++				    !READ_ONCE(cand_sta->wcid.link_valid) ||
++				    READ_ONCE(cand_sta->wcid.idx) >= mt7996_wtbl_sta_limit(dev) ||
++				    READ_ONCE(cand_sta->npu_emlsr_degraded))
++					continue;
++				cand_phy = cand_sta->wcid.phy_idx; /* bit-field */
++				if (cand_phy == MT_BAND2) {
++					best_sta = cand_sta;
++					best_vif = cand_vif;
++					break;
++				}
++				if (cand_phy == MT_BAND1 &&
++				    !best_sta) {
++					best_sta = cand_sta;
++					best_vif = cand_vif;
++				}
++			}
++		}
++
++		if (!best_sta)
++			return -ENODEV;
++
++		msta_link = best_sta;
++		link = best_vif;
++	}
++
+ 	wed = mt7996_sta_wed(dev, msta_link);
+ 
+ 	if (!mtk_wed_device_active(wed) &&
+@@ -3626,11 +3705,12 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	/* Plan 2: 2.4 GHz leaves the NPU/PPE flowtable path and uses plain
+ 	 * Host DMA (Ring 21), so no flow can be offloaded for this band.
+ 	 */
+-	if (dev->hif2 && is_mt7996(&dev->mt76) &&
+-	    mt76_npu_device_active(&dev->mt76) &&
+-	    msta_link->wcid.phy_idx == MT_BAND0)
++	if (plan2_npu && msta_link->wcid.phy_idx == MT_BAND0)
+ 		return -EOPNOTSUPP;
+ 
++	if (plan2_npu && READ_ONCE(msta_link->npu_emlsr_degraded))
++		return -ENODEV;
++
+ 	if (!mtk_wed_device_active(wed) &&
+ 	    mt7996_npu_bypass_5g_active(dev) &&
+ 	    msta_link->wcid.phy_idx == MT_BAND1)
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index dd8d56a9..1d345480 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -951,6 +951,16 @@ static void mt7996_npu_emlsr_ba_work(struct work_struct *work)
+ 	if (!mt76_npu_device_active(&dev->mt76))
+ 		return;
+ 
++	if (test_bit(MT76_RESET, &dev->mphy.state) ||
++	    test_bit(MT76_MCU_RESET, &dev->mphy.state) ||
++	    READ_ONCE(dev->recovery.hw_full_reset)) {
++		if (READ_ONCE(dev->npu_emlsr_registered))
++			queue_delayed_work(system_percpu_wq,
++					   &dev->npu_emlsr_ba_work,
++					   msecs_to_jiffies(MT7996_NPU_EMLSR_POLL_MS));
++		return;
++	}
++
+ 	while (idx < MT7996_WTBL_STA) {
+ 		struct mt7996_npu_emlsr_upd upd[16];
+ 		unsigned int count = 0, i;
+@@ -986,7 +996,7 @@ static void mt7996_npu_emlsr_ba_work(struct work_struct *work)
+ 
+ 			wcid = rcu_dereference(dev->mt76.wcid[idx]);
+ 			if (!wcid || !wcid->sta || !wcid->link_valid ||
+-			    wcid->idx != idx)
++			    wcid->idx != idx || wcid->phy_idx == MT_BAND0)
+ 				continue;
+ 
+ 			sta = wcid_to_sta(wcid);
+@@ -1070,8 +1080,10 @@ static void mt7996_npu_emlsr_ba_work(struct work_struct *work)
+ 			if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
+ 			    wcid->sta_disabled)
+ 				ctl |= MT7996_NPU_EM_EXPECT_PAUSE;
+-			if (READ_ONCE(msta_link->npu_emlsr_degraded))
+-				ctl |= MT7996_NPU_EM_REQUEST_REROUTE;
++			/* Host mt7996_net_fill_forward_path() is the single
++			 * authority for Plan 2 link selection; never set
++			 * MT7996_NPU_EM_REQUEST_REROUTE here.
++			 */
+ 
+ 			upd[count].wcid = wcid->idx;
+ 			upd[count].meta = meta;
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index cec75f6d..26f8be74 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
-@@ -17,6 +17,36 @@
+@@ -17,6 +17,36 @@ static LIST_HEAD(hif_list);
  static DEFINE_SPINLOCK(hif_lock);
  static u32 hif_idx;
  
@@ -291,7 +301,7 @@ Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
  static const struct pci_device_id mt7996_pci_device_table[] = {
  	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, MT7996_DEVICE_ID) },
  	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, MT7992_DEVICE_ID) },
-@@ -139,6 +169,8 @@
+@@ -139,6 +169,8 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
  	    id->device == MT7990_DEVICE_ID_2)
  		return mt7996_pci_hif2_probe(pdev);
  
@@ -300,7 +310,7 @@ Fixes 4 Plan 2 wireless issues on XR1710G (EN7581 + MT7996E):
  	dev = mt7996_mmio_probe(&pdev->dev, pcim_iomap_table(pdev)[0],
  				id->device);
  	if (IS_ERR(dev))
-@@ -449,6 +481,7 @@
+@@ -449,6 +481,7 @@ static pci_ers_result_t mt7996_pci_slot_reset(struct pci_dev *pdev)
  	}
  
  	pci_set_master(pdev);

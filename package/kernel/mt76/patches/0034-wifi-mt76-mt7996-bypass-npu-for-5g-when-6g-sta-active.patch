@@ -50,59 +50,42 @@ Origin: OpenW1700k@99c95e66af (fanboy), reworked for mt76 2026-11-25
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 
---- a/mt7996/mmio.c
-+++ b/mt7996/mmio.c
-@@ -17,6 +17,11 @@
- static bool wed_enable;
- module_param(wed_enable, bool, 0644);
+diff --git a/mt7996/init.c b/mt7996/init.c
+index 1fc3f2c0..0bc18078 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1864,6 +1864,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
  
-+bool npu_bypass_5g_with_6g;
-+module_param(npu_bypass_5g_with_6g, bool, 0644);
-+MODULE_PARM_DESC(npu_bypass_5g_with_6g,
-+		 "Bypass the NPU for 5 GHz flows while a 6 GHz station is active (default: off)");
-+
- #define INVALID_REG_ADDR	0xffffffff
+ 	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
+ 	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
++	INIT_WORK(&dev->npu_bypass_work, mt7996_npu_bypass_work);
+ 	mutex_init(&dev->dump_mutex);
  
- static const struct __base mt7996_reg_base[] = {
---- a/mt7996/mt7996.h
-+++ b/mt7996/mt7996.h
-@@ -525,6 +525,7 @@
- 	struct work_struct rc_work;
- 	struct work_struct dump_work;
- 	struct work_struct reset_work;
-+	struct work_struct npu_bypass_work;
- 	wait_queue_head_t reset_wait;
- 	struct {
- 		u32 state;
-@@ -587,6 +588,7 @@
- 	} wed_rro;
+ 	ret = mt7996_init_hardware(dev);
+@@ -1923,6 +1924,7 @@ unregister:
+ 	mt7996_for_each_phy(dev, phy)
+ 		mt7996_unregister_thermal(phy);
+ 	mt76_unregister_device(&dev->mt76);
++	cancel_work_sync(&dev->npu_bypass_work);
+ stop_hw:
+ 	mt7996_stop_hardware(dev);
  
- 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
-+	bool npu_bypass_5g;
- 	bool npu_del_sta_error;
- 	struct notifier_block npu_wdt_nb;
- 	struct completion npu_wdt_done;
-@@ -783,6 +785,9 @@
- 	for (int __i = 0; __i < ARRAY_SIZE((dev)->radio_phy); __i++)	\
- 		if (((phy) = (dev)->radio_phy[__i]) != NULL)
+@@ -1942,6 +1944,10 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
+ 	mt7996_unregister_thermal(&dev->phy);
+ 	mt7996_coredump_unregister(dev);
+ 	mt76_unregister_device(&dev->mt76);
++	/* after ieee80211_unregister_hw(), so the station teardown above cannot
++	 * queue the flowtable flush again once it has been drained
++	 */
++	cancel_work_sync(&dev->npu_bypass_work);
+ 	mt7996_stop_hardware(dev);
  
-+extern bool npu_bypass_5g_with_6g;
-+extern bool dynamic_mlo_select;
-+
- extern const struct ieee80211_ops mt7996_ops;
- extern struct pci_driver mt7996_pci_driver;
- extern struct pci_driver mt7996_hif_driver;
-@@ -793,6 +798,7 @@
- void mt7996_wfsys_reset(struct mt7996_dev *dev);
- irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
- u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
-+void mt7996_npu_bypass_work(struct work_struct *work);
- int mt7996_register_device(struct mt7996_dev *dev);
- void mt7996_unregister_device(struct mt7996_dev *dev);
- int mt7996_global_wcid_init(struct mt7996_dev *dev);
+ 	mt76_free_device(&dev->mt76);
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 0fa8ae36..30e8cf22 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -935,7 +935,7 @@
+@@ -946,7 +946,7 @@ mt7996_tx_use_mgmt(struct mt7996_dev *dev, struct sk_buff *skb)
  	return false;
  }
  
@@ -111,6 +94,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  module_param(dynamic_mlo_select, bool, 0644);
  MODULE_PARM_DESC(dynamic_mlo_select,
  		 "Select normally un-hinted MLO data TX links by queued load");
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 574d9d37..890e072e 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
 @@ -7,6 +7,10 @@
@@ -124,7 +109,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  int mt7996_run(struct mt7996_phy *phy)
  {
  	struct mt7996_dev *dev = phy->dev;
-@@ -1652,6 +1656,123 @@
+@@ -1672,6 +1676,123 @@ error_unlink:
  	return err;
  }
  
@@ -248,7 +233,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int
  mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  		   struct ieee80211_sta *sta)
-@@ -1679,6 +1800,8 @@
+@@ -1699,6 +1820,8 @@ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  
  	mutex_unlock(&dev->mt76.mutex);
  
@@ -257,7 +242,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	return err;
  }
  
-@@ -2119,6 +2242,8 @@
+@@ -2139,6 +2262,8 @@ mt7996_mac_sta_change_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  out:
  	mutex_unlock(&dev->mt76.mutex);
  
@@ -266,7 +251,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	return ret;
  }
  
-@@ -2144,6 +2269,8 @@
+@@ -2164,6 +2289,8 @@ mt7996_mac_sta_remove(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  	for (i = 0; i < ARRAY_SIZE(msta->link); i++)
  		mt7996_mac_sta_remove_link(dev, sta, i, true);
  	mutex_unlock(&dev->mt76.mutex);
@@ -275,7 +260,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  }
  
  static void
-@@ -3437,6 +3564,11 @@
+@@ -3476,6 +3603,11 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  	    !mt76_npu_device_active(&dev->mt76))
  		return -ENODEV;
  
@@ -287,24 +272,57 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	path->type = DEV_PATH_MTK_WDMA;
  	path->dev = ctx->dev;
  #ifdef CONFIG_NET_MEDIATEK_SOC_WED
---- a/mt7996/init.c
-+++ b/mt7996/init.c
-@@ -1836,6 +1836,7 @@
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index cfea8da7..f165a59e 100644
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -17,6 +17,11 @@
+ static bool wed_enable;
+ module_param(wed_enable, bool, 0644);
  
- 	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
- 	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
-+	INIT_WORK(&dev->npu_bypass_work, mt7996_npu_bypass_work);
- 	mutex_init(&dev->dump_mutex);
++bool npu_bypass_5g_with_6g;
++module_param(npu_bypass_5g_with_6g, bool, 0644);
++MODULE_PARM_DESC(npu_bypass_5g_with_6g,
++		 "Bypass the NPU for 5 GHz flows while a 6 GHz station is active (default: off)");
++
+ #define INVALID_REG_ADDR	0xffffffff
  
- 	ret = mt7996_init_hardware(dev);
-@@ -1907,6 +1908,10 @@
- 	mt7996_unregister_thermal(&dev->phy);
- 	mt7996_coredump_unregister(dev);
- 	mt76_unregister_device(&dev->mt76);
-+	/* after ieee80211_unregister_hw(), so the station teardown above cannot
-+	 * queue the flowtable flush again once it has been drained
-+	 */
-+	cancel_work_sync(&dev->npu_bypass_work);
- 	mt7996_wed_rro_free(dev);
- 	for (i = 0; i < ARRAY_SIZE(dev->mt76.napi); i++) {
- 		if (dev->mt76.napi[i].dev)
+ static const struct __base mt7996_reg_base[] = {
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 2ded8401..e8b6403c 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -526,6 +526,7 @@ struct mt7996_dev {
+ 	struct work_struct rc_work;
+ 	struct work_struct dump_work;
+ 	struct work_struct reset_work;
++	struct work_struct npu_bypass_work;
+ 	wait_queue_head_t reset_wait;
+ 	struct {
+ 		u32 state;
+@@ -588,6 +589,7 @@ struct mt7996_dev {
+ 	} wed_rro;
+ 
+ 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
++	bool npu_bypass_5g;
+ 	bool npu_del_sta_error;
+ 	struct notifier_block npu_wdt_nb;
+ 	struct completion npu_wdt_done;
+@@ -784,6 +786,9 @@ mt7996_sta_link_protected(struct mt7996_dev *dev, struct mt7996_sta *msta,
+ 	for (int __i = 0; __i < ARRAY_SIZE((dev)->radio_phy); __i++)	\
+ 		if (((phy) = (dev)->radio_phy[__i]) != NULL)
+ 
++extern bool npu_bypass_5g_with_6g;
++extern bool dynamic_mlo_select;
++
+ extern const struct ieee80211_ops mt7996_ops;
+ extern struct pci_driver mt7996_pci_driver;
+ extern struct pci_driver mt7996_hif_driver;
+@@ -794,6 +799,7 @@ void mt7996_rro_hw_init(struct mt7996_dev *dev);
+ void mt7996_wfsys_reset(struct mt7996_dev *dev);
+ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
+ u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
++void mt7996_npu_bypass_work(struct work_struct *work);
+ int mt7996_register_device(struct mt7996_dev *dev);
+ void mt7996_unregister_device(struct mt7996_dev *dev);
+ int mt7996_global_wcid_init(struct mt7996_dev *dev);

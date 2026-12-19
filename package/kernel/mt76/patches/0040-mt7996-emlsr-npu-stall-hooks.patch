@@ -1,4 +1,4 @@
-From: XR1710G NPU Moonshot <npu-moonshot@local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: mt7996: add eMLSR NPU stall observer and reroute hooks
 
 Add the host-side eMLSR hooks for the Airoha NPU W3/Q8 event notifier:
@@ -35,7 +35,8 @@ AIROHA_NPU_W3_EVENT_NOTIFIER, the capability macro published by the NPU
 patch once the W3/Q8 event notifier ABI exists. This keeps mt7996
 building against kernels without that notifier.
 
-Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+Origin: local, xr1710g (Wave 8 eMLSR)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h

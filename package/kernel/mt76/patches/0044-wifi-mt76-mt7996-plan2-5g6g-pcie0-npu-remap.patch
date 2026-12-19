@@ -1,4 +1,4 @@
-From: XR1710G Wave 8 Agent 2 <agent2@xr1710g.local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: mt7996: plan2 remap 6G/5G to dual PCIe0 NPU TX rings
 
 Wave 8 M3 plan 2 (first target): 2.4 GHz leaves the NPU and returns to
@@ -36,7 +36,7 @@ Depends on 0043 (per-queue NPU TX check) and on the plan2 NPU-side
 Buffer SRAM window reorder.
 
 Origin: local, xr1710g Wave 8 M3 plan 2
-Signed-off-by: XR1710G Wave 8 Agent 2 <agent2@xr1710g.local>
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 diff --git a/mt7996/dma.c b/mt7996/dma.c
 index 996c025..2872e66 100644

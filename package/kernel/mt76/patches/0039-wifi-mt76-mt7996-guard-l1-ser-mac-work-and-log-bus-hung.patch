@@ -16,6 +16,7 @@ verification register (check_reg/check_addr and its read value) once in
 mt7996_confirm_bus_hung() before bus_hung is set, so any remaining
 false-positive dead-bus read can be identified from a single dmesg line.
 
+Origin: local, xr1710g
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/mt7996/mac.c

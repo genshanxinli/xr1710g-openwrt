@@ -43,10 +43,10 @@ Origin: local, xr1710g (#404)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 diff --git a/mt7996/init.c b/mt7996/init.c
-index dbb2e14..a104620 100644
+index a1d0091b..86452db1 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -1829,7 +1829,6 @@ int mt7996_register_device(struct mt7996_dev *dev)
+@@ -1857,7 +1857,6 @@ int mt7996_register_device(struct mt7996_dev *dev)
  	INIT_LIST_HEAD(&dev->sta_rc_list);
  	INIT_LIST_HEAD(&dev->twt_list);
  
@@ -55,10 +55,10 @@ index dbb2e14..a104620 100644
  	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
  	mutex_init(&dev->dump_mutex);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 2360b87..9d9d217 100644
+index dcedd69e..c02a226a 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2097,9 +2097,13 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
+@@ -2108,9 +2108,13 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
  	bool ret;
  
  	ret = wait_event_timeout(dev->reset_wait,
@@ -73,7 +73,7 @@ index 2360b87..9d9d217 100644
  	WARN(!ret, "Timeout waiting for MCU reset state %x\n", state);
  	return ret;
  }
-@@ -2511,6 +2515,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2524,6 +2528,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	struct ieee80211_hw *hw = mt76_hw(dev);
  	struct mt7996_twt_flow *flow, *tmp;
  	struct mt7996_phy *phy;
@@ -81,7 +81,7 @@ index 2360b87..9d9d217 100644
  	LIST_HEAD(list);
  	int i;
  
-@@ -2531,12 +2536,25 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2544,12 +2549,25 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  
  	mutex_lock(&dev->mt76.mutex);
  	for (i = 0; i < 10; i++) {
@@ -110,7 +110,7 @@ index 2360b87..9d9d217 100644
  
  	if (dev->rdd2_phy)
  		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
-@@ -2600,6 +2618,9 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
+@@ -2613,6 +2631,9 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
  {
  	lockdep_assert_held(&dev->mt76.lock);
  
@@ -120,7 +120,7 @@ index 2360b87..9d9d217 100644
  	set_bit(MT76_MCU_RESET, &dev->mphy.state);
  	dev->recovery.restart = true;
  	wake_up(&dev->mt76.mcu.wait);
-@@ -2631,19 +2652,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2644,19 +2665,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
  
  		mt7996_mac_full_reset(dev);
  
@@ -150,20 +150,20 @@ index 2360b87..9d9d217 100644
  		return;
  
  	dev_info(dev->mt76.dev,"\n%s L1 SER recovery start.",
-@@ -2858,7 +2883,7 @@ skip_coredump:
- 
- void mt7996_reset(struct mt7996_dev *dev)
+@@ -2875,7 +2900,7 @@ void mt7996_reset(struct mt7996_dev *dev)
  {
+ 	spin_lock_bh(&dev->mt76.lock);
+ 
 -	if (!dev->recovery.hw_init_done)
 +	if (!dev->recovery.hw_init_done || atomic_read(&dev->mt76.bus_hung))
- 		return;
+ 		goto out;
  
  	if (dev->recovery.hw_full_reset)
 diff --git a/mt7996/mcu.c b/mt7996/mcu.c
-index 92bdf47..d463d57 100644
+index 02018ddd..7cdb8026 100644
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -4143,9 +4143,13 @@ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+@@ -4193,9 +4193,13 @@ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
  
  static int mt7996_driver_own(struct mt7996_dev *dev, u8 band)
  {
@@ -178,7 +178,7 @@ index 92bdf47..d463d57 100644
  		dev_err(dev->mt76.dev, "Timeout for driver own\n");
  		return -EIO;
  	}
-@@ -4375,8 +4379,12 @@ mt7996_firmware_state(struct mt7996_dev *dev, u8 fw_state)
+@@ -4425,8 +4429,12 @@ mt7996_firmware_state(struct mt7996_dev *dev, u8 fw_state)
  {
  	u32 state = FIELD_PREP(MT_TOP_MISC_FW_STATE, fw_state);
  
@@ -193,7 +193,7 @@ index 92bdf47..d463d57 100644
  		return -EIO;
  	}
 diff --git a/mt7996/mmio.c b/mt7996/mmio.c
-index a2e1b3f..23536c6 100644
+index a2e1b3ff..23536c60 100644
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
 @@ -282,7 +282,8 @@ static const struct __map mt7990_reg_map[] = {
@@ -594,10 +594,10 @@ index a2e1b3f..23536c6 100644
  		mtk_wed_device_irq_set_mask(&dev->mt76.mmio.wed, 0);
  	else
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index feb590a..863caba 100644
+index 3a2667fb..514aed2f 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -383,6 +383,7 @@ struct mt7996_hif {
+@@ -384,6 +384,7 @@ struct mt7996_hif {
  	struct list_head list;
  
  	struct device *dev;
@@ -605,7 +605,7 @@ index feb590a..863caba 100644
  	void __iomem *regs;
  	int irq;
  
-@@ -503,6 +504,9 @@ struct mt7996_dev {
+@@ -504,6 +505,9 @@ struct mt7996_dev {
  	u64 mld_remap_idx_mask;
  
  	const struct mt76_bus_ops *bus_ops;
@@ -615,7 +615,7 @@ index feb590a..863caba 100644
  	struct mt7996_phy phy;
  
  	/* monitor rx chain configured channel */
-@@ -978,8 +982,12 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
+@@ -993,8 +997,12 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
  		mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, mask, 0);
  }
  
@@ -629,7 +629,7 @@ index feb590a..863caba 100644
  static inline u16 mt7996_rx_chainmask(struct mt7996_phy *phy)
  {
 diff --git a/mt7996/pci.c b/mt7996/pci.c
-index 0bcc263..4c053d6 100644
+index 0bcc2636..4c053d60 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
 @@ -7,6 +7,7 @@
@@ -966,7 +966,7 @@ index 0bcc263..4c053d6 100644
  
  MODULE_DEVICE_TABLE(pci, mt7996_pci_device_table);
 diff --git a/util.c b/util.c
-index 505b69c..47dedfe 100644
+index 505b69c0..47dedfee 100644
 --- a/util.c
 +++ b/util.c
 @@ -13,7 +13,12 @@ bool __mt76_poll(struct mt76_dev *dev, u32 offset, u32 mask, u32 val,

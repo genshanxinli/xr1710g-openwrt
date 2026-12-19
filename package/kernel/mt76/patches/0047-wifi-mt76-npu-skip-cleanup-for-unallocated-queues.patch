@@ -1,0 +1,47 @@
+From: Lorenzo Bianconi <lorenzo@kernel.org>
+Date: Sun, 22 Nov 2026 12:09:15 +0100
+Subject: [PATCH] wifi: mt76: npu: do not run mt76_npu_queue_cleanup() for not
+ allocated queues
+
+mt76_npu_deinit() unconditionally calls mt76_npu_queue_cleanup() on the
+NPU RX queues, even when the NPU is not active and the queues were never
+allocated. In that case q->lock was never initialized by
+mt76_dma_alloc_queue() and mt76_npu_queue_cleanup() takes a zeroed,
+uninitialized spinlock. This is caught by CONFIG_DEBUG_SPINLOCK ("bad
+magic") and lockdep, and is reachable on any mt76 device once
+CONFIG_MT76_NPU is enabled, not just on NPU-capable ones.
+
+Only call mt76_npu_queue_cleanup() when the queue was actually allocated,
+i.e. when ndesc is set, matching the check already present in
+mt76_dma_rx_cleanup(). Since mt76_dma_alloc_queue() initializes q->lock
+before setting ndesc, a non-zero ndesc guarantees the lock is valid.
+
+Run the cleanup while still holding dev->mutex so it is serialized with
+the rest of the NPU teardown, keeping the dev->mutex -> q->lock order used
+by mt76_npu_rx_queue_init().
+
+Fixes: 7fb554b1b623 ("wifi: mt76: Introduce the NPU generic layer")
+Signed-off-by: Lorenzo Bianconi <lorenzo@kernel.org>
+Tested-by: Zhi-Jun You <hujy652@gmail.com>
+Link: https://patch.msgid.link/20261122-mt76-npu-fixes-v1-2-8d8876b91970@kernel.org
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+Origin: upstream, https://github.com/openwrt/mt76/commit/d66b8896bc8114137a724f619910da6f7164e0a6
+---
+diff --git a/npu.c b/npu.c
+index 4ab3b420..31d04383 100644
+--- a/npu.c
++++ b/npu.c
+@@ -585,8 +585,10 @@ void mt76_npu_deinit(struct mt76_dev *dev)
+ 	if (ppe_dev)
+ 		airoha_ppe_put_dev(ppe_dev);
+ 
+-	mutex_unlock(&dev->mutex);
++	if (dev->q_rx[MT_RXQ_NPU0].ndesc)
++		mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU0]);
++	if (dev->q_rx[MT_RXQ_NPU1].ndesc)
++		mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU1]);
+ 
+-	mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU0]);
+-	mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU1]);
++	mutex_unlock(&dev->mutex);
+ }
