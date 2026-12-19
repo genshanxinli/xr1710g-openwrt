@@ -21,7 +21,8 @@
 					"getNpuHarts",
 					"getAiQos",
 					"getSoeIpsec",
-					"getApModeState"
+					"getApModeState",
+					"getPluginOverview"
 				]
 			},
 			"uci": [ "npu-monitor" ]

@@ -14,6 +14,13 @@ var _prevEthBytes    = {};
 var _maxEthMbps      = {};
 var _prevHartBeats   = {};
 var _prevHartTs      = 0;
+var _activeTab       = 'flowsense';
+var _lastSnapshot    = null;
+var _overviewPollFn  = null;
+var _overviewPollOn  = false;
+var _lastOverview    = null;
+var _overviewError   = false;
+var _overviewInFlight = false;
 
 function setSvgContent(el, markup) {
 	if (!el) return;
@@ -42,6 +49,7 @@ function esc(s) {
 }
 
 var callGetSnapshot       = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getSnapshot' });
+var callGetPluginOverview = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getPluginOverview' });
 var callSetFlowOffload    = rpc.declare({ object: 'luci.airoha_flowsense', method: 'setFlowOffload', params: ['enabled'] });
 var callApplyApMode       = rpc.declare({ object: 'luci.airoha_flowsense', method: 'applyApMode', params: ['target_mode', 'lan_proto', 'ipaddr', 'netmask', 'gateway', 'dns', 'merge_wan'] });
 var callConfirmApMode     = rpc.declare({ object: 'luci.airoha_flowsense', method: 'confirmApMode' });
@@ -98,6 +106,24 @@ var themeCSS = '\
 .w89-sub{font-size:10px;color:var(--soc-muted);font-family:monospace;margin-top:6px;line-height:1.45}\
 .w89-bar-bg{height:6px;background:#262a33;border-radius:3px;overflow:hidden;margin:6px 0}\
 .w89-bar-fill{height:100%;border-radius:3px;transition:width .3s}\
+.fs-tabs{display:flex;gap:6px;margin:8px 0 12px 0;border-bottom:1px solid var(--soc-border);padding-bottom:6px}\
+.fs-tab-btn{background:var(--soc-card-bg);color:var(--soc-muted);border:1px solid var(--soc-border);border-radius:4px;padding:5px 14px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit}\
+.fs-tab-btn.active{color:var(--badge-info);border-color:var(--badge-info-bd);background:var(--badge-info-bg)}\
+.soc-section-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.8px;color:var(--soc-muted);margin:14px 0 6px 0;font-family:monospace}\
+.soc-panel{background:var(--soc-card-bg);border:1px solid var(--soc-border);border-radius:6px;padding:10px 12px;margin-bottom:10px;overflow-x:auto}\
+.soc-table{width:100%;border-collapse:collapse;font-size:12px;font-family:monospace}\
+.soc-table th,.soc-table td{padding:5px 8px;text-align:left;border-bottom:1px solid var(--soc-border);white-space:nowrap}\
+.soc-table th{color:var(--soc-muted);font-weight:600;font-size:11px;text-transform:uppercase}\
+.soc-table tr:last-child td{border-bottom:none}\
+.soc-kv-grid{display:flex;flex-wrap:wrap;gap:8px}\
+.soc-kv-item{background:var(--soc-card-bg);border:1px solid var(--soc-border);border-radius:5px;padding:6px 10px;min-width:130px;font-family:monospace}\
+.soc-kv-label{font-size:10px;color:var(--soc-muted);text-transform:uppercase}\
+.soc-kv-val{font-size:13px;font-weight:700;color:var(--soc-text);margin-top:2px}\
+.soc-badge{display:inline-block;padding:2px 8px;border-radius:3px;font-size:11px;font-weight:700;font-family:monospace;margin-right:6px}\
+.soc-badge-ok{background:var(--badge-on-bg);color:var(--badge-on);border:1px solid var(--badge-on-bd)}\
+.soc-badge-bad{background:rgba(208,2,27,0.12);color:#e53935;border:1px solid rgba(208,2,27,0.4)}\
+.soc-badge-warn{background:var(--badge-warn-bg);color:var(--badge-warn);border:1px solid var(--badge-warn-bd)}\
+.soc-badge-info{background:var(--badge-info-bg);color:var(--badge-info);border:1px solid var(--badge-info-bd)}\
 ';
 
 function isDarkMode() {
@@ -1485,6 +1511,286 @@ function renderApModeControl(apState) {
 	]);
 }
 
+function fmtOrDash(v) {
+	return (v === null || v === undefined || v === '') ? '—' : String(v);
+}
+
+function fmtBytesOrDash(b) {
+	if (b === null || b === undefined || typeof b !== 'number' || !isFinite(b))
+		return '—';
+	if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MiB';
+	if (b >= 1024) return (b / 1024).toFixed(0) + ' KiB';
+	return b + ' B';
+}
+
+function fmtKiBOrDash(k) {
+	if (k === null || k === undefined || typeof k !== 'number' || !isFinite(k))
+		return '—';
+	return (k / 1024).toFixed(1) + ' MiB (' + k + ' KiB)';
+}
+
+function socKvItem(label, value) {
+	return E('div', { 'class': 'soc-kv-item' }, [
+		E('div', { 'class': 'soc-kv-label' }, [ String(label) ]),
+		E('div', { 'class': 'soc-kv-val' }, [ fmtOrDash(value) ])
+	]);
+}
+
+function buildSocHardwareSection(snap) {
+	snap = snap || {};
+	var st = snap.status || {};
+	var fe = snap.frame_engine || {};
+	var ti = snap.token_info || {};
+
+	var gdmKeys = ['gdm1', 'gdm2', 'gdm4'];
+	var gdmRows = gdmKeys.map(function(k) {
+		var g = fe[k] || {};
+		return E('tr', {}, [
+			E('td', {}, [ k.toUpperCase() ]),
+			E('td', {}, [ fmtOrDash(g.tx) ]),
+			E('td', {}, [ fmtOrDash(g.tx_drop) ]),
+			E('td', {}, [ fmtOrDash(g.rx) ]),
+			E('td', {}, [ fmtOrDash(g.rx_drop) ])
+		]);
+	});
+
+	var npuQueues = Array.isArray(ti.npu_queues) ? ti.npu_queues : [];
+	var queueRows = npuQueues.length > 0
+		? npuQueues.map(function(q) {
+			return E('tr', {}, [
+				E('td', {}, [ 'npu_rx' + fmtOrDash(q.queue) ]),
+				E('td', {}, [ fmtOrDash(q.ndesc) ]),
+				E('td', {}, [ fmtOrDash(q.queued) ]),
+				E('td', {}, [ fmtOrDash(q.head) ]),
+				E('td', {}, [ fmtOrDash(q.tail) ])
+			]);
+		})
+		: [ E('tr', {}, [ E('td', { 'colspan': '5', 'class': 'soc-muted' }, [ _('No NPU queue data') ]) ]) ];
+
+	var npuClkMhz = (st.npu_clock && st.npu_clock > 0) ? (st.npu_clock / 1e6).toFixed(1) + ' MHz' : '—';
+	var lastPc = (st.npu_last_pc !== undefined && st.npu_last_pc !== null) ? String(st.npu_last_pc) : '—';
+
+	var regions = Array.isArray(st.memory_regions) ? st.memory_regions : [];
+	var regionRows = regions.length > 0
+		? regions.map(function(r) {
+			return E('tr', {}, [
+				E('td', {}, [ fmtOrDash(r.name) ]),
+				E('td', {}, [ fmtOrDash(r.start) ]),
+				E('td', {}, [ fmtOrDash(r.end) ]),
+				E('td', {}, [ fmtOrDash(r.size) ])
+			]);
+		})
+		: [ E('tr', {}, [ E('td', { 'colspan': '4', 'class': 'soc-muted' }, [ _('No reserved memory regions') ]) ]) ];
+
+	return E('div', { 'id': 'soc-hw-section' }, [
+		E('div', { 'class': 'soc-section-title' }, [ _('NPU Core, Clock & Watchdog') ]),
+		E('div', { 'class': 'soc-kv-grid' }, [
+			socKvItem(_('NPU Cores'), st.npu_cores),
+			socKvItem(_('NPU Clock'), npuClkMhz),
+			socKvItem(_('WDT Events'), st.npu_wdt_events),
+			socKvItem(_('Recovery OK'), st.npu_recovery_ok),
+			socKvItem(_('Recovery Fail'), st.npu_recovery_fail),
+			socKvItem(_('Recovering'), st.npu_recovering ? _('Yes') : _('No')),
+			socKvItem(_('Last WDT Core'), st.npu_last_wdt_core),
+			socKvItem(_('Last PC'), lastPc),
+			socKvItem(_('Last Recovery'), st.npu_last_recovery_ms !== undefined ? st.npu_last_recovery_ms + ' ms' : '—')
+		]),
+
+		E('div', { 'class': 'soc-section-title' }, [ _('Frame Engine GDM Counters') ]),
+		E('div', { 'class': 'soc-panel' }, [
+			E('table', { 'class': 'soc-table' }, [
+				E('thead', {}, [ E('tr', {}, [
+					E('th', {}, [ _('MAC') ]),
+					E('th', {}, [ _('TX') ]),
+					E('th', {}, [ _('TX Drop') ]),
+					E('th', {}, [ _('RX') ]),
+					E('th', {}, [ _('RX Drop') ])
+				]) ]),
+				E('tbody', {}, gdmRows)
+			])
+		]),
+
+		E('div', { 'class': 'soc-section-title' }, [ _('NPU RX Ring Queues') ]),
+		E('div', { 'class': 'soc-panel' }, [
+			E('table', { 'class': 'soc-table' }, [
+				E('thead', {}, [ E('tr', {}, [
+					E('th', {}, [ _('Queue') ]),
+					E('th', {}, [ _('NDesc') ]),
+					E('th', {}, [ _('Queued') ]),
+					E('th', {}, [ _('Head') ]),
+					E('th', {}, [ _('Tail') ])
+				]) ]),
+				E('tbody', {}, queueRows)
+			])
+		]),
+
+		E('div', { 'class': 'soc-section-title' }, [ _('NPU Reserved Memory Regions') ]),
+		E('div', { 'class': 'soc-panel' }, [
+			E('table', { 'class': 'soc-table' }, [
+				E('thead', {}, [ E('tr', {}, [
+					E('th', {}, [ _('Region') ]),
+					E('th', {}, [ _('Start') ]),
+					E('th', {}, [ _('End') ]),
+					E('th', {}, [ _('Size') ])
+				]) ]),
+				E('tbody', {}, regionRows)
+			])
+		])
+	]);
+}
+
+function buildSocOverviewSection(ov) {
+	if (!ov) {
+		return E('div', { 'id': 'soc-overview-section' }, [
+			E('div', { 'class': 'soc-section-title' }, [ _('Control Plane & Isolation Slices') ]),
+			E('div', { 'class': 'soc-panel soc-muted' }, [
+				_overviewError ? _('Overview RPC unavailable.') : _('Loading overview...')
+			])
+		]);
+	}
+
+	var ln = ov.legacy_netfilter || {};
+	var nfClean = !ln.br_netfilter && !ln.ip_tables && !ln.ebtables && !ln.ip_set;
+	var nfBadges = [
+		E('span', { 'class': 'soc-badge ' + (nfClean ? 'soc-badge-ok' : 'soc-badge-bad') }, [
+			nfClean ? _('PURE NFTABLES') : _('LEGACY NETFILTER DETECTED')
+		]),
+		E('span', { 'class': 'soc-badge ' + (ln.br_netfilter ? 'soc-badge-bad' : 'soc-badge-ok') }, [ 'br_netfilter: ' + (ln.br_netfilter ? 'ON' : 'off') ]),
+		E('span', { 'class': 'soc-badge ' + (ln.ip_tables ? 'soc-badge-bad' : 'soc-badge-ok') }, [ 'ip_tables: ' + (ln.ip_tables ? 'ON' : 'off') ]),
+		E('span', { 'class': 'soc-badge ' + (ln.ebtables ? 'soc-badge-bad' : 'soc-badge-ok') }, [ 'ebtables: ' + (ln.ebtables ? 'ON' : 'off') ]),
+		E('span', { 'class': 'soc-badge ' + (ln.ip_set ? 'soc-badge-bad' : 'soc-badge-ok') }, [ 'ip_set: ' + (ln.ip_set ? 'ON' : 'off') ])
+	];
+
+	var mi = ov.meminfo || {};
+	var g = ov.gates || {};
+	var slices = ov.slices || {};
+	var sliceOrder = ['ctl', 'obs', 'wifi-ctl', 'sys-ctl', 'app', 'app/proxy', 'app/vpn', 'app/dns'];
+	var sliceRows = sliceOrder.map(function(name) {
+		var s = slices[name] || {};
+		return E('tr', {}, [
+			E('td', {}, [ name ]),
+			E('td', {}, [ fmtOrDash(s.cpuset_cpus) ]),
+			E('td', {}, [ fmtOrDash(s.cpu_weight) ]),
+			E('td', {}, [ fmtOrDash(s.cpu_max) ]),
+			E('td', {}, [ fmtBytesOrDash(s.mem_current_b) ]),
+			E('td', {}, [ fmtBytesOrDash(s.mem_high_b) ]),
+			E('td', {}, [ fmtBytesOrDash(s.mem_max_b) ]),
+			E('td', {}, [ fmtOrDash(s.oom_kill) ]),
+			E('td', {}, [ fmtOrDash(s.pids_current) + ' / ' + fmtOrDash(s.pids_max) ])
+		]);
+	});
+
+	return E('div', { 'id': 'soc-overview-section' }, [
+		E('div', { 'class': 'soc-section-title' }, [ _('Netfilter Purity') ]),
+		E('div', { 'class': 'soc-panel' }, nfBadges),
+
+		E('div', { 'class': 'soc-section-title' }, [ _('Memory Overview') ]),
+		E('div', { 'class': 'soc-kv-grid' }, [
+			socKvItem('MemTotal', fmtKiBOrDash(mi.mem_total_kib)),
+			socKvItem('MemAvailable', fmtKiBOrDash(mi.mem_available_kib)),
+			socKvItem('Shmem', fmtKiBOrDash(mi.shmem_kib)),
+			socKvItem('SUnreclaim', fmtKiBOrDash(mi.s_unreclaim_kib)),
+			socKvItem('SwapTotal', fmtKiBOrDash(mi.swap_total_kib))
+		]),
+
+		E('div', { 'class': 'soc-section-title' }, [ _('Offload Gate & Marks') ]),
+		E('div', { 'class': 'soc-panel' }, [
+			E('div', { 'style': 'margin-bottom:8px' }, [
+				E('span', { 'class': 'soc-badge soc-badge-info' }, [ 'mode: ' + fmtOrDash(g.effective_mode) ]),
+				E('span', { 'class': 'soc-badge ' + (g.soe_exempt ? 'soc-badge-ok' : 'soc-badge-warn') }, [ 'soe_exempt: ' + (g.soe_exempt ? 'true' : 'false') ]),
+				E('span', { 'class': 'soc-badge ' + (g.flow_cls_state_present ? 'soc-badge-ok' : 'soc-badge-warn') }, [ 'flow_cls_state: ' + (g.flow_cls_state_present ? 'present' : 'absent') ]),
+				E('span', { 'class': 'soc-badge ' + (g.xr_aiqos_cfg_pinned ? 'soc-badge-ok' : 'soc-badge-warn') }, [ 'xr_aiqos_cfg: ' + (g.xr_aiqos_cfg_pinned ? 'pinned' : 'absent') ]),
+				E('span', { 'class': 'soc-badge ' + (g.ai_qos_status_present ? 'soc-badge-ok' : 'soc-badge-warn') }, [ 'ai_qos_status: ' + (g.ai_qos_status_present ? 'present' : 'absent') ])
+			]),
+			E('div', { 'class': 'soc-kv-grid' }, [
+				socKvItem('effective_mask', g.effective_mask),
+				socKvItem('effective_mark', g.effective_mark),
+				socKvItem('dae_ct_mask', g.dae_ct_mask),
+				socKvItem('dae_ct_mark', g.dae_ct_mark),
+				socKvItem('ai_mask', g.ai_mask),
+				socKvItem('ai_mark', g.ai_mark),
+				socKvItem('dae_offload_mask', g.dae_offload_mask),
+				socKvItem('dae_offload_mark', g.dae_offload_mark)
+			])
+		]),
+
+		E('div', { 'class': 'soc-section-title' }, [ _('xr-cgroup2 Isolation Slices') ]),
+		E('div', { 'class': 'soc-panel' }, [
+			E('table', { 'class': 'soc-table' }, [
+				E('thead', {}, [ E('tr', {}, [
+					E('th', {}, [ _('Slice') ]),
+					E('th', {}, [ 'cpuset.cpus' ]),
+					E('th', {}, [ 'cpu.weight' ]),
+					E('th', {}, [ 'cpu.max' ]),
+					E('th', {}, [ 'mem.current' ]),
+					E('th', {}, [ 'mem.high' ]),
+					E('th', {}, [ 'mem.max' ]),
+					E('th', {}, [ 'oom_kill' ]),
+					E('th', {}, [ _('pids (cur / max)') ])
+				]) ]),
+				E('tbody', {}, sliceRows)
+			])
+		])
+	]);
+}
+
+function updateSocHardwareSection(snap) {
+	var old = document.getElementById('soc-hw-section');
+	if (old && old.parentNode)
+		old.parentNode.replaceChild(buildSocHardwareSection(snap), old);
+}
+
+function updateSocOverviewSection(ov) {
+	var old = document.getElementById('soc-overview-section');
+	if (old && old.parentNode)
+		old.parentNode.replaceChild(buildSocOverviewSection(ov), old);
+}
+
+function stopOverviewPolling() {
+	if (_overviewPollOn && _overviewPollFn) {
+		try { poll.remove(_overviewPollFn); } catch (e) {}
+		_overviewPollOn = false;
+	}
+}
+
+function fetchOverviewOnce() {
+	if (_overviewInFlight)
+		return Promise.resolve();
+	_overviewInFlight = true;
+	return callGetPluginOverview().then(function(ov) {
+		_overviewInFlight = false;
+		_overviewError = (ov == null);
+		if (ov != null)
+			_lastOverview = ov;
+		if (_activeTab === 'soc')
+			updateSocOverviewSection(_lastOverview);
+	}).catch(function() {
+		_overviewInFlight = false;
+		_overviewError = true;
+		if (_activeTab === 'soc')
+			updateSocOverviewSection(_lastOverview);
+	});
+}
+
+function startOverviewPolling() {
+	if (!_overviewPollFn) {
+		_overviewPollFn = function() {
+			if (!document.getElementById('fs-tab-soc')) {
+				stopOverviewPolling();
+				return Promise.resolve();
+			}
+			if (_activeTab !== 'soc' || (typeof document !== 'undefined' && document.hidden))
+				return Promise.resolve();
+			return fetchOverviewOnce();
+		};
+	}
+	fetchOverviewOnce();
+	if (!_overviewPollOn) {
+		poll.add(_overviewPollFn, 5);
+		_overviewPollOn = true;
+	}
+}
+
 return view.extend({
 	load: function() {
 		return callGetSnapshot();
@@ -1492,7 +1798,12 @@ return view.extend({
 
 	render: function(snap) {
 		injectCSS();
+		stopOverviewPolling();
+		_overviewError = false;
+		_overviewInFlight = false;
+		_activeTab = 'flowsense';
 		snap = snap || {};
+		_lastSnapshot = snap;
 		var st=snap.status||{}, ppe=snap.ppe||{}, ti=snap.token_info||{}, fe=snap.frame_engine||{};
 		var dm=snap.device_mode||{}, bypass=snap.npu_bypass||{}, wan=snap.wan_health||{};
 		var jitter=snap.jitter||{}, alertData=snap.conflict_alerts||{};
@@ -1509,8 +1820,7 @@ return view.extend({
 		var cnWrap = E('div', { 'id': 'cpu-npu-svg-wrap', 'style': 'flex-shrink:0' });
 		setSvgContent(cnWrap, buildCpuNpuCompassSVG(cs, ppe, st));
 
-		var view = E('div',{'class':'cbi-map'},[
-			E('h2',{},[ _('Airoha FlowSense') ]),
+		var tab1Pane = E('div', { 'id': 'fs-tab-flowsense' }, [
 			renderConflictAlerts(alertData),
 			E('div',{'class':'cbi-section'},[
 				E('div', { 'class': 'compass-wrap' }, [
@@ -1529,7 +1839,104 @@ return view.extend({
 				]),
 				renderWave89Section(snap),
 				E('div',{'style':'margin-top:12px'}, renderPpeTerminal(ppe))
-			]),
+			])
+		]);
+
+		var tab2Pane = E('div', { 'id': 'fs-tab-soc', 'style': 'display:none' }, [
+			buildSocHardwareSection(snap),
+			buildSocOverviewSection(_lastOverview)
+		]);
+
+		var tabBtn1 = E('button', { 'type': 'button', 'class': 'fs-tab-btn active', 'id': 'fs-tab-btn-flowsense' }, [ _('FlowSense') ]);
+		var tabBtn2 = E('button', { 'type': 'button', 'class': 'fs-tab-btn', 'id': 'fs-tab-btn-soc' }, [ _('SoC / Slices') ]);
+
+		function updateFlowSenseTab(d) {
+			var st=d.status||{}, ppe=d.ppe||{}, ti=d.token_info||{}, fe=d.frame_engine||{};
+			var dm=d.device_mode||{}, bypass=d.npu_bypass||{}, wan=d.wan_health||{};
+			var jitter=d.jitter||{}, alertData=d.conflict_alerts||{};
+			var wifi=d.wifi_stats||{}, bridge=d.bridge_stats||{};
+			var flo=d.flow_offload||{}, eth=d.eth_stats||{};
+			var mode = dm.mode || 'router';
+
+			var hwBuf = hwBufferState(fe, ppe, ti);
+			var cs = compassState(bypass, hwBuf, jitter, wan, wifi, mode);
+			updateCompassSVG(cs, mode, ppe);
+			updateCompassCards(cs, jitter, wan, bridge, mode);
+			updateCpuNpuCompassSVG(cs, ppe, st);
+
+			var wbands = (wifi && Array.isArray(wifi.bands)) ? wifi.bands : [];
+			var wFallback = st.npu_loaded ? 'npu' : 'dma';
+			for (var wb = 0; wb < 3; wb++) {
+				var wws = null;
+				for (var wj = 0; wj < wbands.length; wj++) if (wbands[wj].band === wb) { wws = wbands[wj]; break; }
+				updateWifiBandSVG(wb, wws, (getTxQueue(ti, wb) || { type: wFallback }).type, ppe);
+			}
+
+			var alertWrap = document.getElementById('conflict-alerts');
+			if (alertWrap && alertWrap.parentNode) {
+				alertWrap.parentNode.replaceChild(renderConflictAlerts(alertData), alertWrap);
+			}
+
+			var flb = document.getElementById('flow-offload-badge');
+			if (flb) flb.className = 'offload-badge ' + (flo.enabled ? 'offload-on' : 'offload-off');
+			var fls = document.getElementById('flow-offload-select');
+			if (fls && !fls.matches(':focus')) fls.value = (flo.enabled ? '1' : '0');
+
+			var apc = document.getElementById('ap-mode-control');
+			if (apc && apc.parentNode)
+				apc.parentNode.replaceChild(renderApModeControl(d.ap_mode), apc);
+			updateWave89Section(d);
+
+			var ethPorts = (eth && Array.isArray(eth.ports)) ? eth.ports : [];
+			var now = Date.now() / 1000;
+			ethPorts.forEach(function(p) {
+				var prev = _prevEthBytes[p.iface];
+				var txMbps = 0, rxMbps = 0;
+				if (prev && prev.time) {
+					var dt = now - prev.time;
+					if (dt > 0) {
+						txMbps = Math.max(0, (p.tx_bytes - prev.tx) * 8 / dt / 1e6);
+						rxMbps = Math.max(0, (p.rx_bytes - prev.rx) * 8 / dt / 1e6);
+					}
+				}
+				_prevEthBytes[p.iface] = { tx: p.tx_bytes, rx: p.rx_bytes, time: now };
+				if (!_maxEthMbps[p.iface] || txMbps > _maxEthMbps[p.iface]) _maxEthMbps[p.iface] = Math.max(txMbps, 100);
+				if (rxMbps > _maxEthMbps[p.iface]) _maxEthMbps[p.iface] = rxMbps;
+				updateEthPortSVG(p, txMbps, rxMbps, ppe);
+			});
+
+			var tb = document.getElementById('ppe-terminal-body');
+			if (tb) { tb.textContent = ''; tb.appendChild(buildPpeTerminalBody(ppe)); }
+		}
+
+		function switchTab(tab) {
+			_activeTab = tab;
+			if (tab === 'soc') {
+				tabBtn1.className = 'fs-tab-btn';
+				tabBtn2.className = 'fs-tab-btn active';
+				tab1Pane.style.display = 'none';
+				tab2Pane.style.display = '';
+				updateSocHardwareSection(_lastSnapshot);
+				startOverviewPolling();
+			} else {
+				tabBtn1.className = 'fs-tab-btn active';
+				tabBtn2.className = 'fs-tab-btn';
+				tab1Pane.style.display = '';
+				tab2Pane.style.display = 'none';
+				stopOverviewPolling();
+				if (_lastSnapshot)
+					updateFlowSenseTab(_lastSnapshot);
+			}
+		}
+
+		tabBtn1.addEventListener('click', function() { switchTab('flowsense'); });
+		tabBtn2.addEventListener('click', function() { switchTab('soc'); });
+
+		var view = E('div',{'class':'cbi-map'},[
+			E('h2',{},[ _('Airoha FlowSense') ]),
+			E('div', { 'class': 'fs-tabs' }, [ tabBtn1, tabBtn2 ]),
+			tab1Pane,
+			tab2Pane
 		]);
 
 		poll.add(L.bind(function() {
@@ -1538,62 +1945,11 @@ return view.extend({
 			return callGetSnapshot().then(L.bind(function(d) {
 				injectCSS();
 				d = d || {};
-				var st=d.status||{}, ppe=d.ppe||{}, ti=d.token_info||{}, fe=d.frame_engine||{};
-				var dm=d.device_mode||{}, bypass=d.npu_bypass||{}, wan=d.wan_health||{};
-				var jitter=d.jitter||{}, alertData=d.conflict_alerts||{};
-				var wifi=d.wifi_stats||{}, bridge=d.bridge_stats||{};
-				var flo=d.flow_offload||{}, eth=d.eth_stats||{};
-				var mode = dm.mode || 'router';
-
-				var hwBuf = hwBufferState(fe, ppe, ti);
-				var cs = compassState(bypass, hwBuf, jitter, wan, wifi, mode);
-				updateCompassSVG(cs, mode, ppe);
-				updateCompassCards(cs, jitter, wan, bridge, mode);
-				updateCpuNpuCompassSVG(cs, ppe, st);
-
-				var wbands = (wifi && Array.isArray(wifi.bands)) ? wifi.bands : [];
-				var wFallback = st.npu_loaded ? 'npu' : 'dma';
-				for (var wb = 0; wb < 3; wb++) {
-					var wws = null;
-					for (var wj = 0; wj < wbands.length; wj++) if (wbands[wj].band === wb) { wws = wbands[wj]; break; }
-					updateWifiBandSVG(wb, wws, (getTxQueue(ti, wb) || { type: wFallback }).type, ppe);
-				}
-
-				var alertWrap = document.getElementById('conflict-alerts');
-				if (alertWrap && alertWrap.parentNode) {
-					alertWrap.parentNode.replaceChild(renderConflictAlerts(alertData), alertWrap);
-				}
-
-				var flb = document.getElementById('flow-offload-badge');
-				if (flb) flb.className = 'offload-badge ' + (flo.enabled ? 'offload-on' : 'offload-off');
-				var fls = document.getElementById('flow-offload-select');
-				if (fls && !fls.matches(':focus')) fls.value = (flo.enabled ? '1' : '0');
-
-				var apc = document.getElementById('ap-mode-control');
-				if (apc && apc.parentNode)
-					apc.parentNode.replaceChild(renderApModeControl(d.ap_mode), apc);
-				updateWave89Section(d);
-
-				var ethPorts = (eth && Array.isArray(eth.ports)) ? eth.ports : [];
-				var now = Date.now() / 1000;
-				ethPorts.forEach(function(p) {
-					var prev = _prevEthBytes[p.iface];
-					var txMbps = 0, rxMbps = 0;
-					if (prev && prev.time) {
-						var dt = now - prev.time;
-						if (dt > 0) {
-							txMbps = Math.max(0, (p.tx_bytes - prev.tx) * 8 / dt / 1e6);
-							rxMbps = Math.max(0, (p.rx_bytes - prev.rx) * 8 / dt / 1e6);
-						}
-					}
-					_prevEthBytes[p.iface] = { tx: p.tx_bytes, rx: p.rx_bytes, time: now };
-					if (!_maxEthMbps[p.iface] || txMbps > _maxEthMbps[p.iface]) _maxEthMbps[p.iface] = Math.max(txMbps, 100);
-					if (rxMbps > _maxEthMbps[p.iface]) _maxEthMbps[p.iface] = rxMbps;
-					updateEthPortSVG(p, txMbps, rxMbps, ppe);
-				});
-
-				var tb = document.getElementById('ppe-terminal-body');
-				if (tb) { tb.textContent = ''; tb.appendChild(buildPpeTerminalBody(ppe)); }
+				_lastSnapshot = d;
+				if (_activeTab === 'soc')
+					updateSocHardwareSection(d);
+				else
+					updateFlowSenseTab(d);
 			},this));
 		},this), 5);
 

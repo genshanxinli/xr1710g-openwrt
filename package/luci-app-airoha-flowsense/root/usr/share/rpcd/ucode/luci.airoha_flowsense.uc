@@ -2352,6 +2352,307 @@ function revert_ap_mode() {
 	return restore_ap_backup_now();
 }
 
+function read_u64_or_null(path) {
+	const raw = readfile(path);
+	if (raw == null)
+		return null;
+	const s = trim(raw);
+	if (!length(s) || !match(s, /^[0-9]+$/))
+		return null;
+	return int(s);
+}
+
+function read_u64_or_max_null(path) {
+	const raw = readfile(path);
+	if (raw == null)
+		return null;
+	const s = trim(raw);
+	if (!length(s) || s == 'max' || !match(s, /^[0-9]+$/))
+		return null;
+	return int(s);
+}
+
+function read_cpuset_or_null(path) {
+	const raw = readfile(path);
+	if (raw == null)
+		return null;
+	const s = trim(raw);
+	return length(s) ? s : null;
+}
+
+function read_cpu_max_or_null(path) {
+	const raw = readfile(path);
+	if (raw == null)
+		return null;
+	const s = trim(raw);
+	if (!length(s))
+		return null;
+	const parts = split(s, /\s+/);
+	if (!length(parts) || parts[0] == 'max')
+		return null;
+	return (length(parts) >= 2) ? `${parts[0]} ${parts[1]}` : parts[0];
+}
+
+function read_oom_kill_or_null(path) {
+	const raw = readfile(path);
+	if (raw == null)
+		return null;
+	for (let line in split(raw, '\n')) {
+		const m = match(trim(line), /^oom_kill\s+([0-9]+)$/);
+		if (m)
+			return int(m[1]);
+	}
+	return null;
+}
+
+function read_slice_status(rel) {
+	const base = `/sys/fs/cgroup/${rel}`;
+	return {
+		mem_current_b: read_u64_or_null(`${base}/memory.current`),
+		mem_high_b: read_u64_or_max_null(`${base}/memory.high`),
+		mem_max_b: read_u64_or_max_null(`${base}/memory.max`),
+		oom_kill: read_oom_kill_or_null(`${base}/memory.events`),
+		cpuset_cpus: read_cpuset_or_null(`${base}/cpuset.cpus`),
+		cpu_max: read_cpu_max_or_null(`${base}/cpu.max`),
+		cpu_weight: read_u64_or_null(`${base}/cpu.weight`),
+		pids_current: read_u64_or_null(`${base}/pids.current`),
+		pids_max: read_u64_or_max_null(`${base}/pids.max`)
+	};
+}
+
+function read_meminfo_overview() {
+	const out = {
+		mem_total_kib: null,
+		mem_available_kib: null,
+		shmem_kib: null,
+		s_unreclaim_kib: null,
+		swap_total_kib: null
+	};
+	const raw = readfile('/proc/meminfo');
+	if (!raw)
+		return out;
+	const keymap = {
+		MemTotal: 'mem_total_kib',
+		MemAvailable: 'mem_available_kib',
+		Shmem: 'shmem_kib',
+		SUnreclaim: 's_unreclaim_kib',
+		SwapTotal: 'swap_total_kib'
+	};
+	for (let line in split(raw, '\n')) {
+		const m = match(line, /^([A-Za-z0-9_()]+):\s*([0-9]+)/);
+		if (!m)
+			continue;
+		const dst = keymap[m[1]];
+		if (dst)
+			out[dst] = int(m[2]);
+	}
+	return out;
+}
+
+function parse_uci_bool_val(v) {
+	if (v == null)
+		return false;
+	const s = lc(trim('' + v));
+	return (s == '1' || s == 'true' || s == 'yes' || s == 'on');
+}
+
+function parse_fw4_hex_mark(v) {
+	if (v == null)
+		return null;
+	const s = trim('' + v);
+	if (!match(s, /^0x[0-9a-fA-F]{1,8}$/))
+		return null;
+	return hexval(s);
+}
+
+function read_gates_overview() {
+	const DEFAULT_DAE_MARK = 0x40000000;
+	const DEFAULT_DAE_HEX = '0x40000000';
+	const AI_QOS_MARK = 0x20000000;
+	const AI_QOS_HEX = '0x20000000';
+
+	// Fresh cursor each call so live UCI changes are never stale.
+	const fw_cur = cursor();
+	fw_cur.load('firewall');
+	let fw_defaults = {};
+	fw_cur.foreach('firewall', 'defaults', function(s) {
+		fw_defaults = s;
+		return false;
+	});
+
+	const ai_cur = cursor();
+	ai_cur.load('xr-ai-qos');
+	let ai_global = {};
+	ai_cur.foreach('xr-ai-qos', 'global', function(s) {
+		ai_global = s;
+		return false;
+	});
+
+	const flow_offloading = parse_uci_bool_val(fw_defaults.flow_offloading);
+	const flow_offloading_hw = parse_uci_bool_val(fw_defaults.flow_offloading_hw);
+	const bridge_flow_offloading = parse_uci_bool_val(fw_defaults.bridge_flow_offloading);
+	const dae_guard = parse_uci_bool_val(fw_defaults.dae_guard);
+	const dae_l2_intercept = parse_uci_bool_val(fw_defaults.dae_l2_intercept);
+	const ai_qos_gate_opt = parse_uci_bool_val(fw_defaults.ai_qos_gate);
+
+	const xr_ai_qos_enabled = parse_uci_bool_val(ai_global.enabled);
+	const xr_ai_qos_gate = parse_uci_bool_val(ai_global.ai_qos_gate);
+
+	const flow_cls_state_present = (stat('/var/run/xr1710g-flow-cls.state') != null);
+	const xr_aiqos_cfg_pinned = (stat('/sys/fs/bpf/tc/globals/xr_aiqos_cfg') != null);
+	const ai_qos_status_present = (stat('/var/run/xr-ai-qos/status.json') != null);
+
+	let nmask = parse_fw4_hex_mark(fw_defaults.dae_offload_mask);
+	if (nmask == null) nmask = DEFAULT_DAE_MARK;
+	let nmark = parse_fw4_hex_mark(fw_defaults.dae_offload_mark);
+	if (nmark == null) nmark = DEFAULT_DAE_MARK;
+	if (nmask == 0 || (nmark & (0xffffffff ^ nmask)) != 0) {
+		nmask = DEFAULT_DAE_MARK;
+		nmark = DEFAULT_DAE_MARK;
+	}
+
+	const raw_mask = (type(fw_defaults.dae_offload_mask) == 'string' && length(trim(fw_defaults.dae_offload_mask)))
+		? trim(fw_defaults.dae_offload_mask) : DEFAULT_DAE_HEX;
+	const raw_mark = (type(fw_defaults.dae_offload_mark) == 'string' && length(trim(fw_defaults.dae_offload_mark)))
+		? trim(fw_defaults.dae_offload_mark) : DEFAULT_DAE_HEX;
+
+	const dae_offload_mask = dae_guard ? sprintf('0x%x', nmask) : raw_mask;
+	const dae_offload_mark = dae_guard ? sprintf('0x%x', nmark) : raw_mark;
+
+	const ai_active = ai_qos_gate_opt ||
+		(xr_ai_qos_enabled && xr_ai_qos_gate && flow_cls_state_present && xr_aiqos_cfg_pinned);
+
+	let effective_mode = 'unconditional';
+	let effective_mark = null;
+	let effective_mask = null;
+	let dae_ct_mask = null;
+	let dae_ct_mark = null;
+	let ai_mask = null;
+	let ai_mark = null;
+	let soe_exempt = false;
+
+	if (dae_guard && ai_active) {
+		const cmask = nmask | AI_QOS_MARK;
+		const cmark = nmark | AI_QOS_MARK;
+		effective_mode = 'combined';
+		effective_mark = sprintf('0x%x', cmark);
+		effective_mask = sprintf('0x%x', cmask);
+		dae_ct_mask = sprintf('0x%x', nmask);
+		dae_ct_mark = sprintf('0x%x', nmark);
+		ai_mask = AI_QOS_HEX;
+		ai_mark = AI_QOS_HEX;
+		soe_exempt = true;
+	} else if (dae_guard) {
+		effective_mode = 'dae_only';
+		effective_mark = sprintf('0x%x', nmark);
+		effective_mask = sprintf('0x%x', nmask);
+		dae_ct_mask = sprintf('0x%x', nmask);
+		dae_ct_mark = sprintf('0x%x', nmark);
+		soe_exempt = true;
+	} else if (ai_active) {
+		effective_mode = 'ai_only';
+		effective_mark = AI_QOS_HEX;
+		effective_mask = AI_QOS_HEX;
+		ai_mask = AI_QOS_HEX;
+		ai_mark = AI_QOS_HEX;
+		soe_exempt = true;
+	}
+
+	return {
+		flow_offloading,
+		flow_offloading_hw,
+		bridge_flow_offloading,
+		dae_guard,
+		dae_l2_intercept,
+		dae_offload_mark,
+		dae_offload_mask,
+		ai_qos_gate_opt,
+		xr_ai_qos_enabled,
+		xr_ai_qos_gate,
+		flow_cls_state_present,
+		xr_aiqos_cfg_pinned,
+		ai_qos_status_present,
+		effective_mode,
+		effective_mark,
+		effective_mask,
+		dae_ct_mask,
+		dae_ct_mark,
+		ai_mask,
+		ai_mark,
+		soe_exempt
+	};
+}
+
+function read_ppe_summary_raw() {
+	const raw = readfile(PPE_SUMMARY);
+	if (raw == null)
+		return null;
+	const out = {};
+	for (let line in split(raw, '\n')) {
+		const idx = index(line, ':');
+		if (idx < 0)
+			continue;
+		const k = trim(substr(line, 0, idx));
+		const v = trim(substr(line, idx + 1));
+		if (!length(k) || !length(v))
+			continue;
+		out[k] = match(v, /^[0-9]+$/) ? int(v) : v;
+	}
+	return out;
+}
+
+function read_legacy_netfilter() {
+	const br_netfilter = (stat('/sys/module/br_netfilter') != null);
+	const ip_tables = (stat('/sys/module/ip_tables') != null) ||
+		(stat('/proc/net/ip_tables_names') != null) ||
+		(stat('/proc/net/ip_tables_matches') != null);
+
+	let ebtables = false;
+	let ip_set = false;
+	const mods = readfile('/proc/modules');
+	if (mods) {
+		for (let line in split(mods, '\n')) {
+			const name = split(trim(line), /\s+/)[0];
+			if (!name)
+				continue;
+			if (index(name, 'ebtable_') == 0)
+				ebtables = true;
+			if (name == 'ip_set')
+				ip_set = true;
+		}
+	}
+
+	return {
+		br_netfilter,
+		ip_tables,
+		ebtables,
+		ip_set
+	};
+}
+
+function collect_plugin_overview() {
+	const slices = {
+		'ctl': read_slice_status('ctl.slice'),
+		'obs': read_slice_status('obs.slice'),
+		'wifi-ctl': read_slice_status('wifi-ctl.slice'),
+		'sys-ctl': read_slice_status('sys-ctl.slice'),
+		'app': read_slice_status('app.slice'),
+		'app/proxy': read_slice_status('app.slice/proxy.slice'),
+		'app/vpn': read_slice_status('app.slice/vpn.slice'),
+		'app/dns': read_slice_status('app.slice/dns.slice')
+	};
+	const fe = fe_stats_snapshot();
+	return {
+		schema_version: 1,
+		slices,
+		meminfo: read_meminfo_overview(),
+		gates: read_gates_overview(),
+		ppe_summary: read_ppe_summary_raw(),
+		legacy_netfilter: read_legacy_netfilter(),
+		root_qdiscs: fe.qdiscs ?? {}
+	};
+}
+
 // 1-second in-memory snapshot cache to coalesce burst/multi-tab UI polls.
 let snapshot_cache_ts = 0;
 let snapshot_cache_val = null;
@@ -2544,6 +2845,12 @@ const methods = {
 	revertApMode: {
 		call: function() {
 			return revert_ap_mode();
+		}
+	},
+
+	getPluginOverview: {
+		call: function() {
+			return collect_plugin_overview();
 		}
 	}
 };
