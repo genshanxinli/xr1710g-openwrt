@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 6 Oct 2026 07:52:10 +0200
 Subject: [PATCH] AP MLD: Send a Disassociation frame on the link of its BSS
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 hostapd_drv_sta_disassoc() passes a link ID only for a non-AP MLD. For
 any other station of an AP MLD, i802_sta_disassoc() sends the frame with
@@ -18,7 +19,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/ap/ap_drv_ops.c
 +++ b/src/ap/ap_drv_ops.c
-@@ -931,10 +931,9 @@ int hostapd_drv_sta_disassoc(struct host
+@@ -998,10 +998,9 @@ int hostapd_drv_sta_disassoc(struct host
  	if (hapd->conf->mld_ap) {
  		struct sta_info *sta = ap_get_sta(hapd, addr);
  

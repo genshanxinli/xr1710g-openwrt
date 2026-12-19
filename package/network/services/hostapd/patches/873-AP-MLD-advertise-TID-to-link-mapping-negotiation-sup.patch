@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Sun, 25 Oct 2026 07:30:00 +0200
 Subject: [PATCH] AP MLD: advertise TID-to-link mapping negotiation support
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 hostapd_eid_eht_basic_ml_common() clears the TID-To-Link Mapping
 Negotiation Support subfield of the MLD capabilities that the driver
@@ -15,7 +16,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/ap/ieee802_11_eht.c
 +++ b/src/ap/ieee802_11_eht.c
-@@ -523,8 +523,8 @@ u8 * hostapd_eid_eht_basic_ml_common(str
+@@ -466,8 +466,8 @@ u8 * hostapd_eid_eht_basic_ml_common(str
  	mld_cap &= ~EHT_ML_MLD_CAPA_MAX_NUM_SIM_LINKS_MASK;
  	mld_cap |= active_links & EHT_ML_MLD_CAPA_MAX_NUM_SIM_LINKS_MASK;
  

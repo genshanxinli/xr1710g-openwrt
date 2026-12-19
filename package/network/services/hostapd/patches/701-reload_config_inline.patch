@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Fri, 26 May 2023 10:23:59 +0200
 Subject: [PATCH] Add ucode support, use ucode for the main ubus object #2
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 This implements vastly improved dynamic configuration reload support.
 It can handle configuration changes on individual wifi interfaces, as well
@@ -8,7 +9,7 @@ as adding/removing interfaces.
 
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -5270,7 +5270,14 @@ struct hostapd_config * hostapd_config_r
+@@ -5337,7 +5337,14 @@ struct hostapd_config * hostapd_config_r
  	int errors = 0;
  	size_t i;
  
@@ -26,7 +27,7 @@ as adding/removing interfaces.
  			   "for reading.", fname);
 --- a/wpa_supplicant/config_file.c
 +++ b/wpa_supplicant/config_file.c
-@@ -389,8 +389,13 @@ struct wpa_config * wpa_config_read(cons
+@@ -390,8 +390,13 @@ struct wpa_config * wpa_config_read(cons
  	while (identity_tail && identity_tail->next)
  		identity_tail = identity_tail->next;
  
@@ -58,7 +59,7 @@ as adding/removing interfaces.
  		return NULL;
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -4189,8 +4189,13 @@ hostapd_interface_init_bss(struct hapd_i
+@@ -4207,8 +4207,13 @@ hostapd_interface_init_bss(struct hapd_i
  		}
  	}
  

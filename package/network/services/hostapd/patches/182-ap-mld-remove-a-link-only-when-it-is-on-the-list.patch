@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 6 Oct 2026 07:42:25 +0200
 Subject: [PATCH] AP MLD: Remove a link only when it is on the list
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 hostapd_bss_link_deinit() takes hapd->started to mean that the BSS is
 linked to its AP MLD, but hostapd_setup_bss() sets hapd->started before
@@ -19,7 +20,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -5572,6 +5572,11 @@ int hostapd_mld_remove_link(struct hosta
+@@ -5712,6 +5712,11 @@ int hostapd_mld_remove_link(struct hosta
  	if (!mld)
  		return -1;
  

@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 6 Oct 2026 07:53:01 +0200
 Subject: [PATCH] AP MLD: Free the partner link stations of a BSS that is torn down
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 hostapd_free_stas() frees the stations of a BSS. For a non-AP MLD whose
 association link is that BSS, ap_free_sta() clears the state machine of
@@ -19,7 +20,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -603,6 +603,10 @@ void hostapd_free_stas(struct hostapd_da
+@@ -640,6 +640,10 @@ void hostapd_free_stas(struct hostapd_da
  {
  	struct sta_info *sta, *prev;
  
@@ -30,7 +31,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	sta = hapd->sta_list;
  
  	while (sta) {
-@@ -2128,6 +2132,22 @@ static void ap_sta_remove_link_sta(struc
+@@ -2163,6 +2167,22 @@ static void ap_sta_remove_link_sta(struc
  		}
  	}
  }
@@ -55,8 +56,8 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -478,6 +478,7 @@ static inline void ap_sta_set_mld(struct
- void ap_sta_free_sta_profile(struct mld_info *info);
+@@ -507,6 +507,7 @@ void ap_sta_free_sta_profile(struct mld_
+ void ap_sta_free_ml_kem_data(struct eap_over_auth_data *auth_data);
  
  void hostapd_free_link_stas(struct hostapd_data *hapd);
 +void hostapd_free_mld_partner_stas(struct hostapd_data *hapd);

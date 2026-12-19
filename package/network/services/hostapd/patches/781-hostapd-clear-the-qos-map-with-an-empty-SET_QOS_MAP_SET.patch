@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 20 Oct 2026 14:29:59 +0200
 Subject: [PATCH] hostapd: Clear the QoS Map with an empty SET_QOS_MAP_SET
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 SET_QOS_MAP_SET sets the QoS Map of the driver and the configured one
 of a running BSS. It refuses a map of fewer than 16 values, so no
@@ -17,7 +18,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/hostapd/ctrl_iface.c
 +++ b/hostapd/ctrl_iface.c
-@@ -659,6 +659,16 @@ static int hostapd_ctrl_iface_set_qos_ma
+@@ -660,6 +660,16 @@ static int hostapd_ctrl_iface_set_qos_ma
  	const char *pos = cmd;
  	int val, ret;
  
@@ -36,7 +37,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  			wpa_printf(MSG_ERROR, "Too many qos_map_set parameters");
 --- a/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
-@@ -12921,8 +12921,10 @@ static int nl80211_set_qos_map(void *pri
+@@ -13086,8 +13086,10 @@ static int nl80211_set_qos_map(void *pri
  	wpa_hexdump(MSG_DEBUG, "nl80211: Setting QoS Map",
  		    qos_map_set, qos_map_set_len);
  

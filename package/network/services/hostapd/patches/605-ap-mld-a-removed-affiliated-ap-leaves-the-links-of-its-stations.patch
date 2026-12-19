@@ -2,6 +2,7 @@ From: Felix Fietkau <nbd@nbd.name>
 Date: Thu, 1 Oct 2026 09:02:45 +0200
 Subject: [PATCH] AP MLD: notify ubus when a removed affiliated AP leaves the
  links of its stations
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 hostapd_free_link_stas() frees the link stations of an affiliated AP
 that leaves the AP MLD: at the expiry of its removal (603), from the
@@ -21,7 +22,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -693,7 +693,8 @@ void ap_free_link_sta(struct hostapd_dat
+@@ -715,7 +715,8 @@ void ap_free_link_sta(struct hostapd_dat
  
  void hostapd_free_link_stas(struct hostapd_data *hapd)
  {
@@ -31,7 +32,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
  	sta = hapd->sta_list;
  	while (sta) {
-@@ -707,7 +708,10 @@ void hostapd_free_link_stas(struct hosta
+@@ -729,7 +730,10 @@ void hostapd_free_link_stas(struct hosta
  			   MAC2STR(prev->addr));
  		ap_sta_link_event(hapd, WPA_EVENT_LINK_STA_REMOVED, prev->addr,
  				  hapd->mld_link_id);

@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 6 Oct 2026 08:00:41 +0200
 Subject: [PATCH] nl80211: Undo a failed AP BSS add
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 wpa_driver_nl80211_if_add() links the new i802_bss into the driver and
 stores it in *drv_priv before nl80211_setup_ap(). If that call fails,
@@ -20,7 +21,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
-@@ -9822,8 +9822,12 @@ static int wpa_driver_nl80211_if_add(voi
+@@ -9973,8 +9973,12 @@ static int wpa_driver_nl80211_if_add(voi
  		new_bss->added_if = added;
  
  		/* Set interface mode to NL80211_IFTYPE_AP */
@@ -34,7 +35,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
  		if (bridge &&
  		    i802_check_bridge(drv, new_bss, bridge, ifname) < 0) {
-@@ -9853,8 +9857,16 @@ static int wpa_driver_nl80211_if_add(voi
+@@ -10004,8 +10008,16 @@ static int wpa_driver_nl80211_if_add(voi
  		nl80211_init_bss(new_bss);
  
  		/* Subscribe management frames for this WPA_IF_AP_BSS */

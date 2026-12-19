@@ -2,6 +2,7 @@ From: Felix Fietkau <nbd@nbd.name>
 Date: Mon, 26 Oct 2026 16:00:00 +0100
 Subject: [PATCH] AP MLD: take the EAPOL frames of a non-AP MLD on its
  association STA
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 A non-AP MLD can send an EAPOL frame on any of its links.
 hostapd_event_eapol_rx() hands the frame to the BSS of the link that
@@ -123,7 +124,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  				  const u8 *link_addr)
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -433,6 +433,8 @@ struct sta_info * ap_get_sta_mld_links(s
+@@ -448,6 +448,8 @@ struct sta_info * ap_get_sta_mld_links(s
  				       const u8 *addr,
  				       bool (*match)(struct hostapd_data *hapd,
  						     struct sta_info *sta));
@@ -131,4 +132,4 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +					struct sta_info *sta);
  struct sta_info * ap_get_link_sta(struct hostapd_data *hapd,
  				  const u8 *link_addr);
- const u8 * ap_sta_link_addr(struct hostapd_data *hapd, struct sta_info *sta);
+ struct sta_info * ap_get_sta_p2p(struct hostapd_data *hapd, const u8 *addr);

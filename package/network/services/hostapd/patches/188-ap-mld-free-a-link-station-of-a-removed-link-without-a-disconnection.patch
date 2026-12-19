@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 6 Oct 2026 07:52:37 +0200
 Subject: [PATCH] AP MLD: Free a link station of a removed link without a disconnection
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 When LINK_REMOVE takes a link out of the AP MLD,
 hostapd_free_link_stas() frees the link stations of the non-AP MLDs that
@@ -22,7 +23,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -634,6 +634,11 @@ void hostapd_free_link_stas(struct hosta
+@@ -671,6 +671,11 @@ void hostapd_free_link_stas(struct hosta
  
  		wpa_printf(MSG_DEBUG, "Removing link station from MLD " MACSTR,
  			   MAC2STR(prev->addr));
@@ -34,7 +35,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  		ap_free_sta(hapd, prev);
  	}
  }
-@@ -2093,6 +2098,14 @@ int ap_sta_pending_delayed_1x_auth_fail_
+@@ -2128,6 +2133,14 @@ int ap_sta_pending_delayed_1x_auth_fail_
  
  
  #ifdef CONFIG_IEEE80211BE
@@ -51,7 +52,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  {
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -489,6 +489,8 @@ void ap_sta_restore_wpa_sm(struct hostap
+@@ -518,6 +518,8 @@ void ap_sta_restore_wpa_sm(struct hostap
  			   struct wpa_state_machine *prev_sm);
  int ap_sta_reset_prev_assoc(struct hostapd_data *hapd, struct sta_info *sta,
  			    struct wpa_state_machine *prev_sm);

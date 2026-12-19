@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 27 Oct 2026 21:40:00 +0000
 Subject: [PATCH] AP MLD: Send a link-agnostic Action frame to a non-MLD STA on its link
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 hapd_drv_send_action() sends the Action frames that IEEE Std
 802.11be-2024, 35.3.14 makes link-agnostic (Robust AV Streaming SCS and
@@ -20,7 +21,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
 --- a/src/ap/ap_drv_ops.c
 +++ b/src/ap/ap_drv_ops.c
-@@ -1039,7 +1039,8 @@ static int hapd_drv_send_action(struct hostapd_data *hapd, unsigned int freq,
+@@ -1106,7 +1106,8 @@ static int hapd_drv_send_action(struct h
  			bssid = own_addr;
  		}
  

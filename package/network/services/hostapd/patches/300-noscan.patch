@@ -1,11 +1,11 @@
-From c61daab867671af884a7bb707f9bc0f086241bcd Mon Sep 17 00:00:00 2001
 From: Felix Fietkau <nbd@openwrt.org>
 Date: Wed, 20 Jan 2010 02:26:00 +0000
 Subject: [PATCH] Add noscan, no_ht_coex config options
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -3666,6 +3666,10 @@ static int hostapd_config_fill(struct ho
+@@ -3695,6 +3695,10 @@ static int hostapd_config_fill(struct ho
  		if (bss->ocv && !bss->ieee80211w)
  			bss->ieee80211w = 1;
  #endif /* CONFIG_OCV */
@@ -18,7 +18,7 @@ Subject: [PATCH] Add noscan, no_ht_coex config options
  	} else if (os_strcmp(buf, "ht_capab") == 0) {
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
-@@ -1143,6 +1143,8 @@ struct hostapd_config {
+@@ -1163,6 +1163,8 @@ struct hostapd_config {
  
  	int ht_op_mode_fixed;
  	u16 ht_capab;

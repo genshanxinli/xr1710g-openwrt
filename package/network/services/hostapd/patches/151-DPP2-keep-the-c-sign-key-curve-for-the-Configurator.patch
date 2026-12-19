@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 20 Oct 2026 14:22:05 +0200
 Subject: [PATCH] DPP2: Keep the c-sign-key curve for the Configurator
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 Since the ppKey was added, dpp_keygen_configurator() passes conf->curve
 to dpp_set_keypair() for both the c-sign-key and the ppKey.
@@ -30,7 +31,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/common/dpp.c
 +++ b/src/common/dpp.c
-@@ -4017,6 +4017,7 @@ dpp_keygen_configurator(const char *curv
+@@ -4019,6 +4019,7 @@ dpp_keygen_configurator(const char *curv
  			size_t privkey_len, const u8 *pp_key, size_t pp_key_len)
  {
  	struct dpp_configurator *conf;
@@ -38,7 +39,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
  	conf = os_zalloc(sizeof(*conf));
  	if (!conf)
-@@ -4034,12 +4035,20 @@ dpp_keygen_configurator(const char *curv
+@@ -4036,12 +4037,20 @@ dpp_keygen_configurator(const char *curv
  					      privkey_len);
  	else
  		conf->csign = dpp_gen_keypair(conf->curve);

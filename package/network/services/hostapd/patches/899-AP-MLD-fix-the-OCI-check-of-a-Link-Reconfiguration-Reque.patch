@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Fri, 30 Oct 2026 12:00:00 +0100
 Subject: [PATCH] AP MLD: fix the OCI check of a Link Reconfiguration Request
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 hostapd_handle_link_reconf_req() treats the return value of
 ocv_verify_tx_params() as true on success, but OCI_SUCCESS is 0. A
@@ -12,7 +13,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
 --- a/src/ap/ieee802_11_eht.c
 +++ b/src/ap/ieee802_11_eht.c
-@@ -2834,6 +2834,8 @@ hostapd_handle_link_reconf_req(struct ho
+@@ -2820,6 +2820,8 @@ hostapd_handle_link_reconf_req(struct ho
  		}
  	} else {
  		struct wpa_channel_info ci;
@@ -21,7 +22,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
  		if (!wpa_auth_uses_ocv(assoc_sta->wpa_sm)) {
  			wpa_printf(MSG_INFO,
-@@ -2847,9 +2849,16 @@ hostapd_handle_link_reconf_req(struct ho
+@@ -2833,9 +2835,16 @@ hostapd_handle_link_reconf_req(struct ho
  			goto out;
  		}
  

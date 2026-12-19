@@ -2,6 +2,7 @@ From: Felix Fietkau <nbd@nbd.name>
 Date: Mon, 26 Oct 2026 16:00:00 +0100
 Subject: [PATCH] AP MLD: keep the pending RADIUS messages of a non-AP MLD
  at a link STA free
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 The links of an AP MLD share the RADIUS client of the first BSS, and
 the EAPOL state machine of a non-AP MLD sends its Access-Requests with
@@ -21,7 +22,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -573,7 +573,9 @@ void ap_free_sta(struct hostapd_data *ha
+@@ -574,7 +574,9 @@ void ap_free_sta(struct hostapd_data *ha
  
  	rsn_preauth_free_station(hapd, sta);
  #ifndef CONFIG_NO_RADIUS

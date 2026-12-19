@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Wed, 5 Aug 2026 19:13:43 +0200
 Subject: [PATCH] AP MLD: Find the station by link address in the association TX status
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 A non-AP MLD station is stored under its MLD MAC address. If the driver
 did not translate the source address of the (Re)Association Request
@@ -17,8 +18,8 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -8710,6 +8710,12 @@ static void handle_assoc_cb(struct hosta
- 	int new_assoc = 1;
+@@ -10425,6 +10425,12 @@ static void handle_assoc_cb(struct hosta
+ 	bool epp_sta = false;
  
  	sta = ap_get_sta(hapd, mgmt->da);
 +#ifdef CONFIG_IEEE80211BE

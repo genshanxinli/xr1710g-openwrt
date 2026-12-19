@@ -1,6 +1,7 @@
 From: Felix Fietkau <nbd@nbd.name>
 Date: Tue, 20 Oct 2026 14:26:26 +0200
 Subject: [PATCH] VLAN: Set up a dynamic VLAN interface without its RTM_NEWLINK event
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 With CONFIG_FULL_DYNAMIC_VLAN, vlan_add_dynamic() creates the interface
 of a dynamic VLAN. Only the RTM_NEWLINK event of that interface, through
@@ -21,7 +22,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/src/ap/vlan_init.c
 +++ b/src/ap/vlan_init.c
-@@ -227,9 +227,13 @@ struct hostapd_vlan * vlan_add_dynamic(s
+@@ -230,9 +230,13 @@ struct hostapd_vlan * vlan_add_dynamic(s
  	if (vlan_if_add(hapd, n, 0)) {
  		hapd->conf->vlan = n->next;
  		os_free(n);

@@ -2,6 +2,7 @@ From: Felix Fietkau <nbd@nbd.name>
 Date: Sun, 25 Oct 2026 17:00:00 +0100
 Subject: [PATCH] AP MLD: find a non-AP MLD by its link address for a frame
  from an unknown STA
+Origin: upstream, openwrt/openwrt e6c2d4b40675518febdf557117d50d23ec5a5dd4
 
 mac80211 translates the addresses of a frame of a non-AP MLD to the
 MLD addresses only where it finds the station. Without a driver
@@ -21,7 +22,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 ---
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -9621,6 +9621,12 @@ void ieee802_11_rx_from_unknown(struct h
+@@ -11334,6 +11334,12 @@ void ieee802_11_rx_from_unknown(struct h
  	struct sta_info *sta;
  
  	sta = ap_get_sta(hapd, src);
