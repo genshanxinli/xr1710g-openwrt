@@ -30,9 +30,11 @@ Ethernet/offload handshake (matching mt7996_mmio_wed_reset()):
 Origin: local, xr1710g XR-28
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index f9530a3c..0fa8ae36 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2820,7 +2820,7 @@
+@@ -2833,7 +2833,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	struct mt7996_dev *dev;
  	struct mt7996_phy *phy;
  	int i, npu_err = 0;
@@ -41,7 +43,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	dev = container_of(work, struct mt7996_dev, reset_work);
  	hw = mt76_hw(dev);
-@@ -2868,11 +2868,14 @@
+@@ -2881,11 +2881,14 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	    !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA))
  		return;
  
@@ -57,7 +59,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	ieee80211_stop_queues(mt76_hw(dev));
  
  	set_bit(MT76_RESET, &dev->mphy.state);
-@@ -2902,7 +2905,8 @@
+@@ -2916,7 +2919,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
  			continue;
  
@@ -67,7 +69,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}
  	napi_disable(&dev->mt76.tx_napi);
  
-@@ -2942,13 +2946,16 @@
+@@ -2956,7 +2960,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  			if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
  				continue;
  
@@ -77,15 +79,16 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		}
  
  		mt76_worker_enable(&dev->mt76.tx_worker);
- 		napi_enable(&dev->mt76.tx_napi);
+@@ -2964,6 +2969,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		mutex_unlock(&dev->mt76.mutex);
+ 		wiphy_unlock(hw->wiphy);
  		ieee80211_wake_queues(hw);
 +		if (npu_wdt)
 +			complete_all(&dev->npu_wdt_done);
  		return;
  	}
  
-@@ -2978,11 +2985,39 @@
+@@ -2993,11 +3000,39 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	}
  
  	if (mt76_npu_device_active(&dev->mt76)) {
@@ -128,7 +131,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	}
  
  	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
-@@ -3001,6 +3036,9 @@
+@@ -3016,6 +3051,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
  			continue;
  
@@ -138,8 +141,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		napi_enable(&dev->mt76.napi[i]);
  		if (npu_err && mt76_queue_is_npu_rx(&dev->mt76.q_rx[i]))
  			continue;
-@@ -3028,6 +3066,10 @@
- 	mutex_unlock(&dev->mt76.mutex);
+@@ -3044,6 +3082,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	wiphy_unlock(hw->wiphy);
  
  	if (npu_err) {
 +		if (npu_wdt) {
@@ -149,7 +152,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		spin_lock_bh(&dev->mt76.lock);
  		mt7996_mac_full_reset_queue(dev);
  		spin_unlock_bh(&dev->mt76.lock);
-@@ -3039,6 +3081,10 @@
+@@ -3055,6 +3097,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
  					     MT7996_WATCHDOG_TIME);
  	dev_info(dev->mt76.dev,"\n%s L1 SER recovery completed.",
  		 wiphy_name(dev->mt76.hw->wiphy));
@@ -160,6 +163,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  }
  
  /* firmware coredump */
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 03e78700..2ded8401 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
 @@ -6,6 +6,7 @@
@@ -170,7 +175,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #include <linux/interrupt.h>
  #include <linux/ktime.h>
  #include <linux/notifier.h>
-@@ -588,6 +589,8 @@
+@@ -589,6 +590,8 @@ struct mt7996_dev {
  	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
  	bool npu_del_sta_error;
  	struct notifier_block npu_wdt_nb;
@@ -179,6 +184,8 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	bool npu_wdt_registered;
  
  	bool ibf;
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index 5ea14d30..7cec622c 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
 @@ -7,6 +7,7 @@
@@ -189,7 +196,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  static int mt7992_npu_txrx_offload_init(struct mt7996_dev *dev,
  					struct airoha_npu *npu)
-@@ -715,7 +716,9 @@
+@@ -715,7 +716,9 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
  
  	switch (action) {
  	case AIROHA_NPU_WDT_PREPARE:
@@ -199,7 +206,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		mt76_npu_disable_irqs(&dev->mt76);
  		if (npu) {
  			for (i = 0; i < 2; i++) {
-@@ -732,7 +735,11 @@
+@@ -732,7 +735,11 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
  	case AIROHA_NPU_WDT_FAILED:
  		dev_err(dev->mt76.dev,
  			"NPU WDT cluster reboot failed; leaving NPU IRQs disabled\n");
@@ -211,7 +218,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		return NOTIFY_OK;
  	case AIROHA_NPU_WDT_RECOVER:
  		err = airoha_npu_wlan_init_reserved_memory(npu);
-@@ -740,13 +747,39 @@
+@@ -740,13 +747,39 @@ static int mt7996_npu_wdt_notifier_cb(struct notifier_block *nb,
  			dev_err(dev->mt76.dev,
  				"NPU WDT reserved memory re-init failed: %d\n",
  				err);
@@ -251,7 +258,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		return NOTIFY_OK;
  	default:
  		return NOTIFY_DONE;
-@@ -762,6 +795,8 @@
+@@ -762,6 +795,8 @@ int mt7996_npu_register_wdt_notifier(struct mt7996_dev *dev)
  	if (!npu)
  		return 0;
  
@@ -260,9 +267,11 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	dev->npu_wdt_nb.notifier_call = mt7996_npu_wdt_notifier_cb;
  	dev->npu_wdt_nb.priority = 0;
  	err = airoha_npu_register_wdt_notifier(npu, &dev->npu_wdt_nb);
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index 3c396c0e..cec75f6d 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
-@@ -581,6 +581,19 @@
+@@ -581,6 +581,19 @@ static pci_ers_result_t mt7996_hif_slot_reset(struct pci_dev *pdev)
  		cancel_work_sync(&dev->dump_work);
  		cancel_work_sync(&dev->reset_work);
  		atomic_set(&dev->recovery.reset_fail_count, 0);

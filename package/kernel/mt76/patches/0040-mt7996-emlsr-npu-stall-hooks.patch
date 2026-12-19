@@ -1,4 +1,4 @@
-From: XR1710G NPU Moonshot <npu-moonshot@local>
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Subject: [PATCH] wifi: mt76: mt7996: add eMLSR NPU stall observer and reroute hooks
 Origin: local, xr1710g npu-moonshot
 
@@ -36,7 +36,8 @@ AIROHA_NPU_W3_EVENT_NOTIFIER, the capability macro published by the NPU
 patch once the W3/Q8 event notifier ABI exists. This keeps mt7996
 building against kernels without that notifier.
 
-Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
+Origin: local, xr1710g (Wave 8 eMLSR)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
@@ -552,7 +553,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +	if (!mt76_npu_device_active(&dev->mt76))
 +		return;
 +
-+	while (idx < MT7996_WTBL_STA) {
++	while (idx < mt7996_wtbl_sta_limit(dev)) {
 +		struct mt7996_npu_emlsr_upd upd[16];
 +		unsigned int count = 0, i;
 +		unsigned long flags;
@@ -570,8 +571,8 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
 +		}
 +		epoch_guard = READ_ONCE(dev->npu_emlsr_epoch);
 +
-+		for (; idx < MT7996_WTBL_STA && count < ARRAY_SIZE(upd);
-+		     idx++) {
++		for (; idx < mt7996_wtbl_sta_limit(dev) &&
++		     count < ARRAY_SIZE(upd); idx++) {
 +			struct mt7996_sta_link *msta_link;
 +			struct mt7996_sta *msta;
 +			struct ieee80211_sta *sta;

@@ -16,10 +16,10 @@ Origin: local, xr1710g XR-33
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 4e57ac6..2360b87 100644
+index 776db4ca..dcedd69e 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -3090,6 +3090,22 @@ static bool mt7996_is_primary_running_phy(struct mt7996_phy *phy)
+@@ -3109,6 +3109,22 @@ static bool mt7996_is_primary_running_phy(struct mt7996_phy *phy)
  	return phy == &dev->phy;
  }
  
@@ -42,7 +42,7 @@ index 4e57ac6..2360b87 100644
  static void
  mt7996_mac_token_check(struct mt7996_dev *dev)
  {
-@@ -3160,14 +3176,16 @@ void mt7996_mac_work(struct work_struct *work)
+@@ -3179,14 +3195,16 @@ void mt7996_mac_work(struct work_struct *work)
  
  		mt7996_mac_update_stats(phy);
  
@@ -66,16 +66,16 @@ index 4e57ac6..2360b87 100644
  	}
  
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 8bf92f1..2498660 100644
+index 2ab6634a..574d9d37 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -2703,7 +2703,8 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
+@@ -2740,7 +2740,8 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
  		-(s8)ewma_avg_signal_read(&msta_link->avg_ack_signal);
  	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
  
 -	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
 +	if (mtk_wed_device_active(&dev->mt76.mmio.wed) ||
 +	    mt76_npu_device_active(&dev->mt76)) {
- 		sinfo->tx_bytes = msta_link->wcid.stats.tx_bytes;
+ 		sinfo->tx_bytes = tx_bytes;
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
  

@@ -51,10 +51,10 @@ Origin: local, xr1710g (#404)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 diff --git a/mt7996/init.c b/mt7996/init.c
-index a104620..07c11c8 100644
+index 86452db1..46825a3d 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -867,6 +867,10 @@ static void mt7996_init_work(struct work_struct *work)
+@@ -864,6 +864,10 @@ static void mt7996_init_work(struct work_struct *work)
  
  void mt7996_wfsys_reset(struct mt7996_dev *dev)
  {
@@ -66,10 +66,10 @@ index a104620..07c11c8 100644
  		mt76_set(dev, MT_WF_SUBSYS_RST, 0x1);
  		msleep(20);
 diff --git a/mt7996/mac.c b/mt7996/mac.c
-index 0769b4d..f0d1719 100644
+index 5af25547..e696de8c 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2106,10 +2106,12 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
+@@ -2117,10 +2117,12 @@ mt7996_wait_reset_state(struct mt7996_dev *dev, u32 state)
  
  	ret = wait_event_timeout(dev->reset_wait,
  				 (READ_ONCE(dev->recovery.state) & state) ||
@@ -84,7 +84,7 @@ index 0769b4d..f0d1719 100644
  		return false;
  
  	WARN(!ret, "Timeout waiting for MCU reset state %x\n", state);
-@@ -2393,6 +2395,12 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2404,6 +2406,12 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  				     MT_INT_TX_RX_DONE_EXT);
  	}
  
@@ -97,7 +97,7 @@ index 0769b4d..f0d1719 100644
  	if (mt76_npu_device_active(mdev) && mt7996_has_hwrro(dev)) {
  		if (is_mt7996(mdev)) {
  			for (i = 0; i < ARRAY_SIZE(dev->wed_rro.addr_elem); i++) {
-@@ -2473,9 +2481,14 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+@@ -2486,9 +2494,14 @@ mt7996_mac_restart(struct mt7996_dev *dev)
  	}
  
  out:
@@ -115,7 +115,7 @@ index 0769b4d..f0d1719 100644
  	}
  
  	if (!npu_napi_enabled) {
-@@ -2550,7 +2563,7 @@ mt7996_mac_reset_vif_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+@@ -2563,7 +2576,7 @@ mt7996_mac_reset_vif_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
  	rcu_read_unlock();
  }
  
@@ -124,7 +124,7 @@ index 0769b4d..f0d1719 100644
  mt7996_mac_full_reset(struct mt7996_dev *dev)
  {
  	struct ieee80211_hw *hw = mt76_hw(dev);
-@@ -2560,6 +2573,31 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2573,6 +2586,31 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	LIST_HEAD(list);
  	int i;
  
@@ -156,7 +156,7 @@ index 0769b4d..f0d1719 100644
  	dev->recovery.hw_full_reset = true;
  
  	mt7996_npu_hw_stop(dev);
-@@ -2576,25 +2614,46 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2589,25 +2627,46 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	mt76_abort_scan(&dev->mt76);
  
  	mutex_lock(&dev->mt76.mutex);
@@ -211,7 +211,7 @@ index 0769b4d..f0d1719 100644
  	}
  
  	if (dev->rdd2_phy)
-@@ -2645,13 +2704,17 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2658,13 +2717,17 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	}
  
  	mt7996_global_wcid_init(dev);
@@ -229,7 +229,7 @@ index 0769b4d..f0d1719 100644
  }
  
  /* MT76_MCU_RESET keeps every command from the firmware until the reload */
-@@ -2659,7 +2722,11 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
+@@ -2672,7 +2735,11 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
  {
  	lockdep_assert_held(&dev->mt76.lock);
  
@@ -242,7 +242,7 @@ index 0769b4d..f0d1719 100644
  		return;
  
  	set_bit(MT76_MCU_RESET, &dev->mphy.state);
-@@ -2676,12 +2743,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2689,12 +2756,23 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	struct mt7996_dev *dev;
  	struct mt7996_phy *phy;
  	int i, npu_err = 0;
@@ -267,7 +267,7 @@ index 0769b4d..f0d1719 100644
  		/* disable WA/WM WDT */
  		mt76_clear(dev, MT_WFDMA0_MCU_HOST_INT_ENA,
  			   MT_MCU_CMD_WDT_MASK);
-@@ -2691,9 +2769,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2704,9 +2782,10 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		else
  			dev->recovery.wm_reset_count++;
  
@@ -280,7 +280,7 @@ index 0769b4d..f0d1719 100644
  			/* enable mcu irq */
  			mt7996_irq_enable(dev, MT_INT_MCU_CMD);
  			mt7996_irq_disable(dev, 0);
-@@ -2704,11 +2783,11 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2717,11 +2796,11 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		}
  
  		dev->recovery.state = MT_MCU_CMD_NORMAL_STATE;
@@ -293,7 +293,7 @@ index 0769b4d..f0d1719 100644
  	    !(READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA))
  		return;
  
-@@ -2764,6 +2843,38 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2778,6 +2857,39 @@ void mt7996_mac_reset_work(struct work_struct *work)
  
  	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
  	mt7996_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
@@ -325,6 +325,7 @@ index 0769b4d..f0d1719 100644
 +		mt76_worker_enable(&dev->mt76.tx_worker);
 +		napi_enable(&dev->mt76.tx_napi);
 +		mutex_unlock(&dev->mt76.mutex);
++		wiphy_unlock(hw->wiphy);
 +		ieee80211_wake_queues(hw);
 +		return;
 +	}
@@ -332,7 +333,7 @@ index 0769b4d..f0d1719 100644
  	mt7996_mac_reset_sta_ps(dev);
  
  	/* enable DMA Rx/Tx and interrupt */
-@@ -2867,6 +2978,10 @@ void mt7996_mac_dump_work(struct work_struct *work)
+@@ -2882,6 +2994,10 @@ void mt7996_mac_dump_work(struct work_struct *work)
  
  	dev = container_of(work, struct mt7996_dev, dump_work);
  
@@ -343,7 +344,7 @@ index 0769b4d..f0d1719 100644
  	mutex_lock(&dev->dump_mutex);
  
  	crash_data = mt7996_coredump_new(dev);
-@@ -2887,6 +3002,12 @@ void mt7996_mac_dump_work(struct work_struct *work)
+@@ -2902,6 +3018,12 @@ void mt7996_mac_dump_work(struct work_struct *work)
  	/* dumping memory content... */
  	memset(buf, 0, buf_len);
  	for (i = 0; i < num; i++) {
@@ -356,7 +357,7 @@ index 0769b4d..f0d1719 100644
  		if (mem_region->len > buf_len) {
  			dev_warn(dev->mt76.dev, "%s len %zu is too large\n",
  				 mem_region->name, mem_region->len);
-@@ -2919,20 +3040,32 @@ void mt7996_mac_dump_work(struct work_struct *work)
+@@ -2934,14 +3056,22 @@ void mt7996_mac_dump_work(struct work_struct *work)
  skip_memdump:
  	mt7996_coredump_submit(dev);
  skip_coredump:
@@ -370,41 +371,22 @@ index 0769b4d..f0d1719 100644
  
  void mt7996_reset(struct mt7996_dev *dev)
  {
+ 	spin_lock_bh(&dev->mt76.lock);
+ 
 -	if (!dev->recovery.hw_init_done || atomic_read(&dev->mt76.bus_hung))
 +	if (!dev->recovery.hw_init_done ||
 +	    atomic_read(&dev->mt76.bus_hung) ||
 +	    atomic_read(&dev->aer_reset_pending) ||
 +	    atomic_read(&dev->recovery.reset_fail_count) >=
 +	    MT7996_MAX_RESET_FAILURES)
- 		return;
+ 		goto out;
  
--	if (dev->recovery.hw_full_reset)
-+	spin_lock_bh(&dev->mt76.lock);
-+	if (dev->recovery.hw_full_reset) {
-+		spin_unlock_bh(&dev->mt76.lock);
- 		return;
-+	}
- 
- 	/* wm/wa exception: do full recovery */
- 	if (READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK) {
- 		dev->recovery.restart = true;
-+		spin_unlock_bh(&dev->mt76.lock);
- 		dev_info(dev->mt76.dev,
- 			 "%s indicated firmware crash, attempting recovery\n",
- 			 wiphy_name(dev->mt76.hw->wiphy));
-@@ -2941,6 +3074,7 @@ void mt7996_reset(struct mt7996_dev *dev)
- 		queue_work(dev->mt76.wq, &dev->dump_work);
- 		return;
- 	}
-+	spin_unlock_bh(&dev->mt76.lock);
- 
- 	if (READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA) {
- 		set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	if (dev->recovery.hw_full_reset)
 diff --git a/mt7996/mcu.c b/mt7996/mcu.c
-index bfc5ed6..f3521bd 100644
+index ac36a86a..537dd72f 100644
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -473,7 +473,8 @@ mt7996_mcu_cmd_lost(struct mt76_dev *mdev, int cmd)
+@@ -501,7 +501,8 @@ mt7996_mcu_cmd_lost(struct mt76_dev *mdev, int cmd)
  		return;
  
  	spin_lock_bh(&dev->mt76.lock);
@@ -414,18 +396,15 @@ index bfc5ed6..f3521bd 100644
  		mt7996_mac_full_reset_queue(dev);
  	spin_unlock_bh(&dev->mt76.lock);
  }
-@@ -494,8 +495,9 @@ mt7996_mcu_parse_response(struct mt76_dev *mdev, int cmd,
- 			cmd, seq);
+@@ -523,6 +524,7 @@ mt7996_mcu_parse_response(struct mt76_dev *mdev, int cmd,
  
  		spin_lock_bh(&dev->mt76.lock);
--		if (!test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state))
-+		if (!dev->recovery.hw_full_reset && !dev->recovery.restart &&
-+		    !test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state))
+ 		if (dev->recovery.hw_init_done &&
++		    !dev->recovery.hw_full_reset && !dev->recovery.restart &&
+ 		    !test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state))
  			mt7996_mac_full_reset_queue(dev);
  		spin_unlock_bh(&dev->mt76.lock);
- 
- 		return -ETIMEDOUT;
-@@ -4159,13 +4161,15 @@ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+@@ -4209,13 +4211,15 @@ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
  
  static int mt7996_driver_own(struct mt7996_dev *dev, u8 band)
  {
@@ -443,7 +422,7 @@ index bfc5ed6..f3521bd 100644
  		dev_err(dev->mt76.dev, "Timeout for driver own\n");
  		return -EIO;
  	}
-@@ -4395,14 +4399,17 @@ mt7996_firmware_state(struct mt7996_dev *dev, u8 fw_state)
+@@ -4445,14 +4449,17 @@ mt7996_firmware_state(struct mt7996_dev *dev, u8 fw_state)
  {
  	u32 state = FIELD_PREP(MT_TOP_MISC_FW_STATE, fw_state);
  
@@ -465,7 +444,7 @@ index bfc5ed6..f3521bd 100644
  	}
  	return 0;
  }
-@@ -4433,9 +4440,18 @@ static int mt7996_load_firmware(struct mt7996_dev *dev)
+@@ -4483,9 +4490,18 @@ static int mt7996_load_firmware(struct mt7996_dev *dev)
  	int ret;
  
  	/* make sure fw is download state */
@@ -485,7 +464,7 @@ index bfc5ed6..f3521bd 100644
  		ret = mt7996_firmware_state(dev, FW_STATE_FW_DOWNLOAD);
  		if (ret) {
  			dev_err(dev->mt76.dev,
-@@ -4624,6 +4640,10 @@ int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
+@@ -4674,6 +4690,10 @@ int mt7996_mcu_init_firmware(struct mt7996_dev *dev)
  {
  	int ret;
  
@@ -497,7 +476,7 @@ index bfc5ed6..f3521bd 100644
  	 * which should be set before firmware download stage.
  	 */
 diff --git a/mt7996/mmio.c b/mt7996/mmio.c
-index 23536c6..cfea8da 100644
+index 23536c60..cfea8da7 100644
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
 @@ -472,7 +472,7 @@ static u32 __mt7996_rr_raw(struct mt7996_dev *dev,
@@ -564,24 +543,18 @@ index 23536c6..cfea8da 100644
  			return 0;
  		}
 diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
-index 203e82a..85bd9c3 100644
+index 72f0fd39..36d551e3 100644
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -527,9 +527,10 @@ struct mt7996_dev {
- 		u32 state;
- 		u32 wa_reset_count;
- 		u32 wm_reset_count;
--		bool hw_full_reset:1;
--		bool hw_init_done:1;
--		bool restart:1;
+@@ -531,6 +531,7 @@ struct mt7996_dev {
+ 		bool hw_full_reset;
+ 		bool hw_init_done;
+ 		bool restart;
 +		atomic_t reset_fail_count;
-+		bool hw_full_reset;
-+		bool hw_init_done;
-+		bool restart;
  	} recovery;
  
  	/* protects coredump data */
-@@ -987,7 +988,9 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
+@@ -1002,7 +1003,9 @@ static inline void mt7996_irq_disable(struct mt7996_dev *dev, u32 mask)
  		mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, mask, 0);
  }
  
@@ -593,7 +566,7 @@ index 203e82a..85bd9c3 100644
  void mt7996_memcpy_fromio(struct mt7996_dev *dev, void *buf, u32 offset,
  			  size_t len);
 diff --git a/mt7996/pci.c b/mt7996/pci.c
-index 4c053d6..3c396c0 100644
+index 4c053d60..3c396c0e 100644
 --- a/mt7996/pci.c
 +++ b/mt7996/pci.c
 @@ -294,6 +294,12 @@ static void mt7996_pci_remove(struct pci_dev *pdev)

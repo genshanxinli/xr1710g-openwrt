@@ -20,9 +20,10 @@ Origin: local, xr1710g (#420)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 4d67c665..776db4ca 100644
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -2613,7 +2613,7 @@
+@@ -2626,7 +2626,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	struct ieee80211_hw *hw;
  	struct mt7996_dev *dev;
  	struct mt7996_phy *phy;
@@ -31,7 +32,7 @@ diff --git a/mt7996/mac.c b/mt7996/mac.c
  
  	dev = container_of(work, struct mt7996_dev, reset_work);
  	hw = mt76_hw(dev);
-@@ -2723,7 +2723,13 @@
+@@ -2737,7 +2737,13 @@ void mt7996_mac_reset_work(struct work_struct *work)
  				     MT_INT_TX_RX_DONE_EXT);
  	}
  
@@ -46,7 +47,7 @@ diff --git a/mt7996/mac.c b/mt7996/mac.c
  
  	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
  	mt7996_for_each_phy(dev, phy)
-@@ -2742,6 +2748,8 @@
+@@ -2756,6 +2762,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
  			continue;
  
  		napi_enable(&dev->mt76.napi[i]);
@@ -55,9 +56,9 @@ diff --git a/mt7996/mac.c b/mt7996/mac.c
  		local_bh_disable();
  		napi_schedule(&dev->mt76.napi[i]);
  		local_bh_enable();
-@@ -2765,6 +2773,13 @@
- 
+@@ -2780,6 +2788,13 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	mutex_unlock(&dev->mt76.mutex);
+ 	wiphy_unlock(hw->wiphy);
  
 +	if (npu_err) {
 +		spin_lock_bh(&dev->mt76.lock);

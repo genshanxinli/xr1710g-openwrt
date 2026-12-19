@@ -20,6 +20,7 @@ Fix this in two places:
 3. Include the ring id and err in mt7996_npu_set_pcie_addr / offload /
    tx_done_init failure logs to disambiguate NPU mailbox timeouts.
 
+Origin: local, xr1710g
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 --- a/mt7996/mmio.c
