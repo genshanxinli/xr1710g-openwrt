@@ -1146,16 +1146,16 @@ function renderNpuHartsCard(nh) {
 	var em = nh.emlsr || {};
 	var tel = nh.telemetry || {};
 
-	var pillText = 'UNAVAILABLE', pillCls = 'w89-pill w89-muted';
+	var pillText = _('UNAVAILABLE'), pillCls = 'w89-pill w89-muted';
 	if (ndbg.available) {
 		if (ndbg.total_traps > 0 || (sh.stall_mask || 0) > 0) {
-			pillText = 'TRAP/STALL';
+			pillText = _('TRAP/STALL');
 			pillCls = 'w89-pill w89-err';
 		} else if ((sh.bypass_mask || 0) > 0) {
-			pillText = 'BYPASS 0x' + (sh.bypass_mask || 0).toString(16);
+			pillText = _('BYPASS') + ' 0x' + (sh.bypass_mask || 0).toString(16);
 			pillCls = 'w89-pill w89-warn';
 		} else {
-			pillText = ndbg.version || 'ONLINE';
+			pillText = ndbg.version || _('ONLINE');
 			pillCls = 'w89-pill w89-ok';
 		}
 	}
@@ -1197,10 +1197,10 @@ function renderNpuHartsCard(nh) {
 	}
 
 	body.push(E('div', { 'style': 'margin-top:8px' }, [
-		w89Kv('W3 Self-Heal', sh.w3_present ? ('wd=' + fmtK(sh.wd_beat) + ' bypass=0x' + (sh.bypass_mask || 0).toString(16) + ' stall=0x' + (sh.stall_mask || 0).toString(16)) : 'N/A'),
-		w89Kv('eMLSR Armed / Entries', em.available ? (em.armed + ' / ' + em.entries + ' (slots ' + em.slots + ')') : 'N/A'),
-		w89Kv('TLM RX / TX / Lost', tel.available ? (fmtK(tel.rx) + ' / ' + fmtK(tel.tx) + ' / ' + fmtK(tel.lost_total)) : 'N/A', (tel.lost_total || 0) > 0 ? '#ffb32c' : null),
-		w89Kv('NDBG SRAM / TDMA Full', ndbg.available ? (fmtK(ndbg.sram_used) + 'B (' + ndbg.sram_allocs + ') / ' + ndbg.tdma_tx_full) : 'N/A')
+		w89Kv(_('W3 Self-Heal'), sh.w3_present ? ('wd=' + fmtK(sh.wd_beat) + ' bypass=0x' + (sh.bypass_mask || 0).toString(16) + ' stall=0x' + (sh.stall_mask || 0).toString(16)) : _('N/A')),
+		w89Kv(_('eMLSR Armed / Entries'), em.available ? (em.armed + ' / ' + em.entries + ' (' + _('slots') + ' ' + em.slots + ')') : _('N/A')),
+		w89Kv(_('TLM RX / TX / Lost'), tel.available ? (fmtK(tel.rx) + ' / ' + fmtK(tel.tx) + ' / ' + fmtK(tel.lost_total)) : _('N/A'), (tel.lost_total || 0) > 0 ? '#ffb32c' : null),
+		w89Kv(_('NDBG SRAM / TDMA Full'), ndbg.available ? (fmtK(ndbg.sram_used) + 'B (' + ndbg.sram_allocs + ') / ' + ndbg.tdma_tx_full) : _('N/A'))
 	]));
 
 	return E('div', { 'class': 'w89-card' }, [
@@ -1219,40 +1219,40 @@ function renderAiQosCard(aq) {
 	var bm = rt.bpf_metrics || {};
 
 	var st = rt.state || 'not_running';
-	var pillCls = 'w89-pill w89-muted', pillText = 'NOT RUNNING';
-	if (st === 'running') { pillCls = 'w89-pill w89-ok'; pillText = 'RUNNING (' + (cfg.mode || 'fused') + ')'; }
-	else if (st === 'dry_run') { pillCls = 'w89-pill w89-warn'; pillText = 'DRY-RUN'; }
-	else if (st === 'stale') { pillCls = 'w89-pill w89-warn'; pillText = 'STALE (' + (rt.age_sec || 0) + 's)'; }
-	else if (st === 'stopped') { pillCls = 'w89-pill w89-muted'; pillText = 'STOPPED'; }
+	var pillCls = 'w89-pill w89-muted', pillText = _('NOT RUNNING');
+	if (st === 'running') { pillCls = 'w89-pill w89-ok'; pillText = _('RUNNING') + ' (' + (cfg.mode || 'fused') + ')'; }
+	else if (st === 'dry_run') { pillCls = 'w89-pill w89-warn'; pillText = _('DRY-RUN'); }
+	else if (st === 'stale') { pillCls = 'w89-pill w89-warn'; pillText = _('STALE') + ' (' + (rt.age_sec || 0) + 's)'; }
+	else if (st === 'stopped') { pillCls = 'w89-pill w89-muted'; pillText = _('STOPPED'); }
 
 	var bindParams = (pg.ppe_bind_rate != null)
 		? (pg.ppe_bind_rate + ' pps | TCP ' + (pg.ppe_bnd_age_tcp || 0) + 's / UDP ' + (pg.ppe_bnd_age_udp || 0) + 's')
-		: 'N/A';
+		: _('N/A');
 
 	return E('div', { 'class': 'w89-card' }, [
 		E('div', { 'class': 'w89-hdr' }, [
 			E('span', { 'class': 'w89-title' }, [ _('xr-ai-qos & PPE Genl') ]),
 			E('span', { 'class': pillCls }, [ pillText ])
 		]),
-		w89Kv('Active / Isolated Hosts', (rt.active_hosts || 0) + ' / ' + (rt.isolated_hosts || 0), (rt.isolated_hosts || 0) > 0 ? '#ffb32c' : null),
-		w89Kv('AQM Congested / MIB13', (rt.aqm_congested ? 'YES' : 'NO') + ' / ' + (rt.mib13 || '0x0'), rt.aqm_congested ? '#ff6b6b' : '#2cff72'),
-		w89Kv('BPF Seen / Class / DSCP', fmtK(bm.pkts_seen) + ' / ' + fmtK(bm.classified) + ' / ' + fmtK(bm.dscp_rewrites)),
-		w89Kv('PPE Genl Reweight (ok/pend/miss/err)', (pg.reweight_ok || 0) + ' / ' + (pg.reweight_pending_ok || 0) + ' / ' + (pg.reweight_miss || 0) + ' / ' + (pg.reweight_err || 0), (pg.reweight_err || 0) > 0 ? '#ff6b6b' : null),
-		w89Kv('PPE Host Migrate (ok/skip)', (pg.migrate_host_ok || 0) + ' / ' + (pg.migrate_host_skipped || 0)),
-		w89Kv('PPE Bind Rate & Aging', bindParams)
+		w89Kv(_('Active / Isolated Hosts'), (rt.active_hosts || 0) + ' / ' + (rt.isolated_hosts || 0), (rt.isolated_hosts || 0) > 0 ? '#ffb32c' : null),
+		w89Kv(_('AQM Congested / MIB13'), (rt.aqm_congested ? _('YES') : _('NO')) + ' / ' + (rt.mib13 || '0x0'), rt.aqm_congested ? '#ff6b6b' : '#2cff72'),
+		w89Kv(_('BPF Seen / Class / DSCP'), fmtK(bm.pkts_seen) + ' / ' + fmtK(bm.classified) + ' / ' + fmtK(bm.dscp_rewrites)),
+		w89Kv(_('PPE Genl Reweight (ok/pend/miss/err)'), (pg.reweight_ok || 0) + ' / ' + (pg.reweight_pending_ok || 0) + ' / ' + (pg.reweight_miss || 0) + ' / ' + (pg.reweight_err || 0), (pg.reweight_err || 0) > 0 ? '#ff6b6b' : null),
+		w89Kv(_('PPE Host Migrate (ok/skip)'), (pg.migrate_host_ok || 0) + ' / ' + (pg.migrate_host_skipped || 0)),
+		w89Kv(_('PPE Bind Rate & Aging'), bindParams)
 	]);
 }
 
 function renderSoeIpsecCard(soe) {
 	soe = soe || {};
 	var xf = soe.xfrm_stats || {};
-	var pillCls = 'w89-pill w89-muted', pillText = 'IDLE';
+	var pillCls = 'w89-pill w89-muted', pillText = _('IDLE');
 	if (soe.tunnel_active) {
 		pillCls = (xf.total_errors || 0) > 0 ? 'w89-pill w89-warn' : 'w89-pill w89-ok';
-		pillText = 'TUNNEL ACTIVE';
+		pillText = _('TUNNEL ACTIVE');
 	} else if (soe.hw_present) {
 		pillCls = 'w89-pill w89-ok';
-		pillText = 'HW READY (IDLE)';
+		pillText = _('HW READY (IDLE)');
 	}
 
 	return E('div', { 'class': 'w89-card' }, [
@@ -1260,12 +1260,12 @@ function renderSoeIpsecCard(soe) {
 			E('span', { 'class': 'w89-title' }, [ _('SOE IPsec Offload') ]),
 			E('span', { 'class': pillCls }, [ pillText ])
 		]),
-		w89Kv('SOE Hardware Engine', soe.hw_present ? 'Detected (AN7581 SOE)' : 'Not detected'),
-		w89Kv('Tunnel Device', soe.tunnel_active ? (soe.dev || '—') : 'No active SA'),
-		w89Kv('Endpoints', soe.tunnel_active ? ((soe.local || '?') + ' ↔ ' + (soe.remote || '?')) : '—'),
-		w89Kv('SPI Out / In', soe.tunnel_active ? ((soe.spi_out || '—') + ' / ' + (soe.spi_in || '—')) : '—'),
-		w89Kv('XFRM Errors (In / Out / Total)', xf.available ? ((xf.in_errors || 0) + ' / ' + (xf.out_errors || 0) + ' / ' + (xf.total_errors || 0)) : 'N/A', (xf.total_errors || 0) > 0 ? '#ff6b6b' : '#2cff72'),
-		w89Kv('XFRM NoState / SeqErr', xf.available ? (((xf.in_no_states || 0) + (xf.out_no_states || 0)) + ' / ' + ((xf.in_state_seq_err || 0) + (xf.out_state_seq_err || 0))) : 'N/A')
+		w89Kv(_('SOE Hardware Engine'), soe.hw_present ? _('Detected (AN7581 SOE)') : _('Not detected')),
+		w89Kv(_('Tunnel Device'), soe.tunnel_active ? (soe.dev || '—') : _('No active SA')),
+		w89Kv(_('Endpoints'), soe.tunnel_active ? ((soe.local || '?') + ' ↔ ' + (soe.remote || '?')) : '—'),
+		w89Kv(_('SPI Out / In'), soe.tunnel_active ? ((soe.spi_out || '—') + ' / ' + (soe.spi_in || '—')) : '—'),
+		w89Kv(_('XFRM Errors (In / Out / Total)'), xf.available ? ((xf.in_errors || 0) + ' / ' + (xf.out_errors || 0) + ' / ' + (xf.total_errors || 0)) : _('N/A'), (xf.total_errors || 0) > 0 ? '#ff6b6b' : '#2cff72'),
+		w89Kv(_('XFRM NoState / SeqErr'), xf.available ? (((xf.in_no_states || 0) + (xf.out_no_states || 0)) + ' / ' + ((xf.in_state_seq_err || 0) + (xf.out_state_seq_err || 0))) : _('N/A'))
 	]);
 }
 
@@ -1278,32 +1278,32 @@ function renderPleTokenCard(ti) {
 	var tokTotal = Number(ti.tokens_total) || 0;
 	var wedTok = Number(ti.wed_token_count) || 0;
 
-	var pillCls = 'w89-pill w89-muted', pillText = 'N/A';
+	var pillCls = 'w89-pill w89-muted', pillText = _('N/A');
 	var barCol = '#2cff72';
 	if (ti.ple_available || pleFree > 0) {
-		if (pleFree > 0 && pleFree < 32) { pillCls = 'w89-pill w89-err'; pillText = 'PLE CRITICAL'; barCol = '#ff4444'; }
-		else if (pleFree > 0 && pleFree < 128) { pillCls = 'w89-pill w89-warn'; pillText = 'PLE LOW'; barCol = '#ffb32c'; }
-		else { pillCls = 'w89-pill w89-ok'; pillText = 'PLE HEALTHY'; }
+		if (pleFree > 0 && pleFree < 32) { pillCls = 'w89-pill w89-err'; pillText = _('PLE CRITICAL'); barCol = '#ff4444'; }
+		else if (pleFree > 0 && pleFree < 128) { pillCls = 'w89-pill w89-warn'; pillText = _('PLE LOW'); barCol = '#ffb32c'; }
+		else { pillCls = 'w89-pill w89-ok'; pillText = _('PLE HEALTHY'); }
 	}
 	var tokPct = tokTotal > 0 ? Math.min(100, Math.round(tokUsed * 100 / tokTotal)) : 0;
 	var txq = Array.isArray(ti.tx_queues) ? ti.tx_queues : [];
 	var qSummary = txq.length > 0
 		? txq.map(function(q) { return 'B' + q.band + ':' + String(q.type || '?').toUpperCase() + '(' + (q.queued || 0) + '/' + (q.ndesc || 0) + ')'; }).join(' ')
-		: 'N/A';
+		: _('N/A');
 
 	return E('div', { 'class': 'w89-card' }, [
 		E('div', { 'class': 'w89-hdr' }, [
 			E('span', { 'class': 'w89-title' }, [ _('MT7996 PLE & Token Watermark') ]),
 			E('span', { 'class': pillCls }, [ pillText ])
 		]),
-		w89Kv('PLE Free Pages', pleFree > 0 ? (pleFree + ' pages') : 'N/A', barCol),
-		w89Kv('HIF Used / Reserved', (hifRes > 0 || hifUsed > 0) ? (hifUsed + ' / ' + hifRes) : 'N/A'),
-		w89Kv('Token Pool Used / Total', tokTotal > 0 ? (tokUsed + ' / ' + tokTotal + ' (' + tokPct + '%)') : 'N/A'),
+		w89Kv(_('PLE Free Pages'), pleFree > 0 ? (pleFree + ' ' + _('pages')) : _('N/A'), barCol),
+		w89Kv(_('HIF Used / Reserved'), (hifRes > 0 || hifUsed > 0) ? (hifUsed + ' / ' + hifRes) : _('N/A')),
+		w89Kv(_('Token Pool Used / Total'), tokTotal > 0 ? (tokUsed + ' / ' + tokTotal + ' (' + tokPct + '%)') : _('N/A')),
 		E('div', { 'class': 'w89-bar-bg' }, [
 			E('div', { 'class': 'w89-bar-fill', 'style': 'width:' + tokPct + '%;background:' + (tokPct > 85 ? '#ff4444' : (tokPct > 65 ? '#ffb32c' : '#00c8ff')) })
 		]),
-		w89Kv('WED Tokens / NPU Offload', wedTok + ' / ' + (ti.npu_offload_active ? 'ACTIVE' : 'OFF')),
-		w89Kv('Per-Band TX Queues', qSummary)
+		w89Kv(_('WED Tokens / NPU Offload'), wedTok + ' / ' + (ti.npu_offload_active ? _('ACTIVE') : _('OFF'))),
+		w89Kv(_('Per-Band TX Queues'), qSummary)
 	]);
 }
 
