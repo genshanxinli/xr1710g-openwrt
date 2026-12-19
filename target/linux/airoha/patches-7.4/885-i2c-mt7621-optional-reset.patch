@@ -1,7 +1,19 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 15:00:00 +0800
+Subject: [PATCH] i2c: mt7621: keep the reset line optional
+
+The XR1710G I2C controllers have no resets property (HL-07 prohibits
+adding one to i2c0), and the EN7581 reset controller does not implement
+.reset. Keep using device_reset_optional() so a bus without a reset line
+probes and resets cleanly after the Airoha compatible backport.
+
+Origin: local, xr1710g (OpenWrt 885-i2c-mt7621-optional-reset.patch)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
 --- a/drivers/i2c/busses/i2c-mt7621.c
 +++ b/drivers/i2c/busses/i2c-mt7621.c
-@@ -85,7 +85,7 @@ static void mtk_i2c_reset(struct mtk_i2c
- {
+@@ -91,7 +91,7 @@
+ 	u32 reg;
  	int ret;
  
 -	ret = device_reset(i2c->adap.dev.parent);
