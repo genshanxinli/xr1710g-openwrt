@@ -1,0 +1,233 @@
+From: Gemtek XR1710G OpenWrt <dev@xr1710g.local>
+Subject: [PATCH] PCI: mediatek-gen3: fix EN7581 x2 link-up sequence and retry
+
+The Airoha EN7581 PCIe reset procedure requires the clocks (refclk) to be
+enabled before the MAC/PHY resets are deasserted, and PERST# to be
+deasserted only after the MAC reset and EQ programming.  The v4 2-lanes
+driver deasserts the PHY resets before enabling the clocks and returns
+right after deasserting PERST#, leaving mtk_pcie_startup_port() with only
+its 100 ms link-up poll.  On a warm boot the 2-lane link to the MT7996
+can take more than a second to report link-up, so the probe fails with
+-ETIMEDOUT and the Wi-Fi PCIe device stays unbound (no phy, no radios,
+and the boot-time IRQ affinity/wifi scripts miss the device).
+
+Restore the documented order (enable clocks before deasserting the
+PHY/MAC resets), give the EN7581 controllers a 3 s link-up poll timeout
+instead of the generic 100 ms (the 2-lane link trains in ~1.1 s on a warm
+boot), and retry the power-up/link-up sequence up to 3 times so a
+transient failure does not leave the device permanently unbound.  The
+retry count is per-SoC (EN7581 only) so other MediaTek Gen3 SoCs keep
+their single-attempt probe behaviour, and the shared PHY reset
+deassert_count baseline is restored between attempts.
+
+Signed-off-by: Gemtek XR1710G OpenWrt <dev@xr1710g.local>
+---
+--- a/drivers/pci/controller/pcie-mediatek-gen3.c
++++ b/drivers/pci/controller/pcie-mediatek-gen3.c
+@@ -152,6 +152,9 @@
+ /* Time in ms needed to complete PCIe reset on EN7581 SoC */
+ #define PCIE_EN7581_RESET_TIME_MS	100
+ 
++/* Number of attempts to bring the link up during probe. */
++#define PCIE_LINK_UP_RETRIES		3
++
+ struct mtk_gen3_pcie;
+ 
+ #define PCIE_CONF_LINK2_CTL_STS		(PCIE_CFG_OFFSET_ADDR + 0xb0)
+@@ -169,6 +172,8 @@
+  * @power_up: pcie power_up callback
+  * @phy_resets: phy reset lines SoC data.
+  * @sys_clk_rdy_time_us: System clock ready time override (microseconds)
++ * @link_up_timeout_ms: link-up poll timeout override (milliseconds)
++ * @link_up_retries: number of power-up/link-up attempts during probe (0 = 1)
+  * @flags: pcie device flags.
+  */
+ struct mtk_gen3_pcie_pdata {
+@@ -178,6 +183,8 @@
+ 		int num_resets;
+ 	} phy_resets;
+ 	u8 sys_clk_rdy_time_us;
++	u32 link_up_timeout_ms;
++	u8 link_up_retries;
+ 	u32 flags;
+ };
+ 
+@@ -500,6 +507,9 @@
+ {
+ 	struct resource_entry *entry;
+ 	struct pci_host_bridge *host = pci_host_bridge_from_priv(pcie);
++	unsigned int link_up_timeout = pcie->soc->link_up_timeout_ms ?
++		pcie->soc->link_up_timeout_ms * USEC_PER_MSEC :
++		PCI_PM_D3COLD_WAIT * USEC_PER_MSEC;
+ 	unsigned int table_index = 0;
+ 	int err;
+ 	u32 val;
+@@ -588,7 +598,7 @@
+ 	/* Check if the link is up or not */
+ 	err = readl_poll_timeout(pcie->base + PCIE_LINK_STATUS_REG, val,
+ 				 !!(val & PCIE_PORT_LINKUP), 20,
+-				 PCI_PM_D3COLD_WAIT * USEC_PER_MSEC);
++				 link_up_timeout);
+ 	if (err) {
+ 		const char *ltssm_state;
+ 		int ltssm_index;
+@@ -1101,19 +1111,6 @@
+ 		goto err_phy_on;
+ 	}
+ 
+-	err = reset_control_bulk_deassert(pcie->soc->phy_resets.num_resets,
+-					  pcie->phy_resets);
+-	if (err) {
+-		dev_err(dev, "failed to deassert PHYs\n");
+-		goto err_phy_deassert;
+-	}
+-
+-	/*
+-	 * Wait for the time needed to complete the bulk de-assert above.
+-	 * This time is specific for EN7581 SoC.
+-	 */
+-	msleep(PCIE_EN7581_RESET_TIME_MS);
+-
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_get_sync(dev);
+ 
+@@ -1129,10 +1126,27 @@
+ 	 * This is now handled by dedicated PERSTOUT resets with clk
+ 	 * driver only enabling the refclk.
+ 	 *
+-	 * Wait is still needed for refclk to stabilize
++	 * The EN7581 reset sequence requires the clocks (refclk) to be
++	 * running before the MAC/PHY resets are deasserted: assert MAC
++	 * reset, assert PERST, init PHY, enable clocks, deassert MAC reset,
++	 * program EQ, deassert PERST.  Wait for the refclk to stabilize
++	 * before releasing the PHY resets.
+ 	 */
+ 	msleep(PCIE_T_PVPERL_MS);
+ 
++	err = reset_control_bulk_deassert(pcie->soc->phy_resets.num_resets,
++					  pcie->phy_resets);
++	if (err) {
++		dev_err(dev, "failed to deassert PHYs\n");
++		goto err_phy_deassert;
++	}
++
++	/*
++	 * Wait for the time needed to complete the bulk de-assert above.
++	 * This time is specific for EN7581 SoC.
++	 */
++	msleep(PCIE_EN7581_RESET_TIME_MS);
++
+ 	/* Configure all the lines to the same EQ config */
+ 	for (i = 0; i < num_lanes; i++) {
+ 		void __iomem *base = pcie->base;
+@@ -1164,13 +1178,14 @@
+ 	return 0;
+ 
+ err_perstout_deassert:
++	/* phy_resets were deasserted above; re-assert them once. */
++	reset_control_bulk_assert(pcie->soc->phy_resets.num_resets,
++				  pcie->phy_resets);
++err_phy_deassert:
+ 	clk_bulk_disable_unprepare(pcie->num_clks, pcie->clks);
+ err_clk_prepare_enable:
+ 	pm_runtime_put_sync(dev);
+ 	pm_runtime_disable(dev);
+-	reset_control_bulk_assert(pcie->soc->phy_resets.num_resets,
+-				  pcie->phy_resets);
+-err_phy_deassert:
+ 	phy_power_off(pcie->phy);
+ err_phy_on:
+ 	phy_exit(pcie->phy);
+@@ -1270,7 +1285,8 @@
+ 
+ static int mtk_pcie_setup(struct mtk_gen3_pcie *pcie)
+ {
+-	int err, max_speed;
++	int err, max_speed, retry;
++	int retries = pcie->soc->link_up_retries ?: 1;
+ 
+ 	err = mtk_pcie_parse_port(pcie);
+ 	if (err)
+@@ -1283,34 +1299,48 @@
+ 	reset_control_bulk_deassert(pcie->soc->phy_resets.num_resets,
+ 				    pcie->phy_resets);
+ 
+-	/* Don't touch the hardware registers before power up */
+-	err = pcie->soc->power_up(pcie);
+-	if (err)
+-		return err;
++	for (retry = 0; retry < retries; retry++) {
++		/* Don't touch the hardware registers before power up */
++		err = pcie->soc->power_up(pcie);
++		if (err)
++			return err;
+ 
+-	err = of_pci_get_max_link_speed(pcie->dev->of_node);
+-	if (pcie_get_link_speed(err) != PCI_SPEED_UNKNOWN) {
+-		/* Get the maximum speed supported by the controller */
+-		max_speed = mtk_pcie_get_controller_max_link_speed(pcie);
+-
+-		/* Set max_link_speed only if the controller supports it */
+-		if (max_speed >= 0 && max_speed <= err) {
+-			pcie->max_link_speed = err;
+-			dev_info(pcie->dev,
+-				 "maximum controller link speed Gen%d, overriding to Gen%u",
+-				 max_speed, pcie->max_link_speed);
++		err = of_pci_get_max_link_speed(pcie->dev->of_node);
++		if (pcie_get_link_speed(err) != PCI_SPEED_UNKNOWN) {
++			/* Get the maximum speed supported by the controller */
++			max_speed = mtk_pcie_get_controller_max_link_speed(pcie);
++
++			/* Set max_link_speed only if the controller supports it */
++			if (max_speed >= 0 && max_speed <= err) {
++				pcie->max_link_speed = err;
++				dev_info(pcie->dev,
++					 "maximum controller link speed Gen%d, overriding to Gen%u",
++					 max_speed, pcie->max_link_speed);
++			}
+ 		}
+-	}
+-
+-	/* Try link up */
+-	err = mtk_pcie_startup_port(pcie);
+-	if (err)
+-		goto err_setup;
+ 
+-	return 0;
+-
+-err_setup:
+-	mtk_pcie_power_down(pcie);
++		/* Try link up */
++		err = mtk_pcie_startup_port(pcie);
++		if (!err)
++			return 0;
++
++		mtk_pcie_power_down(pcie);
++
++		if (retry + 1 < retries) {
++			dev_warn(pcie->dev,
++				 "PCIe link training failed, retrying (%d/%d)\n",
++				 retry + 1, retries - 1);
++			msleep(100);
++			/*
++			 * mtk_pcie_power_down() asserted the shared PHY resets
++			 * (deassert_count back to 0). Restore the pre-deassert
++			 * baseline expected by power_up() so the next attempt
++			 * does not hit the shared reset WARN_ON.
++			 */
++			reset_control_bulk_deassert(pcie->soc->phy_resets.num_resets,
++						    pcie->phy_resets);
++		}
++	}
+ 
+ 	return err;
+ }
+@@ -1514,6 +1544,8 @@
+ 		.id[2] = "phy-lane2",
+ 		.num_resets = 3,
+ 	},
++	.link_up_timeout_ms = 3000,
++	.link_up_retries = PCIE_LINK_UP_RETRIES,
+ 	.flags = SKIP_PCIE_RSTB,
+ };
+ 
