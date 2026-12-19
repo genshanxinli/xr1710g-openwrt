@@ -125,7 +125,7 @@ git push origin --delete \
    - 子目标实测验证结果：`en7523 -> 6.18`（`config-6.18` 存在）、`an7581 -> 7.4`（`config-7.4` 存在）、`an7583 -> 7.4`（`config-7.4` 存在）。
 2. **`patches-6.18/` vs `patches-7.4/` 精确计数对齐与处置**：
    - 实时盘点结果：`target/linux/airoha/patches-6.18/` 共 **175** 个补丁，`target/linux/airoha/patches-7.4/` 共 **147** 个补丁（两者同名 **45** 个，仅在 6.18 **130** 个，仅在 7.4 **102** 个；合计与分项严格对齐：`45 + 130 = 175`、`45 + 102 = 147`）。
-   - 其中 `9xx` 定制补丁：6.18 共 **18** 个 vs 7.4 共 **95** 个；仅在 6.18 存在的 **8** 个 `9xx` 补丁逐一列出如下（**8/8 核查完毕，0 个 XR1710G/`an7581` 遗漏**）：
+   - 其中 `9*` 定制补丁：6.18 共 **18** 个（均为三位 `9xx`）vs 7.4 共 **95** 个（含 **92** 个三位 `9xx` + **3** 个四位 `9907/9908/9909`）；仅在 6.18 存在的 **8** 个 `9xx` 补丁逐一列出如下（**8/8 核查完毕，0 个 XR1710G/`an7581` 遗漏**）：
      1. `900-airoha-bmt-support.patch`（EN7523 传统 NAND BMT，XR1710G UBI 不用）
      2. `901-snand-mtk-bmt-support.patch`（同上）
      3. `913-clk-en7523-reset-PCIE-HB-on-init.patch`（EN7523 专属）
@@ -219,6 +219,17 @@ git push origin --delete \
 - **m3**：在 §1.3 显式列出“需人工确认删除的分支与 Worktree 清单（本地 7 分支 / 远端 5 分支 / 1 worktree）”与“严禁删除清单”。
 - **m4**：在 §6.1 附首轮 subagent 原始结论摘录，并在本轮修复提交后的终审完成后于 §6.3 回填最新 subagent 原始结论摘录。
 
-### 6.3 本轮修复后最终独立审查结论摘录
+### 6.3 本轮修复后最终独立审查结论摘录（针对 `58d9284242`，subagent `cl_ec467c6214a7`）
 
-_待本轮修复提交完成后的单次独立审查 DSH subagent 返回后回填。_
+> `## 审查结论：PASS WITH MINOR NOTES`
+> `我已完成对 chore/repo-hygiene-74-roadmap @ 58d9284242 的全部 6 项修复及回归门禁的只读复核；无 Blocker、无 Major，仅有 4 条 Minor 记录。`
+> `- M1 — 报告纳入分支 docs/ 并纳入索引：通过（docs/npu-moonshot/TASK03-REPO-HYGIENE-ROADMAP-REPORT.md 已跟踪提交，与宿主机报告 sha256 一致，scripts/build-preflight.sh --dry-run EXIT 0）`
+> `- M2 — §1.1–1.2 ahead/behind 与最后提交日期：通过（8 条分支本地/远端 ahead/behind、最后提交日期与逐提交明细均与实时 git 输出吻合）`
+> `- m1 — 6.18→7.4 队列计数对齐：通过（175 = 45 + 130、147 = 45 + 102，仅 6.18 的 8 个 9xx 补丁逐项吻合）`
+> `- m2 — 6 步合入顺序统一：通过（ROADMAP-INDEX.md、宿主机 SSOT 路线图、本报告均与 README-COORDINATION.md §二.3 逐条对应）`
+> `- m3 — 人工审批删除清单：通过（明确列出本地 7 分支、远端 5 分支、1 worktree 及严禁删除清单）`
+> `- m4 — 首轮审查摘录：通过`
+> `- 门禁与零破坏：通过（主仓 4fd9a28369 干净，build-preflight.sh --dry-run 与 check-uboot-ubi.py EXIT 0，路线图 §2/§4 与 .bak-20261219 逐字节一致）`
+> `### Blocker: 无。`
+> `### Major: 无。`
+> `### Minor: 1. 7.4 的 95 个 ^9 前缀补丁含 92 个三位 9xx 与 3 个四位 9907/9908/9909（已于本版 §二.2 注明）；2. §6.1 首轮 Minor 行为摘要；3. SSOT 第 7 行仍引用 efaf43bf36（内核队列/门禁改动确在该提交）；4. §6.3 待回填（已于本节回填）。`
