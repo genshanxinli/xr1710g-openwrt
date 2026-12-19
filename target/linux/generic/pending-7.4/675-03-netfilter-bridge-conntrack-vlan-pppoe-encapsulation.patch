@@ -38,7 +38,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #include <linux/netfilter_ipv4.h>
  
  #include "../br_private.h"
-@@ -240,59 +244,127 @@ static int nf_ct_br_ipv6_check(const str
+@@ -240,63 +244,127 @@ static int nf_ct_br_ipv6_check(const str
  	return 0;
  }
  
@@ -112,16 +112,15 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	switch (inner_proto) {
  	case htons(ETH_P_IP):
  		if (!pskb_may_pull(skb, sizeof(struct iphdr)))
--			return NF_ACCEPT;
+-			goto invalid;
 +			goto notrack;
  
  		len = skb_ip_totlen(skb);
  		if (pskb_trim_rcsum(skb, len))
--			return NF_ACCEPT;
-+			goto notrack;
+ 			return NF_DROP;
  
  		if (nf_ct_br_ip_check(skb))
--			return NF_ACCEPT;
+-			goto invalid;
 +			goto notrack;
 +
 +		if (offset && ip_is_fragment(ip_hdr(skb)))
@@ -132,16 +131,15 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		break;
  	case htons(ETH_P_IPV6):
  		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
--			return NF_ACCEPT;
+-			goto invalid;
 +			goto notrack;
  
  		len = sizeof(struct ipv6hdr) + skb_ipv6_payload_len(skb);
  		if (pskb_trim_rcsum(skb, len))
--			return NF_ACCEPT;
-+			goto notrack;
+ 			return NF_DROP;
  
  		if (nf_ct_br_ipv6_check(skb))
--			return NF_ACCEPT;
+-			goto invalid;
 +			goto notrack;
  
 +		if (offset && ipv6_find_hdr(skb, &(unsigned int){0}, NEXTHDR_FRAGMENT, NULL, NULL) >= 0)
@@ -160,6 +158,10 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		return ret;
  
 -	return nf_conntrack_in(skb, &bridge_state);
+-
+-invalid:
+-	nf_reset_ct(skb);
+-	return NF_ACCEPT;
 +	ret = nf_conntrack_in(skb, &bridge_state);
 +	if (offset && ret == NF_ACCEPT) {
 +		skb_push_rcsum(skb, offset);

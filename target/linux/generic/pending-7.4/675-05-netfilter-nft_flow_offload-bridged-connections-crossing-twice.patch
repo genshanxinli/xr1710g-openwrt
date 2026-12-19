@@ -68,7 +68,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	[NF_CT_EXT_HELPER] = sizeof(struct nf_conn_help),
  #if IS_ENABLED(CONFIG_NF_NAT)
  	[NF_CT_EXT_NAT] = sizeof(struct nf_conn_nat),
-@@ -57,7 +61,7 @@ static const u8 nf_ct_ext_type_len[NF_CT
+@@ -60,7 +64,7 @@ static const u8 nf_ct_ext_type_len[NF_CT
  static __always_inline unsigned int total_extension_size(void)
  {
  	/* remember to add new extensions below */
@@ -76,13 +76,13 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	BUILD_BUG_ON(NF_CT_EXT_NUM > 11);
  
  	return sizeof(struct nf_ct_ext) +
- 	       sizeof(struct nf_conn_help)
-@@ -84,6 +88,9 @@ static __always_inline unsigned int tota
+ 	       NF_CT_EXT_TYPE_SIZE(struct nf_conn_help)
+@@ -87,6 +91,9 @@ static __always_inline unsigned int tota
  #if IS_ENABLED(CONFIG_NET_ACT_CT)
- 		+ sizeof(struct nf_conn_act_ct_ext)
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_act_ct_ext)
  #endif
 +#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
-+		+ sizeof(struct nf_conn_brxing)
++		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_brxing)
 +#endif
  	;
  }
