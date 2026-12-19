@@ -2,7 +2,7 @@
 
 import {
 	HOSTAPD_CFG_DIR, append, append_raw, append_vars, dump_config, ensure_wpad_cfg_dir,
-	flush_config, secure_file_perms, set_default, wiphy_info, wiphy_band
+	flush_config, secure_file_perms, set_default, wiphy_info, wiphy_band, wiphy_ext_feature
 } from 'wifi.common';
 import { validate } from 'wifi.validate';
 import * as netifd from 'wifi.netifd';
@@ -536,10 +536,6 @@ function device_htmode_append(config) {
 	append_vars(config, [ 'tx_queue_data2_burst', 'stationary_ap' ]);
 }
 
-function device_extended_features(data, flag) {
-	return !!(data[flag / 8] & (1 << (flag % 8)));
-}
-
 function device_capabilities(config) {
 	let phy = cached_wiphy_info(config.phy);
 	let band = wiphy_band(phy, config.band);
@@ -557,8 +553,8 @@ function device_capabilities(config) {
 		phy_capabilities.eht_phy_cap = iftype.eht_cap_phy;
 	}
 
-	phy_features.ftm_responder = device_extended_features(phy.extended_features, NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER);
-	phy_features.radar_background = device_extended_features(phy.extended_features, NL80211_EXT_FEATURE_RADAR_BACKGROUND);
+	phy_features.ftm_responder = wiphy_ext_feature(phy, NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER);
+	phy_features.radar_background = wiphy_ext_feature(phy, NL80211_EXT_FEATURE_RADAR_BACKGROUND);
 	phy_features.cipher_gcmp256 = iface.phy_cipher_gcmp256(phy);
 }
 
