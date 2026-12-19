@@ -1,0 +1,11 @@
+# Optional Profile B (.apk sideload, NOT applied to default Tier 0 .config).
+# smartdns/Makefile:34 hard-codes DEPENDS:=+libpthread +libopenssl +libatomic +zlib,
+# which pulls in a second TLS stack (libopenssl) alongside mbedtls.
+# CONFIG_OPENSSL_PREFER_CHACHA_OVER_GCM=y MUST be decided by Task 6 HIL /proc/cpuinfo Features:
+# - If no 'aes' CE is present: MUST enable CONFIG_OPENSSL_PREFER_CHACHA_OVER_GCM=y.
+# - If 'aes' CE is present: benchmark ChaCha20 vs AES-GCM before enabling.
+# Pair with a UCI-default capping cache size (e.g. 10000) and disabling high-frequency disk logging.
+
+CONFIG_PACKAGE_smartdns=m
+# Uncomment below if HIL /proc/cpuinfo Features: lacks 'aes' CE:
+# CONFIG_OPENSSL_PREFER_CHACHA_OVER_GCM=y

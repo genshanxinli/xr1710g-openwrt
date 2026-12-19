@@ -1,0 +1,12 @@
+# Optional Profile A (.apk sideload, NOT applied to default Tier 0 .config).
+# banip depends on +jshn +jsonfilter +firewall4 +gawk +ca-bundle +rpcd +rpcd-mod-rpcsys.
+# gawk and rpcd-mod-rpcsys are not installed in Tier 0.
+# Default dirs: ban_basedir="/tmp", ban_backupdir="/tmp/banIP-backup", ban_reportdir="/tmp/banIP-report".
+# Sideloaded via CONFIG_USE_APK=y .apk onto ubi0 rootfs_data (sysupgrade does not preserve
+# sideloaded packages automatically unless backed up/reinstalled).
+
+CONFIG_PACKAGE_banip=m
+CONFIG_PACKAGE_gawk=m
+CONFIG_PACKAGE_rpcd-mod-rpcsys=m
+# Optional Web UI:
+# CONFIG_PACKAGE_luci-app-banip=m

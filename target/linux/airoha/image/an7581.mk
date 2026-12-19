@@ -129,7 +129,9 @@ define Device/gemtek_xr1710g-ubi
 		    kmod-ifb qosify tc-bpf -tc-tiny \
 		    wpad-mbedtls usteer ethtool-full \
 		    luci-ssl luci-app-airoha-fancontrol luci-app-mlo \
-		    luci-app-airoha-flowsense
+		    luci-app-airoha-flowsense \
+		    kmod-wireguard wireguard-tools luci-proto-wireguard \
+		    -dnsmasq dnsmasq-full
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
   PAGESIZE := 2048
