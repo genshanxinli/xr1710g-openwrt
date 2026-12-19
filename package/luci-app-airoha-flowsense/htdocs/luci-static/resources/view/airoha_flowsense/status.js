@@ -1035,8 +1035,8 @@ function renderCompassCards(cs, jitter, wan, bridge, mode) {
 
 	var hb = cs.hwBuf || {};
 	var tokSuffix  = hb.tokTotal > 0 ? ' | Tok: '+hb.tokUsed+'/'+hb.tokTotal : '';
-	var pleSuffix  = hb.pleFree > 0 ? ' | PLE: '+hb.pleFree+(hb.pleFree < 128 ? ' LOW' : '') : '';
-	var southVal   = hb.activeDrop ? 'DROPPING' : ((hb.pleFree > 0 && hb.pleFree < 32) ? 'PLE CRIT' : ((hb.pleFree > 0 && hb.pleFree < 128) ? 'PLE LOW' : 'HEALTHY'));
+	var pleSuffix  = hb.pleFree > 0 ? ' | PLE: '+hb.pleFree+(hb.pleFree < 128 ? ' '+_('LOW') : '') : '';
+	var southVal   = hb.activeDrop ? _('DROPPING') : ((hb.pleFree > 0 && hb.pleFree < 32) ? _('PLE CRIT') : ((hb.pleFree > 0 && hb.pleFree < 128) ? _('PLE LOW') : _('HEALTHY')));
 	var southColor = hb.activeDrop ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 32) ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 128) ? '#ffa000' : (hb.color || '#00cc44')));
 	var southSub   = hb.feSupported
 		? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix+pleSuffix
@@ -1120,9 +1120,9 @@ function updateCompassCards(cs, jitter, wan, bridge, mode) {
 
 	var hb = cs.hwBuf || {};
 	var tokSuffix2 = hb.tokTotal > 0 ? ' | Tok: '+hb.tokUsed+'/'+hb.tokTotal : '';
-	var pleSuffix2 = hb.pleFree > 0 ? ' | PLE: '+hb.pleFree+(hb.pleFree < 128 ? ' LOW' : '') : '';
+	var pleSuffix2 = hb.pleFree > 0 ? ' | PLE: '+hb.pleFree+(hb.pleFree < 128 ? ' '+_('LOW') : '') : '';
 	setCard(divs[3],
-		hb.activeDrop ? 'DROPPING' : ((hb.pleFree > 0 && hb.pleFree < 32) ? 'PLE CRIT' : ((hb.pleFree > 0 && hb.pleFree < 128) ? 'PLE LOW' : 'HEALTHY')),
+		hb.activeDrop ? _('DROPPING') : ((hb.pleFree > 0 && hb.pleFree < 32) ? _('PLE CRIT') : ((hb.pleFree > 0 && hb.pleFree < 128) ? _('PLE LOW') : _('HEALTHY'))),
 		hb.activeDrop ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 32) ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 128) ? '#ffa000' : (hb.color||'#00cc44'))),
 		hb.feSupported
 			? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix2+pleSuffix2
