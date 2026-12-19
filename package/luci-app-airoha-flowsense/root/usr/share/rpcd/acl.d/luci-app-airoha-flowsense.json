@@ -1,15 +1,41 @@
 {
 	"luci-app-airoha-flowsense": {
-		"description": "Grant access to Airoha FlowSense offload & PPE monitor",
+		"description": "Grant access to Airoha FlowSense telemetry and configuration",
 		"read": {
 			"ubus": {
-				"luci.airoha_flowsense": [ "getSnapshot", "getStatus", "getPpeEntries", "getTokenInfo", "getFrameEngine", "getFlowOffload", "getDeviceMode", "getWanHealth", "getJitterResult", "getWifiStats", "getBridgeStats", "getNpuBypass", "getConflictAlerts", "getEthStats" ]
-			}
+				"luci.airoha_flowsense": [
+					"getSnapshot",
+					"getStatus",
+					"getPpeEntries",
+					"getTokenInfo",
+					"getFrameEngine",
+					"getFlowOffload",
+					"getDeviceMode",
+					"getWanHealth",
+					"getJitterResult",
+					"getWifiStats",
+					"getBridgeStats",
+					"getNpuBypass",
+					"getConflictAlerts",
+					"getEthStats",
+					"getNpuHarts",
+					"getAiQos",
+					"getSoeIpsec",
+					"getApModeState"
+				]
+			},
+			"uci": [ "npu-monitor" ]
 		},
 		"write": {
 			"ubus": {
-				"luci.airoha_flowsense": [ "setFlowOffload" ]
-			}
+				"luci.airoha_flowsense": [
+					"setFlowOffload",
+					"applyApMode",
+					"confirmApMode",
+					"revertApMode"
+				]
+			},
+			"uci": [ "npu-monitor" ]
 		}
 	}
 }

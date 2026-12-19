@@ -12,6 +12,25 @@ var _prevPpeBnd      = null;
 var _prevBandBnd     = [null, null, null];
 var _prevEthBytes    = {};
 var _maxEthMbps      = {};
+var _prevHartBeats   = {};
+var _prevHartTs      = 0;
+
+function setSvgContent(el, markup) {
+	if (!el) return;
+	var s = String(markup || '').trim();
+	var isRootSvg = /^<svg[\s>]/i.test(s);
+	var wrapped = isRootSvg ? s : ('<svg xmlns="http://www.w3.org/2000/svg">' + s + '</svg>');
+	var doc = new DOMParser().parseFromString(wrapped, 'image/svg+xml');
+	while (el.firstChild) el.removeChild(el.firstChild);
+	if (!doc || !doc.documentElement) return;
+	if (isRootSvg) {
+		el.appendChild(document.importNode(doc.documentElement, true));
+	} else {
+		var nodes = doc.documentElement.childNodes;
+		for (var i = 0; i < nodes.length; i++)
+			el.appendChild(document.importNode(nodes[i], true));
+	}
+}
 
 function esc(s) {
 	return String(s == null ? '' : s)
@@ -24,6 +43,9 @@ function esc(s) {
 
 var callGetSnapshot       = rpc.declare({ object: 'luci.airoha_flowsense', method: 'getSnapshot' });
 var callSetFlowOffload    = rpc.declare({ object: 'luci.airoha_flowsense', method: 'setFlowOffload', params: ['enabled'] });
+var callApplyApMode       = rpc.declare({ object: 'luci.airoha_flowsense', method: 'applyApMode', params: ['target_mode', 'lan_proto', 'ipaddr', 'netmask', 'gateway', 'dns', 'merge_wan'] });
+var callConfirmApMode     = rpc.declare({ object: 'luci.airoha_flowsense', method: 'confirmApMode' });
+var callRevertApMode      = rpc.declare({ object: 'luci.airoha_flowsense', method: 'revertApMode' });
 
 var themeCSS = '\
 .soc-muted{color:var(--soc-muted)}\
@@ -57,6 +79,25 @@ var themeCSS = '\
 .ppe-terminal-title{color:#555;font-size:10px;margin-left:6px;font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
 .ppe-terminal-body{padding:8px 10px;overflow-y:auto;flex:1;font-size:10px;line-height:1.55;color:#ccc;font-family:"Courier New",Courier,monospace;white-space:pre-wrap;word-break:break-all;min-height:200px}\
 .ppe-cursor{animation:ppe-blink 1s step-end infinite}\
+.w89-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:10px;margin-top:12px}\
+.w89-card{--soc-card-bg:#16181d;--soc-border:#2d313a;--soc-muted:#9aa0ab;--soc-text:#e4e7ec;background:var(--soc-card-bg);border:1px solid var(--soc-border);border-radius:8px;padding:12px 14px;color:var(--soc-text)}\
+.w89-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap}\
+.w89-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#cfd4dc;font-family:monospace}\
+.w89-pill{font-size:10px;font-weight:700;padding:2px 7px;border-radius:3px;font-family:monospace;border:1px solid transparent}\
+.w89-ok{background:rgba(0,204,68,.14);color:#2cff72;border-color:rgba(0,204,68,.38)}\
+.w89-warn{background:rgba(255,160,0,.15);color:#ffb32c;border-color:rgba(255,160,0,.4)}\
+.w89-err{background:rgba(255,68,68,.16);color:#ff6b6b;border-color:rgba(255,68,68,.45)}\
+.w89-muted{background:rgba(150,150,150,.12);color:#9aa0ab;border-color:rgba(150,150,150,.3)}\
+.w89-hart-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:6px}\
+.w89-hart{background:#111318;border:1px solid #262a33;border-radius:5px;padding:6px 7px;font-family:monospace;font-size:10px}\
+.w89-hart-trap{border-color:#ff4444;background:rgba(255,68,68,.12)}\
+.w89-kv{display:flex;justify-content:space-between;gap:8px;font-size:11px;font-family:monospace;padding:2px 0;border-bottom:1px dashed rgba(255,255,255,.06)}\
+.w89-kv:last-child{border-bottom:none}\
+.w89-k{color:var(--soc-muted)}\
+.w89-v{color:var(--soc-text);font-weight:600;text-align:right}\
+.w89-sub{font-size:10px;color:var(--soc-muted);font-family:monospace;margin-top:6px;line-height:1.45}\
+.w89-bar-bg{height:6px;background:#262a33;border-radius:3px;overflow:hidden;margin:6px 0}\
+.w89-bar-fill{height:100%;border-radius:3px;transition:width .3s}\
 ';
 
 function isDarkMode() {
@@ -566,7 +607,7 @@ function updateCompassSVG(cs, mode, ppe) {
 	sa('cp-lbl-east',     'fill',  cs.eastColor);
 
 	var tg = document.getElementById('cp-tacho');
-	if (tg) tg.innerHTML = buildTachoInner(ppe, cs, mode);
+	if (tg) setSvgContent(tg, buildTachoInner(ppe, cs, mode));
 
 	var ppeGlow = document.getElementById('cp-ppe-glow');
 	if (ppeGlow) {
@@ -675,7 +716,7 @@ function buildCpuNpuCompassSVG(cs, ppe, st) {
 
 function updateCpuNpuCompassSVG(cs, ppe, st) {
 	var tg = document.getElementById('cn-tacho');
-	if (tg) tg.innerHTML = buildCpuNpuTacho(cs, ppe, st);
+	if (tg) setSvgContent(tg, buildCpuNpuTacho(cs, ppe, st));
 }
 
 function buildWifiBandTacho(bandIdx, ws, qType, bndCount) {
@@ -777,9 +818,9 @@ function buildWifiBandSVG(bandIdx, ws, qType, ppe) {
 function updateWifiBandSVG(bandIdx, ws, qType, ppe) {
 	var tg       = document.getElementById('wifi-tacho-'+bandIdx);
 	var bndCount = (ppe && ppe.bnd && Array.isArray(ppe.bnd.band_bnd)) ? (ppe.bnd.band_bnd[bandIdx] || 0) : 0;
-	if (tg) tg.innerHTML = buildWifiBandTacho(bandIdx, ws, qType, bndCount);
+	if (tg) setSvgContent(tg, buildWifiBandTacho(bandIdx, ws, qType, bndCount));
 	var bw = document.getElementById('wifi-banana-wrap-'+bandIdx);
-	if (bw) bw.innerHTML = buildWifiFramesBanana(bandIdx, ws);
+	if (bw) setSvgContent(bw, buildWifiFramesBanana(bandIdx, ws));
 }
 
 function buildWifiFramesBanana(bandIdx, ws) {
@@ -853,9 +894,9 @@ function buildWifiTachoElements(wifi, ti, st, ppe) {
 		var txQ = getTxQueue(ti, b) || { type: fallbackType };
 		var svgWrap = E('div', { 'id': 'wifi-svg-wrap-'+b });
 		var bananaWrap = E('div', { 'id': 'wifi-banana-wrap-'+b });
-		bananaWrap.innerHTML = buildWifiFramesBanana(b, ws);
+		setSvgContent(bananaWrap, buildWifiFramesBanana(b, ws));
 		var gaugeWrap = E('div');
-		gaugeWrap.innerHTML = buildWifiBandSVG(b, ws, txQ.type, ppe);
+		setSvgContent(gaugeWrap, buildWifiBandSVG(b, ws, txQ.type, ppe));
 		svgWrap.appendChild(bananaWrap);
 		svgWrap.appendChild(gaugeWrap);
 		elems.push(svgWrap);
@@ -945,14 +986,14 @@ function buildEthPortSVG(port, txMbps, rxMbps, ppe) {
 
 function updateEthPortSVG(port, txMbps, rxMbps, ppe) {
 	var wrap = document.getElementById('eth-port-svg-' + port.iface);
-	if (wrap) wrap.innerHTML = buildEthPortSVG(port, txMbps, rxMbps, ppe);
+	if (wrap) setSvgContent(wrap, buildEthPortSVG(port, txMbps, rxMbps, ppe));
 }
 
 function buildEthGaugeRow(ethPorts, ppe) {
 	var wrap = E('div', { 'class': 'eth-gauge-wrap', 'id': 'eth-gauge-wrap' });
 	ethPorts.forEach(function(p) {
 		var div = E('div', { 'id': 'eth-port-svg-' + p.iface, 'style': 'flex:1;min-width:140px' });
-		div.innerHTML = buildEthPortSVG(p, 0, 0, ppe);
+		setSvgContent(div, buildEthPortSVG(p, 0, 0, ppe));
 		wrap.appendChild(div);
 	});
 	return wrap;
@@ -994,11 +1035,12 @@ function renderCompassCards(cs, jitter, wan, bridge, mode) {
 
 	var hb = cs.hwBuf || {};
 	var tokSuffix  = hb.tokTotal > 0 ? ' | Tok: '+hb.tokUsed+'/'+hb.tokTotal : '';
-	var southVal   = hb.activeDrop ? 'DROPPING' : 'HEALTHY';
-	var southColor = hb.color || '#00cc44';
+	var pleSuffix  = hb.pleFree > 0 ? ' | PLE: '+hb.pleFree+(hb.pleFree < 128 ? ' '+_('LOW') : '') : '';
+	var southVal   = hb.activeDrop ? _('DROPPING') : ((hb.pleFree > 0 && hb.pleFree < 32) ? _('PLE CRIT') : ((hb.pleFree > 0 && hb.pleFree < 128) ? _('PLE LOW') : _('HEALTHY')));
+	var southColor = hb.activeDrop ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 32) ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 128) ? '#ffa000' : (hb.color || '#00cc44')));
 	var southSub   = hb.feSupported
-		? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix
-		: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix+' | FE: N/A';
+		? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix+pleSuffix
+		: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix+pleSuffix+' | FE: N/A';
 
 	var latVal   = cs.latMs > 0 ? cs.latMs.toFixed(1)+'ms' : (jitter.available===false ? 'N/A' : '---');
 	var latColor = cs.latColor;
@@ -1078,12 +1120,369 @@ function updateCompassCards(cs, jitter, wan, bridge, mode) {
 
 	var hb = cs.hwBuf || {};
 	var tokSuffix2 = hb.tokTotal > 0 ? ' | Tok: '+hb.tokUsed+'/'+hb.tokTotal : '';
+	var pleSuffix2 = hb.pleFree > 0 ? ' | PLE: '+hb.pleFree+(hb.pleFree < 128 ? ' '+_('LOW') : '') : '';
 	setCard(divs[3],
-		hb.activeDrop?'DROPPING':'HEALTHY',
-		hb.color||'#00cc44',
+		hb.activeDrop ? _('DROPPING') : ((hb.pleFree > 0 && hb.pleFree < 32) ? _('PLE CRIT') : ((hb.pleFree > 0 && hb.pleFree < 128) ? _('PLE LOW') : _('HEALTHY'))),
+		hb.activeDrop ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 32) ? '#ff4444' : ((hb.pleFree > 0 && hb.pleFree < 128) ? '#ffa000' : (hb.color||'#00cc44'))),
 		hb.feSupported
-			? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix2
-			: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix2+' | FE: N/A');
+			? 'PSE Δ: '+hb.pseDelta+' CDM Δ: '+hb.cdmHwfDelta+' | PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix2+pleSuffix2
+			: 'PPE: '+hb.ppePct+'% BND ('+hb.ppeBound+'/'+hb.ppeTotal+')'+tokSuffix2+pleSuffix2+' | FE: N/A');
+}
+
+// ---- Wave 8/9 Deep Telemetry & Pure AP (Dumb AP) Control ----
+
+function w89Kv(k, v, color) {
+	var vAttrs = color ? { 'class': 'w89-v', 'style': 'color:' + color } : { 'class': 'w89-v' };
+	return E('div', { 'class': 'w89-kv' }, [
+		E('span', { 'class': 'w89-k' }, [ k ]),
+		E('span', vAttrs, [ String(v == null ? '—' : v) ])
+	]);
+}
+
+function renderNpuHartsCard(nh) {
+	nh = nh || {};
+	var ndbg = nh.ndbg || {};
+	var sh = nh.selfheal || {};
+	var em = nh.emlsr || {};
+	var tel = nh.telemetry || {};
+
+	var pillText = _('UNAVAILABLE'), pillCls = 'w89-pill w89-muted';
+	if (ndbg.available) {
+		if (ndbg.total_traps > 0 || (sh.stall_mask || 0) > 0) {
+			pillText = _('TRAP/STALL');
+			pillCls = 'w89-pill w89-err';
+		} else if ((sh.bypass_mask || 0) > 0) {
+			pillText = _('BYPASS') + ' 0x' + (sh.bypass_mask || 0).toString(16);
+			pillCls = 'w89-pill w89-warn';
+		} else {
+			pillText = ndbg.version || _('ONLINE');
+			pillCls = 'w89-pill w89-ok';
+		}
+	}
+
+	var now = Date.now() / 1000;
+	var dt = (_prevHartTs > 0 && now > _prevHartTs) ? (now - _prevHartTs) : 0;
+	var harts = Array.isArray(ndbg.harts) ? ndbg.harts : [];
+	var tiles = [];
+	for (var i = 0; i < harts.length; i++) {
+		var h = harts[i];
+		var prevB = _prevHartBeats[h.id];
+		var rateStr = '';
+		if (dt > 0 && prevB != null && h.beat >= prevB) {
+			var r = Math.round((h.beat - prevB) / dt);
+			rateStr = '+' + fmtK(r) + '/s';
+		} else {
+			rateStr = fmtK(h.beat);
+		}
+		_prevHartBeats[h.id] = h.beat;
+		var hasTrap = (h.traps || 0) > 0 || h.trap_unstable;
+		var trapTip = hasTrap
+			? ('mcause=' + (h.mcause || '0x0') + ' mepc=' + (h.mepc || '0x0') + ' mtval=' + (h.mtval || '0x0') + ' ra=' + (h.ra || '0x0') + ' sp=' + (h.sp || '0x0'))
+			: '';
+		var tileKids = [
+			E('div', { 'style': 'display:flex;justify-content:space-between;font-weight:700;color:' + (hasTrap ? '#ff6b6b' : '#00c8ff') }, [
+				E('span', {}, [ 'H' + h.id + ' ' + (h.loop || '----') ]),
+				E('span', { 'style': 'color:' + (hasTrap ? '#ff6b6b' : '#2cff72') }, [ hasTrap ? ('T:' + h.traps) : rateStr ])
+			]),
+			E('div', { 'style': 'color:#8a909b;font-size:9px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis' }, [ h.role || '' ]),
+			E('div', { 'style': 'color:#7a808b;font-size:9px;margin-top:1px' }, [
+				'ISR:' + fmtK(h.isr) + ' M:' + fmtK(h.mails)
+			])
+		];
+		if (hasTrap) {
+			tileKids.push(E('div', { 'style': 'color:#ff8080;font-size:8px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis' }, [
+				'mc:' + (h.mcause || '0x0') + ' pc:' + (h.mepc || '0x0')
+			]));
+		}
+		tiles.push(E('div', { 'class': 'w89-hart' + (hasTrap ? ' w89-hart-trap' : ''), 'title': trapTip }, tileKids));
+	}
+	if (harts.length > 0) _prevHartTs = now;
+
+	var body = [];
+	if (tiles.length > 0) {
+		body.push(E('div', { 'class': 'w89-hart-grid' }, tiles));
+	} else {
+		body.push(E('div', { 'class': 'w89-sub' }, [ _('ZeroOS-NPU-rs debugfs (ndbg) not present on this firmware.') ]));
+	}
+
+	body.push(E('div', { 'style': 'margin-top:8px' }, [
+		w89Kv(_('W3 Self-Heal'), sh.w3_present ? ('wd=' + fmtK(sh.wd_beat) + ' bypass=0x' + (sh.bypass_mask || 0).toString(16) + ' stall=0x' + (sh.stall_mask || 0).toString(16)) : _('N/A')),
+		w89Kv(_('eMLSR Armed / Entries'), em.available ? (em.armed + ' / ' + em.entries + ' (' + _('slots') + ' ' + em.slots + ')') : _('N/A')),
+		w89Kv(_('TLM RX / TX / Lost'), tel.available ? (fmtK(tel.rx) + ' / ' + fmtK(tel.tx) + ' / ' + fmtK(tel.lost_total)) : _('N/A'), (tel.lost_total || 0) > 0 ? '#ffb32c' : null),
+		w89Kv(_('NDBG SRAM / TDMA Full'), ndbg.available ? (fmtK(ndbg.sram_used) + 'B (' + ndbg.sram_allocs + ') / ' + ndbg.tdma_tx_full) : _('N/A'))
+	]));
+
+	return E('div', { 'class': 'w89-card' }, [
+		E('div', { 'class': 'w89-hdr' }, [
+			E('span', { 'class': 'w89-title' }, [ _('ZeroOS-NPU-rs 8-Hart Matrix') ]),
+			E('span', { 'class': pillCls }, [ pillText ])
+		])
+	].concat(body));
+}
+
+function renderAiQosCard(aq) {
+	aq = aq || {};
+	var cfg = aq.config || {};
+	var rt = aq.runtime || {};
+	var pg = aq.ppe_genl || {};
+	var bm = rt.bpf_metrics || {};
+
+	var st = rt.state || 'not_running';
+	var pillCls = 'w89-pill w89-muted', pillText = _('NOT RUNNING');
+	if (st === 'running') { pillCls = 'w89-pill w89-ok'; pillText = _('RUNNING') + ' (' + (cfg.mode || 'fused') + ')'; }
+	else if (st === 'dry_run') { pillCls = 'w89-pill w89-warn'; pillText = _('DRY-RUN'); }
+	else if (st === 'stale') { pillCls = 'w89-pill w89-warn'; pillText = _('STALE') + ' (' + (rt.age_sec || 0) + 's)'; }
+	else if (st === 'stopped') { pillCls = 'w89-pill w89-muted'; pillText = _('STOPPED'); }
+
+	var bindParams = (pg.ppe_bind_rate != null)
+		? (pg.ppe_bind_rate + ' pps | TCP ' + (pg.ppe_bnd_age_tcp || 0) + 's / UDP ' + (pg.ppe_bnd_age_udp || 0) + 's')
+		: _('N/A');
+
+	var rwOk = (pg.reweight_ok || 0) + (pg.reweight_pending_ok || 0);
+	var rwTot = rwOk + (pg.reweight_miss || 0) + (pg.reweight_err || 0);
+	var rwRate = rwTot > 0 ? (' (' + (rwOk * 100 / rwTot).toFixed(1) + '%)') : '';
+
+	return E('div', { 'class': 'w89-card' }, [
+		E('div', { 'class': 'w89-hdr' }, [
+			E('span', { 'class': 'w89-title' }, [ _('xr-ai-qos & PPE Genl') ]),
+			E('span', { 'class': pillCls }, [ pillText ])
+		]),
+		w89Kv(_('Active / Isolated Hosts'), (rt.active_hosts || 0) + ' / ' + (rt.isolated_hosts || 0), (rt.isolated_hosts || 0) > 0 ? '#ffb32c' : null),
+		w89Kv(_('AQM Congested / MIB13'), (rt.aqm_congested ? _('YES') : _('NO')) + ' / ' + (rt.mib13 || '0x0'), rt.aqm_congested ? '#ff6b6b' : '#2cff72'),
+		w89Kv(_('BPF Seen / Class / DSCP'), fmtK(bm.pkts_seen) + ' / ' + fmtK(bm.classified) + ' / ' + fmtK(bm.dscp_rewrites)),
+		w89Kv(_('PPE Genl Reweight (ok/pend/miss/err)'), (pg.reweight_ok || 0) + '/' + (pg.reweight_pending_ok || 0) + '/' + (pg.reweight_miss || 0) + '/' + (pg.reweight_err || 0) + rwRate, (pg.reweight_err || 0) > 0 ? '#ff6b6b' : null),
+		w89Kv(_('PPE Host Migrate (ok/skip)'), (pg.migrate_host_ok || 0) + ' / ' + (pg.migrate_host_skipped || 0)),
+		w89Kv(_('PPE Bind Rate & Aging'), bindParams)
+	]);
+}
+
+function renderSoeIpsecCard(soe) {
+	soe = soe || {};
+	var xf = soe.xfrm_stats || {};
+	var pillCls = 'w89-pill w89-muted', pillText = _('IDLE');
+	if (soe.tunnel_active) {
+		pillCls = (xf.total_errors || 0) > 0 ? 'w89-pill w89-warn' : 'w89-pill w89-ok';
+		pillText = _('TUNNEL ACTIVE');
+	} else if (soe.hw_present) {
+		pillCls = 'w89-pill w89-ok';
+		pillText = _('HW READY (IDLE)');
+	}
+
+	return E('div', { 'class': 'w89-card' }, [
+		E('div', { 'class': 'w89-hdr' }, [
+			E('span', { 'class': 'w89-title' }, [ _('SOE IPsec Offload') ]),
+			E('span', { 'class': pillCls }, [ pillText ])
+		]),
+		w89Kv(_('SOE Hardware Engine'), soe.hw_present ? _('Detected (AN7581 SOE)') : _('Not detected')),
+		w89Kv(_('Tunnel Device'), soe.tunnel_active ? (soe.dev || '—') : _('No active SA')),
+		w89Kv(_('Endpoints'), soe.tunnel_active ? ((soe.local || '?') + ' ↔ ' + (soe.remote || '?')) : '—'),
+		w89Kv(_('SPI Out / In'), soe.tunnel_active ? ((soe.spi_out || '—') + ' / ' + (soe.spi_in || '—')) : '—'),
+		w89Kv(_('XFRM Errors (In / Out / Total)'), xf.available ? ((xf.in_errors || 0) + ' / ' + (xf.out_errors || 0) + ' / ' + (xf.total_errors || 0)) : _('N/A'), (xf.total_errors || 0) > 0 ? '#ff6b6b' : '#2cff72'),
+		w89Kv(_('XFRM NoState / SeqErr'), xf.available ? (((xf.in_no_states || 0) + (xf.out_no_states || 0)) + ' / ' + ((xf.in_state_seq_err || 0) + (xf.out_state_seq_err || 0))) : _('N/A'))
+	]);
+}
+
+function renderPleTokenCard(ti) {
+	ti = ti || {};
+	var pleFree = Number(ti.ple_free) || 0;
+	var hifUsed = Number(ti.hif_used) || 0;
+	var hifRes = Number(ti.hif_reserved) || 0;
+	var tokUsed = Number(ti.tokens_used) || 0;
+	var tokTotal = Number(ti.tokens_total) || 0;
+	var wedTok = Number(ti.wed_token_count) || 0;
+
+	var pillCls = 'w89-pill w89-muted', pillText = _('N/A');
+	var barCol = '#2cff72';
+	if (ti.ple_available || pleFree > 0) {
+		if (pleFree > 0 && pleFree < 32) { pillCls = 'w89-pill w89-err'; pillText = _('PLE CRITICAL'); barCol = '#ff4444'; }
+		else if (pleFree > 0 && pleFree < 128) { pillCls = 'w89-pill w89-warn'; pillText = _('PLE LOW'); barCol = '#ffb32c'; }
+		else { pillCls = 'w89-pill w89-ok'; pillText = _('PLE HEALTHY'); }
+	}
+	var tokPct = tokTotal > 0 ? Math.min(100, Math.round(tokUsed * 100 / tokTotal)) : 0;
+	var txq = Array.isArray(ti.tx_queues) ? ti.tx_queues : [];
+	var qSummary = txq.length > 0
+		? txq.map(function(q) { return 'B' + q.band + ':' + String(q.type || '?').toUpperCase() + '(' + (q.queued || 0) + '/' + (q.ndesc || 0) + ')'; }).join(' ')
+		: _('N/A');
+
+	return E('div', { 'class': 'w89-card' }, [
+		E('div', { 'class': 'w89-hdr' }, [
+			E('span', { 'class': 'w89-title' }, [ _('MT7996 PLE & Token Watermark') ]),
+			E('span', { 'class': pillCls }, [ pillText ])
+		]),
+		w89Kv(_('PLE Free Pages'), pleFree > 0 ? (pleFree + ' ' + _('pages')) : _('N/A'), barCol),
+		w89Kv(_('HIF Used / Reserved'), (hifRes > 0 || hifUsed > 0) ? (hifUsed + ' / ' + hifRes) : _('N/A')),
+		w89Kv(_('Token Pool Used / Total'), tokTotal > 0 ? (tokUsed + ' / ' + tokTotal + ' (' + tokPct + '%)') : _('N/A')),
+		E('div', { 'class': 'w89-bar-bg' }, [
+			E('div', { 'class': 'w89-bar-fill', 'style': 'width:' + tokPct + '%;background:' + (tokPct > 85 ? '#ff4444' : (tokPct > 65 ? '#ffb32c' : '#00c8ff')) })
+		]),
+		w89Kv(_('WED Tokens / NPU Offload'), wedTok + ' / ' + (ti.npu_offload_active ? _('ACTIVE') : _('OFF'))),
+		w89Kv(_('Per-Band TX Queues'), qSummary)
+	]);
+}
+
+function renderWave89Section(snap) {
+	snap = snap || {};
+	return E('div', { 'class': 'w89-grid', 'id': 'wave89-telemetry-grid' }, [
+		renderNpuHartsCard(snap.npu_harts),
+		renderAiQosCard(snap.ai_qos),
+		renderSoeIpsecCard(snap.soe_ipsec),
+		renderPleTokenCard(snap.token_info)
+	]);
+}
+
+function updateWave89Section(snap) {
+	var cur = document.getElementById('wave89-telemetry-grid');
+	if (cur && cur.parentNode) {
+		cur.parentNode.replaceChild(renderWave89Section(snap), cur);
+	}
+}
+
+function openApRollbackModal(res) {
+	var rem = res.rollback_sec || 90;
+	var timerId = null;
+	var countdownEl = E('strong', { 'style': 'color:#ffb32c;font-family:monospace' }, [ rem + 's' ]);
+	var newUrl = res.target_ip ? ('http://' + res.target_ip + '/cgi-bin/luci') : '';
+
+	function stopTimer() {
+		if (timerId) { clearInterval(timerId); timerId = null; }
+	}
+
+	timerId = setInterval(function() {
+		rem--;
+		if (rem <= 0) {
+			stopTimer();
+			countdownEl.textContent = '0s (' + _('auto-reverting...') + ')';
+			callRevertApMode().finally(function() { ui.hideModal(); });
+		} else {
+			countdownEl.textContent = rem + 's';
+		}
+	}, 1000);
+
+	var nodes = [
+		E('p', {}, [
+			_('Pure AP mode has been applied. Confirm connectivity within '),
+			countdownEl,
+			_(' or the router will automatically revert to the saved Router-mode backup.')
+		])
+	];
+	if (newUrl) {
+		nodes.push(E('p', { 'style': 'font-family:monospace' }, [
+			_('New management URL: '),
+			E('a', { 'href': newUrl, 'target': '_blank', 'rel': 'noopener' }, [ newUrl ])
+		]));
+	}
+	nodes.push(E('div', { 'class': 'right', 'style': 'margin-top:14px;display:flex;gap:8px;justify-content:flex-end' }, [
+		E('button', {
+			'class': 'btn cbi-button-negative',
+			'click': function() {
+				stopTimer();
+				callRevertApMode().then(function() {
+					ui.hideModal();
+					ui.addNotification(null, E('p', _('Reverted to Router mode.')), 'info');
+				});
+			}
+		}, [ _('Revert Now') ]),
+		E('button', {
+			'class': 'btn cbi-button-positive',
+			'click': function() {
+				stopTimer();
+				callConfirmApMode().then(function() {
+					ui.hideModal();
+					ui.addNotification(null, E('p', _('Pure AP mode confirmed and saved.')), 'info');
+				});
+			}
+		}, [ _('Confirm Keep Pure AP') ])
+	]));
+	ui.showModal(_('Confirm Pure AP Mode'), nodes);
+}
+
+function openApModeWizard(apState) {
+	apState = apState || {};
+	var isAp = (apState.current_mode === 'ap' && apState.dhcp_lan_ignore);
+	if (isAp) {
+		ui.showModal(_('Restore Router Mode'), [
+			E('p', {}, [ _('Restore saved Router-mode UCI configuration (re-enables LAN DHCP, WAN interface, and original br-lan ports)?') ]),
+			E('div', { 'class': 'right', 'style': 'margin-top:12px;display:flex;gap:8px;justify-content:flex-end' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('Cancel') ]),
+				E('button', {
+					'class': 'btn cbi-button-action',
+					'click': function() {
+						callApplyApMode('router', 'static', '', '', '', '', 0).then(function(res) {
+							ui.hideModal();
+							if (res && res.error)
+								ui.addNotification(null, E('p', res.error), 'error');
+							else
+								ui.addNotification(null, E('p', _('Router mode restored. Reconnect if IP changed.')), 'info');
+						});
+					}
+				}, [ _('Restore Router Mode') ])
+			])
+		]);
+		return;
+	}
+
+	var protoSel = E('select', { 'class': 'cbi-input-select' }, [
+		E('option', { 'value': 'static', 'selected': 'selected' }, [ _('Static IPv4 (Recommended)') ]),
+		E('option', { 'value': 'dhcp' }, [ _('DHCP Client (Upstream Router)') ])
+	]);
+	var ipIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': apState.lan_ipaddr || '192.168.1.2', 'placeholder': '192.168.1.2' });
+	var maskIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': apState.lan_netmask || '255.255.255.0' });
+	var gwIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': apState.lan_gateway || '192.168.1.1', 'placeholder': '192.168.1.1' });
+	var dnsIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': apState.lan_dns || '192.168.1.1', 'placeholder': '192.168.1.1' });
+	var mergeChk = E('input', { 'type': 'checkbox', 'checked': 'checked' });
+	var staticBox = E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;margin-top:8px' }, [
+		E('label', {}, [ _('LAN IPv4: '), ipIn ]),
+		E('label', {}, [ _('Netmask: '), maskIn ]),
+		E('label', {}, [ _('Gateway: '), gwIn ]),
+		E('label', {}, [ _('DNS: '), dnsIn ])
+	]);
+	protoSel.addEventListener('change', function() {
+		staticBox.style.display = (protoSel.value === 'static') ? 'flex' : 'none';
+	});
+
+	var warns = Array.isArray(apState.warnings) ? apState.warnings : [];
+	var warnNodes = warns.length > 0
+		? [ E('div', { 'class': 'alert-item alert-warning' }, [ _('Topology warnings detected: ') + warns.join(', ') + '. ' + _('Backup will be saved before applying.') ]) ]
+		: [];
+
+	var body = warnNodes.concat([
+		E('p', {}, [ _('Switching to Pure AP (Dumb AP) disables LAN DHCP/RA, disables WAN routing, backs up current Router config to /etc/flowsense/router-mode.backup.json, and starts a 90-second auto-rollback safety window.') ]),
+		E('label', {}, [ _('Management Address Mode: '), protoSel ]),
+		staticBox,
+		E('label', { 'style': 'display:flex;align-items:center;gap:6px;margin-top:8px' }, [ mergeChk, _('Bridge WAN port into br-lan (all ports act as LAN)') ]),
+		E('div', { 'class': 'right', 'style': 'margin-top:14px;display:flex;gap:8px;justify-content:flex-end' }, [
+			E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('Cancel') ]),
+			E('button', {
+				'class': 'btn cbi-button-action',
+				'click': function() {
+					callApplyApMode(
+						'ap', protoSel.value, ipIn.value, maskIn.value, gwIn.value, dnsIn.value, mergeChk.checked ? 1 : 0
+					).then(function(res) {
+						ui.hideModal();
+						if (res && res.error) {
+							ui.addNotification(null, E('p', res.error), 'error');
+						} else {
+							openApRollbackModal(res || {});
+						}
+					});
+				}
+			}, [ _('Apply Pure AP Mode') ])
+		])
+	]);
+	ui.showModal(_('Switch to Pure AP (Dumb AP) Mode'), body);
+}
+
+function renderApModeControl(apState) {
+	apState = apState || {};
+	var isAp = (apState.current_mode === 'ap' && apState.dhcp_lan_ignore);
+	return E('div', { 'id': 'ap-mode-control', 'style': 'display:inline-flex;align-items:center;gap:8px' }, [
+		E('span', { 'class': 'mode-badge ' + (isAp ? 'mode-ap' : 'mode-router') }, [ isAp ? _('PURE AP') : _('ROUTER') ]),
+		E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button-neutral',
+			'click': function() { openApModeWizard(apState); }
+		}, [ isAp ? _('Restore Router Mode...') : _('Pure AP Mode...') ])
+	]);
 }
 
 return view.extend({
@@ -1105,10 +1504,10 @@ return view.extend({
 		var cs = compassState(bypass, hwBuf, jitter, wan, wifi, mode);
 
 		var compassSvgWrap = E('div', { 'class': 'compass-svg-wrap', 'id': 'compass-svg-wrap' });
-		compassSvgWrap.innerHTML = buildCompassSVG(cs, mode, ppe);
+		setSvgContent(compassSvgWrap, buildCompassSVG(cs, mode, ppe));
 
 		var cnWrap = E('div', { 'id': 'cpu-npu-svg-wrap', 'style': 'flex-shrink:0' });
-		cnWrap.innerHTML = buildCpuNpuCompassSVG(cs, ppe, st);
+		setSvgContent(cnWrap, buildCpuNpuCompassSVG(cs, ppe, st));
 
 		var view = E('div',{'class':'cbi-map'},[
 			E('h2',{},[ _('Airoha FlowSense') ]),
@@ -1121,17 +1520,21 @@ return view.extend({
 				renderCompassCards(cs, jitter, wan, bridge, mode),
 				buildEthGaugeRow((eth && Array.isArray(eth.ports)) ? eth.ports : [], ppe),
 				renderModeBanner(dm),
-				E('div',{'style':'display:flex;align-items:center;justify-content:space-evenly;margin-top:10px;flex-wrap:wrap;width:100%'},[
+				E('div',{'style':'display:flex;align-items:center;justify-content:space-evenly;margin-top:10px;flex-wrap:wrap;gap:12px;width:100%'},[
 					E('label',{'style':'display:flex;align-items:center;gap:6px;font-size:13px'},[
 						E('span',{'id':'flow-offload-badge','class':'offload-badge '+(flo.enabled?'offload-on':'offload-off')},[ _('HW Flow Offload') ]),
 						renderFlowOffloadSelect(flo.enabled)
-					])
+					]),
+					renderApModeControl(snap.ap_mode)
 				]),
+				renderWave89Section(snap),
 				E('div',{'style':'margin-top:12px'}, renderPpeTerminal(ppe))
 			]),
 		]);
 
 		poll.add(L.bind(function() {
+			if (typeof document !== 'undefined' && document.hidden)
+				return Promise.resolve();
 			return callGetSnapshot().then(L.bind(function(d) {
 				injectCSS();
 				d = d || {};
@@ -1165,6 +1568,11 @@ return view.extend({
 				if (flb) flb.className = 'offload-badge ' + (flo.enabled ? 'offload-on' : 'offload-off');
 				var fls = document.getElementById('flow-offload-select');
 				if (fls && !fls.matches(':focus')) fls.value = (flo.enabled ? '1' : '0');
+
+				var apc = document.getElementById('ap-mode-control');
+				if (apc && apc.parentNode)
+					apc.parentNode.replaceChild(renderApModeControl(d.ap_mode), apc);
+				updateWave89Section(d);
 
 				var ethPorts = (eth && Array.isArray(eth.ports)) ? eth.ports : [];
 				var now = Date.now() / 1000;
