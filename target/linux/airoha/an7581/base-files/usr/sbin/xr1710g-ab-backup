@@ -11,10 +11,32 @@ SYS_UBI="${XR_SYS_UBI:-/sys/class/ubi/ubi0}"
 SYS_MTD="${XR_SYS_MTD:-/sys/class/mtd}"
 DEV_ROOT="${XR_DEV_ROOT:-/dev}"
 MIN_FREE_BYTES="${XR_AB_MIN_FREE_BYTES:-$((32 * 1024 * 1024))}"
+LOCK_FILE="${XR_AB_LOCK_FILE:-/var/lock/xr1710g-ab-backup.lock}"
+LOCK_RETRIES="${XR_AB_LOCK_RETRIES:-15}"
+LOCK_SLEEP="${XR_AB_LOCK_SLEEP:-1}"
+BOOTLIMIT_DEFAULT="${XR_AB_BOOTLIMIT:-3}"
+ALTBOOTCMD_DEFAULT="${XR_AB_ALTBOOTCMD:-run boot_ab_fallback}"
 
 die() {
 	echo "xr1710g-ab-backup: ERROR: $*" >&2
 	exit 1
+}
+
+# BusyBox flock has no -w option; acquire exclusive lock with non-blocking flock -n
+# and a bounded retry loop to prevent races with concurrent snapshots/upgrades.
+acquire_lock() {
+	local lock_dir attempt=0
+	command -v flock >/dev/null 2>&1 || die "flock not found"
+	lock_dir="$(dirname "$LOCK_FILE")"
+	mkdir -p "$lock_dir"
+	exec 9>"$LOCK_FILE"
+	while ! flock -n 9; do
+		attempt=$((attempt + 1))
+		if [ "$attempt" -ge "$LOCK_RETRIES" ]; then
+			die "another xr1710g-ab-backup operation is in progress (lock: $LOCK_FILE)"
+		fi
+		sleep "$LOCK_SLEEP"
+	done
 }
 
 check_board_and_ubi() {
@@ -38,24 +60,156 @@ find_vol_dev() {
 	return 1
 }
 
+# Reserved capacity in bytes of a UBI volume sysfs directory.
+# Linux UBI sysfs exposes `reserved_ebs` (eraseblocks) and `usable_eb_size`
+# (data bytes per LEB); there is no `reserved_bytes` attribute.
+vol_reserved_bytes() {
+	local vdir="$1" ebs ebsz
+
+	ebs="$(cat "$vdir/reserved_ebs" 2>/dev/null || echo 0)"
+	ebsz="$(cat "$vdir/usable_eb_size" 2>/dev/null || cat "$vdir/eraseblock_size" 2>/dev/null || echo 0)"
+	case "$ebs" in ''|*[!0-9]*) ebs=0 ;; esac
+	case "$ebsz" in ''|*[!0-9]*) ebsz=0 ;; esac
+	echo $((ebs * ebsz))
+}
+
+vol_data_bytes() {
+	local vdir="$1" val
+	val="$(cat "$vdir/data_bytes" 2>/dev/null || echo 0)"
+	case "$val" in ''|*[!0-9]*) val=0 ;; esac
+	echo "$val"
+}
+
+# Validate that a UBI volume has non-zero data_bytes, starts with FIT FDT magic
+# 0xd00dfeed, and is not truncated below its FDT totalsize header field.
+verify_fit_volume() {
+	local vol_name="$1" vol_dev="$2"
+	local vdir dbytes hdr_hex magic fit_total
+
+	vdir="$SYS_UBI/$(basename "$vol_dev")"
+	[ -d "$vdir" ] || {
+		echo "xr1710g-ab-backup: volume '$vol_name' sysfs dir missing ($vdir)" >&2
+		return 1
+	}
+	dbytes="$(vol_data_bytes "$vdir")"
+	if [ "$dbytes" -lt 16 ]; then
+		echo "xr1710g-ab-backup: volume '$vol_name' has invalid data_bytes=$dbytes (< 16)" >&2
+		return 1
+	fi
+
+	if command -v hexdump >/dev/null 2>&1; then
+		hdr_hex="$(dd if="$vol_dev" bs=4096 count=1 2>/dev/null | hexdump -v -n 8 -e '8/1 "%02x"' 2>/dev/null | tr -d ' \n')"
+	elif command -v od >/dev/null 2>&1; then
+		hdr_hex="$(dd if="$vol_dev" bs=4096 count=1 2>/dev/null | od -An -tx1 -N8 2>/dev/null | tr -d ' \n')"
+	else
+		echo "xr1710g-ab-backup: neither hexdump nor od found for FIT magic verification" >&2
+		return 1
+	fi
+
+	hdr_hex="$(printf '%s' "$hdr_hex" | tr 'A-F' 'a-f')"
+	magic="$(printf '%s' "$hdr_hex" | cut -c1-8)"
+	if [ "$magic" != "d00dfeed" ]; then
+		echo "xr1710g-ab-backup: volume '$vol_name' ($vol_dev) bad FIT magic '${magic:-empty}' (expected d00dfeed)" >&2
+		return 1
+	fi
+
+	fit_total="$(printf '%s' "$hdr_hex" | cut -c9-16)"
+	if [ "${#fit_total}" -ne 8 ]; then
+		echo "xr1710g-ab-backup: volume '$vol_name' ($vol_dev) truncated FIT header" >&2
+		return 1
+	fi
+	fit_total=$((0x$fit_total))
+	if [ "$fit_total" -le 0 ] || [ "$dbytes" -lt "$fit_total" ]; then
+		echo "xr1710g-ab-backup: volume '$vol_name' truncated (data_bytes=$dbytes < fdt_totalsize=$fit_total)" >&2
+		return 1
+	fi
+
+	return 0
+}
+
+hash_vol_bytes() {
+	local vol_dev="$1" nbytes="$2"
+	dd if="$vol_dev" bs=65536 2>/dev/null | head -c "$nbytes" | sha256sum | awk '{print $1}'
+}
+
 cmd_status() {
-	local slot cnt lim upg fit_dev bak_dev
+	local slot cnt lim upg alt fit_dev bak_dev
 	check_board_and_ubi
 	slot="$(fw_printenv -n ab_slot 2>/dev/null || echo fit)"
 	cnt="$(fw_printenv -n bootcount 2>/dev/null || echo 0)"
-	lim="$(fw_printenv -n bootlimit 2>/dev/null || echo 3)"
+	lim="$(fw_printenv -n bootlimit 2>/dev/null || echo "$BOOTLIMIT_DEFAULT")"
 	upg="$(fw_printenv -n upgrade_available 2>/dev/null || echo 0)"
+	alt="$(fw_printenv -n altbootcmd 2>/dev/null || echo "$ALTBOOTCMD_DEFAULT")"
 	fit_dev="$(find_vol_dev fit || echo absent)"
 	bak_dev="$(find_vol_dev fit_backup || echo absent)"
 	echo "ab_slot=$slot"
 	echo "bootcount=$cnt"
 	echo "bootlimit=$lim"
 	echo "upgrade_available=$upg"
+	echo "altbootcmd=$alt"
 	echo "vol_fit=$fit_dev"
 	echo "vol_fit_backup=$bak_dev"
 }
 
-cmd_snapshot() {
+# Atomic replacement helper used only when in-place ubirsvol is unavailable or fails.
+# Never deletes the existing fit_backup before fit_backup_new is written and verified.
+atomic_replace_backup() {
+	local fit_dev="$1" fit_bytes="$2" avail_bytes="$3"
+	local tmp_dev tmp_hash_a tmp_hash_b
+
+	command -v ubirename >/dev/null 2>&1 || \
+		die "in-place ubirsvol unavailable/failed and ubirename not found; keeping existing fit_backup intact"
+
+	if [ $((avail_bytes - fit_bytes)) -lt "$MIN_FREE_BYTES" ]; then
+		die "insufficient free UBI space for atomic replacement (${avail_bytes} free; need ${fit_bytes} + ${MIN_FREE_BYTES}); keeping existing fit_backup intact"
+	fi
+
+	if find_vol_dev fit_backup_new >/dev/null 2>&1; then
+		command -v ubirmvol >/dev/null 2>&1 || die "stale fit_backup_new exists and ubirmvol not found"
+		ubirmvol "$UBI_DEV" -N fit_backup_new
+	fi
+	if find_vol_dev fit_backup >/dev/null 2>&1 && find_vol_dev fit_backup_old >/dev/null 2>&1; then
+		if command -v ubirmvol >/dev/null 2>&1; then
+			ubirmvol "$UBI_DEV" -N fit_backup_old >/dev/null 2>&1 || true
+		fi
+	fi
+
+	ubimkvol "$UBI_DEV" -N fit_backup_new -s "$fit_bytes" || \
+		die "failed to create temporary fit_backup_new; keeping existing fit_backup intact"
+	tmp_dev="$(find_vol_dev fit_backup_new)" || \
+		die "failed to locate newly created fit_backup_new; keeping existing fit_backup intact"
+
+	if ! ubiupdatevol "$tmp_dev" -s "$fit_bytes" - < "$fit_dev"; then
+		ubirmvol "$UBI_DEV" -N fit_backup_new >/dev/null 2>&1 || true
+		die "ubiupdatevol failed on fit_backup_new; keeping existing fit_backup intact"
+	fi
+
+	if ! verify_fit_volume fit_backup_new "$tmp_dev"; then
+		ubirmvol "$UBI_DEV" -N fit_backup_new >/dev/null 2>&1 || true
+		die "FIT verification failed on fit_backup_new; keeping existing fit_backup intact"
+	fi
+
+	tmp_hash_a="$(hash_vol_bytes "$fit_dev" "$fit_bytes")"
+	tmp_hash_b="$(hash_vol_bytes "$tmp_dev" "$fit_bytes")"
+	if [ "$tmp_hash_a" != "$tmp_hash_b" ]; then
+		ubirmvol "$UBI_DEV" -N fit_backup_new >/dev/null 2>&1 || true
+		die "sha256 mismatch on fit_backup_new ($tmp_hash_a != $tmp_hash_b); keeping existing fit_backup intact"
+	fi
+
+	if ! ubirename "$UBI_DEV" fit_backup fit_backup_old fit_backup_new fit_backup; then
+		ubirmvol "$UBI_DEV" -N fit_backup_new >/dev/null 2>&1 || true
+		die "atomic ubirename failed; keeping existing fit_backup intact"
+	fi
+
+	if command -v ubirmvol >/dev/null 2>&1 && find_vol_dev fit_backup_old >/dev/null 2>&1; then
+		ubirmvol "$UBI_DEV" -N fit_backup_old >/dev/null 2>&1 || true
+	fi
+
+	bak_dev="$(find_vol_dev fit_backup)" || die "failed to locate fit_backup after atomic rename"
+	echo "OK: atomically replaced fit_backup ($bak_dev, $fit_bytes bytes, sha256=$tmp_hash_a)"
+}
+
+do_snapshot() {
 	local fit_dev fit_sys fit_bytes leb_size avail_lebs avail_bytes
 	local bak_dev bak_sys bak_reserved needed_extra tmp_hash_a tmp_hash_b
 	check_board_and_ubi
@@ -64,8 +218,8 @@ cmd_snapshot() {
 
 	fit_dev="$(find_vol_dev fit)" || die "UBI volume 'fit' not found"
 	fit_sys="$SYS_UBI/$(basename "$fit_dev")"
-	fit_bytes="$(cat "$fit_sys/data_bytes")"
-	[ "$fit_bytes" -gt 0 ] || die "volume 'fit' has 0 data_bytes"
+	verify_fit_volume fit "$fit_dev" || die "refusing snapshot: source volume 'fit' failed FIT validation"
+	fit_bytes="$(vol_data_bytes "$fit_sys")"
 
 	leb_size="$(cat "$SYS_UBI/eraseblock_size")"
 	avail_lebs="$(cat "$SYS_UBI/avail_eraseblocks")"
@@ -80,53 +234,96 @@ cmd_snapshot() {
 		bak_dev="$(find_vol_dev fit_backup)" || die "failed to locate newly created fit_backup"
 	else
 		bak_sys="$SYS_UBI/$(basename "$bak_dev")"
-		bak_reserved="$(cat "$bak_sys/reserved_bytes")"
+		bak_reserved="$(vol_reserved_bytes "$bak_sys")"
 		if [ "$bak_reserved" -lt "$fit_bytes" ]; then
 			needed_extra=$((fit_bytes - bak_reserved))
 			if [ $((avail_bytes - needed_extra)) -lt "$MIN_FREE_BYTES" ]; then
-				die "insufficient free UBI space to grow fit_backup from ${bak_reserved} to ${fit_bytes} bytes (${avail_bytes} free; need extra ${needed_extra} + ${MIN_FREE_BYTES} reserve)"
+				die "insufficient free UBI space to grow fit_backup from ${bak_reserved} to ${fit_bytes} bytes (${avail_bytes} free; need extra ${needed_extra} + ${MIN_FREE_BYTES} reserve); keeping existing fit_backup intact"
 			fi
 			if command -v ubirsvol >/dev/null 2>&1 && ubirsvol "$UBI_DEV" -N fit_backup -s "$fit_bytes"; then
-				:
+				bak_reserved="$(vol_reserved_bytes "$bak_sys")"
+				if [ "$bak_reserved" -lt "$fit_bytes" ]; then
+					avail_lebs="$(cat "$SYS_UBI/avail_eraseblocks")"
+					avail_bytes=$((avail_lebs * leb_size))
+					atomic_replace_backup "$fit_dev" "$fit_bytes" "$avail_bytes"
+					return 0
+				fi
 			else
-				command -v ubirmvol >/dev/null 2>&1 || die "fit_backup reserved_bytes (${bak_reserved}) < fit_bytes (${fit_bytes}) and neither working ubirsvol nor ubirmvol is available"
-				ubirmvol "$UBI_DEV" -N fit_backup
-				ubimkvol "$UBI_DEV" -N fit_backup -s "$fit_bytes"
-				bak_dev="$(find_vol_dev fit_backup)" || die "failed to locate recreated fit_backup"
+				avail_lebs="$(cat "$SYS_UBI/avail_eraseblocks")"
+				avail_bytes=$((avail_lebs * leb_size))
+				atomic_replace_backup "$fit_dev" "$fit_bytes" "$avail_bytes"
+				return 0
 			fi
-			bak_sys="$SYS_UBI/$(basename "$bak_dev")"
-			bak_reserved="$(cat "$bak_sys/reserved_bytes")"
-			[ "$bak_reserved" -ge "$fit_bytes" ] || die "fit_backup reserved_bytes (${bak_reserved}) still < fit_bytes (${fit_bytes}) after resize"
 		fi
 	fi
 
 	ubiupdatevol "$bak_dev" -s "$fit_bytes" - < "$fit_dev"
-	tmp_hash_a="$(dd if="$fit_dev" bs=65536 2>/dev/null | head -c "$fit_bytes" | sha256sum | awk '{print $1}')"
-	tmp_hash_b="$(dd if="$bak_dev" bs=65536 2>/dev/null | head -c "$fit_bytes" | sha256sum | awk '{print $1}')"
+	verify_fit_volume fit_backup "$bak_dev" || die "FIT validation failed on fit_backup after snapshot"
+	tmp_hash_a="$(hash_vol_bytes "$fit_dev" "$fit_bytes")"
+	tmp_hash_b="$(hash_vol_bytes "$bak_dev" "$fit_bytes")"
 	[ "$tmp_hash_a" = "$tmp_hash_b" ] || die "sha256 mismatch after snapshot ($tmp_hash_a != $tmp_hash_b)"
 	echo "OK: snapshotted fit ($fit_bytes bytes, sha256=$tmp_hash_a) -> fit_backup ($bak_dev)"
 }
 
+cmd_snapshot() {
+	acquire_lock
+	do_snapshot
+}
+
 cmd_arm() {
+	local fit_dev bak_dev fit_bytes bak_bytes h_fit h_bak
+	acquire_lock
 	check_board_and_ubi
-	find_vol_dev fit_backup >/dev/null 2>&1 || die "fit_backup volume missing; run 'snapshot' first"
-	printf 'ab_slot fit\nbootcount 0\nupgrade_available 1\n' | fw_setenv -s -
-	echo "OK: armed bootcount rollback (bootlimit=3 -> fit_backup)"
+	bak_dev="$(find_vol_dev fit_backup)" || die "fit_backup volume missing; run 'snapshot' first"
+
+	fit_dev="$(find_vol_dev fit)" || die "refusing arm: UBI volume 'fit' not found"
+	verify_fit_volume fit "$fit_dev" || die "refusing arm: volume 'fit' failed FIT validation"
+	fit_bytes="$(vol_data_bytes "$SYS_UBI/$(basename "$fit_dev")")"
+	bak_bytes="$(vol_data_bytes "$SYS_UBI/$(basename "$bak_dev")")"
+	if ! verify_fit_volume fit_backup "$bak_dev" 2>/dev/null || [ "$bak_bytes" -ne "$fit_bytes" ]; then
+		echo "fit_backup invalid or size mismatch; refreshing snapshot"
+		do_snapshot
+		bak_dev="$(find_vol_dev fit_backup)" || die "fit_backup missing after snapshot"
+	else
+		h_fit="$(hash_vol_bytes "$fit_dev" "$fit_bytes")"
+		h_bak="$(hash_vol_bytes "$bak_dev" "$fit_bytes")"
+		if [ "$h_fit" != "$h_bak" ]; then
+			echo "fit_backup differs from fit; refreshing snapshot"
+			do_snapshot
+			bak_dev="$(find_vol_dev fit_backup)" || die "fit_backup missing after snapshot"
+		fi
+	fi
+
+	verify_fit_volume fit_backup "$bak_dev" || die "refusing arm: fit_backup failed FIT validation"
+	printf 'ab_slot fit\nbootcount 0\nbootlimit %s\nupgrade_available 1\naltbootcmd %s\n' \
+		"$BOOTLIMIT_DEFAULT" "$ALTBOOTCMD_DEFAULT" | fw_setenv -s -
+	echo "OK: armed bootcount rollback (bootlimit=${BOOTLIMIT_DEFAULT}, altbootcmd='${ALTBOOTCMD_DEFAULT}' -> fit_backup)"
 }
 
 cmd_reset_slot() {
+	local target_slot="${1:-fit}" target_dev
+	acquire_lock
 	check_board_and_ubi
-	printf 'ab_slot fit\nbootcount 0\nupgrade_available 0\n' | fw_setenv -s -
-	echo "OK: reset ab_slot=fit bootcount=0 upgrade_available=0"
+	case "$target_slot" in
+	fit|fit_backup) ;;
+	*) die "invalid target slot '$target_slot' (expected 'fit' or 'fit_backup')" ;;
+	esac
+
+	target_dev="$(find_vol_dev "$target_slot")" || die "target UBI volume '$target_slot' not found"
+	verify_fit_volume "$target_slot" "$target_dev" || \
+		die "refusing reset-slot: target volume '$target_slot' ($target_dev) failed FIT validation"
+
+	printf 'ab_slot %s\nbootcount 0\nupgrade_available 0\n' "$target_slot" | fw_setenv -s -
+	echo "OK: reset ab_slot=${target_slot} bootcount=0 upgrade_available=0"
 }
 
 case "${1:-status}" in
 status) cmd_status ;;
 snapshot) cmd_snapshot ;;
 arm) cmd_arm ;;
-reset-slot) cmd_reset_slot ;;
+reset-slot) cmd_reset_slot "${2:-fit}" ;;
 *)
-	echo "Usage: $0 {status|snapshot|arm|reset-slot}" >&2
+	echo "Usage: $0 {status|snapshot|arm|reset-slot [fit|fit_backup]}" >&2
 	exit 2
 	;;
 esac

@@ -81,6 +81,31 @@ apply_boost() {
 	esac
 }
 
+governor_available() {
+	local target="$1" avail="" g
+
+	[ -r "$CPUFREQ_POLICY0/scaling_available_governors" ] || return 1
+	read -r avail < "$CPUFREQ_POLICY0/scaling_available_governors" 2>/dev/null || return 1
+	for g in $avail; do
+		[ "$g" = "$target" ] && return 0
+	done
+	return 1
+}
+
+apply_governor() {
+	local want_gov=""
+
+	if command -v uci >/dev/null 2>&1; then
+		want_gov="$(uci -q get cpufreq.global.governor 2>/dev/null || true)"
+	fi
+	# Default kernel policy is CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y;
+	# only switch governor when explicitly requested and supported by cpufreq.
+	[ -n "$want_gov" ] || return 0
+	if governor_available "$want_gov"; then
+		write_attr "$CPUFREQ_POLICY0/scaling_governor" "$want_gov"
+	fi
+}
+
 start() {
 	local _board
 	_board="${BOARD_NAME:-}"
@@ -91,7 +116,10 @@ start() {
 	esac
 
 	apply_boost
+	apply_governor
 
+	# A1-2: kernel default is `performance`; ondemand sysfs tunables below are
+	# intentionally inactive unless the operator explicitly selects `ondemand`.
 	[ -r "$CPUFREQ_POLICY0/scaling_governor" ] || return 0
 	read -r _gov < "$CPUFREQ_POLICY0/scaling_governor" 2>/dev/null || return 0
 	[ "$_gov" = "ondemand" ] || return 0

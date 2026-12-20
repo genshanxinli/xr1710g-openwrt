@@ -127,6 +127,8 @@ XR_INLINE void xr_extract_features(const struct xr_flow_feat_in *in,
 
 		iat_mean_ns = in->iat_sum_ns / iat_cnt;
 		iat_mean_us = iat_mean_ns / 1000ULL;
+		if (in->iat_sum_ns > 0ULL && iat_mean_us == 0ULL)
+			iat_mean_us = 1ULL;
 		if (iat_mean_us > 0x7fffffffULL)
 			iat_mean_us = 0x7fffffffULL;
 		iat_den = iat_mean_ns ? iat_mean_ns : 1ULL;
@@ -175,6 +177,13 @@ XR_INLINE void xr_extract_features(const struct xr_flow_feat_in *in,
  * packets (xr_recheck_sp_guardrail).
  * Returns 1 if matched, 0 otherwise.
  */
+XR_INLINE int xr_is_ctrl_rule(__u16 sport_host, __u16 dport_host, __u8 dscp_in)
+{
+	return (sport_host == 53U || dport_host == 53U ||
+		sport_host == 123U || dport_host == 123U ||
+		dscp_in == 48U) ? 1 : 0;
+}
+
 XR_INLINE int xr_check_deterministic_rule(__u8 proto, __u16 sport_host,
 					  __u16 dport_host, __u8 dscp_in,
 					  __u32 pkt_len,
@@ -182,9 +191,7 @@ XR_INLINE int xr_check_deterministic_rule(__u8 proto, __u16 sport_host,
 {
 	(void)proto;
 
-	if (sport_host == 53U || dport_host == 53U ||
-	    sport_host == 123U || dport_host == 123U ||
-	    dscp_in == 48U) {
+	if (xr_is_ctrl_rule(sport_host, dport_host, dscp_in)) {
 		if (pkt_len > 1024U) {
 			res->class_id = XR_AIQOS_CLS_PROXY;
 			res->dscp = XR_AIQOS_DSCP_PROXY;
@@ -209,11 +216,17 @@ XR_INLINE int xr_check_deterministic_rule(__u8 proto, __u16 sport_host,
 }
 
 /*
- * Demote-only runtime guardrail for already-classified SP flows (class 0 or 1).
+ * Demote-only runtime guardrail for already-classified SP flows (class 0 or 1)
+ * and non-DNS/NTP EF (dscp == 46) flows that entered PROXY (class 2) via a
+ * >400 B first packet.
  * Runs inside bpf_spin_lock (zero BPF helpers) on EVERY packet (both inside
- * and outside the 16-packet sampling window) so flows that entered Q7/Q6 SP
- * via deterministic early rules or small initial packets immediately demote
- * on the first large packet (>400 B for Q7, >1024 B for Q6) or >1,000 pps.
+ * and outside the 16-packet sampling window):
+ *   - class 0 (REALTIME): demotes large UDP (>512 B or >=400‰ large/MTU) to
+ *     PROXY (symmetric) or VIDEO (asymmetric); demotes >400 B or >1,000 pps
+ *     (iat_sum_ns > 0 && iat_sum_ns < 1,000,000 * (spkts - 1)) to PROXY.
+ *   - class 1 (CONTROL): demotes >1024 B or >32 KiB to PROXY.
+ *   - class 2 (PROXY, invoked only when dscp == 46 && !xr_is_ctrl_rule(...)):
+ *     demotes asymmetric large UDP (>512 B or >=400‰ large/MTU) to VIDEO (class 3).
  */
 XR_INLINE void xr_recheck_sp_guardrail(__u8 proto, __u64 len_sum,
 				       __u32 sample_packets, __u64 iat_sum_ns,
@@ -252,6 +265,24 @@ XR_INLINE void xr_recheck_sp_guardrail(__u8 proto, __u64 len_sum,
 		if (pkt_len > 1024U || bytes > 32768ULL) {
 			*cls_id = XR_AIQOS_CLS_PROXY;
 			*cls_dscp = XR_AIQOS_DSCP_PROXY;
+		}
+	} else if (*cls_id == XR_AIQOS_CLS_PROXY) {
+		/* EF (dscp=46) flows that entered PROXY via pkt1 >400B still
+		 * apply asymmetric large-UDP -> VIDEO demotion once multi-packet
+		 * directionality is observed (1:1 with Rust micro_ml.rs). */
+		__u32 spkts = sample_packets ? sample_packets : 1U;
+		__u32 lm = (__u32)len_hist[2] + (__u32)len_hist[3];
+
+		if (proto == 17U && (lm * 5U >= spkts * 2U || pkt_len > 512U)) {
+			__u32 mn = fwd_packets < rev_packets ?
+				   fwd_packets : rev_packets;
+			__u32 mx = fwd_packets > rev_packets ?
+				   fwd_packets : rev_packets;
+
+			if (!(mx > 0U && mn * 2U >= mx)) {
+				*cls_id = XR_AIQOS_CLS_VIDEO;
+				*cls_dscp = XR_AIQOS_DSCP_VIDEO;
+			}
 		}
 	}
 }
@@ -561,5 +592,205 @@ XR_INLINE int xr_eval_model_array(const struct xr_tree_node nodes[XR_AIQOS_MAX_M
 	xr_apply_guardrails(feat, bytes, res);
 	return 1;
 }
+
+XR_INLINE __u32 xr_be32_to_host(__be32 v)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	return (__u32)v;
+#else
+	return __builtin_bswap32((__u32)v);
+#endif
+}
+
+/*
+ * Determine whether an IPv4/IPv6 address belongs to the router's LAN subnet.
+ *
+ * Precedence:
+ *   1. Explicit LAN subnet pushed into xr_aiqos_cfg by userspace (supports
+ *      custom / non-RFC1918 IPv4 LANs and GUA IPv6 /64 prefixes).
+ *   2. Safe fallback when unset (0): RFC1918 + RFC6598 CGNAT + RFC3927 LL for
+ *      IPv4; ULA (fc00::/7) + link-local (fe80::/10) for IPv6.
+ */
+XR_INLINE int xr_is_lan_host(const struct xr_aiqos_cfg *cfg,
+				    __u8 family, const __be32 addr[4])
+{
+	if (family == 4U || family == XR_AF_INET) {
+		__u32 ip;
+
+		if (cfg && cfg->lan_mask != 0U) {
+			return ((addr[0] & cfg->lan_mask) ==
+				(cfg->lan_net & cfg->lan_mask)) ? 1 : 0;
+		}
+		ip = xr_be32_to_host(addr[0]);
+		if ((ip & 0xFF000000U) == 0x0A000000U) /* 10.0.0.0/8 */
+			return 1;
+		if ((ip & 0xFFF00000U) == 0xAC100000U) /* 172.16.0.0/12 */
+			return 1;
+		if ((ip & 0xFFFF0000U) == 0xC0A80000U) /* 192.168.0.0/16 */
+			return 1;
+		if ((ip & 0xFFC00000U) == 0x64400000U) /* 100.64.0.0/10 */
+			return 1;
+		if ((ip & 0xFFFF0000U) == 0xA9FE0000U) /* 169.254.0.0/16 */
+			return 1;
+		return 0;
+	}
+
+	if (family == 6U || family == XR_AF_INET6) {
+		__u32 w0 = xr_be32_to_host(addr[0]);
+
+		if (cfg && cfg->lan_v6_prefix_len > 0U &&
+		    cfg->lan_v6_prefix_len <= 64U) {
+			__u64 a64 = ((__u64)w0 << 32) |
+				    (__u64)xr_be32_to_host(addr[1]);
+			__u64 p64 = ((__u64)xr_be32_to_host(cfg->lan_v6_prefix[0]) << 32) |
+				    (__u64)xr_be32_to_host(cfg->lan_v6_prefix[1]);
+			__u64 mask;
+
+			/* Constant-mask fast paths for standard IPv6 prefix lengths
+			 * avoid variable shifts in BPF verifier range analysis. */
+			switch (cfg->lan_v6_prefix_len) {
+			case 64U: mask = ~0ULL; break;
+			case 60U: mask = 0xFFFFFFFFFFFFFFF0ULL; break;
+			case 56U: mask = 0xFFFFFFFFFFFFFF00ULL; break;
+			case 48U: mask = 0xFFFFFFFFFFFF0000ULL; break;
+			case 32U: mask = 0xFFFFFFFF00000000ULL; break;
+			default:
+				mask = ~0ULL << ((64U - cfg->lan_v6_prefix_len) & 63U);
+				break;
+			}
+			if ((a64 & mask) == (p64 & mask))
+				return 1;
+		}
+		/* ULA fc00::/7 or Link-Local fe80::/10 */
+		if ((w0 & 0xFE000000U) == 0xFC000000U)
+			return 1;
+		if ((w0 & 0xFFC00000U) == 0xFE800000U)
+			return 1;
+		return 0;
+	}
+
+	return 0;
+}
+
+XR_INLINE int xr_is_well_known_server_port(__u16 port_host)
+{
+	return (port_host == 53U || port_host == 80U || port_host == 123U ||
+		port_host == 443U || port_host == 8080U || port_host == 8443U);
+}
+
+/*
+ * Select the LAN-side host IP without using bare `ingress_ifindex != ifindex`.
+ * Order:
+ *   1. Explicit LAN subnet / RFC1918 / ULA match on saddr or daddr;
+ *   2. If neither matches (e.g. public/GUA LAN without configured prefix),
+ *      use client->server port direction hint (ephemeral >= 1024 to well-known);
+ *   3. Otherwise return 0 (host_valid = 0) so WAN peers are never misattributed
+ *      as LAN hosts in xr_host_stats_map or xr_host_chan_map.
+ */
+XR_INLINE int xr_select_lan_host_ip(const struct xr_aiqos_cfg *cfg,
+				    __u8 family,
+				    const __be32 saddr[4],
+				    const __be32 daddr[4],
+				    __u16 sport_host,
+				    __u16 dport_host,
+				    __be32 out_ip[4])
+{
+	const __be32 *picked = 0;
+
+	if (xr_is_lan_host(cfg, family, saddr)) {
+		picked = saddr;
+	} else if (xr_is_lan_host(cfg, family, daddr)) {
+		picked = daddr;
+	} else if (xr_is_well_known_server_port(dport_host) && sport_host >= 1024U) {
+		picked = saddr;
+	} else if (xr_is_well_known_server_port(sport_host) && dport_host >= 1024U) {
+		picked = daddr;
+	} else {
+		return 0;
+	}
+
+	out_ip[0] = picked[0];
+	out_ip[1] = picked[1];
+	out_ip[2] = picked[2];
+	out_ip[3] = picked[3];
+	return 1;
+}
+
+/*
+ * Pure gate-release predicate shared by TC-BPF and host tests:
+ *  - When ENABLE_GATE is off or watchdog expired (fail-open), release READY.
+ *  - When ENABLE_GATE is active (both live and dry_run), release READY only
+ *    after the flow is classified AND has reached `gate_pkts` packets so
+ *    EARLY_16 sampling is never truncated (including deterministic flows).
+ */
+XR_INLINE int xr_should_set_ready_mark(__u32 flags, int gate_active,
+				       __u8 classified, __u64 total_packets,
+				       __u32 gate_pkts)
+{
+	if (!(flags & XR_AIQOS_FLAG_ENABLE_GATE))
+		return 1;
+	if (!gate_active)
+		return 1;
+	return (classified != 0U && total_packets >= (__u64)gate_pkts) ? 1 : 0;
+}
+
+/*
+ * Pack L2 isolation fields into struct xr_flow_key:
+ *  - Masks VLAN TCI to 12-bit VID (& 0x0FFF) so PCP/DEI asymmetry never
+ *    splits a bidirectional flow across two hash entries.
+ *  - Supports single VLAN (including hardware-stripped skb->vlan_tci) and
+ *    QinQ (outer + inner VID) plus PPPoE session ID.
+ */
+XR_INLINE void xr_pack_l2_flow_key(__u8 vlan_count,
+				   const __u16 vlan_tci[2],
+				   __u16 pppoe_sid,
+				   __u16 *out_vlan_tci,
+				   __u16 *out_inner_vlan_tci,
+				   __u16 *out_pppoe_sid,
+				   __u16 *out_l2_pad)
+{
+	*out_vlan_tci = vlan_count >= 1U ? (vlan_tci[0] & 0x0FFFU) : 0U;
+	*out_inner_vlan_tci = vlan_count >= 2U ? (vlan_tci[1] & 0x0FFFU) : 0U;
+	*out_pppoe_sid = pppoe_sid;
+	*out_l2_pad = 0U;
+}
+
+#ifndef __bpf__
+/*
+ * Complete C kernel classification pipeline helper for differential testing
+ * against Rust `micro_ml::predict_forest()`:
+ *   1. Runs `xr_check_deterministic_rule()` on packet 1 (`first_pkt_len`).
+ *   2. If matched, applies `xr_recheck_sp_guardrail()` on multi-packet stats
+ *      when `class_id <= CONTROL` OR `(dscp_in == 46 && class_id == PROXY)`,
+ *      matching `xr1710g_flow_cls.bpf.c` 1:1.
+ *   3. Otherwise evaluates `xr_eval_model_array()` with hard guardrails.
+ */
+XR_INLINE int xr_eval_flow_pipeline(
+	const struct xr_tree_node nodes[XR_AIQOS_MAX_MODEL_NODES],
+	__u8 proto, __u16 sport_host, __u16 dport_host, __u8 dscp_in,
+	__u32 first_pkt_len, __u32 eff_len_max, __u64 len_sum,
+	__u32 sample_packets, __u64 iat_sum_ns,
+	const __u16 len_hist[XR_FLOW_LEN_HIST_BINS],
+	__u32 fwd_packets, __u32 rev_packets, __u64 total_bytes,
+	const __s32 feat[XR_AIQOS_NUM_FEATURES],
+	struct xr_cls_result *res)
+{
+	if (xr_check_deterministic_rule(proto, sport_host, dport_host,
+					dscp_in, first_pkt_len, res)) {
+		if (res->class_id <= XR_AIQOS_CLS_CONTROL ||
+		    (dscp_in == 46U &&
+		     !xr_is_ctrl_rule(sport_host, dport_host, dscp_in) &&
+		     res->class_id == XR_AIQOS_CLS_PROXY)) {
+			xr_recheck_sp_guardrail(proto, len_sum, sample_packets,
+						iat_sum_ns, len_hist,
+						fwd_packets, rev_packets,
+						total_bytes, eff_len_max,
+						&res->class_id, &res->dscp);
+		}
+		return 1;
+	}
+	return xr_eval_model_array(nodes, feat, total_bytes, res);
+}
+#endif
 
 #endif /* _XR1710G_MICROTREE_H */

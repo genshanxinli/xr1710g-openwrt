@@ -63,6 +63,7 @@ pub const SAVE_ABORTED: usize = 0x54;
 pub const SAVE_CAUSE: usize = 0x58;
 pub const SAVE_MEPC: usize = 0x5C;
 pub const SAVE_MTVAL: usize = 0x60;
+pub const SAVE_MSTATUS: usize = 0x64;
 pub const SAVE_TIMER_STATE: usize = 0x80;
 
 /// Exact C-ABI overlay for `OP_SAVE_BASE (0x3E90_4000, 256 bytes)`.
@@ -83,7 +84,8 @@ pub struct OpSaveState {
     pub cause: u32,             // 0x58
     pub mepc: u32,              // 0x5C
     pub mtval: u32,             // 0x60
-    pub rsv0: [u32; 7],         // 0x64..0x7C
+    pub saved_mstatus: u32,     // 0x64 (caller's prior mstatus.MIE bit, restored on exit)
+    pub rsv0: [u32; 6],         // 0x68..0x7C
     pub timer_state: u32,       // 0x80
     pub timer_cycles_tick: u32, // 0x84
     pub timer_cal_ticks: u32,   // 0x88
@@ -109,6 +111,7 @@ const _: () = {
     assert!(offset_of!(OpSaveState, cause) == SAVE_CAUSE);
     assert!(offset_of!(OpSaveState, mepc) == SAVE_MEPC);
     assert!(offset_of!(OpSaveState, mtval) == SAVE_MTVAL);
+    assert!(offset_of!(OpSaveState, saved_mstatus) == SAVE_MSTATUS);
     assert!(offset_of!(OpSaveState, timer_state) == SAVE_TIMER_STATE);
     assert!(OP_SAVE_BASE >= regs::OP_SCRATCH_BASE);
     assert!(OP_SAVE_BASE + (OP_SAVE_SIZE as u32) <= OP_TRAP_STACK_TOP - 0x400);

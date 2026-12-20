@@ -42,8 +42,14 @@ pub fn parse_mark_value(spec: &str) -> Option<u32> {
     }
 }
 
-/// Validate a mark spec (`MARK` or `MARK/MASK`), enforcing 32-bit range and a
-/// non-zero mask that covers all mark bits.
+/// Global skb->mark bits reserved for AI QoS delay-gate (BIT 29 = 0x2000_0000)
+/// and opt-in legacy FlowSense elephant mark (BIT 31 = 0x8000_0000). DAE
+/// offload mark/mask must never overlap these bits.
+pub const DAE_RESERVED_MARK_BITS: u32 = 0x2000_0000 | 0x8000_0000;
+
+/// Validate a mark spec (`MARK` or `MARK/MASK`), enforcing 32-bit range,
+/// non-zero mask covering all mark bits, and mutual exclusion with
+/// `DAE_RESERVED_MARK_BITS`.
 #[cfg(test)]
 pub fn valid_mark_spec(spec: &str) -> bool {
     let s = spec.trim();
@@ -52,7 +58,7 @@ pub fn valid_mark_spec(spec: &str) -> bool {
     }
     match s.split_once('/') {
         Some((mark, mask)) => valid_mark_mask(mark, mask),
-        None => parse_mark_value(s).is_some(),
+        None => parse_mark_value(s).is_some_and(|v| v != 0 && (v & DAE_RESERVED_MARK_BITS) == 0),
     }
 }
 
@@ -60,7 +66,10 @@ pub fn valid_mark_mask(mark: &str, mask: &str) -> bool {
     let (Some(m), Some(k)) = (parse_mark_value(mark), parse_mark_value(mask)) else {
         return false;
     };
-    k != 0 && (m & !k) == 0
+    k != 0
+        && (m & !k) == 0
+        && (m & DAE_RESERVED_MARK_BITS) == 0
+        && (k & DAE_RESERVED_MARK_BITS) == 0
 }
 
 /// Check if an nftables forward chain contains positive mark allow-list gating
@@ -1018,7 +1027,14 @@ mod tests {
     fn valid_mark_spec_enforces_32bit_range_and_mask() {
         assert!(valid_mark_spec("0x40000000"));
         assert!(valid_mark_spec("1073741824"));
-        assert!(valid_mark_spec("0x80000000/0x80000000"));
+        assert!(valid_mark_spec("0x40000000/0x40000000"));
+        assert!(valid_mark_spec("0x000000ff/0x000000ff"));
+        // Reserved bits (BIT 29 AI-QoS 0x20000000, BIT 31 legacy FlowSense 0x80000000) forbidden
+        assert!(!valid_mark_spec("0x80000000/0x80000000"));
+        assert!(!valid_mark_spec("0x20000000/0x20000000"));
+        assert!(!valid_mark_spec("0x60000000/0x60000000"));
+        assert!(!valid_mark_spec("0x20000000"));
+        assert!(!valid_mark_spec("0x80000000"));
         assert!(!valid_mark_spec("0x100000000"));
         assert!(!valid_mark_spec("4294967296"));
         assert!(!valid_mark_spec("0x80000000/0x40000000"));

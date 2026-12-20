@@ -16,11 +16,15 @@ written.
 
 | Path | Purpose |
 |---|---|
-| `/usr/sbin/npu-moonshot-dae-guard` | Path A: `dae` DIRECT + fw4 flowtable/PPE verification and PPPoE hotplug guard |
-| `/usr/sbin/npu-moonshot-soe-ipsec` | Path B: SOE IPv4 ESP tunnel packet-offload precheck/install/rollback |
-| `/usr/sbin/npu-moonshot-ctl` | Debugfs, MIB13 AQM, MIB14 fault-inject, FastTable CIDR/banIP sync, AOT status |
+| `/usr/share/npu-moonshot/legacy/npu-moonshot-dae-guard` | Path A: `dae` DIRECT + fw4 flowtable/PPE verification and PPPoE hotplug guard |
+| `/usr/share/npu-moonshot/legacy/npu-moonshot-soe-ipsec` | Path B: SOE IPv4 ESP tunnel packet-offload precheck/install/rollback |
+| `/usr/share/npu-moonshot/legacy/npu-moonshot-ctl` | Debugfs, MIB13 AQM, MIB14 fault-inject, FastTable CIDR/banIP sync, AOT status |
 | `/usr/share/npu-moonshot/common.sh` | Shared POSIX shell helpers |
 | `/usr/share/npu-moonshot/README.md` | This document |
+
+> **F30 path note:** These legacy shell helpers are installed under
+> `/usr/share/npu-moonshot/legacy/` so `/usr/sbin/npu-moonshot-*` remains
+> exclusively owned by the pure-Rust `xr-box` multi-call binary.
 
 Package dependencies: `firewall4`, `nftables`, `ip-full`, `ethtool`, `tc-tiny`,
 `kmod-nft-offload`, `kmod-nf-flow`.

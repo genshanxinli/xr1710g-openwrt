@@ -1258,3 +1258,64 @@ fn test_wave9_p0_tdma_tx_didx0_readback_sync_on_hot_reload() {
         gen_after_init.wrapping_add(2)
     );
 }
+
+#[test]
+fn test_etxf_config_rejects_txd_alias_and_missing_ring0_in_both_modes() {
+    // Dual-band host: ring 0 and ring 2 programmed -> distinct TXD spaces.
+    let hal = MockHal::new();
+    let mut ctrl = WifiMboxController::new();
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4310),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4314),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 0, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl, &hal, 2, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4510_0000),
+        Ok(1)
+    );
+    ctrl.ctx.set_tx_mode(NpuTxMode::RxOnly);
+    let cfg = ctrl.ctx.build_etxf_config().expect("dual-band etxf config");
+    assert_eq!(cfg.txd_space, [0x4500_0000, 0x4510_0000]);
+
+    // Aliasing ring 1 as both band TXD spaces must be rejected in RxOnly too:
+    // the RX-only firmware disables TX at runtime, so sharing a TXD buffer is
+    // never a valid fallback.
+    let hal1 = MockHal::new();
+    let mut ctrl1 = WifiMboxController::new();
+    assert_eq!(
+        send_set(&mut ctrl1, &hal1, 0, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4310),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl1, &hal1, 1, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4314),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl1, &hal1, 1, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000),
+        Ok(1)
+    );
+    ctrl1.ctx.set_tx_mode(NpuTxMode::RxOnly);
+    assert!(ctrl1.ctx.build_etxf_config().is_none());
+
+    // Single-band host that only programs ring 1 (no ring 0): no ETXF config
+    // is produced instead of aliasing band 0 onto ring 1's TXD space.
+    let hal2 = MockHal::new();
+    let mut ctrl2 = WifiMboxController::new();
+    assert_eq!(
+        send_set(&mut ctrl2, &hal2, 1, WlanSetCmd::WaitTxRingPcieAddr, 0x200D_4314),
+        Ok(1)
+    );
+    assert_eq!(
+        send_set(&mut ctrl2, &hal2, 1, WlanSetCmd::WaitTxBufSpaceHwBase, 0x4500_0000),
+        Ok(1)
+    );
+    ctrl2.ctx.set_tx_mode(NpuTxMode::RxOnly);
+    assert!(ctrl2.ctx.build_etxf_config().is_none());
+}

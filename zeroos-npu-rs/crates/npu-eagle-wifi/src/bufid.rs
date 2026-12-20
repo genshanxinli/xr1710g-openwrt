@@ -756,20 +756,17 @@ impl TxTokenPool {
         Some(id)
     }
 
-    /// Batch-free up to `ids.len()` normal TX tokens under HW mutex 4 with explicit
-    /// acquire/release fences between `HEAD_OFF`, ring slots, and `TAIL_OFF`.
-    /// Strictly rejects jumbo tokens (`>= TX_JUMBO_FIRST`), host SW passthrough (`0x7FFE`),
-    /// and terminator (`0x7FFF`).
-    #[inline(never)]
-    pub fn free_batch_fenced<H: MmioOps + CacheOps + HwMutexOps>(
-        &self,
-        hal: &H,
-        ids: &[u16],
-    ) -> usize {
+    /// Batch-free up to `ids.len()` normal TX tokens WITHOUT acquiring a HW mutex.
+    ///
+    /// # Safety / Concurrency Contract
+    /// Caller MUST either hold `hw_mutex_id::TX_TOKEN_FREE` (as `free_batch_fenced` does)
+    /// or be executing on Hart 0 while worker harts 1..=5 are quiesced (preventing Hart 0
+    /// from ever touching HW_MUTEX Port 0 shared with Hart 4).
+    #[inline(always)]
+    pub fn free_batch_quiesced<H: MmioOps + CacheOps>(&self, hal: &H, ids: &[u16]) -> usize {
         if self.capacity <= 1 || ids.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_FREE);
         let mut tail = hal.read32(self.ring_base.wrapping_add(Self::TAIL_OFF));
         if tail >= self.capacity {
             tail = 0;
@@ -803,6 +800,23 @@ impl TxTokenPool {
             hal.write32(self.ring_base.wrapping_add(Self::TAIL_OFF), tail);
         }
         put
+    }
+
+    /// Batch-free up to `ids.len()` normal TX tokens under HW mutex 4 with explicit
+    /// acquire/release fences between `HEAD_OFF`, ring slots, and `TAIL_OFF`.
+    /// Strictly rejects jumbo tokens (`>= TX_JUMBO_FIRST`), host SW passthrough (`0x7FFE`),
+    /// and terminator (`0x7FFF`).
+    #[inline(never)]
+    pub fn free_batch_fenced<H: MmioOps + CacheOps + HwMutexOps>(
+        &self,
+        hal: &H,
+        ids: &[u16],
+    ) -> usize {
+        if self.capacity <= 1 || ids.is_empty() {
+            return 0;
+        }
+        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_FREE);
+        self.free_batch_quiesced(hal, ids)
     }
 
     /// Batch-free up to `ids.len()` normal TX tokens under HW mutex 4.
@@ -1058,25 +1072,31 @@ impl TxTokenElasticPool {
     /// Lock-free SPSC consumer allocation for `band` (`0` = Hart 2 / 6G, `1` = Hart 5 / 5G).
     /// Reads `tail`, issues `rmb()`, copies up to `out.len()` tokens, issues `fence_rw()`,
     /// and advances `head`. NEVER writes `tail` and acquires 0 `HW_MUTEX`.
+    /// Hart 2/5 SPSC consumer pop with explicit inverted-pointer anomaly flag.
+    /// Returns `(taken, inverted_detected)`; if `tail.wrapping_sub(head) > TX_Q_SLOTS`,
+    /// returns `(0, true)` so the caller can record an anomaly without reading corrupt slots.
     #[inline(never)]
-    pub fn alloc_band_spsc<H: MmioOps + CacheOps>(
+    pub fn alloc_band_spsc_checked<H: MmioOps + CacheOps>(
         &self,
         hal: &H,
         band: usize,
         out: &mut [u16],
-    ) -> usize {
+    ) -> (usize, bool) {
         if self.base == 0 || band >= 2 || out.is_empty() {
-            return 0;
+            return (0, false);
         }
         let (head_off, tail_off, data_off) = Self::band_offsets(band);
         let head = hal.read32(self.base.wrapping_add(head_off));
         let tail = hal.read32(self.base.wrapping_add(tail_off));
-        let avail = tail.wrapping_sub(head).min(TX_Q_SLOTS);
-        if avail == 0 {
-            return 0;
+        let delta = tail.wrapping_sub(head);
+        if delta == 0 {
+            return (0, false);
+        }
+        if delta > TX_Q_SLOTS {
+            return (0, true);
         }
         hal.rmb();
-        let take = (avail as usize).min(out.len());
+        let take = (delta as usize).min(out.len());
         let data_base = self.base.wrapping_add(data_off);
         let mut i = 0usize;
         while i < take {
@@ -1086,15 +1106,84 @@ impl TxTokenElasticPool {
         }
         hal.fence_rw();
         hal.write32(self.base.wrapping_add(head_off), head.wrapping_add(take as u32));
-        take
+        (take, false)
+    }
+
+    #[inline(always)]
+    pub fn alloc_band_spsc<H: MmioOps + CacheOps>(
+        &self,
+        hal: &H,
+        band: usize,
+        out: &mut [u16],
+    ) -> usize {
+        self.alloc_band_spsc_checked(hal, band, out).0
+    }
+
+    /// Hart 3 single-writer push of reclaimed TX tokens into `H3_CENTRAL`, with zero-drop
+    /// emergency parking when `Q0` + `Q1` + `H3_CENTRAL` are simultaneously 100% full.
+    ///
+    /// Rejects jumbo (`>= TX_JUMBO_FIRST`), host-SW (`0x7FFE`), terminator (`0x7FFF`),
+    /// Cold-path overflow handler when `H3_CENTRAL` reaches `7,168`: flushes `top`,
+    /// drains `H3_CENTRAL` into `Q0`/`Q1` via `h3_refill_spsc_queues`, pushes any tokens
+    /// that now fit, and parks remaining valid tokens into `overflow[*overflow_len..]`.
+    #[cold]
+    #[inline(never)]
+    fn h3_push_central_overflow_slow<H: MmioOps + CacheOps>(
+        &self,
+        hal: &H,
+        toks: &[u16],
+        overflow: &mut [u16],
+        overflow_len: &mut usize,
+        overflow_drops: &mut u32,
+    ) -> usize {
+        let central_base = self.base.wrapping_add(Self::H3_CENTRAL_DATA_OFF);
+        let moved = self.h3_refill_spsc_queues(hal);
+        let mut top = hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF));
+        if top > TX_CENTRAL_SLOTS {
+            top = TX_CENTRAL_SLOTS;
+        }
+        let mut pool_full = moved == 0 || top >= TX_CENTRAL_SLOTS;
+        let mut pushed = 0usize;
+        let mut dirty = false;
+        for &tok in toks {
+            let tok_u32 = tok as u32;
+            if tok < TX_JUMBO_FIRST && tok_u32 < self.capacity && tok_u32 < TX_TOKEN_COUNT {
+                if !pool_full && top < TX_CENTRAL_SLOTS {
+                    hal.write16(central_base.wrapping_add(top << 1), tok);
+                    top += 1;
+                    pushed += 1;
+                    dirty = true;
+                    if top >= TX_CENTRAL_SLOTS {
+                        pool_full = true;
+                    }
+                } else if let Some(dst) = overflow.get_mut(*overflow_len) {
+                    *dst = tok;
+                    *overflow_len += 1;
+                } else {
+                    *overflow_drops = overflow_drops.wrapping_add(1);
+                }
+            }
+        }
+        if dirty {
+            hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), top);
+        }
+        pushed
     }
 
     /// Hart 3 single-writer push of reclaimed TX tokens into `H3_CENTRAL`.
-    /// Rejects jumbo (`>= TX_JUMBO_FIRST`), host-SW (`0x7FFE`), terminator (`0x7FFF`),
-    /// and out-of-range tokens. If `H3_CENTRAL` reaches `7,168`, automatically drains into
-    /// `Q0`/`Q1` via `h3_refill_spsc_queues` so zero valid tokens are ever dropped.
+    /// Strictly rejects jumbo tokens (`>= TX_JUMBO_FIRST`), host SW (`0x7FFE`), `0x7FFF`,
+    /// and out-of-range tokens. If `H3_CENTRAL` reaches `7,168`, delegates to the cold
+    /// overflow path (`h3_push_central_overflow_slow`) to drain into `Q0`/`Q1` and park any
+    /// remaining valid tokens into `overflow[*overflow_len..]` so zero valid tokens are dropped.
     #[inline(never)]
-    pub fn h3_push_central_batch<H: MmioOps + CacheOps>(&self, hal: &H, toks: &[u16]) -> usize {
+    pub fn h3_push_central_batch_or_park<H: MmioOps + CacheOps>(
+        &self,
+        hal: &H,
+        toks: &[u16],
+        overflow: &mut [u16],
+        overflow_len: &mut usize,
+        overflow_drops: &mut u32,
+    ) -> usize {
         if self.base == 0 || toks.is_empty() {
             return 0;
         }
@@ -1113,16 +1202,17 @@ impl TxTokenElasticPool {
                 if top >= TX_CENTRAL_SLOTS {
                     if dirty {
                         hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), top);
-                        dirty = false;
                     }
-                    let moved = self.h3_refill_spsc_queues(hal);
-                    if moved == 0 {
-                        break;
+                    if let Some(rest) = toks.get(i..) {
+                        pushed += self.h3_push_central_overflow_slow(
+                            hal,
+                            rest,
+                            overflow,
+                            overflow_len,
+                            overflow_drops,
+                        );
                     }
-                    top = hal.read32(self.base.wrapping_add(Self::H3_TOP_OFF));
-                    if top >= TX_CENTRAL_SLOTS {
-                        break;
-                    }
+                    return pushed;
                 }
                 hal.write16(central_base.wrapping_add(top << 1), tok);
                 top += 1;
@@ -1135,6 +1225,31 @@ impl TxTokenElasticPool {
             hal.write32(self.base.wrapping_add(Self::H3_TOP_OFF), top);
         }
         pushed
+    }
+
+    /// Hart 3 single-writer push of reclaimed TX tokens into `H3_CENTRAL` with explicit
+    /// overflow-drop accounting when no park buffer is supplied.
+    #[inline(always)]
+    pub fn h3_push_central_batch_counted<H: MmioOps + CacheOps>(
+        &self,
+        hal: &H,
+        toks: &[u16],
+        overflow_drops: &mut u32,
+    ) -> usize {
+        let mut ignored = 0usize;
+        self.h3_push_central_batch_or_park(hal, toks, &mut [], &mut ignored, overflow_drops)
+    }
+
+    /// Hart 3 single-writer try-push of reclaimed TX tokens into `H3_CENTRAL`.
+    /// Returns the number of tokens pushed (first `pushed` valid entries); callers MUST
+    /// retain any unpushed tail `toks[pushed..]` (as `drain_emergency_tokens` and
+    /// `return_tok_cache_to_pool` do) or call `h3_push_central_batch_or_park` /
+    /// `h3_push_central_batch_counted`.
+    #[inline(always)]
+    pub fn h3_push_central_batch<H: MmioOps + CacheOps>(&self, hal: &H, toks: &[u16]) -> usize {
+        let mut ignored = 0usize;
+        let mut unpushed = 0u32;
+        self.h3_push_central_batch_or_park(hal, toks, &mut [], &mut ignored, &mut unpushed)
     }
 
     /// Hart 3 single-producer refill of `Q0` and `Q1` from `H3_CENTRAL`.
@@ -1158,12 +1273,14 @@ impl TxTokenElasticPool {
 
         let head0 = hal.read32(self.base.wrapping_add(Self::Q0_HEAD_OFF));
         let tail0 = hal.read32(self.base.wrapping_add(Self::Q0_TAIL_OFF));
-        let used0 = tail0.wrapping_sub(head0).min(TX_Q_SLOTS);
+        let delta0 = tail0.wrapping_sub(head0);
+        let used0 = if delta0 > TX_Q_SLOTS { TX_Q_SLOTS } else { delta0 };
         let need0 = TX_Q_SLOTS.saturating_sub(used0);
 
         let head1 = hal.read32(self.base.wrapping_add(Self::Q1_HEAD_OFF));
         let tail1 = hal.read32(self.base.wrapping_add(Self::Q1_TAIL_OFF));
-        let used1 = tail1.wrapping_sub(head1).min(TX_Q_SLOTS);
+        let delta1 = tail1.wrapping_sub(head1);
+        let used1 = if delta1 > TX_Q_SLOTS { TX_Q_SLOTS } else { delta1 };
         let need1 = TX_Q_SLOTS.saturating_sub(used1);
 
         if need0 == 0 && need1 == 0 {

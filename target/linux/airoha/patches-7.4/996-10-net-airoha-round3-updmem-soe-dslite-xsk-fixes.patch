@@ -1,0 +1,936 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:00:00 +0800
+Subject: [PATCH] net: airoha: round3 upd_mem ACK, SOE RX10 unification, DS-Lite guard and XSK/XDP fixes
+Origin: local, xr1710g round3
+
+Consolidates the Round 3 convergence fixes for the Airoha EN7581 ethernet,
+PPE, QDMA, SOE RX10 and AF_XDP/XDP paths:
+
+1. PPE upd_mem ACK polling (B9): extract airoha_ppe_write_upd_mem() with
+   wmb() and read_poll_timeout_atomic() waiting for PPE_UPDMEM_ACK_MASK,
+   skip disabled PPEs during cold boot, and replay programmed netdev MACs
+   in airoha_ppe_hw_init() once PPE is enabled.
+2. SOE RX ring 10 unification (B6): keep RX ring 10 armed on both QDMA0
+   (LAN) and QDMA1 (WAN) since both QDMAs register SOE netdevs and submit
+   IPsec requests on TX ring 2; unify scattered CONFIG_NET_AIROHA_SOE
+   ring checks behind airoha_qdma_is_soe_rx_ring().
+3. DS-Lite outer IPv6 collision guard (B12): record fully-masked outer
+   IPv6 endpoints on DS-Lite flow entries and refuse inner-tuple collisions
+   across distinct outer tunnels in airoha_ppe_foe_flow_commit_entry()
+   with a new refuse_dslite_collision debugfs counter (zero FOE layout
+   change).
+4. XSK/XDP hardening:
+   - Fix XSK XDP_REDIRECT error path (trace_xdp_exception + avoid double
+     free on -ENOBUFS where xsk_rcv_zc() already freed the UMEM buffer).
+   - Preserve BPF XDP metadata on XSK XDP_PASS via skb_metadata_set().
+   - Make airoha_netdev_xsk_pool_setup() transactional: run all validation
+     and DMA mapping before mutating HW ring/xsk_halted/NAPI state;
+     re-enable RX IRQ when recovering a halted queue; skip xsk_halted
+     queues in airoha_qdma_{start,stop}_napi() and xdp_setup SG toggles;
+     do not isolate a healthy RX queue on TX drain timeout during unbind.
+   - Batch xsk_tx_completed() in airoha_qdma_xsk_tx_isolate() and reuse it
+     on the TX drain timeout path; mask REG_RX_DMA_IDX with FIELD_GET() in
+     airoha_qdma_xsk_rx_isolate().
+   - Check TX ring capacity before dma_map_single() in
+     airoha_qdma_xdp_xmit_frame(), unify DMA device to qdma->eth->dev,
+     add trace_xdp_exception() on native XDP_REDIRECT/TX/ABORTED errors,
+     quiesce RX NAPI around REG_RX_SCATTER_CFG toggles in
+     airoha_netdev_xdp_setup(), and guard airoha_skb_ip_qid() against
+     nh_off < ETH_HLEN.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -280,7 +280,6 @@
+ 	struct xsk_buff_pool *xsk_pool;
+ 	struct net_device *xsk_netdev;
+ 	bool xsk_halted;
+-	bool xsk_recovering;
+ 	bool xdp_redirect;
+ 
+ 	struct list_head tx_list;
+@@ -618,6 +617,12 @@
+ 		__be32 src_addr;
+ 		__be32 dst_addr;
+ 	} tunnel_v4;
++
++	/* Outer IPv6 endpoints of a DS-Lite (IPv4-in-IPv6) flow. */
++	struct {
++		struct in6_addr src_addr;
++		struct in6_addr dst_addr;
++	} tunnel_v6;
+ };
+ 
+ enum airoha_flow_entry_type {
+@@ -652,6 +657,9 @@
+ 	u32 soe_bind_hash;
+ 	bool soe_bind_rx_wlan;
+ 	struct airoha_soe_ppe_flow soe_flow;
++	bool dslite_outer_valid;
++	struct in6_addr dslite_outer_src;
++	struct in6_addr dslite_outer_dst;
+ 
+ 	/* Must be last --ends in a flexible-array member. */
+ 	struct airoha_foe_entry data;
+@@ -816,6 +824,7 @@
+ 	atomic64_t refuse_vlan_v6;
+ 	atomic64_t refuse_l2_dual;
+ 	atomic64_t refuse_8021ad;
++	atomic64_t refuse_dslite_collision;
+ 	atomic64_t reweight_ok;
+ 	atomic64_t reweight_pending_ok;
+ 	atomic64_t reweight_miss;
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -237,6 +237,22 @@
+ 	}
+ }
+ 
++/* Both QDMA0 (LAN) and QDMA1 (WAN) register SOE netdevs and submit IPsec
++ * packet-offload requests on their own QDMA TX ring 2 (see airoha_soe.c).
++ * QDMA1's WAN RX IRQ1 bank mask (0x7f800400) natively owns BIT(10), while
++ * QDMA0 falls back to bank 0 via airoha_qdma_set_rx_irq().  Keep RX ring 10
++ * armed on both QDMAs whenever SOE is present.
++ */
++static inline bool airoha_qdma_is_soe_rx_ring(const struct airoha_qdma *qdma,
++					      int qid)
++{
++#if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
++	return qdma->eth->soe_present && qid == AIROHA_SOE_RX_RING;
++#else
++	return false;
++#endif
++}
++
+ static void airoha_qdma_set_rx_irq(struct airoha_qdma *qdma, int qid,
+ 				   bool enable)
+ {
+@@ -263,19 +279,17 @@
+ 						mask);
+ 	}
+ 
+-#if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
+-	if (qid != AIROHA_SOE_RX_RING || !qdma->eth->soe_present)
++	if (!airoha_qdma_is_soe_rx_ring(qdma, qid))
+ 		return;
+ 
+ 	if (BIT(qid) & airoha_qdma_rx_irq_all_bank_mask(qdma))
+ 		return;
+ 
+-	/* The SOE RX ring may not be covered by the shared bank mask. */
++	/* QDMA0's shared bank mask does not cover BIT(10); fall back to bank 0. */
+ 	if (enable)
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[0], intr_reg, mask);
+ 	else
+ 		airoha_qdma_irq_disable(&qdma->irq_banks[0], intr_reg, mask);
+-#endif
+ }
+ 
+ static int airoha_set_macaddr(struct airoha_gdm_dev *dev, const u8 *addr)
+@@ -1550,6 +1564,7 @@
+ 	dma_addr_t addr;
+ 	u32 msg0, msg1;
+ 	u16 index, next_index;
++	bool use_dma_map = dma_map;
+ 	int qid;
+ 
+ 	if (unlikely(!xdpf || xdp_frame_has_frags(xdpf)))
+@@ -1563,26 +1578,42 @@
+ 	q = &qdma->q_tx[qid];
+ 	if (unlikely(!q->ndesc))
+ 		return -ENODEV;
++	if (unlikely(READ_ONCE(q->flushing) ||
++		     READ_ONCE(q->queued) + 1 >= q->ndesc))
++		return -ENOSPC;
++
++	/* Avoid double dma_map_single() when .ndo_xdp_xmit receives a frame
++	 * from this device's own page_pool (already mapped by page_pool).
++	 */
++	if (use_dma_map && xdpf->mem_type == MEM_TYPE_PAGE_POOL) {
++		struct page *page = virt_to_head_page(xdpf->data);
++		struct page_pool *pp = page->pp;
++
++		if (pp && pp->p.dev == qdma->eth->dev)
++			use_dma_map = false;
++	}
+ 
+-	if (dma_map) {
+-		addr = dma_map_single(netdev->dev.parent, xdpf->data, xdpf->len,
++	if (use_dma_map) {
++		addr = dma_map_single(qdma->eth->dev, xdpf->data, xdpf->len,
+ 				      DMA_TO_DEVICE);
+-		if (unlikely(dma_mapping_error(netdev->dev.parent, addr)))
++		if (unlikely(dma_mapping_error(qdma->eth->dev, addr)))
+ 			return -ENOMEM;
+ 	} else {
+ 		struct page *page = virt_to_head_page(xdpf->data);
++		enum dma_data_direction dma_dir = page->pp ?
++			page_pool_get_dma_dir(page->pp) : DMA_BIDIRECTIONAL;
+ 
+ 		addr = page_pool_get_dma_addr(page) +
+ 		       (xdpf->data - page_address(page));
+ 		dma_sync_single_for_device(qdma->eth->dev, addr, xdpf->len,
+-					   DMA_BIDIRECTIONAL);
++					   dma_dir);
+ 	}
+ 
+ 	spin_lock_bh(&q->lock);
+ 	if (unlikely(q->flushing || q->queued + 1 >= q->ndesc)) {
+ 		spin_unlock_bh(&q->lock);
+-		if (dma_map)
+-			dma_unmap_single(netdev->dev.parent, addr, xdpf->len,
++		if (use_dma_map)
++			dma_unmap_single(qdma->eth->dev, addr, xdpf->len,
+ 					 DMA_TO_DEVICE);
+ 		return -ENOSPC;
+ 	}
+@@ -1595,7 +1626,8 @@
+ 
+ 	e->skb = NULL;
+ 	e->xdpf = xdpf;
+-	e->dma_type = dma_map ? AIROHA_DMA_MAP_XDP_NDO : AIROHA_DMA_XDP_PAGE;
++	e->dma_type = use_dma_map ? AIROHA_DMA_MAP_XDP_NDO :
++				    AIROHA_DMA_XDP_PAGE;
+ 	e->dma_addr = addr;
+ 	e->dma_len = xdpf->len;
+ 
+@@ -1661,19 +1693,32 @@
+ 	case XDP_REDIRECT:
+ 		if (!xdp_do_redirect(netdev, xdp, prog))
+ 			return act;
++		trace_xdp_exception(netdev, prog, act);
+ 		break;
+-	case XDP_TX:
+-		if (!airoha_qdma_xdp_xmit_frame(q->qdma, netdev,
+-						xdp_convert_buff_to_frame(xdp),
+-						false,
+-						q - &q->qdma->q_rx[0]))
+-			return act;
++	case XDP_TX: {
++		u16 rx_qid = q - &q->qdma->q_rx[0];
++		int tx_qid = airoha_qdma_get_txq(q->qdma, rx_qid);
++		struct airoha_queue *txq = &q->qdma->q_tx[tx_qid];
++
++		if (likely(txq->ndesc && !READ_ONCE(txq->flushing) &&
++			   READ_ONCE(txq->queued) + 1 < txq->ndesc)) {
++			struct xdp_frame *xdpf =
++				xdp_convert_buff_to_frame(xdp);
++
++			if (!airoha_qdma_xdp_xmit_frame(q->qdma, netdev, xdpf,
++							false, rx_qid))
++				return act;
++		}
++		trace_xdp_exception(netdev, prog, act);
+ 		break;
++	}
+ 	case XDP_DROP:
+-	case XDP_ABORTED:
+ 		break;
+ 	default:
+ 		bpf_warn_invalid_xdp_action(netdev, prog, act);
++		fallthrough;
++	case XDP_ABORTED:
++		trace_xdp_exception(netdev, prog, act);
+ 		break;
+ 	}
+ 
+@@ -1910,10 +1955,22 @@
+ 		case XDP_PASS: {
+ 			struct sk_buff *skb;
+ 			unsigned int pkt_len = xdp->data_end - xdp->data;
++			unsigned int metalen = 0;
+ 
+-			skb = napi_alloc_skb(&q->napi, pkt_len);
++			if (!xdp_data_meta_unsupported(xdp) &&
++			    xdp->data > xdp->data_meta)
++				metalen = min_t(unsigned int,
++						xdp->data - xdp->data_meta,
++						U8_MAX);
++
++			skb = napi_alloc_skb(&q->napi, pkt_len + metalen);
+ 			if (likely(skb)) {
+-				skb_put_data(skb, xdp->data, pkt_len);
++				skb_put_data(skb, xdp->data - metalen,
++					     pkt_len + metalen);
++				if (metalen) {
++					__skb_pull(skb, metalen);
++					skb_metadata_set(skb, metalen);
++				}
+ 				skb->dev = netdev;
+ 				skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 				skb_record_rx_queue(skb, qid);
+@@ -1945,14 +2002,54 @@
+ 			xsk_buff_free(xdp);
+ 			break;
+ 		}
+-		case XDP_REDIRECT:
+-			if (xdp_do_redirect(netdev, xdp, prog)) {
+-				xsk_buff_free(xdp);
+-				dev_core_stats_rx_dropped_inc(netdev);
++		case XDP_REDIRECT: {
++			struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
++			int err;
++
++			if (ri->map_type == BPF_MAP_TYPE_XSKMAP) {
++				err = xdp_do_redirect(netdev, xdp, prog);
++				if (err) {
++					trace_xdp_exception(netdev, prog, act);
++					/* xsk_rcv_zc() already freed xdp on
++					 * -ENOBUFS; xsk_rcv_check() failures
++					 * (-ENXIO/-EINVAL/-ENOSPC) do not.
++					 */
++					if (err != -ENOBUFS)
++						xsk_buff_free(xdp);
++					dev_core_stats_rx_dropped_inc(netdev);
++				} else {
++					q->xdp_redirect = true;
++				}
+ 			} else {
+-				q->xdp_redirect = true;
++				/* Explicit ownership transfer for non-XSKMAP
++				 * targets (DEVMAP/CPUMAP/UNSPEC):
++				 * xdp_convert_buff_to_frame() clones the XSK
++				 * buffer into a PAGE_ORDER0 xdp_frame and
++				 * frees xdp on success (xdp.c:610).  On
++				 * redirect enqueue failure, core returns err
++				 * without freeing xdpf, so release xdpf here.
++				 */
++				struct xdp_frame *xdpf =
++					xdp_convert_buff_to_frame(xdp);
++
++				if (unlikely(!xdpf)) {
++					trace_xdp_exception(netdev, prog, act);
++					xsk_buff_free(xdp);
++					dev_core_stats_rx_dropped_inc(netdev);
++					break;
++				}
++				err = xdp_do_redirect_frame(netdev, xdp, xdpf,
++							    prog);
++				if (err) {
++					trace_xdp_exception(netdev, prog, act);
++					xdp_return_frame(xdpf);
++					dev_core_stats_rx_dropped_inc(netdev);
++				} else {
++					q->xdp_redirect = true;
++				}
+ 			}
+ 			break;
++		}
+ 		case XDP_TX: {
+ 			/* xdp_convert_buff_to_frame() clones an XSK buffer
+ 			 * into a PAGE_ORDER0 xdp_frame and frees the UMEM
+@@ -1963,12 +2060,14 @@
+ 				xdp_convert_buff_to_frame(xdp);
+ 
+ 			if (unlikely(!xdpf)) {
++				trace_xdp_exception(netdev, prog, act);
+ 				xsk_buff_free(xdp);
+ 				dev_core_stats_rx_dropped_inc(netdev);
+ 				break;
+ 			}
+ 			if (airoha_qdma_xdp_xmit_frame(qdma, netdev, xdpf,
+ 						       true, qid)) {
++				trace_xdp_exception(netdev, prog, act);
+ 				xdp_return_frame(xdpf);
+ 				dev_core_stats_rx_dropped_inc(netdev);
+ 			}
+@@ -2056,7 +2155,7 @@
+ 		/* SOE completions can return on any RX ring. Only the first
+ 		 * descriptor is guaranteed to carry frame metadata.
+ 		 */
+-		soe_ring = eth->soe_present && qid == AIROHA_SOE_RX_RING;
++		soe_ring = airoha_qdma_is_soe_rx_ring(qdma, qid);
+ #endif
+ 		if (unlikely(desc_ctrl & QDMA_DESC_DROP_MASK))
+ 			goto free_frag;
+@@ -2403,13 +2502,11 @@
+ 	pp_params.max_len = PAGE_SIZE << pp_params.order;
+ 	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
+ 
+-#if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
+-	if (eth->soe_present && qid == AIROHA_SOE_RX_RING) {
++	if (airoha_qdma_is_soe_rx_ring(qdma, qid)) {
+ 		/* The dedicated SOE ring uses 512 coherent 4 KiB buffers. */
+ 		ndesc = 512;
+ 		q->rx_coherent = true;
+ 	}
+-#endif
+ 
+ 	if (lro_q)
+ 		q->entry = kcalloc(ndesc, sizeof(*q->entry), GFP_KERNEL);
+@@ -2442,8 +2539,7 @@
+ 		}
+ 	}
+ 
+-#if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
+-	if (eth->soe_present && qid == AIROHA_SOE_RX_RING) {
++	if (airoha_qdma_is_soe_rx_ring(qdma, qid)) {
+ 		size_t buf_size;
+ 
+ 		q->buf_size = 4096;
+@@ -2456,7 +2552,6 @@
+ 			goto err_free_desc;
+ 		}
+ 	}
+-#endif
+ 
+ 	netif_napi_add_weight(qdma->napi_dev, &q->napi,
+ 			      airoha_qdma_rx_napi_poll, AIROHA_NAPI_WEIGHT);
+@@ -3926,7 +4021,8 @@
+ 		napi_enable(&qdma->q_tx_irq[i].napi);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+-		if (!qdma->q_rx[i].ndesc)
++		if (!qdma->q_rx[i].ndesc ||
++		    READ_ONCE(qdma->q_rx[i].xsk_halted))
+ 			continue;
+ 
+ 		napi_enable(&qdma->q_rx[i].napi);
+@@ -3942,7 +4038,8 @@
+ 		napi_disable(&qdma->q_tx_irq[i].napi);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+-		if (!qdma->q_rx[i].ndesc)
++		if (!qdma->q_rx[i].ndesc ||
++		    READ_ONCE(qdma->q_rx[i].xsk_halted))
+ 			continue;
+ 
+ 		napi_disable(&qdma->q_rx[i].napi);
+@@ -4815,7 +4912,7 @@
+ 	__be16 proto = vlan_get_protocol(skb);
+ 	int nh_off = skb_network_offset(skb);
+ 
+-	if (nh_off < 0)
++	if (nh_off < ETH_HLEN)
+ 		return 0;
+ 
+ 	if (proto == htons(ETH_P_IP) &&
+@@ -6535,10 +6632,15 @@
+ 		if (!prev || !next) {
+ 			for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 				struct airoha_queue *q = &qdma->q_rx[i];
++				bool halted;
+ 
+ 				if (!q->ndesc || airoha_qdma_is_lro_queue(q))
+ 					continue;
+ 
++				halted = READ_ONCE(q->xsk_halted);
++				if (!halted)
++					napi_disable(&q->napi);
++
+ 				if (next)
+ 					airoha_qdma_clear(qdma,
+ 							  REG_RX_SCATTER_CFG(i),
+@@ -6547,6 +6649,9 @@
+ 					airoha_qdma_set(qdma,
+ 							REG_RX_SCATTER_CFG(i),
+ 							RX_RING_SG_EN_MASK);
++
++				if (!halted)
++					napi_enable(&q->napi);
+ 			}
+ 		}
+ 	}
+@@ -6575,6 +6680,7 @@
+ {
+ 	struct airoha_qdma *qdma = q->qdma;
+ 	struct airoha_queue *txq;
++	u32 completed = 0;
+ 	int txqid, i;
+ 
+ 	if (!old_pool)
+@@ -6612,12 +6718,23 @@
+ 			if (txq->queued)
+ 				txq->queued--;
+ 			list_add_tail(&te->list, &txq->tx_list);
+-			/* Retired in-flight entry: return its completion to the
+-			 * AF_XDP CQ so userspace TX ring slots are not leaked.
+-			 */
+-			xsk_tx_completed(old_pool, 1);
++			completed++;
+ 		}
++		/* Invariant: when !tx_dma_idle (hardware TX_DMA_BUSY wedged),
++		 * the slot is intentionally NOT re-added to txq->tx_list so
++		 * this quarantined descriptor (whose HW addr still holds the
++		 * old UMEM DMA address) can never be reused by future TX.
++		 * Because AF_XDP core xp_release_deferred() will still unpin
++		 * and free the UMEM without calling xp_dma_unmap(), the caller
++		 * unmaps the pool before returning -EBUSY to avoid leaking
++		 * xsk_dma_map/dma_pages and IOMMU mappings; if hardware
++		 * continues DMA without IOMMU protection while TX_DMA_EN=0,
++		 * residual DMA-after-free risk cannot be eliminated by the
++		 * driver alone and requires a QDMA/SoC reset.
++		 */
+ 	}
++	if (completed)
++		xsk_tx_completed(old_pool, completed);
+ 	spin_unlock_bh(&txq->lock);
+ }
+ 
+@@ -6637,11 +6754,14 @@
+ 	(void)airoha_qdma_rr(qdma, REG_RX_RING_SIZE(queue_id));
+ 
+ 	/* Bounded wait for this isolated ring's DMA index to stabilize. */
+-	prev_idx = airoha_qdma_rr(qdma, REG_RX_DMA_IDX(queue_id));
++	prev_idx = FIELD_GET(RX_RING_DMA_IDX_MASK,
++			     airoha_qdma_rr(qdma, REG_RX_DMA_IDX(queue_id)));
+ 	dma_idx = prev_idx;
+ 	for (tries = 0; tries < 10; tries++) {
+ 		udelay(10);
+-		dma_idx = airoha_qdma_rr(qdma, REG_RX_DMA_IDX(queue_id));
++		dma_idx = FIELD_GET(RX_RING_DMA_IDX_MASK,
++				    airoha_qdma_rr(qdma,
++						   REG_RX_DMA_IDX(queue_id)));
+ 		if (dma_idx == prev_idx)
+ 			break;
+ 		prev_idx = dma_idx;
+@@ -6666,7 +6786,7 @@
+ 	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+ 	struct airoha_eth *eth = qdma->eth;
+ 	struct airoha_queue *q;
+-	bool rx_dma_enabled, tx_dma_enabled, tx_dma_stopped;
++	bool rx_dma_enabled, tx_dma_enabled, tx_dma_stopped, was_halted;
+ 	int err, i;
+ 
+ 	tx_dma_enabled = false;
+@@ -6679,52 +6799,14 @@
+ 		return -EINVAL;
+ 
+ 	q = &qdma->q_rx[queue_id];
+-	if (READ_ONCE(q->xsk_halted)) {
+-		if (!pool)
+-			return 0;
+-		/* Recover a halted queue on a fresh bind: rx_isolate() cleared
+-		 * the HW ring size/base and left NAPI disabled. Reset software
+-		 * queue state and restore the HW ring programming; the normal
+-		 * bind path below re-registers xdp_rxq and refills the ring.
+-		 */
+-		int qid = q - &qdma->q_rx[0];
+-		int thr;
+-
+-		dev_kfree_skb(q->skb);
+-		q->skb = NULL;
+-		q->head = 0;
+-		q->tail = 0;
+-		q->queued = 0;
+-		q->rx_drop_chain = false;
+-		q->rx_frame_descs = 0;
+-		for (i = 0; i < q->ndesc; i++) {
+-			struct airoha_queue_entry *e = &q->entry[i];
+-
+-			e->buf = NULL;
+-			e->skb = NULL;
+-			e->xsk_buff = NULL;
+-			e->xsk_pool = NULL;
+-			e->dma_type = AIROHA_DMA_UNMAPPED;
+-		}
+-		airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), q->desc_dma);
+-		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
+-				RX_RING_SIZE_MASK,
+-				FIELD_PREP(RX_RING_SIZE_MASK, q->ndesc));
+-		thr = clamp(q->ndesc >> 3, 1, 32);
+-		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid), RX_RING_THR_MASK,
+-				FIELD_PREP(RX_RING_THR_MASK, thr));
+-		if (xdp_rxq_info_is_reg(&q->xdp_rxq))
+-			xdp_rxq_info_unreg(&q->xdp_rxq);
+-		q->xsk_recovering = true;
+-		WRITE_ONCE(q->xsk_halted, false);
+-	}
+ 
++	/* Run all validation and pool DMA mapping before touching hardware
++	 * ring registers, xsk_halted, or NAPI state so any early failure
++	 * leaves a halted or active queue completely untouched.
++	 */
+ 	if (!q->ndesc || airoha_qdma_is_lro_queue(q) || q->rx_coherent)
+ 		return -EOPNOTSUPP;
+ 
+-	if (!pool && !q->xsk_pool)
+-		return 0;
+-
+ 	/* Enforce exclusive ownership of the shared QDMA RX ring across all
+ 	 * netdevs for both bind and unbind; the exclusive-GDM-port check only
+ 	 * applies when binding a new pool.
+@@ -6732,6 +6814,10 @@
+ 	if (q->xsk_netdev && q->xsk_netdev != netdev)
+ 		return -EBUSY;
+ 
++	was_halted = READ_ONCE(q->xsk_halted);
++	if (!pool && (was_halted || !q->xsk_pool))
++		return 0;
++
+ 	if (pool) {
+ 		for (i = 0; i < ARRAY_SIZE(port->devs); i++) {
+ 			struct airoha_gdm_dev *iter = port->devs[i];
+@@ -6753,14 +6839,13 @@
+ 			return err;
+ 	}
+ 
+-	if (q->xsk_recovering)
+-		q->xsk_recovering = false;
+-	else
++	/* A halted queue already has NAPI disabled from xsk_rx_isolate(). */
++	if (!was_halted)
+ 		napi_disable(&q->napi);
+ 
+ 	/* Drain in-flight XSK TX descriptors before unmapping the old pool.
+-	 * This runs while RX DMA still owns the RX buffers, so a timeout can
+-	 * return -EBUSY without leaving the RX ring half torn down.
++	 * This runs while RX DMA still owns the RX buffers, so a bind timeout
++	 * can return -EBUSY without leaving the RX ring half torn down.
+ 	 */
+ 	if (q->xsk_pool) {
+ 		struct airoha_queue *txq;
+@@ -6810,89 +6895,63 @@
+ 							   DMA_ATTR_SKIP_CPU_SYNC);
+ 					if (tx_dma_enabled)
+ 						airoha_qdma_tx_dma_start(qdma);
+-					napi_enable(&q->napi);
++					if (!was_halted)
++						napi_enable(&q->napi);
+ 					return -EBUSY;
+ 				}
+-				/* Unbind: xp_disable_drv_zc() only WARNs on a
+-				 * failed ndo_bpf and still destroys the pool.
+-				 * Synchronize TX NAPIs first, then re-check
+-				 * TX_DMA_BUSY: only invalidate/recycle TX
+-				 * descriptors and restart TX DMA if the engine
+-				 * is confirmed idle; otherwise quarantine the
+-				 * entries and leave TX DMA stopped to prevent
+-				 * DMA access to freed UMEM.
++				/* Unbind: synchronize TX NAPIs and re-check
++				 * TX_DMA_BUSY.  If the engine has now gone
++				 * idle, retire TX entries and continue normal
++				 * RX unbind (returning 0 so xp_disable_drv_zc()
++				 * does not emit a spurious WARN).  If TX DMA
++				 * is still busy, quarantine TX/RX entries,
++				 * release the pool's DMA mappings (because
++				 * xp_release_deferred() frees UMEM without
++				 * calling xp_dma_unmap(), so skipping unmap
++				 * would leak xsk_dma_map/IOMMU entries), and
++				 * return -EBUSY immediately.
+ 				 */
+ 				for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
+ 					napi_synchronize(&qdma->q_tx_irq[i].napi);
+ 
+ 				if (!(airoha_qdma_rr(qdma, REG_QDMA_GLOBAL_CFG) &
+ 				      GLOBAL_CFG_TX_DMA_BUSY_MASK)) {
+-					netdev_err(netdev,
+-						   "xsk queue %u: unbind TX DMA stop timed out (%d), engine now idle; isolating queue and restoring QDMA\n",
+-						   queue_id, err);
++					netdev_warn(netdev,
++						    "xsk queue %u: unbind TX DMA stop timed out (%d), engine now idle; retiring TX entries and continuing RX unbind\n",
++						    queue_id, err);
+ 					airoha_qdma_xsk_tx_isolate(q, q->xsk_pool,
+ 								   queue_id, true);
+-					airoha_qdma_xsk_rx_isolate(netdev, qdma, q,
+-								   queue_id);
+-					if (tx_dma_enabled)
+-						airoha_qdma_tx_dma_start(qdma);
++					tx_dma_stopped = tx_dma_enabled;
+ 				} else {
++					struct xsk_buff_pool *old_pool = q->xsk_pool;
++
+ 					netdev_err(netdev,
+-						   "xsk queue %u: unbind TX DMA stop timed out (%d) with TX_DMA_BUSY still set; quarantining TX entries and keeping TX DMA stopped\n",
++						   "xsk queue %u: unbind TX DMA stop timed out (%d) with TX_DMA_BUSY still set; quarantining TX/RX entries and unmapping XSK pool\n",
+ 						   queue_id, err);
+-					airoha_qdma_xsk_tx_isolate(q, q->xsk_pool,
++					airoha_qdma_xsk_tx_isolate(q, old_pool,
+ 								   queue_id, false);
+-					airoha_qdma_xsk_rx_isolate(netdev, qdma, q,
+-								   queue_id);
++					airoha_qdma_xsk_rx_isolate(netdev, qdma,
++								   q, queue_id);
++					if (old_pool)
++						xsk_pool_dma_unmap(old_pool,
++								   DMA_ATTR_SKIP_CPU_SYNC);
++					return -EBUSY;
+ 				}
+-				return -EBUSY;
+-			}
+-
+-			tx_dma_stopped = tx_dma_enabled;
+-			/* Make sure TX completion NAPI is no longer running
+-			 * before touching entries that DMA has now released.
+-			 */
+-			for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
+-				napi_synchronize(&qdma->q_tx_irq[i].napi);
+-
+-			spin_lock_bh(&txq->lock);
+-			for (i = 0; i < txq->ndesc; i++) {
+-				struct airoha_queue_entry *te =
+-					&txq->entry[i];
+-				struct airoha_qdma_desc *desc;
+-
+-				if (te->dma_type != AIROHA_DMA_XSK_TX ||
+-				    te->xsk_pool != q->xsk_pool)
+-					continue;
+-
+-				/* TX DMA is idle, but on restart the device
+-				 * must never fetch this retired UMEM address
+-				 * again: clear and mark the descriptor done
+-				 * before returning the entry to the free list.
++			} else {
++				tx_dma_stopped = tx_dma_enabled;
++				/* Make sure TX completion NAPI is no longer
++				 * running before touching entries that DMA has
++				 * now released.
+ 				 */
+-				desc = &txq->desc[i];
+-				WRITE_ONCE(desc->addr, 0);
+-				WRITE_ONCE(desc->msg0, 0);
+-				WRITE_ONCE(desc->msg1, 0);
+-				WRITE_ONCE(desc->msg2, 0);
+-				WRITE_ONCE(desc->ctrl,
+-					   cpu_to_le32(QDMA_DESC_DONE_MASK));
+-				dma_wmb();
+-
+-				te->xsk_pool = NULL;
+-				te->dma_type = AIROHA_DMA_UNMAPPED;
+-				if (list_empty(&te->list)) {
+-					if (txq->queued)
+-						txq->queued--;
+-					list_add_tail(&te->list,
+-						      &txq->tx_list);
+-				}
+-				xsk_tx_completed(q->xsk_pool, 1);
++				for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++					napi_synchronize(&qdma->q_tx_irq[i].napi);
++
++				airoha_qdma_xsk_tx_isolate(q, q->xsk_pool,
++							   queue_id, true);
++				netdev_warn(netdev,
++					    "xsk queue %u: TX drain timeout, retired in-flight XSK entries after TX DMA idle\n",
++					    queue_id);
+ 			}
+-			spin_unlock_bh(&txq->lock);
+-			netdev_warn(netdev,
+-				    "xsk queue %u: TX drain timeout, retired in-flight XSK entries after TX DMA idle\n",
+-				    queue_id);
+ 		}
+ 
+ 		for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
+@@ -6916,7 +6975,8 @@
+ 				airoha_qdma_rx_dma_start(qdma);
+ 				if (tx_dma_stopped)
+ 					airoha_qdma_tx_dma_start(qdma);
+-				napi_enable(&q->napi);
++				if (!was_halted)
++					napi_enable(&q->napi);
+ 				return -EBUSY;
+ 			}
+ 			/* Unbind: RX_DMA_BUSY did not clear. Isolate only this
+@@ -6941,6 +7001,35 @@
+ 		}
+ 	}
+ 
++	if (was_halted) {
++		/* RX DMA is now quiesced: restore the hardware ring base/size,
++		 * threshold, and RX IRQ that xsk_rx_isolate() cleared, and
++		 * scrub stale software entry state before refilling.
++		 */
++		int thr = clamp(q->ndesc >> 3, 1, 32);
++
++		for (i = 0; i < q->ndesc; i++) {
++			struct airoha_queue_entry *e = &q->entry[i];
++
++			e->buf = NULL;
++			e->skb = NULL;
++			e->xsk_buff = NULL;
++			e->xsk_pool = NULL;
++			e->dma_type = AIROHA_DMA_UNMAPPED;
++		}
++		airoha_qdma_wr(qdma, REG_RX_RING_BASE(queue_id), q->desc_dma);
++		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(queue_id),
++				RX_RING_SIZE_MASK,
++				FIELD_PREP(RX_RING_SIZE_MASK, q->ndesc));
++		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(queue_id),
++				RX_RING_THR_MASK,
++				FIELD_PREP(RX_RING_THR_MASK, thr));
++		airoha_qdma_set_rx_irq(qdma, queue_id, true);
++		if (xdp_rxq_info_is_reg(&q->xdp_rxq))
++			xdp_rxq_info_unreg(&q->xdp_rxq);
++		WRITE_ONCE(q->xsk_halted, false);
++	}
++
+ 	dev_kfree_skb(q->skb);
+ 	q->skb = NULL;
+ 	q->rx_drop_chain = false;
+@@ -6984,7 +7073,7 @@
+ 			airoha_qdma_tx_dma_start(qdma);
+ 			tx_dma_stopped = false;
+ 		}
+-	} else if (pool) {
++	} else if (pool && xdp_rxq_info_is_reg(&q->xdp_rxq)) {
+ 		xdp_rxq_info_unreg(&q->xdp_rxq);
+ 	}
+ 
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -530,6 +530,7 @@
+ 
+ 		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
+ 			struct airoha_gdm_dev *dev = port->devs[j];
++			struct net_device *netdev;
+ 			int k;
+ 			u8 fport;
+ 
+@@ -540,6 +541,15 @@
+ 			for (k = 0; k < eth->soc->num_ppe; k++)
+ 				airoha_ppe_set_cpu_port(dev, k, fport);
+ 			airoha_ppe_set_xmit_frame_size(dev);
++
++			/* airoha_dev_init() runs before PPE enablement and
++			 * skips disabled PPEs in airoha_ppe_init_upd_mem();
++			 * replay the programmed MAC now that PPE is live.
++			 */
++			netdev = netdev_from_priv(dev);
++			if (netdev->reg_state == NETREG_REGISTERED &&
++			    !is_zero_ether_addr(netdev->dev_addr))
++				airoha_ppe_init_upd_mem(dev, netdev->dev_addr);
+ 		}
+ 	}
+ 
+@@ -2441,6 +2451,32 @@
+ 	e->hash = 0xffff;
+ 
+ 	spin_lock_bh(&ppe_lock);
++	if (type == PPE_PKT_TYPE_IPV4_DSLITE && e->dslite_outer_valid) {
++		struct airoha_flow_table_entry *iter;
++
++		/* PPE DS-Lite FOE keys only cover the inner IPv4 5-tuple, so
++		 * two concurrent tunnels sharing the same inner tuple with
++		 * different outer IPv6 endpoints would alias in hardware.
++		 * Refuse the colliding flow so it stays on the software path.
++		 */
++		hlist_for_each_entry(iter, &ppe->foe_flow[hash], list) {
++			if (iter->type != FLOW_TYPE_L4 ||
++			    !iter->dslite_outer_valid ||
++			    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE,
++				      iter->data.ib1) != PPE_PKT_TYPE_IPV4_DSLITE)
++				continue;
++			if (!airoha_ppe_foe_compare_entry(e, &iter->data))
++				continue;
++			if (!ipv6_addr_equal(&e->dslite_outer_src,
++					     &iter->dslite_outer_src) ||
++			    !ipv6_addr_equal(&e->dslite_outer_dst,
++					     &iter->dslite_outer_dst)) {
++				atomic64_inc(&ppe->refuse_dslite_collision);
++				spin_unlock_bh(&ppe_lock);
++				return -EOPNOTSUPP;
++			}
++		}
++	}
+ 	if (e->soe_flow.sa && !e->soe_flow.input) {
+ 		u32 soe_hash;
+ 
+@@ -2973,13 +3009,30 @@
+ 		if (!enc)
+ 			break;
+ 
+-		/* IPv4 inside an IPv6 tunnel is DS-Lite. */
++		/* IPv4 inside an IPv6 tunnel is DS-Lite. Record the outer IPv6
++		 * endpoints so commit can refuse inner-tuple collisions across
++		 * distinct outer tunnels.
++		 */
+ 		if (enc_type != FLOW_DISSECTOR_KEY_IPV6_ADDRS)
+ 			return -EOPNOTSUPP;
+ 		if (!flow_rule_match_key(rule,
+ 					 FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS))
+ 			return -EOPNOTSUPP;
+ 
++		{
++			struct flow_match_ipv6_addrs addrs;
++
++			flow_rule_match_enc_ipv6_addrs(rule, &addrs);
++			if (ipv6_addr_any(&addrs.key->src) ||
++			    ipv6_addr_any(&addrs.key->dst) ||
++			    memchr_inv(&addrs.mask->src, 0xff,
++				       sizeof(addrs.mask->src)) ||
++			    memchr_inv(&addrs.mask->dst, 0xff,
++				       sizeof(addrs.mask->dst)))
++				return -EOPNOTSUPP;
++			data.tunnel_v6.src_addr = addrs.key->src;
++			data.tunnel_v6.dst_addr = addrs.key->dst;
++		}
+ 		offload_type = PPE_PKT_TYPE_IPV4_DSLITE;
+ 		break;
+ 	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
+@@ -3195,6 +3248,11 @@
+ 	e->egress_gdm_id = airoha_ppe_egress_gdm_id(eth, odev);
+ 	e->ingress_dev_idx = meta.key->ingress_ifindex;
+ 	e->ingress_stamp = jiffies;
++	if (offload_type == PPE_PKT_TYPE_IPV4_DSLITE) {
++		e->dslite_outer_valid = true;
++		e->dslite_outer_src = data.tunnel_v6.src_addr;
++		e->dslite_outer_dst = data.tunnel_v6.dst_addr;
++	}
+ 	soe_flow = airoha_ppe_soe_flow_add(eth, tuple, e, &soe_info,
+ 					   xfrm_act);
+ 	if (soe_flow < 0) {
+@@ -3892,6 +3950,31 @@
+ 	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
+ }
+ 
++static void airoha_ppe_write_upd_mem(struct airoha_eth *eth, int ppe,
++				     u8 port_id, u8 offset, u32 val)
++{
++	u32 ctrl = FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port_id) |
++		   FIELD_PREP(PPE_UPDMEM_OFFSET_MASK, offset) |
++		   PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK;
++	u32 status;
++	int err;
++
++	/* Hardware self-clears PPE_UPDMEM_ACK_MASK upon writing PPE_UPDMEM_REQ,
++	 * matching the PPE SRAM poll sequence in airoha_ppe_foe_commit_sram_entry().
++	 */
++	airoha_fe_wr(eth, REG_UPDMEM_DATA(ppe), val);
++	wmb();
++	airoha_fe_wr(eth, REG_UPDMEM_CTRL(ppe), ctrl);
++	err = read_poll_timeout_atomic(airoha_fe_rr, status,
++				       status & PPE_UPDMEM_ACK_MASK,
++				       10, 100, false, eth,
++				       REG_UPDMEM_CTRL(ppe));
++	if (err)
++		dev_warn_ratelimited(eth->dev,
++				     "ppe%d upd_mem write timeout (port=%u off=%u ctrl=0x%08x)\n",
++				     ppe, port_id, offset, status);
++}
++
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+ {
+ 	struct airoha_gdm_port *port = dev->port;
+@@ -3903,16 +3986,11 @@
+ 	val_hi = (addr[0] << 8) | addr[1];
+ 
+ 	for (i = 0; i < eth->soc->num_ppe; i++) {
+-		airoha_fe_wr(eth, REG_UPDMEM_DATA(i), val_lo);
+-		airoha_fe_wr(eth, REG_UPDMEM_CTRL(i),
+-			     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
+-			     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
+-
+-		airoha_fe_wr(eth, REG_UPDMEM_DATA(i), val_hi);
+-		airoha_fe_wr(eth, REG_UPDMEM_CTRL(i),
+-			     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
+-			     FIELD_PREP(PPE_UPDMEM_OFFSET_MASK, 1) |
+-			     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
++		if (!airoha_ppe_is_enabled(eth, i))
++			continue;
++
++		airoha_ppe_write_upd_mem(eth, i, port->id, 0, val_lo);
++		airoha_ppe_write_upd_mem(eth, i, port->id, 1, val_hi);
+ 	}
+ }
+ 
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -230,6 +230,8 @@
+ 	seq_printf(m, "refuse_vlan_v6: %lld\n", (long long)atomic64_read(&ppe->refuse_vlan_v6));
+ 	seq_printf(m, "refuse_l2_dual: %lld\n", (long long)atomic64_read(&ppe->refuse_l2_dual));
+ 	seq_printf(m, "refuse_8021ad: %lld\n", (long long)atomic64_read(&ppe->refuse_8021ad));
++	seq_printf(m, "refuse_dslite_collision: %lld\n",
++		   (long long)atomic64_read(&ppe->refuse_dslite_collision));
+ 	seq_printf(m, "reweight_ok: %lld\n", (long long)atomic64_read(&ppe->reweight_ok));
+ 	seq_printf(m, "reweight_pending_ok: %lld\n", (long long)atomic64_read(&ppe->reweight_pending_ok));
+ 	seq_printf(m, "reweight_miss: %lld\n", (long long)atomic64_read(&ppe->reweight_miss));

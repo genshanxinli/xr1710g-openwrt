@@ -1,0 +1,98 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:00:00 +0800
+Subject: [PATCH] net: netfilter: mask offload gate mark bits in XFRM flowtable admission
+Origin: local, xr1710g round3
+
+Mask the reserved offload-gating skb->mark bits (0x60000000: 0x20000000 AI
+classifier ready + 0x40000000 dae offload guard) when checking XFRM
+flowtable admission in nf_flow_table_path.c and nft_flow_offload.c, and
+when populating flowi4_mark/flowi6_mark for reverse route/XFRM lookup in
+nft_flow_route().
+
+Policy-routing and XFRM selector marks outside 0x60000000 remain strictly
+rejected/preserved so autonomous PPE offload cannot bypass policy routing.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -23,6 +23,13 @@
+ #include <net/sch_generic.h>
+ #include <linux/if_vlan.h>
+ 
++/* Offload-gating mark bits reserved for AI classifier ready (0x20000000)
++ * and dae offload guard (0x40000000).  They control flowtable admission only
++ * and are not policy-routing or XFRM selector marks.
++ * Keep in sync with NF_FLOW_OFFLOAD_GATE_MARK_MASK in nft_flow_offload.c.
++ */
++#define NF_FLOW_OFFLOAD_GATE_MARK_MASK	0x60000000U
++
+ static enum flow_offload_xmit_type nft_xmit_type(struct dst_entry *dst)
+ {
+ 	if (dst_xfrm(dst))
+@@ -425,7 +432,8 @@
+ 		fl.u.ip4.flowi4_oif = nft_in(pkt)->ifindex;
+ 		fl.u.ip4.flowi4_iif = this_dst->dev->ifindex;
+ 		fl.u.ip4.flowi4_dscp = ip4h_dscp(ip_hdr(pkt->skb));
+-		fl.u.ip4.flowi4_mark = pkt->skb->mark;
++		fl.u.ip4.flowi4_mark = pkt->skb->mark &
++				       ~NF_FLOW_OFFLOAD_GATE_MARK_MASK;
+ 		fl.u.ip4.flowi4_flags = FLOWI_FLAG_ANYSRC;
+ 		fl.u.ip4.flowi4_proto =
+ 			ct->tuplehash[!dir].tuple.dst.protonum;
+@@ -438,7 +446,8 @@
+ 		fl.u.ip6.flowi6_oif = nft_in(pkt)->ifindex;
+ 		fl.u.ip6.flowi6_iif = this_dst->dev->ifindex;
+ 		fl.u.ip6.flowlabel = ip6_flowinfo(ipv6_hdr(pkt->skb));
+-		fl.u.ip6.flowi6_mark = pkt->skb->mark;
++		fl.u.ip6.flowi6_mark = pkt->skb->mark &
++				       ~NF_FLOW_OFFLOAD_GATE_MARK_MASK;
+ 		fl.u.ip6.flowi6_flags = FLOWI_FLAG_ANYSRC;
+ 		fl.u.ip6.flowi6_proto =
+ 			ct->tuplehash[!dir].tuple.dst.protonum;
+@@ -489,10 +498,12 @@
+ 		if (nft_flow_route_needs_xfrm_input(route, dir)) {
+ 			u32 genid;
+ 
+-			/* Only an unmarked, locally initiated flow with a verified
+-			 * output policy may precede its authenticated input path.
++			/* Only a locally initiated flow without non-gate policy
++			 * marks and with a verified output policy may precede
++			 * its authenticated input path.
+ 			 */
+-			if (dir != IP_CT_DIR_ORIGINAL || pkt->skb->mark ||
++			if (dir != IP_CT_DIR_ORIGINAL ||
++			    (pkt->skb->mark & ~NF_FLOW_OFFLOAD_GATE_MARK_MASK) ||
+ 			    !xfrm_policy_flowtable_eligible(nft_net(pkt)))
+ 				goto err_dst_release;
+ 
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -127,6 +127,13 @@
+ 		rev->dscp_valid = 1;
+ }
+ 
++/* Offload-gating mark bits reserved for AI classifier ready (0x20000000)
++ * and dae offload guard (0x40000000).  They control flowtable admission only
++ * and are not policy-routing or XFRM selector marks.
++ * Keep in sync with NF_FLOW_OFFLOAD_GATE_MARK_MASK in nf_flow_table_path.c.
++ */
++#define NF_FLOW_OFFLOAD_GATE_MARK_MASK	0x60000000U
++
+ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+ {
+ #if IS_ENABLED(CONFIG_XFRM)
+@@ -137,9 +144,11 @@
+ 		struct xfrm_state *x;
+ 
+ 		/* An autonomous PPE path has no skb mark to feed policy routing or
+-		 * later policy checks, so only unmarked decrypted traffic is safe.
++		 * later policy checks, so only decrypted traffic without non-gate
++		 * policy marks is safe.
+ 		 */
+-		if (skb->mark || sp->len != 1 ||
++		if ((skb->mark & ~NF_FLOW_OFFLOAD_GATE_MARK_MASK) ||
++		    sp->len != 1 ||
+ 		    sp->verified_cnt != sp->len ||
+ 		    !sp->policy_checked || !sp->policy_flowtable || !xo ||
+ 		    !(xo->flags & XFRM_HW_FLOW_ID))

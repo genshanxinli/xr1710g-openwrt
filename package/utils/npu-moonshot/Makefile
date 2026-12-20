@@ -23,8 +23,9 @@ define Package/npu-moonshot
 endef
 
 define Package/npu-moonshot/description
-  Architecture-independent shell helpers for the Airoha AN7581 / Gemtek
-  XR1710G NPU moonshot bring-up:
+  Architecture-independent legacy shell helpers for the Airoha AN7581 / Gemtek
+  XR1710G NPU moonshot bring-up (installed under /usr/share/npu-moonshot/legacy/
+  so /usr/sbin/npu-moonshot-* remains exclusively owned by xr-box):
   - npu-moonshot-dae-guard: Path A dae DIRECT + fw4 flowtable/PPE guard
   - npu-moonshot-soe-ipsec: Path B SOE IPv4 ESP XFRM packet-offload helper
   - npu-moonshot-ctl: telemetry/debugfs, MIB13 AQM, MIB14 fault-inject,
@@ -44,10 +45,13 @@ define Build/Compile
 endef
 
 define Package/npu-moonshot/install
-	$(INSTALL_DIR) $(1)/usr/sbin
-	$(INSTALL_BIN) ./files/usr/sbin/npu-moonshot-dae-guard $(1)/usr/sbin/
-	$(INSTALL_BIN) ./files/usr/sbin/npu-moonshot-soe-ipsec $(1)/usr/sbin/
-	$(INSTALL_BIN) ./files/usr/sbin/npu-moonshot-ctl $(1)/usr/sbin/
+	$(INSTALL_DIR) $(1)/usr/share/npu-moonshot/legacy
+	$(INSTALL_BIN) ./files/usr/sbin/npu-moonshot-dae-guard \
+		$(1)/usr/share/npu-moonshot/legacy/
+	$(INSTALL_BIN) ./files/usr/sbin/npu-moonshot-soe-ipsec \
+		$(1)/usr/share/npu-moonshot/legacy/
+	$(INSTALL_BIN) ./files/usr/sbin/npu-moonshot-ctl \
+		$(1)/usr/share/npu-moonshot/legacy/
 	$(INSTALL_DIR) $(1)/usr/share/npu-moonshot
 	$(INSTALL_DATA) ./files/usr/share/npu-moonshot/common.sh \
 		$(1)/usr/share/npu-moonshot/

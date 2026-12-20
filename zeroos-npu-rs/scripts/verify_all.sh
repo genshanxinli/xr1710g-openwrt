@@ -48,6 +48,6 @@ echo "=== [6/7] CI gate unit tests (test_check_npu_gates.py) ==="
 python3 -m unittest -v ci/test_check_npu_gates.py
 
 echo "=== [7/7] Strict ELF & binary gate audit (check_npu_gates.py --strict-wave3-hot) ==="
-python3 ci/check_npu_gates.py --strict-wave3-hot "${EXTRA_GATE_ARGS[@]}"
+python3 ci/check_npu_gates.py --strict-wave3-hot --strict-wave9-m4 "${EXTRA_GATE_ARGS[@]}"
 
 echo "=== ALL 7 VERIFICATION STAGES PASSED ==="

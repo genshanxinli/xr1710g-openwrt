@@ -1,0 +1,147 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] spi: airoha-snfi: harden bounds, error quiesce and SIDLY restore
+Origin: local, xr1710g round1
+
+Follow-up to 994-01:
+- Reject offs+len beyond SPI_NAND_CACHE_SIZE / rounding overflow in
+  dirmap_read/write.
+- Quiesce the NFI (FIFO flush + reset) on DMA timeout before unmapping
+  or syncing buffers.
+- Restore the previous/fallback clock rate when SIDLY calibration fails
+  at either the narrow-window or write-error path; keep the previous
+  rate if fallback clk_set_rate fails.
+- Clear stale AHB_DONE status before enabling the IRQ and in the ISR,
+  and propagate -EPROBE_DEFER from platform_get_irq_optional().
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/spi/spi-airoha-snfi.c
++++ b/drivers/spi/spi-airoha-snfi.c
+@@ -597,6 +597,8 @@
+ 		return IRQ_NONE;
+ 
+ 	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN, 0);
++	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
++		     SPI_NFI_AHB_DONE);
+ 	complete(&as_ctrl->dma_done);
+ 
+ 	return IRQ_HANDLED;
+@@ -639,8 +641,15 @@
+ 
+ 	as_ctrl = spi_controller_get_devdata(spi->controller);
+ 
++	if (offs + len > SPI_NAND_CACHE_SIZE || offs + len < offs)
++		return -EINVAL;
++	if (!sbuf || !buf)
++		return -EINVAL;
++
+ 	/* minimum oob size is 64 */
+ 	bytes = round_up(offs + len, 64);
++	if (bytes > SPI_NAND_CACHE_SIZE)
++		return -EINVAL;
+ 	zerocopy = (offs == 0 &&
+ 		    virt_addr_valid(buf) &&
+ 		    !object_is_on_stack(buf) &&
+@@ -734,7 +743,9 @@
+ 
+ 	if (as_ctrl->irq > 0) {
+ 		reinit_completion(&as_ctrl->dma_done);
+-		regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
++		/* Clear any stale AHB_DONE status before arming the IRQ. */
++		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
++			     SPI_NFI_AHB_DONE);
+ 		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN,
+ 			     SPI_NFI_AHB_DONE_EN);
+ 	}
+@@ -829,6 +840,12 @@
+ 	return len;
+ 
+ error_dma_unmap:
++	/* Quiesce the NFI engine before unmapping/writing buffers back so a
++	 * timed-out DMA cannot still be active when the CPU touches caller memory.
++	 */
++	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_CON,
++		     SPI_NFI_FIFO_FLUSH | SPI_NFI_RST);
++	regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
+ 	if (zerocopy)
+ 		dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
+ 				 DMA_FROM_DEVICE);
+@@ -854,8 +871,15 @@
+ 
+ 	as_ctrl = spi_controller_get_devdata(spi->controller);
+ 
++	if (offs + len > SPI_NAND_CACHE_SIZE || offs + len < offs)
++		return -EINVAL;
++	if (!sbuf || !buf)
++		return -EINVAL;
++
+ 	/* minimum oob size is 64 */
+ 	bytes = round_up(offs + len, 64);
++	if (bytes > SPI_NAND_CACHE_SIZE)
++		return -EINVAL;
+ 
+ 	opcode = desc->info.op_tmpl->cmd.opcode;
+ 	switch (opcode) {
+@@ -981,7 +1005,9 @@
+ 
+ 	if (as_ctrl->irq > 0) {
+ 		reinit_completion(&as_ctrl->dma_done);
+-		regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
++		/* Clear any stale AHB_DONE status before arming the IRQ. */
++		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
++			     SPI_NFI_AHB_DONE);
+ 		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN,
+ 			     SPI_NFI_AHB_DONE_EN);
+ 	}
+@@ -1018,6 +1044,9 @@
+ 	return len;
+ 
+ error_dma_unmap:
++	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_CON,
++		     SPI_NFI_FIFO_FLUSH | SPI_NFI_RST);
++	regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
+ 	dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
+ 				DMA_BIDIRECTIONAL);
+ error_dma_mode_off:
+@@ -1221,6 +1250,7 @@
+ 	if (best_len < AIROHA_SNAND_SIDLY_MIN_WINDOW) {
+ 		regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY,
+ 			     orig_sidly);
++		clk_set_rate(as_ctrl->spi_clk, AIROHA_SNAND_SAFE_CLK_HZ);
+ 		dev_warn(as_ctrl->dev,
+ 			 "SNFI %lu Hz SIDLY window too narrow (mask=0x%02x, len=%d), falling back to %u Hz\n",
+ 			 target_rate, pass_mask, best_len,
+@@ -1234,6 +1264,7 @@
+ 	if (err) {
+ 		regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY,
+ 			     orig_sidly);
++		clk_set_rate(as_ctrl->spi_clk, AIROHA_SNAND_SAFE_CLK_HZ);
+ 		return err;
+ 	}
+ 
+@@ -1292,8 +1323,15 @@
+ 				as_ctrl->cur_speed_hz = target_rate;
+ 			} else {
+ 				target_rate = AIROHA_SNAND_SAFE_CLK_HZ;
+-				if (!clk_set_rate(as_ctrl->spi_clk, target_rate))
++				err = clk_set_rate(as_ctrl->spi_clk, target_rate);
++				if (err) {
++					dev_warn(as_ctrl->dev,
++						 "SNFI failed to restore fallback %lu Hz (%d), keeping previous rate\n",
++						 target_rate, err);
++					err = 0;
++				} else {
+ 					as_ctrl->cur_speed_hz = target_rate;
++				}
+ 			}
+ 		} else {
+ 			err = clk_set_rate(as_ctrl->spi_clk, target_rate);
+@@ -1407,6 +1445,8 @@
+ 		return err;
+ 
+ 	as_ctrl->irq = platform_get_irq_optional(pdev, 0);
++	if (as_ctrl->irq == -EPROBE_DEFER)
++		return -EPROBE_DEFER;
+ 	if (as_ctrl->irq > 0) {
+ 		err = devm_request_irq(dev, as_ctrl->irq,
+ 				       airoha_snand_irq_handler, 0,

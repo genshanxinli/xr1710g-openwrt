@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::mem::size_of;
+use std::os::unix::fs::MetadataExt;
 
 use crate::irq::parse_online_cpus;
 
@@ -18,10 +19,14 @@ pub const MAP_HOST_STATS: &str = "xr_host_stats_map";
 pub const MAP_FLOW_METRICS: &str = "xr_flow_metrics";
 pub const MAP_FLOW_STATS: &str = "xr_flow_stats";
 
-pub const XR_AIQOS_CFG_VERSION: u32 = 2;
+pub const XR_AIQOS_CFG_VERSION: u32 = 3;
 pub const XR_AIQOS_F_ENABLE_DSCP: u32 = 1 << 0;
 pub const XR_AIQOS_F_ENABLE_GATE: u32 = 1 << 1;
 pub const XR_AIQOS_F_ENABLE_HOST_CHAN: u32 = 1 << 2;
+#[allow(dead_code)]
+pub const XR_AIQOS_F_ELEPHANT_MARK: u32 = 1 << 3;
+pub const XR_AIQOS_F_DRY_RUN: u32 = 1 << 4;
+pub const XR_AIQOS_DEFAULT_GATE_PKTS: u32 = 16;
 
 pub const XR_HOST_ACT_F_HEAVY_BULKER: u8 = 1 << 0;
 pub const XR_HOST_ACT_F_DEMOTE_TO_BULK: u8 = 1 << 1;
@@ -41,7 +46,8 @@ pub const AF_INET: u8 = 2;
 #[allow(dead_code)]
 pub const AF_INET6: u8 = 10;
 
-/// Contract C.1: `xr_aiqos_cfg` (`ARRAY`, 1 entry, exact 32 B).
+/// Contract C.1: `xr_aiqos_cfg` (`ARRAY`, 1 entry, exact 48 B; first 32 B
+/// prefix stays strictly ABI-compatible with legacy 32 B layout).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XrAiqosCfg {
@@ -51,7 +57,10 @@ pub struct XrAiqosCfg {
     pub watchdog_ms: u32,
     pub heartbeat_ns: u64,
     pub htb_major: u32,
-    pub reserved: u32,
+    pub lan_v6_prefix_len: u32,
+    pub lan_net: u32,
+    pub lan_mask: u32,
+    pub lan_v6_prefix: [u32; 2],
 }
 
 impl Default for XrAiqosCfg {
@@ -59,41 +68,60 @@ impl Default for XrAiqosCfg {
         Self {
             version: XR_AIQOS_CFG_VERSION,
             flags: 0,
-            gate_pkts: 8,
+            gate_pkts: XR_AIQOS_DEFAULT_GATE_PKTS,
             watchdog_ms: 10_000,
             heartbeat_ns: 0,
             htb_major: 1,
-            reserved: 0,
+            lan_v6_prefix_len: 0,
+            lan_net: 0,
+            lan_mask: 0,
+            lan_v6_prefix: [0; 2],
         }
     }
 }
 
 impl XrAiqosCfg {
-    pub fn to_bytes(&self) -> [u8; 32] {
-        let mut b = [0u8; 32];
+    pub fn to_bytes(&self) -> [u8; 48] {
+        let mut b = [0u8; 48];
         b[0..4].copy_from_slice(&self.version.to_ne_bytes());
         b[4..8].copy_from_slice(&self.flags.to_ne_bytes());
         b[8..12].copy_from_slice(&self.gate_pkts.to_ne_bytes());
         b[12..16].copy_from_slice(&self.watchdog_ms.to_ne_bytes());
         b[16..24].copy_from_slice(&self.heartbeat_ns.to_ne_bytes());
         b[24..28].copy_from_slice(&self.htb_major.to_ne_bytes());
-        b[28..32].copy_from_slice(&self.reserved.to_ne_bytes());
+        b[28..32].copy_from_slice(&self.lan_v6_prefix_len.to_ne_bytes());
+        b[32..36].copy_from_slice(&self.lan_net.to_ne_bytes());
+        b[36..40].copy_from_slice(&self.lan_mask.to_ne_bytes());
+        b[40..44].copy_from_slice(&self.lan_v6_prefix[0].to_ne_bytes());
+        b[44..48].copy_from_slice(&self.lan_v6_prefix[1].to_ne_bytes());
         b
     }
 
     #[allow(dead_code)]
     pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
-        if b.len() < 32 {
-            return Err(format!("short XrAiqosCfg: {} < 32", b.len()));
+        if b.len() < 48 {
+            return Err(format!("short XrAiqosCfg: {} < 48", b.len()));
+        }
+        let version = u32::from_ne_bytes(b[0..4].try_into().unwrap());
+        if version != XR_AIQOS_CFG_VERSION {
+            return Err(format!(
+                "unsupported XrAiqosCfg version: {version} != {XR_AIQOS_CFG_VERSION}"
+            ));
         }
         Ok(Self {
-            version: u32::from_ne_bytes(b[0..4].try_into().unwrap()),
+            version,
             flags: u32::from_ne_bytes(b[4..8].try_into().unwrap()),
             gate_pkts: u32::from_ne_bytes(b[8..12].try_into().unwrap()),
             watchdog_ms: u32::from_ne_bytes(b[12..16].try_into().unwrap()),
             heartbeat_ns: u64::from_ne_bytes(b[16..24].try_into().unwrap()),
             htb_major: u32::from_ne_bytes(b[24..28].try_into().unwrap()),
-            reserved: u32::from_ne_bytes(b[28..32].try_into().unwrap()),
+            lan_v6_prefix_len: u32::from_ne_bytes(b[28..32].try_into().unwrap()),
+            lan_net: u32::from_ne_bytes(b[32..36].try_into().unwrap()),
+            lan_mask: u32::from_ne_bytes(b[36..40].try_into().unwrap()),
+            lan_v6_prefix: [
+                u32::from_ne_bytes(b[40..44].try_into().unwrap()),
+                u32::from_ne_bytes(b[44..48].try_into().unwrap()),
+            ],
         })
     }
 }
@@ -397,6 +425,7 @@ pub struct XrFlowEvent {
     pub pad16: u16,
     pub sample_packets: u32,
     pub pad32: u32,
+    pub tail: [u8; 4],
 }
 
 impl XrFlowEvent {
@@ -444,6 +473,7 @@ impl XrFlowEvent {
         b[178..180].copy_from_slice(&self.pad16.to_ne_bytes());
         b[180..184].copy_from_slice(&self.sample_packets.to_ne_bytes());
         b[184..188].copy_from_slice(&self.pad32.to_ne_bytes());
+        b[188..192].copy_from_slice(&self.tail);
         b
     }
 
@@ -510,11 +540,12 @@ impl XrFlowEvent {
             pad16: u16::from_ne_bytes(b[178..180].try_into().unwrap()),
             sample_packets: u32::from_ne_bytes(b[180..184].try_into().unwrap()),
             pad32: u32::from_ne_bytes(b[184..188].try_into().unwrap()),
+            tail: b[188..192].try_into().unwrap(),
         })
     }
 }
 
-/// Kernel `struct xr_flow_key` (exact 40 B, network byte order) in `xr_flow_stats`.
+/// Kernel `struct xr_flow_key` (exact 48 B, network byte order + VLAN/PPPoE isolation) in `xr_flow_stats`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct XrFlowTupleKey {
@@ -525,12 +556,16 @@ pub struct XrFlowTupleKey {
     pub daddr: [u32; 4],
     pub sport: u16,
     pub dport: u16,
+    pub vlan_tci: u16,
+    pub inner_vlan_tci: u16,
+    pub pppoe_sid: u16,
+    pub l2_pad: u16,
 }
 
 impl XrFlowTupleKey {
     pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
-        if b.len() < 40 {
-            return Err(format!("short XrFlowTupleKey: {} < 40", b.len()));
+        if b.len() < 48 {
+            return Err(format!("short XrFlowTupleKey: {} < 48", b.len()));
         }
         let mut saddr = [0u32; 4];
         let mut daddr = [0u32; 4];
@@ -555,6 +590,10 @@ impl XrFlowTupleKey {
             daddr,
             sport: u16::from_ne_bytes(b[36..38].try_into().unwrap()),
             dport: u16::from_ne_bytes(b[38..40].try_into().unwrap()),
+            vlan_tci: u16::from_ne_bytes(b[40..42].try_into().unwrap()),
+            inner_vlan_tci: u16::from_ne_bytes(b[42..44].try_into().unwrap()),
+            pppoe_sid: u16::from_ne_bytes(b[44..46].try_into().unwrap()),
+            l2_pad: u16::from_ne_bytes(b[46..48].try_into().unwrap()),
         })
     }
 }
@@ -568,20 +607,27 @@ pub struct XrClassifiedFlow {
     pub last_seen_ns: u64,
 }
 
-// Compile-time exact byte-size guards matching Contract C & xr1710g_flow_event.h.
+// Compile-time exact byte-size guards matching Contract C / R3 & xr1710g_flow_event.h.
 const _: () = {
-    assert!(size_of::<XrAiqosCfg>() == 32);
+    assert!(size_of::<XrAiqosCfg>() == 48);
     assert!(size_of::<XrTreeNode>() == 16);
     assert!(size_of::<XrHostKey>() == 20);
     assert!(size_of::<XrHostAction>() == 16);
     assert!(size_of::<XrHostStats>() == 64);
     assert!(size_of::<XrFlowMetrics>() == 64);
     assert!(size_of::<XrFlowEvent>() == 192);
-    assert!(size_of::<XrFlowTupleKey>() == 40);
+    assert!(size_of::<XrFlowTupleKey>() == 48);
 };
 
 /// Abstract BPF map interface for live Linux `bpf(2)` and deterministic host tests.
 pub trait BpfMapsBackend {
+    /// Refresh pinned map handles (detecting `tc-bpf` reload / pin recreation).
+    fn refresh(&mut self) {}
+    /// Monotonic generation incremented whenever any pinned map handle is
+    /// reopened or invalidated, so controllers can re-upload static maps.
+    fn map_generation(&self) -> u64 {
+        0
+    }
     fn write_cfg(&mut self, cfg: &XrAiqosCfg) -> Result<(), String>;
     #[allow(dead_code)]
     fn read_cfg(&mut self) -> Result<XrAiqosCfg, String>;
@@ -594,16 +640,40 @@ pub trait BpfMapsBackend {
     fn available(&self) -> bool;
 }
 
+/// Identity of a pinned BPF map inode (`(st_dev, st_ino)`), used to detect
+/// `tc-bpf` reload / pin recreation without leaving stale fds cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinInode {
+    dev: u64,
+    ino: u64,
+}
+
+fn stat_pin_inode(path: &str) -> Option<PinInode> {
+    let meta = fs::metadata(path).ok()?;
+    Some(PinInode {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
 /// Real Linux pinned BPF map client backed by `xr_sys::bpf_*` syscalls.
 pub struct LinuxBpfMaps {
     pin_dir: String,
     cfg_fd: Option<xr_sys::BpfMapFd>,
+    cfg_ino: Option<PinInode>,
     nodes_fd: Option<xr_sys::BpfMapFd>,
+    nodes_ino: Option<PinInode>,
     host_chan_fd: Option<xr_sys::BpfMapFd>,
+    host_chan_ino: Option<PinInode>,
     host_stats_fd: Option<xr_sys::BpfMapFd>,
+    host_stats_ino: Option<PinInode>,
     metrics_fd: Option<xr_sys::BpfMapFd>,
+    metrics_ino: Option<PinInode>,
     flow_stats_fd: Option<xr_sys::BpfMapFd>,
+    flow_stats_ino: Option<PinInode>,
+    flow_scan_cursor: Option<[u8; 48]>,
     possible_cpus: usize,
+    generation: u64,
 }
 
 impl LinuxBpfMaps {
@@ -617,46 +687,102 @@ impl LinuxBpfMaps {
         let mut this = Self {
             pin_dir: dir,
             cfg_fd: None,
+            cfg_ino: None,
             nodes_fd: None,
+            nodes_ino: None,
             host_chan_fd: None,
+            host_chan_ino: None,
             host_stats_fd: None,
+            host_stats_ino: None,
             metrics_fd: None,
+            metrics_ino: None,
             flow_stats_fd: None,
+            flow_stats_ino: None,
+            flow_scan_cursor: None,
             possible_cpus,
+            generation: 0,
         };
         this.try_reopen();
         this
     }
 
+    /// Re-stat a single pinned map path; returns `true` if the cached fd was
+    /// invalidated or replaced (e.g. after `xr1710g-flow-cls` reload).
+    /// When `bpf_obj_get` fails on a path whose inode has not changed, keep
+    /// `ino_slot = Some(now)` so repeated ticks do not churn `generation`.
+    fn refresh_slot(
+        pin_dir: &str,
+        name: &str,
+        fd_slot: &mut Option<xr_sys::BpfMapFd>,
+        ino_slot: &mut Option<PinInode>,
+    ) -> bool {
+        let path = format!("{pin_dir}/{name}");
+        let cur_ino = stat_pin_inode(&path);
+        match (fd_slot.is_some(), *ino_slot, cur_ino) {
+            (true, Some(prev), Some(now)) if prev == now => false,
+            (false, Some(prev), Some(now)) if prev == now => {
+                // Same inode previously failed to open; retry silently and only
+                // report a generation bump if bpf_obj_get now succeeds.
+                if let Ok(fd) = xr_sys::bpf_obj_get(&path) {
+                    *fd_slot = Some(fd);
+                    true
+                } else {
+                    false
+                }
+            }
+            (_, _, Some(now)) => {
+                *fd_slot = xr_sys::bpf_obj_get(&path).ok();
+                *ino_slot = Some(now);
+                true
+            }
+            (true, _, None) | (false, Some(_), None) => {
+                *fd_slot = None;
+                *ino_slot = None;
+                true
+            }
+            (false, None, None) => false,
+        }
+    }
+
     pub fn try_reopen(&mut self) {
-        if self.cfg_fd.is_none() {
-            self.cfg_fd = xr_sys::bpf_obj_get(&format!("{}/{MAP_AIQOS_CFG}", self.pin_dir)).ok();
+        let mut changed = false;
+        changed |= Self::refresh_slot(&self.pin_dir, MAP_AIQOS_CFG, &mut self.cfg_fd, &mut self.cfg_ino);
+        changed |= Self::refresh_slot(&self.pin_dir, MAP_MODEL_NODES, &mut self.nodes_fd, &mut self.nodes_ino);
+        changed |= Self::refresh_slot(&self.pin_dir, MAP_HOST_CHAN, &mut self.host_chan_fd, &mut self.host_chan_ino);
+        changed |= Self::refresh_slot(&self.pin_dir, MAP_HOST_STATS, &mut self.host_stats_fd, &mut self.host_stats_ino);
+        changed |= Self::refresh_slot(&self.pin_dir, MAP_FLOW_METRICS, &mut self.metrics_fd, &mut self.metrics_ino);
+        if Self::refresh_slot(
+            &self.pin_dir,
+            MAP_FLOW_STATS,
+            &mut self.flow_stats_fd,
+            &mut self.flow_stats_ino,
+        ) {
+            self.flow_scan_cursor = None;
+            changed = true;
         }
-        if self.nodes_fd.is_none() {
-            self.nodes_fd = xr_sys::bpf_obj_get(&format!("{}/{MAP_MODEL_NODES}", self.pin_dir)).ok();
-        }
-        if self.host_chan_fd.is_none() {
-            self.host_chan_fd = xr_sys::bpf_obj_get(&format!("{}/{MAP_HOST_CHAN}", self.pin_dir)).ok();
-        }
-        if self.host_stats_fd.is_none() {
-            self.host_stats_fd = xr_sys::bpf_obj_get(&format!("{}/{MAP_HOST_STATS}", self.pin_dir)).ok();
-        }
-        if self.metrics_fd.is_none() {
-            self.metrics_fd = xr_sys::bpf_obj_get(&format!("{}/{MAP_FLOW_METRICS}", self.pin_dir)).ok();
-        }
-        if self.flow_stats_fd.is_none() {
-            self.flow_stats_fd = xr_sys::bpf_obj_get(&format!("{}/{MAP_FLOW_STATS}", self.pin_dir)).ok();
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 }
 
 impl BpfMapsBackend for LinuxBpfMaps {
+    fn refresh(&mut self) {
+        self.try_reopen();
+    }
+
+    fn map_generation(&self) -> u64 {
+        self.generation
+    }
+
     fn available(&self) -> bool {
         self.cfg_fd.is_some()
     }
 
     fn write_cfg(&mut self, cfg: &XrAiqosCfg) -> Result<(), String> {
-        self.try_reopen();
+        if Self::refresh_slot(&self.pin_dir, MAP_AIQOS_CFG, &mut self.cfg_fd, &mut self.cfg_ino) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let fd = self.cfg_fd.as_ref().ok_or("xr_aiqos_cfg map not pinned")?;
         let key = 0u32.to_ne_bytes();
         let val = cfg.to_bytes();
@@ -665,17 +791,21 @@ impl BpfMapsBackend for LinuxBpfMaps {
     }
 
     fn read_cfg(&mut self) -> Result<XrAiqosCfg, String> {
-        self.try_reopen();
+        if Self::refresh_slot(&self.pin_dir, MAP_AIQOS_CFG, &mut self.cfg_fd, &mut self.cfg_ino) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let fd = self.cfg_fd.as_ref().ok_or("xr_aiqos_cfg map not pinned")?;
         let key = 0u32.to_ne_bytes();
-        let mut val = [0u8; 32];
+        let mut val = [0u8; 48];
         xr_sys::bpf_map_lookup_elem(fd, &key, &mut val)
             .map_err(|e| format!("bpf lookup {MAP_AIQOS_CFG}: {e}"))?;
         XrAiqosCfg::from_bytes(&val)
     }
 
     fn upload_model_nodes(&mut self, nodes: &[XrTreeNode; XR_MODEL_NODE_COUNT]) -> Result<(), String> {
-        self.try_reopen();
+        if Self::refresh_slot(&self.pin_dir, MAP_MODEL_NODES, &mut self.nodes_fd, &mut self.nodes_ino) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let fd = self.nodes_fd.as_ref().ok_or("xr_model_nodes map not pinned")?;
         for (idx, node) in nodes.iter().enumerate() {
             let key = (idx as u32).to_ne_bytes();
@@ -687,7 +817,9 @@ impl BpfMapsBackend for LinuxBpfMaps {
     }
 
     fn set_host_action(&mut self, key: &XrHostKey, act: &XrHostAction) -> Result<(), String> {
-        self.try_reopen();
+        if Self::refresh_slot(&self.pin_dir, MAP_HOST_CHAN, &mut self.host_chan_fd, &mut self.host_chan_ino) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let fd = self.host_chan_fd.as_ref().ok_or("xr_host_chan_map not pinned")?;
         let k = key.to_bytes();
         let v = act.to_bytes();
@@ -696,7 +828,9 @@ impl BpfMapsBackend for LinuxBpfMaps {
     }
 
     fn delete_host_action(&mut self, key: &XrHostKey) -> Result<(), String> {
-        self.try_reopen();
+        if Self::refresh_slot(&self.pin_dir, MAP_HOST_CHAN, &mut self.host_chan_fd, &mut self.host_chan_ino) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let fd = self.host_chan_fd.as_ref().ok_or("xr_host_chan_map not pinned")?;
         let k = key.to_bytes();
         xr_sys::bpf_map_delete_elem(fd, &k)
@@ -705,7 +839,9 @@ impl BpfMapsBackend for LinuxBpfMaps {
     }
 
     fn list_host_stats(&mut self) -> Result<Vec<(XrHostKey, XrHostStats)>, String> {
-        self.try_reopen();
+        if Self::refresh_slot(&self.pin_dir, MAP_HOST_STATS, &mut self.host_stats_fd, &mut self.host_stats_ino) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let fd = self.host_stats_fd.as_ref().ok_or("xr_host_stats_map not pinned")?;
         let mut out = Vec::new();
         let mut cur_key: Option<[u8; 20]> = None;
@@ -733,19 +869,29 @@ impl BpfMapsBackend for LinuxBpfMaps {
     }
 
     fn list_classified_flows(&mut self, limit: usize) -> Result<Vec<XrClassifiedFlow>, String> {
-        self.try_reopen();
+        if Self::refresh_slot(
+            &self.pin_dir,
+            MAP_FLOW_STATS,
+            &mut self.flow_stats_fd,
+            &mut self.flow_stats_ino,
+        ) {
+            self.flow_scan_cursor = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
         let Some(fd) = self.flow_stats_fd.as_ref() else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        let mut cur_key: Option<[u8; 40]> = None;
-        let mut next_key = [0u8; 40];
+        let mut next_key = [0u8; 48];
         let mut val_buf = [0u8; 160];
+        // Resume from the previous tick's cursor so classification updates
+        // beyond the first scan window are not starved by stable hash-order
+        // iteration. Wrap to the map head when the cursor is exhausted.
+        let mut cur_key: Option<[u8; 48]> = self.flow_scan_cursor;
+        let mut wrapped = false;
         let scan_cap = limit.saturating_mul(8).clamp(64, 512);
-        for _ in 0..scan_cap {
-            if out.len() >= limit {
-                break;
-            }
+        let mut scanned = 0usize;
+        while scanned < scan_cap && out.len() < limit {
             let has_next = xr_sys::bpf_map_get_next_key(
                 fd,
                 cur_key.as_ref().map(|k| k.as_slice()),
@@ -753,8 +899,15 @@ impl BpfMapsBackend for LinuxBpfMaps {
             )
             .map_err(|e| format!("bpf get_next_key {MAP_FLOW_STATS}: {e}"))?;
             if !has_next {
-                break;
+                if wrapped {
+                    self.flow_scan_cursor = None;
+                    break;
+                }
+                wrapped = true;
+                cur_key = None;
+                continue;
             }
+            scanned += 1;
             if xr_sys::bpf_map_lookup_elem_flags(fd, &next_key, &mut val_buf, xr_sys::BPF_F_LOCK)
                 .is_ok()
             {
@@ -772,11 +925,14 @@ impl BpfMapsBackend for LinuxBpfMaps {
             }
             cur_key = Some(next_key);
         }
+        self.flow_scan_cursor = cur_key;
         Ok(out)
     }
 
     fn read_flow_metrics(&mut self) -> Result<XrFlowMetrics, String> {
-        self.try_reopen();
+        if Self::refresh_slot(&self.pin_dir, MAP_FLOW_METRICS, &mut self.metrics_fd, &mut self.metrics_ino) {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let fd = self.metrics_fd.as_ref().ok_or("xr_flow_metrics not pinned")?;
         let key = 0u32.to_ne_bytes();
         let stride = 64usize; // 64 is already a multiple of 8 for PERCPU_ARRAY.
@@ -802,6 +958,8 @@ pub struct MockBpfMaps {
     pub classified_flows: Vec<XrClassifiedFlow>,
     pub metrics: XrFlowMetrics,
     pub heartbeat_updates: u64,
+    pub generation: u64,
+    pub model_upload_count: u64,
 }
 
 impl Default for MockBpfMaps {
@@ -814,11 +972,16 @@ impl Default for MockBpfMaps {
             classified_flows: Vec::new(),
             metrics: XrFlowMetrics::default(),
             heartbeat_updates: 0,
+            generation: 0,
+            model_upload_count: 0,
         }
     }
 }
 
 impl BpfMapsBackend for MockBpfMaps {
+    fn map_generation(&self) -> u64 {
+        self.generation
+    }
     fn available(&self) -> bool {
         true
     }
@@ -832,6 +995,7 @@ impl BpfMapsBackend for MockBpfMaps {
     }
     fn upload_model_nodes(&mut self, nodes: &[XrTreeNode; XR_MODEL_NODE_COUNT]) -> Result<(), String> {
         self.nodes = *nodes;
+        self.model_upload_count += 1;
         Ok(())
     }
     fn set_host_action(&mut self, key: &XrHostKey, act: &XrHostAction) -> Result<(), String> {
@@ -869,32 +1033,45 @@ mod tests {
 
     #[test]
     fn contract_c_struct_sizes_and_serialization_roundtrips() {
-        assert_eq!(size_of::<XrAiqosCfg>(), 32);
+        assert_eq!(size_of::<XrAiqosCfg>(), 48);
         assert_eq!(size_of::<XrTreeNode>(), 16);
         assert_eq!(size_of::<XrHostKey>(), 20);
         assert_eq!(size_of::<XrHostAction>(), 16);
         assert_eq!(size_of::<XrHostStats>(), 64);
         assert_eq!(size_of::<XrFlowMetrics>(), 64);
         assert_eq!(size_of::<XrFlowEvent>(), 192);
-        assert_eq!(size_of::<XrFlowTupleKey>(), 40);
+        assert_eq!(size_of::<XrFlowTupleKey>(), 48);
 
-        let mut raw_v4 = [0u8; 40];
+        let mut raw_v4 = [0u8; 48];
         raw_v4[0] = 4;
         raw_v4[1] = 17;
-        assert_eq!(XrFlowTupleKey::from_bytes(&raw_v4).unwrap().family, AF_INET);
-        let mut raw_v6 = [0u8; 40];
+        raw_v4[40..42].copy_from_slice(&100u16.to_ne_bytes());
+        raw_v4[42..44].copy_from_slice(&200u16.to_ne_bytes());
+        raw_v4[44..46].copy_from_slice(&0x1234u16.to_ne_bytes());
+        let parsed_v4 = XrFlowTupleKey::from_bytes(&raw_v4).unwrap();
+        assert_eq!(parsed_v4.family, AF_INET);
+        assert_eq!(parsed_v4.vlan_tci, 100);
+        assert_eq!(parsed_v4.inner_vlan_tci, 200);
+        assert_eq!(parsed_v4.pppoe_sid, 0x1234);
+        let mut raw_v6 = [0u8; 48];
         raw_v6[0] = 6;
         raw_v6[1] = 6;
         assert_eq!(XrFlowTupleKey::from_bytes(&raw_v6).unwrap().family, AF_INET6);
 
         let cfg = XrAiqosCfg {
-            version: 2,
+            version: XR_AIQOS_CFG_VERSION,
             flags: XR_AIQOS_F_ENABLE_DSCP | XR_AIQOS_F_ENABLE_GATE | XR_AIQOS_F_ENABLE_HOST_CHAN,
-            gate_pkts: 8,
+            gate_pkts: XR_AIQOS_DEFAULT_GATE_PKTS,
             watchdog_ms: 10_000,
             heartbeat_ns: 0x0123_4567_89AB_CDEF,
             htb_major: 1,
-            reserved: 0,
+            lan_v6_prefix_len: 64,
+            lan_net: u32::from_ne_bytes([192, 168, 1, 0]),
+            lan_mask: u32::from_ne_bytes([255, 255, 255, 0]),
+            lan_v6_prefix: [
+                u32::from_ne_bytes([0x20, 0x01, 0x0d, 0xb8]),
+                u32::from_ne_bytes([0xab, 0xcd, 0x00, 0x01]),
+            ],
         };
         assert_eq!(XrAiqosCfg::from_bytes(&cfg.to_bytes()).unwrap(), cfg);
 
@@ -983,5 +1160,62 @@ mod tests {
         assert_eq!(mock.host_actions.get(&host), Some(&act));
         mock.delete_host_action(&host).unwrap();
         assert!(!mock.host_actions.contains_key(&host));
+    }
+
+    #[test]
+    fn pin_inode_detects_recreation_and_resets_cursor() {
+        let tmp = std::env::temp_dir().join(format!("xr-bpf-ino-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pin = tmp.join(MAP_FLOW_STATS);
+        fs::write(&pin, b"v1").unwrap();
+        let ino1 = stat_pin_inode(pin.to_str().unwrap()).unwrap();
+
+        // Unlink and recreate a distinct file (different inode on tmpfs/ext4/btrfs)
+        let pin_new = tmp.join("xr_flow_stats.new");
+        fs::write(&pin_new, b"v2").unwrap();
+        fs::rename(&pin_new, &pin).unwrap();
+        let ino2 = stat_pin_inode(pin.to_str().unwrap()).unwrap();
+        assert_ne!(ino1, ino2, "recreated pinned path must have distinct inode");
+
+        // Simulate LinuxBpfMaps tracking stale inode + non-empty cursor
+        let mut maps = LinuxBpfMaps::open(Some(tmp.to_str().unwrap()));
+        let gen0 = maps.map_generation();
+        maps.flow_stats_ino = Some(ino1);
+        maps.flow_scan_cursor = Some([0xAAu8; 48]);
+        maps.try_reopen();
+        assert_eq!(maps.flow_scan_cursor, None, "cursor must reset when pinned inode changes");
+        assert_eq!(maps.map_generation(), gen0 + 1, "generation must bump exactly once on inode change");
+
+        // Re-running try_reopen() on the same unopenable regular file must NOT churn generation.
+        maps.try_reopen();
+        assert_eq!(maps.map_generation(), gen0 + 1, "failed reopen on unchanged inode must not churn generation");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn abi_v3_and_legacy_length_rejection() {
+        assert_eq!(XR_AIQOS_CFG_VERSION, 3);
+        assert_eq!(XrAiqosCfg::default().version, 3);
+        // Legacy 32 B xr_aiqos_cfg and 40 B xr_flow_key must be rejected cleanly.
+        assert!(XrAiqosCfg::from_bytes(&[0u8; 32]).is_err());
+        assert!(XrFlowTupleKey::from_bytes(&[0u8; 40]).is_err());
+        // 48 B buffer with legacy version=2 must also be rejected cleanly (Minor-4).
+        let mut v2_buf = XrAiqosCfg::default().to_bytes();
+        v2_buf[0..4].copy_from_slice(&2u32.to_ne_bytes());
+        assert!(XrAiqosCfg::from_bytes(&v2_buf).is_err());
+        // A1: identical 5-tuples with different VLAN/PPPoE IDs produce distinct 48 B keys.
+        let mut k1 = [0u8; 48];
+        k1[0] = 4;
+        k1[1] = 6;
+        k1[40..42].copy_from_slice(&100u16.to_ne_bytes());
+        k1[44..46].copy_from_slice(&0x0001u16.to_ne_bytes());
+        let mut k2 = k1;
+        k2[40..42].copy_from_slice(&200u16.to_ne_bytes());
+        assert_ne!(
+            XrFlowTupleKey::from_bytes(&k1).unwrap(),
+            XrFlowTupleKey::from_bytes(&k2).unwrap()
+        );
     }
 }

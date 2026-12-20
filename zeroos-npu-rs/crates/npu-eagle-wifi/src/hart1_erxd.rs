@@ -1364,7 +1364,6 @@ impl ErxdState {
             let rxd_addr =
                 cur_page_rxd.wrapping_add((slot_in_page << 4).wrapping_add(slot_in_page << 3));
             let rxd1 = hal.read32(rxd_addr.wrapping_add(4));
-            let rxd2 = hal.read32(rxd_addr.wrapping_add(8));
             let rxd3 = hal.read32(rxd_addr.wrapping_add(12));
             let rxd4 = hal.read32(rxd_addr.wrapping_add(16));
 
@@ -1382,12 +1381,12 @@ impl ErxdState {
             if ind_reason == 1 || ind_reason == 2 {
                 info = (info & 0x0FFF_FFFF) | (ind_reason << 28);
             }
-            // Reject PPE offload on `dw2 & 0x80` (force-to-CPU), `dw2` error tags, `rxd3` error,
-            // or non-zero `ind_reason` (exception/flush) — falls back cleanly to `txq[1]`.
-            let dw2_err_or_force = (rxd2 & 0x80) != 0
-                || (rxd2 & 0xF000) == 0x1000
-                || (rxd2 & 0xF000) == 0x2000;
-            let ppe_eligible = !dw2_err_or_force && !rxd3_err && ind_reason == 0;
+            // The RRO v3 24 B MSDU-page RXD has no legacy RXDMAD `dw2` force/error
+            // semantics (mt76 `struct mt7996_rro_hif` uses only data1/data4; reference
+            // `eagle_ind_cmd_v3_handle()` never reads data2).  Reject PPE offload only on
+            // `rxd3` error or non-zero `ind_reason` (exception/flush), plus the explicit
+            // `force_to_cpu` / MIB30 bit2 controls in `try_push_tdma_tx_ppe`.
+            let ppe_eligible = !rxd3_err && ind_reason == 0;
 
             if buf_id < crate::bufid::RX_BUFID_COUNT {
                 self.v3_rxd_frame(

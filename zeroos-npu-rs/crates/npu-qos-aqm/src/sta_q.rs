@@ -668,6 +668,60 @@ impl StaQEngine {
         }
     }
 
+    /// Undo `record_sent()` when the subsequent TX ring publication fails.
+    /// Mirrors ClankerNPU `sta_q_unsent_tok()`: clears the type-28 token->WCID
+    /// overlay, decrements `sent[wcid]`, and clears a still-pending probe.
+    /// Hart 2 is the single writer of `sent`/`tokts`; only the `delay`/`done_id`
+    /// split slots remain owned by Hart 3.
+    #[inline(always)]
+    pub fn record_unsent<H: MmioOps + CycleCounter>(
+        hal: &H,
+        sta_q41_base: u32,
+        buf_state_base: u32,
+        wcid: u16,
+        tok: u16,
+    ) {
+        if sta_q41_base == 0
+            || buf_state_base == 0
+            || (wcid as u32) >= STA_Q_STAS
+            || (tok as u32) >= STA_Q_TOKENS
+        {
+            return;
+        }
+        Self::record_unsent_inner(hal, sta_q41_base, buf_state_base, wcid, tok);
+    }
+
+    #[inline(never)]
+    fn record_unsent_inner<H: MmioOps + CycleCounter>(
+        hal: &H,
+        sta_q41_base: u32,
+        buf_state_base: u32,
+        wcid: u16,
+        tok: u16,
+    ) {
+        let b_addr = buf_state_base.wrapping_add((tok as u32) << 1);
+        let entry = hal.read16(b_addr);
+        let mapped = (entry >> TX_BUF_WCID_SHIFT) & TX_BUF_WCID_MASK;
+        if mapped == wcid {
+            let cleared = (entry & TX_BUF_STATE_MASK)
+                | ((TX_BUF_WCID_INVALID << TX_BUF_WCID_SHIFT) & !TX_BUF_STATE_MASK);
+            hal.write16(b_addr, cleared);
+        }
+
+        let s_addr = Self::sent_addr(sta_q41_base, wcid);
+        let sent = hal.read16(s_addr);
+        if sent != 0 {
+            hal.write16(s_addr, sent.wrapping_sub(1));
+        }
+
+        let p_addr = Self::probe_addr(sta_q41_base, wcid);
+        let tokts = hal.read32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF));
+        let tokts_id = tokts as u16;
+        if tokts_id != STA_Q_NONE && (tokts_id & STA_Q_PROBE_TOK_MASK) == (tok & STA_Q_PROBE_TOK_MASK) {
+            hal.write32(p_addr.wrapping_add(STA_Q_PROBE_TOKTS_OFF), STA_Q_NONE as u32);
+        }
+    }
+
     /// Record completion of TX token `tok` (called on Hart3 TXDONE path).
     #[inline(always)]
     pub fn record_done_tok<H: MmioOps + CycleCounter>(

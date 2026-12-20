@@ -60,21 +60,7 @@ const TDMA_RING1_BASE: u32 = 0x8411_0000;
 const FRAG_TIMEOUT_TICKS: u32 = 800_000_000;
 const OPERATOR_FAULT_THRESHOLD: u32 = 3;
 
-/// Self-contained L4S uncached DRAM window contract (matches `npu-qos-aqm::l4s`).
-/// `npu-qos-aqm` is not yet in `crates/npu-firmware/Cargo.toml`; swap to
-/// `npu_qos_aqm::L4sEngine` once Cargo.toml is updated during cross-agent merge.
-const L4S_STATE_BASE: u32 = 0x441A_C800;
-const L4S_STATE_SIZE: u32 = 0x0200;
-const L4S_PORT_STATE_SIZE: u32 = 0x00E0;
-const L4S_STATE_MAGIC: u32 = 0x4C34_5331; // "L4S1"
-#[cfg(test)]
-const L4S_OFF_PKTS: u32 = 0x04;
-#[cfg(test)]
-const L4S_OFF_QLEN: u32 = 0x18;
-const L4S_OFF_RNG: u32 = 0x24;
 const CTRL_BEAT_DIV_MASK: u32 = 63; // NdbgWindow::beat once every 64 iterations (well under W3 WDT)
-const L4S_SEED0: u32 = 0x9E37_79B9;
-const L4S_SEED1: u32 = 0x85EB_CA6B;
 
 /// Uncached TLM control block base (`npu-supervisor::tlm`, phys 0x841A_B400).
 const TLM_CTL_UNCACHED_BASE: u32 = 0x441A_B400;
@@ -99,6 +85,11 @@ pub struct NpuBootData {
     pub timer_counter_reg: [u32; 4],
     pub timer_reload_reg: [u32; 4],
 }
+
+const _: () = {
+    assert!(core::mem::offset_of!(NpuBootData, fw_magic) == 4);
+    assert!(core::mem::offset_of!(NpuBootData, abi_version) == 12);
+};
 
 #[used]
 #[no_mangle]
@@ -1030,7 +1021,8 @@ fn init_maybe_tlm(dst: &mut core::mem::MaybeUninit<npu_supervisor::tlm::TlmRing>
 
 #[inline(never)]
 fn init_maybe_dp_arena(dst: &mut core::mem::MaybeUninit<npu_supervisor::dp_arena::DpArena>) {
-    dst.write(npu_supervisor::dp_arena::DpArena::new(true));
+    // Fail-closed: no production datapath consumer calls `DpArena::reserve()` yet.
+    dst.write(npu_supervisor::dp_arena::DpArena::new_fail_closed());
 }
 
 // `Tr471Engine::new()` non-zero (byte_offset, u32_value) pairs on zeroed DRAM.
@@ -1069,10 +1061,10 @@ unsafe fn init_cluster_in_place() {
     let c = cluster_uncached_ptr();
     let rt = core::ptr::addr_of_mut!((*c).rt);
     let w3 = &mut (*rt).w3;
-    w3.flags = npu_supervisor::w3::W3_F_ENABLED
-        | npu_supervisor::w3::W3_F_SELFHEAL
-        | npu_supervisor::w3::W3_F_Q8_COALESCE_V2;
-    w3.abi_v2_q8_coalesce = true;
+    // Fail closed at boot: ABI v2 Q8 coalescing is enabled ONLY after
+    // `sync_mib30_v2()` observes a valid `MIB30` (0x5632 magic + bit 1) from the host.
+    w3.flags = npu_supervisor::w3::W3_F_ENABLED | npu_supervisor::w3::W3_F_SELFHEAL;
+    w3.abi_v2_q8_coalesce = false;
     w3.harts = [npu_supervisor::w3::W3HartMonitor::INIT; 8];
     w3.blackbox = npu_supervisor::w3::BlackboxSnapshot::EMPTY;
     init_maybe_emlsr(&mut *(core::ptr::addr_of_mut!((*rt).emlsr) as *mut _));
@@ -1354,26 +1346,6 @@ fn read_tlm_summary_uncached<H: MmioOps + CacheOps>(hal: &H, base: u32) -> (u64,
     (0, 0, 0)
 }
 
-#[inline(never)]
-fn l4s_init_window<H: MmioOps + CacheOps>(hal: &H, base: u32) {
-    // Initialize `L4S_STATE_BASE` window magic/RNG seeds only; real bridge L4S marking is not
-    // yet wired into the datapath and `MIB13` `BRIDGE_L4S` (bit 1) stays cleared by default.
-    let p1 = base + L4S_PORT_STATE_SIZE;
-    if hal.read32(base) == L4S_STATE_MAGIC && hal.read32(p1) == L4S_STATE_MAGIC {
-        return;
-    }
-    let mut off = 0u32;
-    while off < L4S_STATE_SIZE {
-        hal.write32(base + off, 0);
-        off += 4;
-    }
-    hal.write32(base, L4S_STATE_MAGIC);
-    hal.write32(base + L4S_OFF_RNG, L4S_SEED0);
-    hal.write32(p1, L4S_STATE_MAGIC);
-    hal.write32(p1 + L4S_OFF_RNG, L4S_SEED1);
-    hal.fence_rw();
-}
-
 /// Shift-only exponential idle backoff for control harts (zero mul/div).
 #[inline(always)]
 const fn idle_backoff_step(cur: u32, max_cycles: u32) -> u32 {
@@ -1527,17 +1499,38 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                         (*cluster).wifi_init.tdma_rx_gen,
                         (*cluster).wifi_tdma_gen,
                     ) {
-                        // Preserve any cached H2/H5 tokens even if this reset path did not
-                        // go through `QuiesceWifiAdapter::on_quiesced` (e.g. WaitNpuInitDone).
+                        // Preserve any cached H2/H5 tokens and parked H3 emergency tokens even if
+                        // this reset path did not go through `QuiesceWifiAdapter::on_quiesced`.
                         let pool = (*hot).h2.etxf_cfg.token_pool;
                         let _ = (*hot).h2.etxf.return_tok_cache_to_pool(hal, pool);
                         let _ = (*hot).h5.etxf1.return_tok_cache_to_pool(hal, pool);
+                        if !(*hot).h2.etxf.unreturned_tok_slice().is_empty() {
+                            let _ = (*hot)
+                                .h3
+                                .ec3l
+                                .park_tokens_quiesced((*hot).h2.etxf.unreturned_tok_slice());
+                            (*hot).h2.etxf.clear_tok_cache();
+                        }
+                        if !(*hot).h5.etxf1.unreturned_tok_slice().is_empty() {
+                            let _ = (*hot)
+                                .h3
+                                .ec3l
+                                .park_tokens_quiesced((*hot).h5.etxf1.unreturned_tok_slice());
+                            (*hot).h5.etxf1.clear_tok_cache();
+                        }
+                        let _ = (*hot).h3.ec3l.flush_emergency_to_pool(hal, pool);
+                        let remaining_parked = (*hot).h3.ec3l.emergency_parked_len();
+                        if remaining_parked > 0 {
+                            let _ = (*cluster)
+                                .ndbg
+                                .add_counter(hal, NdbgCounter::WifiErrs, remaining_parked as u32);
+                        }
                         let saved_tdma_idx0 = (*hot).h2.etxf.tdma_idx[0];
                         let saved_tdma_idx1 = (*hot).h5.etxf1.tdma_idx[1];
                         (*hot).h1.erxd = npu_eagle_wifi::ErxdState::new();
                         (*hot).h2.etxf = npu_eagle_wifi::EtxfState::new(0xA5A5_1710);
                         (*hot).h5.etxf1 = npu_eagle_wifi::EtxfState::new(0xA5A5_1710 ^ 0x5A5A_0005);
-                        (*hot).h3.ec3l = npu_eagle_wifi::Ec3lState::new();
+                        (*hot).h3.ec3l.reset_preserving_emergency();
                         (*hot).h4.erfl = npu_eagle_wifi::ErflState::new();
                         npu_eagle_wifi::reset_live_tx_cidx();
                         if (*cluster).wifi_init.tdma_rx_gen != (*cluster).wifi_tdma_gen {
@@ -1566,7 +1559,7 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                     (*hot)
                         .h1
                         .erxd
-                        .set_force_to_cpu((*cluster).wifi_init.force_to_cpu != 0);
+                        .set_force_to_cpu((*cluster).wifi_init.effective_force_to_cpu());
                     fence_rw();
                     (*cluster).wifi.active = true;
                     (*cluster).wifi_cfg_gen = (*cluster).wifi_init.cfg_gen;
@@ -1575,9 +1568,9 @@ fn service_hart0_mbox_and_ndbg(cluster: *mut FirmwareCluster, hal: &DynHartHal) 
                     set_wifi_active_epoch(ep);
                 }
             }
-            // Sync runtime `WlanSetCmd::WaitIsForceToCpu` lock-free on every mailbox dispatch
-            // (it mutates `wifi_init.force_to_cpu` without bumping `cfg_gen`).
-            npu_eagle_wifi::set_wifi_force_to_cpu((*cluster).wifi_init.force_to_cpu != 0);
+            // Sync runtime `WaitIsForceToCpu` / `WaitTranToCpu` lock-free on every mailbox dispatch
+            // (they mutate `wifi_init` without bumping `cfg_gen`).
+            npu_eagle_wifi::set_wifi_force_to_cpu((*cluster).wifi_init.effective_force_to_cpu());
             true
         } else {
             false
@@ -1614,6 +1607,7 @@ unsafe fn publish_eagle_telemetry(
     ndbg: &NdbgWindow,
     hal: &DynHartHal,
     heartbeat: u32,
+    last_anomaly_errs: &mut u32,
 ) {
     let hot = sram_hot::sram_hot_ptr();
     let _ = wifi;
@@ -1676,6 +1670,17 @@ unsafe fn publish_eagle_telemetry(
     let rx_pkts = erxd.rxds_processed as u64;
     let total_tx_u32 = total_tdma_tx.wrapping_add(total_host_tx);
     let tx_pkts = total_tx_u32 as u64;
+    let anomaly_errs = ec3l
+        .overflow_drops
+        .wrapping_add(etxf0.spsc_inverted_events)
+        .wrapping_add(etxf1.spsc_inverted_events);
+    if anomaly_errs != *last_anomaly_errs {
+        let delta = anomaly_errs.wrapping_sub(*last_anomaly_errs);
+        if delta < 0x8000_0000 {
+            let _ = ndbg.add_counter(hal, NdbgCounter::WifiErrs, delta);
+        }
+        *last_anomaly_errs = anomaly_errs;
+    }
     ndbg.set_counter(hal, NdbgCounter::WifiTxPkts, total_tx_u32);
     tlm.publish_eagle_snapshot(hal, rx_pkts, tx_pkts, heartbeat, &diag, &wm);
 }
@@ -2212,6 +2217,7 @@ fn run_hart6_governance(
     let mut scan_div: u32 = 0;
     let mut last_telemetry_cycle = hal.mcycle();
     let mut telemetry_heartbeat = 0u32;
+    let mut last_anomaly_errs = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(6, beat, false);
@@ -2337,7 +2343,14 @@ fn run_hart6_governance(
                 had_event = true;
                 last_telemetry_cycle = now;
                 telemetry_heartbeat = telemetry_heartbeat.wrapping_add(1);
-                publish_eagle_telemetry(wifi, &mut (*rt).tlm, &ndbg, &hal, telemetry_heartbeat);
+                publish_eagle_telemetry(
+                    wifi,
+                    &mut (*rt).tlm,
+                    &ndbg,
+                    &hal,
+                    telemetry_heartbeat,
+                    &mut last_anomaly_errs,
+                );
             }
             (*rt).operator.is_bypass()
         };
@@ -2369,24 +2382,17 @@ fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
             let _ = NdbgWindow::new().beat(&hal, 7);
         }
         // Hart 7 takes over all former Hart 5 control-plane tasks (`fasttab` + `tunnel_h5` MIB25
-        // + `tunnel_h5.frag`) alongside `tunnel_h7` and `tr471` (zero Wi-Fi TX, zero HW_MUTEX).
+        // + `tunnel_h5.frag`) alongside `tunnel_h7` and `tr471` via the shared tick body
+        // (zero Wi-Fi TX, zero HW_MUTEX).
         let had_event = unsafe {
-            let now_cyc = hal.mcycle();
-            let tun5_ev = (*rt).tunnel_h5.poll_mib_cmd_clanker_v1(
+            npu_runtime::poll_hart7_consolidated_tick(
+                &mut (*rt).tunnel_h5,
+                &mut (*rt).fasttab,
+                &mut (*rt).tunnel_h7,
+                &mut (*rt).tr471,
                 &hal,
-                5,
-                npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
-            );
-            let ft_ev = (*rt).fasttab.poll_mib(&hal, &hal);
-            let frag5_ev = (*rt).tunnel_h5.frag.sweep_timeouts(now_cyc);
-            let tun7_ev = (*rt).tunnel_h7.poll_mib_cmd_clanker_v1(
-                &hal,
-                7,
-                npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
-            );
-            let tr_ev = (*rt).tr471.poll_bridge_egress(&hal);
-            let frag7_ev = (*rt).tunnel_h7.frag.sweep_timeouts(now_cyc);
-            tun5_ev || ft_ev.is_some() || frag5_ev != 0 || tun7_ev || tr_ev != 0 || frag7_ev != 0
+            )
+            .had_event()
         };
         record_local_beat(7, beat, true);
         if had_event {
@@ -2421,7 +2427,8 @@ fn init_hart0_subsystems(c: &mut FirmwareCluster, hal0: &DynHartHal) {
 
     c.mbox.init(hal0);
     c.wifi_init.set_tx_mode(BUILD_NPU_TX_MODE);
-    l4s_init_window(hal0, L4S_STATE_BASE);
+    // Bridge L4S is intentionally uninitialized until a real datapath consumer is wired;
+    // do not write a fake "L4S1" magic/seed window into DRAM.
 
     // Safe AN7581 control-plane subsystems (do NOT call tdma.init_all on Eagle: no TDMA TX path).
     c.rt.w3.init(hal0);
@@ -2787,27 +2794,23 @@ mod tests {
     }
 
     #[test]
-    fn l4s_init_window_is_idempotent_and_backoff_is_bounded() {
-        let mmio = MockDmaMmio::new(0);
-        let base = 0x441A_C800;
-        l4s_init_window(&mmio, base);
-        assert_eq!(mmio.read32(base), L4S_STATE_MAGIC);
-        assert_eq!(mmio.read32(base + L4S_PORT_STATE_SIZE), L4S_STATE_MAGIC);
-        assert_eq!(mmio.read32(base + L4S_OFF_RNG), L4S_SEED0);
-        assert_eq!(mmio.read32(base + L4S_PORT_STATE_SIZE + L4S_OFF_RNG), L4S_SEED1);
-        mmio.write32(base + L4S_OFF_QLEN, 20);
-        mmio.write32(base + L4S_OFF_PKTS, 99);
-        mmio.write32(base + L4S_PORT_STATE_SIZE + L4S_OFF_QLEN, 10);
-        // Re-init must preserve existing counters when both ports already have magic.
-        l4s_init_window(&mmio, base);
-        assert_eq!(mmio.read32(base + L4S_OFF_PKTS), 99);
-        assert_eq!(mmio.read32(base + L4S_OFF_QLEN), 20);
-        assert_eq!(mmio.read32(base + L4S_PORT_STATE_SIZE + L4S_OFF_QLEN), 10);
-
+    fn idle_backoff_is_bounded_and_dp_arena_is_fail_closed() {
         // Verify shift-only exponential idle backoff clamps cleanly.
         assert_eq!(idle_backoff_step(8_000, 64_000), 16_000);
         assert_eq!(idle_backoff_step(32_000, 64_000), 64_000);
         assert_eq!(idle_backoff_step(64_000, 64_000), 64_000);
         assert_eq!(idle_backoff_step(0xC000_0000, 128_000), 128_000);
+
+        // Verify firmware's fail-closed DpArena refuses activation while still negotiating Q8_COALESCE.
+        let mmio = MockDmaMmio::new(0);
+        mmio.write32(regs::NPU_MIB_V2_EXT, 0x5632_0003);
+        let mut arena = npu_supervisor::dp_arena::DpArena::new_fail_closed();
+        assert!(!arena.poll_mib30(&mmio));
+        assert!(!arena.v2_enabled);
+        assert!(arena.q8_coalesce_negotiated);
+        assert_eq!(
+            arena.reserve(1, 0, 64),
+            Err(npu_supervisor::dp_arena::DpArenaErr::AbiV2Disabled)
+        );
     }
 }

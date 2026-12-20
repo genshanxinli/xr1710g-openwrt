@@ -2470,6 +2470,7 @@ function read_gates_overview() {
 	const DEFAULT_DAE_HEX = '0x40000000';
 	const AI_QOS_MARK = 0x20000000;
 	const AI_QOS_HEX = '0x20000000';
+	const DAE_RESERVED_MARK_BITS = 0x20000000 | 0x80000000;
 
 	// Fresh cursor each call so live UCI changes are never stale.
 	const fw_cur = cursor();
@@ -2506,7 +2507,8 @@ function read_gates_overview() {
 	if (nmask == null) nmask = DEFAULT_DAE_MARK;
 	let nmark = parse_fw4_hex_mark(fw_defaults.dae_offload_mark);
 	if (nmark == null) nmark = DEFAULT_DAE_MARK;
-	if (nmask == 0 || (nmark & (0xffffffff ^ nmask)) != 0) {
+	if (nmask == 0 || (nmark & (0xffffffff ^ nmask)) != 0 ||
+	    (nmask & DAE_RESERVED_MARK_BITS) != 0 || (nmark & DAE_RESERVED_MARK_BITS) != 0) {
 		nmask = DEFAULT_DAE_MARK;
 		nmark = DEFAULT_DAE_MARK;
 	}
@@ -2519,8 +2521,12 @@ function read_gates_overview() {
 	const dae_offload_mask = dae_guard ? sprintf('0x%x', nmask) : raw_mask;
 	const dae_offload_mark = dae_guard ? sprintf('0x%x', nmark) : raw_mark;
 
-	const ai_active = ai_qos_gate_opt ||
-		(xr_ai_qos_enabled && xr_ai_qos_gate && flow_cls_state_present && xr_aiqos_cfg_pinned);
+	// Mirror Round 3 fw4.uc ai_qos_gate_enabled() and flow_offload_gate():
+	// both explicit ai_qos_gate and xr-ai-qos auto-gate require the TC-BPF
+	// classifier state file and pinned xr_aiqos_cfg map, else fail-open.
+	const ai_active = flow_cls_state_present &&
+		xr_aiqos_cfg_pinned &&
+		(ai_qos_gate_opt || (xr_ai_qos_enabled && xr_ai_qos_gate));
 
 	let effective_mode = 'unconditional';
 	let effective_mark = null;

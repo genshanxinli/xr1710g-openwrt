@@ -89,6 +89,7 @@ mod tests {
         fn set_cycles(&self, c: u32) {
             self.cycles.set(c);
         }
+        #[allow(dead_code)]
         fn set_mutex_busy(&self, mutex_id: u8, busy: bool) {
             let bit = 1u32 << (mutex_id & 31);
             let cur = self.busy_mutex_mask.get();
@@ -267,8 +268,12 @@ mod tests {
         assert_eq!(w3.q8_posts, 1);
         assert_eq!(w3.q8_coalesced_batches, 1);
         assert_eq!(w3.pending_q8(), 0);
-        assert_eq!(hal.mutex_acquires.get(), 1);
-        assert_eq!(hal.mutex_releases.get(), 1);
+        // Q8 notify must NOT acquire HW mutex 30 (Hart0/Hart4 Port-0 alias erratum).
+        assert_eq!(hal.mutex_acquires.get(), 0);
+        assert_eq!(hal.mutex_releases.get(), 0);
+
+        // Host ACK sets MBQ_NOTIFY_CTRL3 DONE (bit 1) before the next notification.
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 1u32 << 1);
 
         // Urgent event bypasses coalescing immediately even with only 1 pending event.
         assert!(w3.enqueue_urgent_event(&hal, W3_EVT_HART, 6, 0x01));
@@ -291,6 +296,7 @@ mod tests {
         assert_eq!(hal.read32(rec + 0x38) & 0x01, 0x01);
 
         // Buffer 5 events, then revoke MIB30 -> flushes buffered events and restores ABI v1 immediate mode.
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 1u32 << 1);
         for _ in 0..5 {
             assert!(w3.enqueue_event(&hal, W3_EVT_HART, 5, 0));
         }
@@ -301,6 +307,7 @@ mod tests {
         assert_eq!(w3.q8_posts, 3);
 
         // In ABI v1 mode, single normal event posts immediately.
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 1u32 << 1);
         assert!(w3.enqueue_event(&hal, W3_EVT_HART, 5, 0));
         assert_eq!(w3.q8_posts, 4);
     }
@@ -384,16 +391,19 @@ mod tests {
         let mut w3 = W3Supervisor::new(false);
         w3.init(&hal);
 
-        // 1. Mutex 30 contention: when busy, event is enqueued locally, flush_q8_batch defers safely and increments q8_mutex_busy.
-        hal.set_mutex_busy(MBOX_NOTIFY_MUTEX_ID, true);
+        // 1. Previous Q8 record unacked by the host (CTRL3 DONE bit clear) -> event is enqueued
+        //    locally, flush_q8_batch defers safely and increments q8_mutex_busy (no HW mutex 30
+        //    acquisition; avoids AN7581 Hart0/Hart4 Port-0 alias). Once the host posts DONE, flush succeeds.
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 0x1);
         assert!(w3.enqueue_event(&hal, W3_EVT_HART, 5, 0));
         assert_eq!(w3.q8_posts, 0);
         assert_eq!(w3.q8_mutex_busy, 1);
         assert_eq!(w3.pending_q8(), 1);
-        hal.set_mutex_busy(MBOX_NOTIFY_MUTEX_ID, false);
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 0x2);
         assert_eq!(w3.flush_q8_batch(&hal), 1);
         assert_eq!(w3.q8_posts, 1);
         assert_eq!(w3.pending_q8(), 0);
+        let _ = MBOX_NOTIFY_MUTEX_ID;
 
         // 2. W3Supervisor::init() must clear stale harts and bypass_mask (#A5-02).
         w3.bypass_mask = 1 << 6;

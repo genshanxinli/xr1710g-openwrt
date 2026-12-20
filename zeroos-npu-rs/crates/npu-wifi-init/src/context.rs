@@ -131,6 +131,9 @@ pub struct WifiInitContext {
     pub datapath_busy_mask: u8,
     pub pools_initialized: bool,
     pub del_sta_count: u32,
+    /// Count of host-driver handshake-compatibility SET commands accepted with `Ok(1)`
+    /// that have no datapath consumer in Eagle ZeroOS firmware.
+    pub ignored_compat_set_cmds: u32,
 
     pub rx_bufid_pool: RxBufIdPool,
     pub tx_token_pool: TxTokenPool,
@@ -220,6 +223,7 @@ impl WifiInitContext {
             datapath_busy_mask: 0,
             pools_initialized: false,
             del_sta_count: 0,
+            ignored_compat_set_cmds: 0,
             rx_bufid_pool: RxBufIdPool::new(sram.rx_bufid_pool_base, RX_BUFID_SRAM_CAPACITY),
             tx_token_pool: TxTokenPool::new(
                 sram.tx_token_pool_base,
@@ -543,6 +547,12 @@ impl WifiInitContext {
         u32::MAX
     }
 
+    /// Effective force-to-CPU state combining `WaitIsForceToCpu` and `WaitTranToCpu`.
+    #[inline(always)]
+    pub const fn effective_force_to_cpu(&self) -> bool {
+        self.force_to_cpu != 0 || self.tran_to_cpu != 0
+    }
+
     pub fn build_erxd_config(&self) -> Option<ErxdConfig> {
         let ind_reg = self.pcie_ind_cmd_reg[0];
         if ind_reg == 0 || self.rro_session_tbl_base == 0 {
@@ -603,12 +613,16 @@ impl WifiInitContext {
         if tx1_off == u32::MAX {
             return None;
         }
+        // Plan 2 / dual-HIF: band 0 (6G, Hart 2) TXD at ring 0, band 1 (5G, Hart 5)
+        // TXD at ring 2 (or ring 1 on legacy single-HIF).  Never fall back to
+        // sharing one TXD space between both harts: Hart 2 and Hart 5 would
+        // concurrently write the same TXD slots (RxOnly only skips TX at runtime,
+        // the config builder stays identical for both modes).  A host that does
+        // not program ring 0 yields no ETXF config.
         let txd0 = if self.tx_buf_space_hw_base[0] != 0 {
             to_uncached(self.tx_buf_space_hw_base[0])
-        } else if self.tx_buf_space_hw_base[2] != 0 {
-            to_uncached(self.tx_buf_space_hw_base[2])
         } else {
-            to_uncached(self.tx_buf_space_hw_base[1])
+            0
         };
         if txd0 == 0 {
             return None;
@@ -618,8 +632,11 @@ impl WifiInitContext {
         } else if self.tx_buf_space_hw_base[1] != 0 {
             to_uncached(self.tx_buf_space_hw_base[1])
         } else {
-            txd0
+            0
         };
+        if txd1 == 0 || txd1 == txd0 {
+            return None;
+        }
         let buf_pg0 = if self.tx_buf_space_hw_base[5] != 0 {
             to_uncached(self.tx_buf_space_hw_base[5])
         } else {

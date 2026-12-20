@@ -434,6 +434,9 @@ mod tests {
         assert_eq!(w3.pending_q8(), 0);
         assert_eq!(w3.q8_posts, posts_before + 1);
         assert!(w3.q8_events_flushed >= 64);
+        // Simulate host Q8 ACK (sets DONE) before the next post, matching the
+        // kernel driver's airoha_npu_mbox_q8_ack() release protocol.
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 1u32 << 1);
 
         w3.enqueue_event(&hal, W3_EVT_HART, 6, 100);
         assert_eq!(w3.pending_q8(), 1);
@@ -443,6 +446,8 @@ mod tests {
         assert!(w3.q8_posts >= posts_before + 2);
 
         // ABI v1 compatibility mode: immediate flush on every single event
+        // (host ACKs the previous Q8 record by setting DONE first).
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 1u32 << 1);
         let mut w3_v1 = W3Supervisor::new(false);
         w3_v1.init(&hal);
         w3_v1.enqueue_event(&hal, W3_EVT_HART, 6, 1);

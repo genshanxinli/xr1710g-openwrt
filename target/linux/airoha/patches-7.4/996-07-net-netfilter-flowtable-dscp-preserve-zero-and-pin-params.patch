@@ -1,0 +1,181 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: netfilter: flowtable: preserve observed DSCP 0, ECN and pin params
+Origin: local, xr1710g round1-3
+
+Follow-up to 992-55:
+- Do not treat a valid observed DSCP 0 (CS0) as absent when ctmark DSCP
+  rewriting is enabled.
+- Default symmetric_dscp to false so reverse-direction packets are not
+  rewritten with the forward DSCP on the software fast path.
+- Make symmetric_dscp/dscp_ctmark_* read-only module parameters so
+  already-offloaded flows are not silently re-policied at runtime.
+- Carry the flow's observed 2-bit ECN together with the DSCP in the
+  hardware offload match key (mask still covers DSCP only) so hardware
+  that rewrites the full IP TOS byte from the match key (Airoha PPE
+  IB2_DSCP) preserves ECN instead of clearing it.
+- Populate the hardware offload key's DSCP/ECN for the reverse tuple
+  unconditionally via the separate hw_dscp_valid bit: the PPE rewrites
+  the full TOS byte of every bound flow from its own FOE entry's
+  IB2_DSCP, so a reverse rule without an IP key clears reverse DSCP/ECN.
+  The reverse software fast path still only rewrites DSCP when
+  symmetric_dscp (or the ctmark path) requests it.
+- The ctmark path also fills the observed ECN on both tuples.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -11,6 +11,7 @@
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/dsfield.h>
++#include <net/inet_ecn.h>
+ #include <net/ip.h>
+ #include <net/flow.h>
+ #include <net/netfilter/nf_tables.h>
+@@ -25,19 +26,19 @@
+ 	struct nft_flowtable	*flowtable;
+ };
+ 
+-static bool symmetric_dscp = true;
+-module_param(symmetric_dscp, bool, 0644);
++static bool symmetric_dscp;
++module_param(symmetric_dscp, bool, 0444);
+ MODULE_PARM_DESC(symmetric_dscp,
+-		 "Propagate triggering packet DSCP to reverse flowtable tuple (default true)");
++		 "Also rewrite the reverse-direction DSCP with the triggering packet DSCP on the software fast path (default false; the hardware offload key always carries the observed DS field in both directions so PPE-based TOS rewrite does not clear it)");
+ 
+ #ifdef CONFIG_NF_CONNTRACK_MARK
+ static unsigned int dscp_ctmark_mask;
+-module_param(dscp_ctmark_mask, uint, 0644);
++module_param(dscp_ctmark_mask, uint, 0444);
+ MODULE_PARM_DESC(dscp_ctmark_mask,
+ 		 "Optional ct->mark bitmask carrying 6-bit DSCP for bidirectional flow offload (0 = disabled)");
+ 
+ static unsigned int dscp_ctmark_valid_mask;
+-module_param(dscp_ctmark_valid_mask, uint, 0644);
++module_param(dscp_ctmark_valid_mask, uint, 0444);
+ MODULE_PARM_DESC(dscp_ctmark_valid_mask,
+ 		 "Optional ct->mark validity bitmask required to apply dscp_ctmark_mask");
+ #endif
+@@ -50,24 +51,29 @@
+ 	struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
+ 	struct flow_offload_tuple *rev = &flow->tuplehash[!dir].tuple;
+ 	struct sk_buff *skb = pkt->skb;
++	u8 dsfield = 0;
+ 	u8 dscp = 0;
++	u8 ecn = 0;
+ 	bool valid = false;
+ 
+ 	switch (skb->protocol) {
+ 	case htons(ETH_P_IP):
+-		dscp = FIELD_GET(INET_DSCP_MASK,
+-				 ipv4_get_dsfield(ip_hdr(skb)));
++		dsfield = ipv4_get_dsfield(ip_hdr(skb));
+ 		valid = true;
+ 		break;
+ 	case htons(ETH_P_IPV6):
+-		dscp = FIELD_GET(INET_DSCP_MASK,
+-				 ipv6_get_dsfield(ipv6_hdr(skb)));
++		dsfield = ipv6_get_dsfield(ipv6_hdr(skb));
+ 		valid = true;
+ 		break;
+ 	default:
+ 		break;
+ 	}
+ 
++	if (valid) {
++		dscp = FIELD_GET(INET_DSCP_MASK, dsfield);
++		ecn = dsfield & INET_ECN_MASK;
++	}
++
+ #ifdef CONFIG_NF_CONNTRACK_MARK
+ 	{
+ 		unsigned int cmask = READ_ONCE(dscp_ctmark_mask);
+@@ -80,10 +86,19 @@
+ 				u8 mark_dscp = (u8)(((ctmark & cmask) >>
+ 						     __ffs(cmask)) & 0x3f);
+ 
+-				tuple->dscp = valid && dscp ? dscp : mark_dscp;
++				/* A valid observed DSCP 0 (CS0) must not be replaced by ctmark DSCP. */
++				tuple->dscp = valid ? dscp : mark_dscp;
+ 				tuple->dscp_valid = 1;
++				tuple->hw_dscp_valid = 1;
+ 				rev->dscp = mark_dscp;
+ 				rev->dscp_valid = 1;
++				rev->hw_dscp_valid = 1;
++				if (valid) {
++					tuple->ecn = ecn;
++					tuple->ecn_valid = 1;
++					rev->ecn = ecn;
++					rev->ecn_valid = 1;
++				}
+ 				return;
+ 			}
+ 		}
+@@ -95,11 +110,21 @@
+ 
+ 	tuple->dscp = dscp;
+ 	tuple->dscp_valid = 1;
+-
+-	if (READ_ONCE(symmetric_dscp)) {
+-		rev->dscp = dscp;
++	tuple->hw_dscp_valid = 1;
++	tuple->ecn = ecn;
++	tuple->ecn_valid = 1;
++
++	/* Always let the reverse hardware offload rule carry the observed DS
++	 * field: the PPE rewrites the whole TOS byte from IB2_DSCP and would
++	 * otherwise zero the reverse TOS/ECN.  The reverse software fast path
++	 * only rewrites the DSCP when symmetric_dscp is explicitly enabled.
++	 */
++	rev->dscp = dscp;
++	rev->hw_dscp_valid = 1;
++	rev->ecn = ecn;
++	rev->ecn_valid = 1;
++	if (READ_ONCE(symmetric_dscp))
+ 		rev->dscp_valid = 1;
+-	}
+ }
+ 
+ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -179,8 +179,13 @@
+ 	match->dissector.used_keys |= BIT_ULL(key->control.addr_type);
+ 	mask->basic.n_proto = 0xffff;
+ 
+-	if (tuple->dscp_valid) {
+-		key->ip.tos = FIELD_PREP(INET_DSCP_MASK, tuple->dscp);
++	if (tuple->dscp_valid || tuple->hw_dscp_valid) {
++		/* Key carries DSCP | observed ECN so HW that rewrites the whole
++		 * TOS byte from this key preserves the ECN bits; the mask still
++		 * covers DSCP only, so any ECN mark matches the flow.
++		 */
++		key->ip.tos = FIELD_PREP(INET_DSCP_MASK, tuple->dscp) |
++			      (tuple->ecn_valid ? tuple->ecn : 0);
+ 		mask->ip.tos = INET_DSCP_MASK;
+ 		match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_IP);
+ 	}
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -164,6 +164,19 @@
+ 	u16				mtu;
+ 	u8				dscp:6,
+ 					dscp_valid:1;
++	/* Observed ECN bits (0..3) of the flow; valid only alongside
++	 * dscp_valid or hw_dscp_valid.
++	 */
++	u8				ecn:2,
++					ecn_valid:1,
++	/* The hardware offload key carries the full DS field (DSCP | ECN) of
++	 * the observed flow in both directions so hardware that rewrites the
++	 * whole IP TOS byte from the key (Airoha PPE IB2_DSCP) preserves the
++	 * bits instead of clearing them; the match mask still covers DSCP only.
++	 * hw_dscp_valid is independent of dscp_valid, which additionally allows
++	 * the software fast path to rewrite the DSCP of that direction.
++	 */
++					hw_dscp_valid:1;
+ 	struct xfrm_state		*xfrm_input;
+ 	u32				xfrm_input_flow_id;
+ 	u32				xfrm_policy_genid;

@@ -1,0 +1,758 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] spi: airoha-snfi: remove dead IRQ, harden SIDLY/MMIO/DMA/CS/cleanup
+Origin: local, xr1710g round3
+
+Round 3 convergence hardening on top of 996-09 (rebased to linux-7.4-rc7 + 517 patches):
+- Remove unwired SNFI IRQ/completion branch (no board DTS or binding wires
+  interrupts; REG_SPI_NFI_INTR BIT6 clear/sticky semantics unverified) and
+  return to bounded polling in airoha_snand_wait_ahb_done().
+- Reject indiscernible all-pass (pass_mask == 0xff) single-IO SIDLY probe
+  windows with safe fallback to 66.6 MHz; restore original clock and SIDLY
+  on failure and propagate fallback clk_set_rate() errors instead of
+  returning 0 at uncalibrated 100 MHz.
+- Validate NFI MMIO resource size (>= 0x560) in probe() with backward-
+  compatible warning when page-aligned old DT (0x160) still covers it, and
+  update binding example/description to 0x600.
+- Always deassert CS and flush NFI on exec_op() errors; use size_t lengths
+  in FIFO transfer helpers to avoid int truncation.
+- Move per-device DMA bounce buffers to ctrl->cleanup lifecycle (split
+  DMA_FROM_DEVICE rx_buf and DMA_TO_DEVICE tx_buf), align DMA cache sync
+  lengths to ARCH_DMA_MINALIGN, upgrade to dma_set_mask_and_coherent(32),
+  and reject upper_32_bits(dma_addr) != 0 before writing REG_SPI_NFI_STRADDR.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/spi/spi-airoha-snfi.c
++++ b/drivers/spi/spi-airoha-snfi.c
+@@ -6,11 +6,10 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/build_bug.h>
+ #include <linux/cache.h>
+ #include <linux/clk.h>
+-#include <linux/completion.h>
+ #include <linux/delay.h>
+-#include <linux/interrupt.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/errno.h>
+@@ -30,6 +29,7 @@
+ #include <linux/spi/spi-mem.h>
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
++#include <linux/wordpart.h>
+ 
+ /* SPI */
+ #define REG_SPI_CTRL_BASE			0x1FA10000
+@@ -231,8 +231,10 @@
+ };
+ 
+ struct airoha_snand_buf {
+-	u8 *buf;
+-	dma_addr_t dma_addr;
++	u8 *rx_buf;
++	dma_addr_t rx_dma;
++	u8 *tx_buf;
++	dma_addr_t tx_dma;
+ 	struct device *dma_dev;
+ };
+ 
+@@ -241,8 +243,6 @@
+ 	struct regmap *regmap_ctrl;
+ 	struct regmap *regmap_nfi;
+ 	struct clk *spi_clk;
+-	int irq;
+-	struct completion dma_done;
+ 	enum airoha_snand_mode cur_mode;
+ 	u32 cur_speed_hz;
+ 	bool sidly_calibrated;
+@@ -284,9 +284,9 @@
+ }
+ 
+ static int airoha_snand_write_data_to_fifo(struct airoha_snand_ctrl *as_ctrl,
+-					   const u8 *data, int len)
++					   const u8 *data, size_t len)
+ {
+-	int i;
++	size_t i;
+ 
+ 	for (i = 0; i < len; i++) {
+ 		int err;
+@@ -320,9 +320,9 @@
+ }
+ 
+ static int airoha_snand_read_data_from_fifo(struct airoha_snand_ctrl *as_ctrl,
+-					    u8 *ptr, int len)
++					    u8 *ptr, size_t len)
+ {
+-	int i;
++	size_t i;
+ 
+ 	for (i = 0; i < len; i++) {
+ 		int err;
+@@ -428,9 +428,9 @@
+ }
+ 
+ static int airoha_snand_write_data(struct airoha_snand_ctrl *as_ctrl,
+-				   const u8 *data, int len, int buswidth)
++				   const u8 *data, size_t len, int buswidth)
+ {
+-	int i, data_len;
++	size_t i, data_len;
+ 	u8 cmd;
+ 
+ 	switch (buswidth) {
+@@ -451,7 +451,7 @@
+ 	for (i = 0; i < len; i += data_len) {
+ 		int err;
+ 
+-		data_len = min(len - i, SPI_MAX_TRANSFER_SIZE);
++		data_len = min_t(size_t, len - i, SPI_MAX_TRANSFER_SIZE);
+ 		err = airoha_snand_set_fifo_op(as_ctrl, cmd, data_len);
+ 		if (err)
+ 			return err;
+@@ -466,9 +466,9 @@
+ }
+ 
+ static int airoha_snand_read_data(struct airoha_snand_ctrl *as_ctrl,
+-				  u8 *data, int len, int buswidth)
++				  u8 *data, size_t len, int buswidth)
+ {
+-	int i, data_len;
++	size_t i, data_len;
+ 	u8 cmd;
+ 
+ 	switch (buswidth) {
+@@ -489,7 +489,7 @@
+ 	for (i = 0; i < len; i += data_len) {
+ 		int err;
+ 
+-		data_len = min(len - i, SPI_MAX_TRANSFER_SIZE);
++		data_len = min_t(size_t, len - i, SPI_MAX_TRANSFER_SIZE);
+ 		err = airoha_snand_set_fifo_op(as_ctrl, cmd, data_len);
+ 		if (err)
+ 			return err;
+@@ -571,7 +571,7 @@
+ {
+ 	struct airoha_snand_buf *sbuf = spi_get_ctldata(desc->mem->spi);
+ 
+-	if (!sbuf || !sbuf->buf)
++	if (!sbuf || !sbuf->rx_buf || !sbuf->tx_buf)
+ 		return -EINVAL;
+ 
+ 	if (desc->info.offset + desc->info.length > U32_MAX)
+@@ -587,41 +587,17 @@
+ 	return 0;
+ }
+ 
+-static irqreturn_t airoha_snand_irq_handler(int irq, void *data)
+-{
+-	struct airoha_snand_ctrl *as_ctrl = data;
+-	u32 val = 0;
+-
+-	regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
+-	if (!(val & SPI_NFI_AHB_DONE))
+-		return IRQ_NONE;
+-
+-	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN, 0);
+-	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
+-		     SPI_NFI_AHB_DONE);
+-	complete(&as_ctrl->dma_done);
+-
+-	return IRQ_HANDLED;
+-}
+-
++/*
++ * Wait for AHB DMA completion via bounded status polling.
++ * None of the Airoha EN7581/AN7583/EN7523 DTS nodes or binding schemas wire an
++ * SNFI interrupt line, and REG_SPI_NFI_INTR BIT6 clear/sticky semantics are not
++ * established in vendor code; polling avoids dead IRQ code and interrupt-storm
++ * hazards.
++ */
+ static int airoha_snand_wait_ahb_done(struct airoha_snand_ctrl *as_ctrl)
+ {
+ 	u32 val;
+ 
+-	if (as_ctrl->irq > 0) {
+-		unsigned long rem;
+-
+-		rem = wait_for_completion_timeout(&as_ctrl->dma_done,
+-						  msecs_to_jiffies(1000));
+-		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN, 0);
+-		if (rem)
+-			return 0;
+-		if (!regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val) &&
+-		    (val & SPI_NFI_AHB_DONE))
+-			return 0;
+-		return -ETIMEDOUT;
+-	}
+-
+ 	return regmap_read_poll_timeout(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
+ 					val, (val & SPI_NFI_AHB_DONE), 0,
+ 					1 * USEC_PER_SEC);
+@@ -635,20 +611,21 @@
+ 	struct airoha_snand_ctrl *as_ctrl;
+ 	dma_addr_t dma_addr;
+ 	u32 val, rd_mode, opcode;
++	size_t bytes, sync_len;
+ 	bool zerocopy;
+-	size_t bytes;
+ 	int err;
+ 
+ 	as_ctrl = spi_controller_get_devdata(spi->controller);
+ 
+ 	if (offs + len > SPI_NAND_CACHE_SIZE || offs + len < offs)
+ 		return -EINVAL;
+-	if (!sbuf || !buf)
++	if (!sbuf || !sbuf->rx_buf || !buf)
+ 		return -EINVAL;
+ 
+-	/* minimum oob size is 64 */
++	/* minimum oob size is 64; cache sync length aligns to ARCH_DMA_MINALIGN */
+ 	bytes = round_up(offs + len, 64);
+-	if (bytes > SPI_NAND_CACHE_SIZE)
++	sync_len = round_up(bytes, max_t(size_t, 64, ARCH_DMA_MINALIGN));
++	if (bytes > SPI_NAND_CACHE_SIZE || sync_len > SPI_NAND_CACHE_SIZE)
+ 		return -EINVAL;
+ 	zerocopy = (offs == 0 &&
+ 		    virt_addr_valid(buf) &&
+@@ -736,23 +713,19 @@
+ 		if (err)
+ 			goto error_dma_mode_off;
+ 	} else {
+-		dma_addr = sbuf->dma_addr;
+-		dma_sync_single_for_device(as_ctrl->dev, dma_addr, bytes,
+-					   DMA_BIDIRECTIONAL);
++		dma_addr = sbuf->rx_dma;
++		dma_sync_single_for_device(as_ctrl->dev, dma_addr, sync_len,
++					   DMA_FROM_DEVICE);
+ 	}
+ 
+-	if (as_ctrl->irq > 0) {
+-		reinit_completion(&as_ctrl->dma_done);
+-		/* Clear any stale AHB_DONE status before arming the IRQ. */
+-		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
+-			     SPI_NFI_AHB_DONE);
+-		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN,
+-			     SPI_NFI_AHB_DONE_EN);
++	if (upper_32_bits(dma_addr)) {
++		err = -EIO;
++		goto error_dma_unmap;
+ 	}
+ 
+ 	/* set dma addr */
+ 	err = regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR,
+-			   dma_addr);
++			   lower_32_bits(dma_addr));
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+@@ -832,9 +805,9 @@
+ 		dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
+ 				 DMA_FROM_DEVICE);
+ 	} else {
+-		dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
+-					DMA_BIDIRECTIONAL);
+-		memcpy(buf, sbuf->buf + offs, len);
++		dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, sync_len,
++					DMA_FROM_DEVICE);
++		memcpy(buf, sbuf->rx_buf + offs, len);
+ 	}
+ 
+ 	return len;
+@@ -850,8 +823,8 @@
+ 		dma_unmap_single(as_ctrl->dev, dma_addr, bytes,
+ 				 DMA_FROM_DEVICE);
+ 	else
+-		dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
+-					DMA_BIDIRECTIONAL);
++		dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, sync_len,
++					DMA_FROM_DEVICE);
+ error_dma_mode_off:
+ 	airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+ 	return err;
+@@ -862,25 +835,28 @@
+ {
+ 	struct spi_device *spi = desc->mem->spi;
+ 	struct airoha_snand_buf *sbuf = spi_get_ctldata(spi);
+-	u8 *txrx_buf = sbuf->buf;
+ 	struct airoha_snand_ctrl *as_ctrl;
+ 	dma_addr_t dma_addr;
+ 	u32 wr_mode, val, opcode;
+-	size_t bytes;
++	size_t bytes, sync_len;
++	u8 *txrx_buf;
+ 	int err;
+ 
+ 	as_ctrl = spi_controller_get_devdata(spi->controller);
+ 
+ 	if (offs + len > SPI_NAND_CACHE_SIZE || offs + len < offs)
+ 		return -EINVAL;
+-	if (!sbuf || !buf)
++	if (!sbuf || !sbuf->tx_buf || !buf)
+ 		return -EINVAL;
+ 
+-	/* minimum oob size is 64 */
++	/* minimum oob size is 64; cache sync length aligns to ARCH_DMA_MINALIGN */
+ 	bytes = round_up(offs + len, 64);
+-	if (bytes > SPI_NAND_CACHE_SIZE)
++	sync_len = round_up(bytes, max_t(size_t, 64, ARCH_DMA_MINALIGN));
++	if (bytes > SPI_NAND_CACHE_SIZE || sync_len > SPI_NAND_CACHE_SIZE)
+ 		return -EINVAL;
+ 
++	txrx_buf = sbuf->tx_buf;
++
+ 	opcode = desc->info.op_tmpl->cmd.opcode;
+ 	switch (opcode) {
+ 	case SPI_NAND_OP_PROGRAM_LOAD_SINGLE:
+@@ -950,13 +926,17 @@
+ 	if (err)
+ 		goto error_dma_mode_off;
+ 
+-	dma_addr = sbuf->dma_addr;
+-	dma_sync_single_for_device(as_ctrl->dev, dma_addr, bytes,
+-				   DMA_BIDIRECTIONAL);
++	dma_addr = sbuf->tx_dma;
++	if (upper_32_bits(dma_addr)) {
++		err = -EIO;
++		goto error_dma_mode_off;
++	}
++	dma_sync_single_for_device(as_ctrl->dev, dma_addr, sync_len,
++				   DMA_TO_DEVICE);
+ 
+ 	/* set dma addr */
+ 	err = regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_STRADDR,
+-			   dma_addr);
++			   lower_32_bits(dma_addr));
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+@@ -1003,15 +983,6 @@
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+-	if (as_ctrl->irq > 0) {
+-		reinit_completion(&as_ctrl->dma_done);
+-		/* Clear any stale AHB_DONE status before arming the IRQ. */
+-		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR,
+-			     SPI_NFI_AHB_DONE);
+-		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR_EN,
+-			     SPI_NFI_AHB_DONE_EN);
+-	}
+-
+ 	err = regmap_set_bits(as_ctrl->regmap_nfi, REG_SPI_NFI_CON,
+ 			      SPI_NFI_WR_TRIG);
+ 	if (err)
+@@ -1038,8 +1009,8 @@
+ 	if (err)
+ 		goto error_dma_unmap;
+ 
+-	dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
+-				DMA_BIDIRECTIONAL);
++	dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, sync_len,
++				DMA_TO_DEVICE);
+ 
+ 	return len;
+ 
+@@ -1047,8 +1018,8 @@
+ 	regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_CON,
+ 		     SPI_NFI_FIFO_FLUSH | SPI_NFI_RST);
+ 	regmap_read(as_ctrl->regmap_nfi, REG_SPI_NFI_INTR, &val);
+-	dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, bytes,
+-				DMA_BIDIRECTIONAL);
++	dma_sync_single_for_cpu(as_ctrl->dev, dma_addr, sync_len,
++				DMA_TO_DEVICE);
+ error_dma_mode_off:
+ 	airoha_snand_set_mode(as_ctrl, SPI_MODE_MANUAL);
+ 	return err;
+@@ -1058,9 +1029,9 @@
+ 				const struct spi_mem_op *op)
+ {
+ 	struct airoha_snand_ctrl *as_ctrl;
+-	int op_len, addr_len, dummy_len;
++	size_t op_len, addr_len, dummy_len, i;
+ 	u8 buf[20], *data;
+-	int i, err;
++	int err, cs_err;
+ 
+ 	as_ctrl = spi_controller_get_devdata(mem->spi->controller);
+ 
+@@ -1093,7 +1064,7 @@
+ 	err = airoha_snand_write_data(as_ctrl, data, op_len,
+ 				      op->cmd.buswidth);
+ 	if (err)
+-		return err;
++		goto out_cs_high;
+ 
+ 	/* addr part */
+ 	data += op_len;
+@@ -1101,7 +1072,7 @@
+ 		err = airoha_snand_write_data(as_ctrl, data, addr_len,
+ 					      op->addr.buswidth);
+ 		if (err)
+-			return err;
++			goto out_cs_high;
+ 	}
+ 
+ 	/* dummy */
+@@ -1110,7 +1081,7 @@
+ 		err = airoha_snand_write_data(as_ctrl, data, dummy_len,
+ 					      op->dummy.buswidth);
+ 		if (err)
+-			return err;
++			goto out_cs_high;
+ 	}
+ 
+ 	/* data */
+@@ -1124,10 +1095,19 @@
+ 						      op->data.nbytes,
+ 						      op->data.buswidth);
+ 		if (err)
+-			return err;
++			goto out_cs_high;
+ 	}
+ 
+-	return airoha_snand_set_cs(as_ctrl, SPI_CHIP_SEL_HIGH);
++out_cs_high:
++	cs_err = airoha_snand_set_cs(as_ctrl, SPI_CHIP_SEL_HIGH);
++	if (err) {
++		regmap_write(as_ctrl->regmap_nfi, REG_SPI_NFI_CON,
++			     SPI_NFI_FIFO_FLUSH | SPI_NFI_RST);
++		as_ctrl->cur_mode = SPI_MODE_AUTO;
++		return err;
++	}
++
++	return cs_err;
+ }
+ 
+ static const struct spi_controller_mem_ops airoha_snand_mem_ops = {
+@@ -1143,14 +1123,31 @@
+ 	.exec_op = airoha_snand_exec_op,
+ };
+ 
+-static void airoha_snand_free_buf(void *data)
++static void airoha_snand_free_buf(struct airoha_snand_buf *sbuf)
+ {
+-	struct airoha_snand_buf *sbuf = data;
++	if (!sbuf)
++		return;
+ 
+-	if (sbuf->dma_addr)
+-		dma_unmap_single(sbuf->dma_dev, sbuf->dma_addr,
+-				 SPI_NAND_CACHE_SIZE, DMA_BIDIRECTIONAL);
+-	kfree(sbuf->buf);
++	if (!dma_mapping_error(sbuf->dma_dev, sbuf->rx_dma))
++		dma_unmap_single(sbuf->dma_dev, sbuf->rx_dma,
++				 SPI_NAND_CACHE_SIZE, DMA_FROM_DEVICE);
++	if (!dma_mapping_error(sbuf->dma_dev, sbuf->tx_dma))
++		dma_unmap_single(sbuf->dma_dev, sbuf->tx_dma,
++				 SPI_NAND_CACHE_SIZE, DMA_TO_DEVICE);
++	kfree(sbuf->rx_buf);
++	kfree(sbuf->tx_buf);
++	kfree(sbuf);
++}
++
++static void airoha_snand_cleanup(struct spi_device *spi)
++{
++	struct airoha_snand_buf *sbuf = spi_get_ctldata(spi);
++
++	if (!sbuf)
++		return;
++
++	spi_set_ctldata(spi, NULL);
++	airoha_snand_free_buf(sbuf);
+ }
+ 
+ static unsigned long airoha_snand_clamp_rate(u32 max_hz)
+@@ -1193,11 +1190,17 @@
+ static int airoha_snand_calibrate_sidly(struct airoha_snand_ctrl *as_ctrl,
+ 					unsigned long target_rate)
+ {
++	const u32 all_pass_mask = GENMASK(AIROHA_SNAND_SIDLY_PHASES - 1, 0);
++	unsigned long orig_rate, restore_rate;
+ 	u8 ref_id[4], probe_id[4];
+ 	u32 orig_sidly = 0, pass_mask = 0;
+ 	int phase, pass, best_start = -1, best_len = 0;
+ 	int cur_start = -1, cur_len = 0, chosen;
+-	int err;
++	int err, restore_err;
++
++	orig_rate = clk_get_rate(as_ctrl->spi_clk);
++	restore_rate = (orig_rate && orig_rate <= AIROHA_SNAND_SAFE_CLK_HZ) ?
++		       orig_rate : AIROHA_SNAND_SAFE_CLK_HZ;
+ 
+ 	err = regmap_read(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY, &orig_sidly);
+ 	if (err)
+@@ -1247,15 +1250,28 @@
+ 		}
+ 	}
+ 
+-	if (best_len < AIROHA_SNAND_SIDLY_MIN_WINDOW) {
++	/*
++	 * Single-IO 0x9f JEDEC-ID probing cannot discriminate Dual-RX DMA
++	 * setup/hold edges when all 8 SIDLY phases pass (pass_mask == 0xff).
++	 * Fall back to the verified safe clock rate rather than running
++	 * Dual-RX page reads at 100 MHz without a bounded sampling window.
++	 */
++	if (pass_mask == all_pass_mask ||
++	    best_len < AIROHA_SNAND_SIDLY_MIN_WINDOW) {
+ 		regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY,
+ 			     orig_sidly);
+-		clk_set_rate(as_ctrl->spi_clk, AIROHA_SNAND_SAFE_CLK_HZ);
+-		dev_warn(as_ctrl->dev,
+-			 "SNFI %lu Hz SIDLY window too narrow (mask=0x%02x, len=%d), falling back to %u Hz\n",
+-			 target_rate, pass_mask, best_len,
+-			 AIROHA_SNAND_SAFE_CLK_HZ);
+-		return -ERANGE;
++		restore_err = clk_set_rate(as_ctrl->spi_clk, restore_rate);
++		if (pass_mask == all_pass_mask)
++			dev_warn(as_ctrl->dev,
++				 "SNFI %lu Hz SIDLY window indiscernible on single-IO probe (mask=0x%02x), falling back to %u Hz\n",
++				 target_rate, pass_mask,
++				 AIROHA_SNAND_SAFE_CLK_HZ);
++		else
++			dev_warn(as_ctrl->dev,
++				 "SNFI %lu Hz SIDLY window too narrow (mask=0x%02x, len=%d), falling back to %u Hz\n",
++				 target_rate, pass_mask, best_len,
++				 AIROHA_SNAND_SAFE_CLK_HZ);
++		return restore_err ?: -ERANGE;
+ 	}
+ 
+ 	chosen = best_start + (best_len / 2);
+@@ -1264,8 +1280,8 @@
+ 	if (err) {
+ 		regmap_write(as_ctrl->regmap_ctrl, REG_SPI_CTRL_SIDLY,
+ 			     orig_sidly);
+-		clk_set_rate(as_ctrl->spi_clk, AIROHA_SNAND_SAFE_CLK_HZ);
+-		return err;
++		restore_err = clk_set_rate(as_ctrl->spi_clk, restore_rate);
++		return restore_err ?: err;
+ 	}
+ 
+ 	dev_info(as_ctrl->dev,
+@@ -1279,38 +1295,65 @@
+ 	struct airoha_snand_ctrl *as_ctrl;
+ 	struct airoha_snand_buf *sbuf;
+ 	unsigned long target_rate;
++	bool new_sbuf = false;
+ 	int err;
+ 
+ 	as_ctrl = spi_controller_get_devdata(spi->controller);
+ 	sbuf = spi_get_ctldata(spi);
+ 	if (!sbuf) {
+-		sbuf = devm_kzalloc(as_ctrl->dev, sizeof(*sbuf), GFP_KERNEL);
++		sbuf = kzalloc(sizeof(*sbuf), GFP_KERNEL);
+ 		if (!sbuf)
+ 			return -ENOMEM;
+ 
+-		/* Use kzalloc() for ARCH_DMA_MINALIGN cacheline alignment. */
+-		sbuf->buf = kzalloc(SPI_NAND_CACHE_SIZE, GFP_KERNEL);
+-		if (!sbuf->buf)
++		sbuf->dma_dev = as_ctrl->dev;
++		sbuf->rx_dma = DMA_MAPPING_ERROR;
++		sbuf->tx_dma = DMA_MAPPING_ERROR;
++
++		/*
++		 * Separate direction-specific bounce buffers (aligned to
++		 * ARCH_DMA_MINALIGN) avoid DMA_BIDIRECTIONAL writeback overhead
++		 * and satisfy strict DMA-API direction matching.
++		 */
++		sbuf->rx_buf = kzalloc(SPI_NAND_CACHE_SIZE, GFP_KERNEL);
++		sbuf->tx_buf = kzalloc(SPI_NAND_CACHE_SIZE, GFP_KERNEL);
++		if (!sbuf->rx_buf || !sbuf->tx_buf) {
++			airoha_snand_free_buf(sbuf);
+ 			return -ENOMEM;
++		}
+ 
+-		sbuf->dma_dev = as_ctrl->dev;
+-		sbuf->dma_addr = dma_map_single(as_ctrl->dev, sbuf->buf,
+-						SPI_NAND_CACHE_SIZE,
+-						DMA_BIDIRECTIONAL);
+-		err = dma_mapping_error(as_ctrl->dev, sbuf->dma_addr);
+-		if (err) {
+-			kfree(sbuf->buf);
+-			sbuf->buf = NULL;
+-			sbuf->dma_addr = 0;
++		sbuf->rx_dma = dma_map_single(as_ctrl->dev, sbuf->rx_buf,
++					      SPI_NAND_CACHE_SIZE,
++					      DMA_FROM_DEVICE);
++		err = dma_mapping_error(as_ctrl->dev, sbuf->rx_dma);
++		if (err || upper_32_bits(sbuf->rx_dma)) {
++			if (!err) {
++				dma_unmap_single(as_ctrl->dev, sbuf->rx_dma,
++						 SPI_NAND_CACHE_SIZE,
++						 DMA_FROM_DEVICE);
++				err = -EIO;
++			}
++			sbuf->rx_dma = DMA_MAPPING_ERROR;
++			airoha_snand_free_buf(sbuf);
+ 			return err;
+ 		}
+ 
+-		err = devm_add_action_or_reset(as_ctrl->dev,
+-					       airoha_snand_free_buf, sbuf);
+-		if (err)
++		sbuf->tx_dma = dma_map_single(as_ctrl->dev, sbuf->tx_buf,
++					      SPI_NAND_CACHE_SIZE,
++					      DMA_TO_DEVICE);
++		err = dma_mapping_error(as_ctrl->dev, sbuf->tx_dma);
++		if (err || upper_32_bits(sbuf->tx_dma)) {
++			if (!err) {
++				dma_unmap_single(as_ctrl->dev, sbuf->tx_dma,
++						 SPI_NAND_CACHE_SIZE,
++						 DMA_TO_DEVICE);
++				err = -EIO;
++			}
++			sbuf->tx_dma = DMA_MAPPING_ERROR;
++			airoha_snand_free_buf(sbuf);
+ 			return err;
++		}
+ 
+-		spi_set_ctldata(spi, sbuf);
++		new_sbuf = true;
+ 	}
+ 
+ 	target_rate = airoha_snand_clamp_rate(spi->max_speed_hz);
+@@ -1325,13 +1368,14 @@
+ 				target_rate = AIROHA_SNAND_SAFE_CLK_HZ;
+ 				err = clk_set_rate(as_ctrl->spi_clk, target_rate);
+ 				if (err) {
+-					dev_warn(as_ctrl->dev,
+-						 "SNFI failed to restore fallback %lu Hz (%d), keeping previous rate\n",
+-						 target_rate, err);
+-					err = 0;
+-				} else {
+-					as_ctrl->cur_speed_hz = target_rate;
++					dev_err(as_ctrl->dev,
++						"SNFI failed to restore fallback %lu Hz (%d); refusing uncalibrated high-rate setup\n",
++						target_rate, err);
++					if (new_sbuf)
++						airoha_snand_free_buf(sbuf);
++					return err;
+ 				}
++				as_ctrl->cur_speed_hz = target_rate;
+ 			}
+ 		} else {
+ 			err = clk_set_rate(as_ctrl->spi_clk, target_rate);
+@@ -1344,6 +1388,9 @@
+ 		}
+ 	}
+ 
++	if (new_sbuf)
++		spi_set_ctldata(spi, sbuf);
++
+ 	return 0;
+ }
+ 
+@@ -1371,14 +1418,21 @@
+ 
+ static int airoha_snand_probe(struct platform_device *pdev)
+ {
++	const resource_size_t min_nfi_size =
++		spi_nfi_regmap_config.max_register + spi_nfi_regmap_config.reg_stride;
+ 	struct airoha_snand_ctrl *as_ctrl;
+ 	struct device *dev = &pdev->dev;
+ 	struct spi_controller *ctrl;
++	struct resource *res;
++	resource_size_t res_size;
+ 	bool dma_enable = true;
+ 	void __iomem *base;
+ 	u32 sfc_strap;
+ 	int err;
+ 
++	BUILD_BUG_ON(!IS_ALIGNED(SPI_NAND_CACHE_SIZE, ARCH_DMA_MINALIGN));
++	BUILD_BUG_ON(SPI_NAND_CACHE_SIZE > FIELD_MAX(SPI_NFI_CUS_SEC_SIZE));
++
+ 	ctrl = devm_spi_alloc_host(dev, sizeof(*as_ctrl));
+ 	if (!ctrl)
+ 		return -ENOMEM;
+@@ -1386,7 +1440,6 @@
+ 	as_ctrl = spi_controller_get_devdata(ctrl);
+ 	as_ctrl->dev = dev;
+ 	as_ctrl->cur_mode = SPI_MODE_AUTO;
+-	init_completion(&as_ctrl->dma_done);
+ 
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base))
+@@ -1398,10 +1451,23 @@
+ 		return dev_err_probe(dev, PTR_ERR(as_ctrl->regmap_ctrl),
+ 				     "failed to init spi ctrl regmap\n");
+ 
+-	base = devm_platform_ioremap_resource(pdev, 1);
++	base = devm_platform_get_and_ioremap_resource(pdev, 1, &res);
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+ 
++	res_size = resource_size(res);
++	if (res_size < min_nfi_size) {
++		if (PAGE_ALIGN(res->start + res_size) < res->start + min_nfi_size) {
++			dev_err(dev,
++				"SNFI NFI MMIO resource %pR too small (need >= %pa)\n",
++				res, &min_nfi_size);
++			return -EINVAL;
++		}
++		dev_warn(dev,
++			 "SNFI NFI MMIO resource %pR smaller than required %pa; update DT reg size to 0x600\n",
++			 res, &min_nfi_size);
++	}
++
+ 	as_ctrl->regmap_nfi = devm_regmap_init_mmio(dev, base,
+ 						    &spi_nfi_regmap_config);
+ 	if (IS_ERR(as_ctrl->regmap_nfi))
+@@ -1428,7 +1494,7 @@
+ 		}
+ 	}
+ 
+-	err = dma_set_mask(as_ctrl->dev, DMA_BIT_MASK(32));
++	err = dma_set_mask_and_coherent(as_ctrl->dev, DMA_BIT_MASK(32));
+ 	if (err)
+ 		return err;
+ 
+@@ -1439,25 +1505,12 @@
+ 	ctrl->mode_bits = SPI_RX_DUAL;
+ 	ctrl->max_speed_hz = AIROHA_SNAND_MAX_CLK_HZ;
+ 	ctrl->setup = airoha_snand_setup;
++	ctrl->cleanup = airoha_snand_cleanup;
+ 
+ 	err = airoha_snand_nfi_init(as_ctrl);
+ 	if (err)
+ 		return err;
+ 
+-	as_ctrl->irq = platform_get_irq_optional(pdev, 0);
+-	if (as_ctrl->irq == -EPROBE_DEFER)
+-		return -EPROBE_DEFER;
+-	if (as_ctrl->irq > 0) {
+-		err = devm_request_irq(dev, as_ctrl->irq,
+-				       airoha_snand_irq_handler, 0,
+-				       dev_name(dev), as_ctrl);
+-		if (err) {
+-			dev_warn(dev, "SNFI IRQ %d request failed (%d), using polling\n",
+-				 as_ctrl->irq, err);
+-			as_ctrl->irq = 0;
+-		}
+-	}
+-
+ 	return devm_spi_register_controller(dev, ctrl);
+ }
+ 
+--- a/Documentation/devicetree/bindings/spi/airoha,en7581-snand.yaml
++++ b/Documentation/devicetree/bindings/spi/airoha,en7581-snand.yaml
+@@ -24,7 +24,7 @@
+   reg:
+     items:
+       - description: spi base address
+-      - description: nfi2spi base address
++      - description: nfi2spi base address (must cover registers through 0x55c, e.g. 0x600)
+ 
+   clocks:
+     maxItems: 1
+@@ -52,7 +52,7 @@
+       spi@1fa10000 {
+         compatible = "airoha,en7581-snand";
+         reg = <0x0 0x1fa10000 0x0 0x140>,
+-              <0x0 0x1fa11000 0x0 0x160>;
++              <0x0 0x1fa11000 0x0 0x600>;
+ 
+         clocks = <&scuclk EN7523_CLK_SPI>;
+         clock-names = "spi";

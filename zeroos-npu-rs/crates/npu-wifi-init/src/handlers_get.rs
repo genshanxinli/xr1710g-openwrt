@@ -53,7 +53,9 @@ impl WifiInitContext {
             WlanGetCmd::WaitNpuInfo => {
                 // Mirror `ClankerNPU/npu_wifi_eagle.c:1385-1410`:
                 // id 0 -> TX ring 0 CPU idx, id 1/2 -> TX ring 1 CPU idx,
-                // id 3 -> `__mt7996_npu_hw_stop` drain poll (0 when stopped/drained, 1 when busy).
+                // id 3 -> `__mt7996_npu_hw_stop` drain poll (0 when stopped/drained, 1 when busy),
+                // id 4 -> firmware-private diagnostic counter returning `ignored_compat_set_cmds`
+                //         (non-conflicting with host mt76 `WaitNpuInfo` ids 0..=3).
                 let val = match ifindex {
                     0 => self.tx_ring_cpu_idx[0],
                     1 | 2 => self.tx_ring_cpu_idx[1],
@@ -64,6 +66,7 @@ impl WifiInitContext {
                             1
                         }
                     }
+                    4 => self.ignored_compat_set_cmds,
                     _ => 0,
                 };
                 write_word(words, 2, val)?;

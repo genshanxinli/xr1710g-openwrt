@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::io;
 use std::rc::Rc;
 
 use crate::abi::{
@@ -24,7 +25,7 @@ where
             k2_cb
                 .borrow_mut()
                 .dispatch_ioctl(req_code, buf)
-                .map_err(|e| format!("K2 CoreError::{e:?}"))
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("K2 CoreError::{e:?}")))
         },
         || {
             // `/dev/null` is present on every Linux host and needs no privileges.
@@ -417,5 +418,135 @@ fn e2e_negative_dram_read_write_bounds_alignment_and_dp_arena_v1() {
         k2.borrow_mut()
             .dispatch_ioctl(IOCTL_DRAM_WRITE, &mut make_dram_hdr(3, 0, 64, &payload64)),
         Err(CoreError::InvalidArg)
+    );
+}
+
+#[test]
+fn e2e_device_transport_reopen_retry_on_raw_os_error() {
+    const ERRNO_EBADF: i32 = 9;
+    const ERRNO_ENODEV: i32 = 19;
+    const ERRNO_EINVAL: i32 = 22;
+
+    // 1. ENODEV on GET_INFO retries once and succeeds.
+    let k2 = Rc::new(RefCell::new(VirtualK2Kernel::new()));
+    let attempts = Rc::new(Cell::new(0u32));
+    let k2_cb = Rc::clone(&k2);
+    let att_cb = Rc::clone(&attempts);
+    let info = xr_sys::with_ioctl_handler(
+        move |req_code, buf| {
+            let n = att_cb.get() + 1;
+            att_cb.set(n);
+            if n == 1 {
+                return Err(io::Error::from_raw_os_error(ERRNO_ENODEV));
+            }
+            k2_cb
+                .borrow_mut()
+                .dispatch_ioctl(req_code, buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("K2 CoreError::{e:?}")))
+        },
+        || {
+            let mut dev = DeviceTransport::new(Some("/dev/null"), 0);
+            dev.get_info()
+        },
+    )
+    .unwrap();
+    assert_eq!(info.abi_version, 1);
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(k2.borrow().cmd_count, 1);
+
+    // 2. EBADF on GET_MIB (after negotiation) retries once and succeeds.
+    let k2 = Rc::new(RefCell::new(VirtualK2Kernel::new()));
+    let attempts = Rc::new(Cell::new(0u32));
+    let k2_cb = Rc::clone(&k2);
+    let att_cb = Rc::clone(&attempts);
+    let mib13 = xr_sys::with_ioctl_handler(
+        move |req_code, buf| {
+            let n = att_cb.get() + 1;
+            att_cb.set(n);
+            // Call 1 is GET_INFO (negotiation); call 2 is first GET_MIB(13) -> inject EBADF.
+            if n == 2 {
+                return Err(io::Error::from_raw_os_error(ERRNO_EBADF));
+            }
+            k2_cb
+                .borrow_mut()
+                .dispatch_ioctl(req_code, buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("K2 CoreError::{e:?}")))
+        },
+        || {
+            let mut dev = DeviceTransport::new(Some("/dev/null"), 0);
+            dev.get_mib(13)
+        },
+    )
+    .unwrap();
+    assert_eq!(mib13, 0xA501_0001);
+    assert_eq!(attempts.get(), 3);
+    assert_eq!(k2.borrow().cmd_count, 2);
+
+    // 3. Double ENODEV exhausts the single retry and surfaces the retry error path.
+    let attempts = Rc::new(Cell::new(0u32));
+    let att_cb = Rc::clone(&attempts);
+    let err = xr_sys::with_ioctl_handler(
+        move |_req_code, _buf| {
+            att_cb.set(att_cb.get() + 1);
+            Err(io::Error::from_raw_os_error(ERRNO_ENODEV))
+        },
+        || {
+            let mut dev = DeviceTransport::new(Some("/dev/null"), 0);
+            dev.get_info()
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("retry failed:"), "unexpected err: {err}");
+    assert_eq!(attempts.get(), 2);
+
+    // 4. Non-reopenable EINVAL does not retry or reopen the cached fd;
+    //    ENODEV after removing the backing file actually clears & reopens it.
+    let tmp = std::env::temp_dir().join(format!("xr-e2e-reopen-{}", std::process::id()));
+    std::fs::write(&tmp, b"ok").unwrap();
+    let tmp_str = tmp.to_str().unwrap().to_string();
+
+    let k2 = Rc::new(RefCell::new(VirtualK2Kernel::new()));
+    let mode = Rc::new(Cell::new(0u8)); // 0=dispatch, 1=EINVAL, 2=ENODEV
+    let attempts = Rc::new(Cell::new(0u32));
+    let k2_cb = Rc::clone(&k2);
+    let mode_cb = Rc::clone(&mode);
+    let att_cb = Rc::clone(&attempts);
+    let (einval_err, enodev_err) = xr_sys::with_ioctl_handler(
+        move |req_code, buf| {
+            att_cb.set(att_cb.get() + 1);
+            match mode_cb.get() {
+                1 => Err(io::Error::from_raw_os_error(ERRNO_EINVAL)),
+                2 => Err(io::Error::from_raw_os_error(ERRNO_ENODEV)),
+                _ => k2_cb.borrow_mut().dispatch_ioctl(req_code, buf).map_err(|e| {
+                    io::Error::new(io::ErrorKind::Other, format!("K2 CoreError::{e:?}"))
+                }),
+            }
+        },
+        || {
+            let mut dev = DeviceTransport::new(Some(&tmp_str), 0);
+            // First call opens and caches `tmp`.
+            let _ = dev.get_info().unwrap();
+            let _ = std::fs::remove_file(&tmp_str);
+
+            attempts.set(0);
+            mode.set(1);
+            let e_inval = dev.get_info().unwrap_err();
+            assert_eq!(attempts.get(), 1);
+
+            attempts.set(0);
+            mode.set(2);
+            let e_nodev = dev.get_info().unwrap_err();
+            assert_eq!(attempts.get(), 1);
+            (e_inval, e_nodev)
+        },
+    );
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        einval_err.contains("failed:") && !einval_err.contains("retry failed:") && !einval_err.contains("open "),
+        "unexpected EINVAL err: {einval_err}"
+    );
+    assert!(
+        enodev_err.contains("open ") && enodev_err.contains("failed:"),
+        "expected reopen attempt failure for ENODEV after unlink, got: {enodev_err}"
     );
 }

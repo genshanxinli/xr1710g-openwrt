@@ -1,0 +1,382 @@
+#!/bin/sh
+# xr1710g-wifi-plan-watchdog: Read-only C3 health monitor for XR1710G MT7996E Plan 2.
+# Strictly BusyBox sh compatible. Never writes Flash, never mutates UCI, never auto-reloads drivers.
+
+set -eu
+
+MODE="once"
+INTERVAL=5
+STALL_MS_THRESH=500
+SW_TOKEN_PCT_THRESH=85
+HEALTH_FILE=""
+STATE_FILE=""
+USE_LOGGER=1
+
+usage() {
+	cat <<'EOF'
+Usage: xr1710g-wifi-plan-watchdog [OPTIONS]
+  --once                    Run a single health check (default; exit 0=OK, 2=ALERT, 1=ERR)
+  --watch                   Continuously monitor at --interval seconds
+  --interval <sec>          Polling interval for --watch (default: 5)
+  --stall-ms <ms>           Ring19/Ring9 stall threshold in ms (default: 500)
+  --sw-token-pct <pct>      Global SW token pool leak threshold in % (default: 85)
+  --health-file <path>      Explicit plan2_health debugfs path (auto-discovered if omitted)
+  --state-file <path>       Optional state file for delta tracking across --once calls
+  --no-logger               Do not invoke syslog logger (useful for offline tests)
+  -h, --help                Show this help
+EOF
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+safe_uint() {
+	if is_uint "${1:-}"; then
+		printf '%s\n' "$1"
+	else
+		printf '%s\n' "${2:-0}"
+	fi
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--once)
+			MODE="once"
+			shift
+			;;
+		--watch)
+			MODE="watch"
+			shift
+			;;
+		--interval)
+			INTERVAL="${2:-}"
+			shift 2
+			;;
+		--stall-ms)
+			STALL_MS_THRESH="${2:-}"
+			shift 2
+			;;
+		--sw-token-pct)
+			SW_TOKEN_PCT_THRESH="${2:-}"
+			shift 2
+			;;
+		--health-file)
+			HEALTH_FILE="${2:-}"
+			shift 2
+			;;
+		--state-file)
+			STATE_FILE="${2:-}"
+			shift 2
+			;;
+		--no-logger)
+			USE_LOGGER=0
+			shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			echo "ERROR: unknown option: $1" >&2
+			usage >&2
+			exit 1
+			;;
+	esac
+done
+
+if ! is_uint "$INTERVAL"; then
+	echo "ERROR: invalid --interval: $INTERVAL" >&2
+	exit 1
+fi
+if ! is_uint "$STALL_MS_THRESH"; then
+	echo "ERROR: invalid --stall-ms: $STALL_MS_THRESH" >&2
+	exit 1
+fi
+if ! is_uint "$SW_TOKEN_PCT_THRESH"; then
+	echo "ERROR: invalid --sw-token-pct: $SW_TOKEN_PCT_THRESH" >&2
+	exit 1
+fi
+if [ "$INTERVAL" -lt 1 ]; then
+	INTERVAL=1
+fi
+
+discover_health_file() {
+	if [ -n "$HEALTH_FILE" ]; then
+		if [ -r "$HEALTH_FILE" ]; then
+			printf '%s\n' "$HEALTH_FILE"
+			return 0
+		fi
+		return 1
+	fi
+	for f in /sys/kernel/debug/ieee80211/phy*/mt76/plan2_health; do
+		if [ -r "$f" ]; then
+			printf '%s\n' "$f"
+			return 0
+		fi
+	done
+	return 1
+}
+
+log_alert() {
+	msg="$1"
+	if [ "$USE_LOGGER" -eq 1 ] && command -v logger >/dev/null 2>&1; then
+		logger -t xr1710g-wifi-plan-watchdog -p daemon.warn "$msg"
+	fi
+}
+
+print_manual_plan1_guide() {
+	cat <<'EOF'
+ACTION=MANUAL_INTERVENTION_REQUIRED (read-only watchdog; no config or Flash modified)
+Manual Plan-1 fallback procedure (host build + verified RAM-boot test before flashing):
+  1. In the repository root, remove Plan-2 0044/0045 (keep 0036 and 0046..0051, incl. 0051 plan2_health) and copy the verified plan1-fallback pair:
+     - rm -f package/kernel/mt76/patches/0044-wifi-mt76-mt7996-plan2-5g6g-pcie0-npu-remap.patch package/kernel/mt76/patches/0045-wifi-mt76-mt7996-plan2-mlo-emlsr-pcie2-mrrs-fixes.patch
+     - cp work-parallel/r3-integ-problems/integ5-lane5-mt76-20261217/PATCHES/plan1-fallback/0044-wifi-mt76-mt7996-plan1-5g6g-npu-remap.patch package/kernel/mt76/patches/
+     - cp work-parallel/r3-integ-problems/integ5-lane5-mt76-20261217/PATCHES/plan1-fallback/0045-wifi-mt76-mt7996-plan1-mlo-emlsr-pcie2-mrrs-fixes.patch package/kernel/mt76/patches/
+  2. From the repository root, apply the rebased Plan-1 firmware window patch and rebuild:
+     - git apply work-parallel/r3-integ-problems/integ5-lane5-mt76-20261217/PATCHES/plan1-fallback/npu-0001-plan2-to-plan1-pcie-window.patch
+     - cd zeroos-npu-rs && bash scripts/build_dual_mode.sh
+  3. Rebuild mt76 + firmware image and verify via RAM-only TFTP boot first.
+     Manual flashing only: run scripts/flash-gate.sh --dry-run first, then --run; NEVER use -F or write mtd0/1/3.
+EOF
+}
+
+PREV_AER=""
+PREV_BUS_HUNG=""
+PREV_L1_SER=""
+PREV_R18_CIDX=""
+PREV_R19_CIDX=""
+PREV_R9_CIDX=""
+PREV_R9_DIDX=""
+
+load_state() {
+	if [ -n "$STATE_FILE" ] && [ -r "$STATE_FILE" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				PREV_AER) is_uint "$v" && PREV_AER="$v" ;;
+				PREV_BUS_HUNG) is_uint "$v" && PREV_BUS_HUNG="$v" ;;
+				PREV_L1_SER) is_uint "$v" && PREV_L1_SER="$v" ;;
+				PREV_R18_CIDX) is_uint "$v" && PREV_R18_CIDX="$v" ;;
+				PREV_R19_CIDX) is_uint "$v" && PREV_R19_CIDX="$v" ;;
+				PREV_R9_CIDX) is_uint "$v" && PREV_R9_CIDX="$v" ;;
+				PREV_R9_DIDX) is_uint "$v" && PREV_R9_DIDX="$v" ;;
+			esac
+		done < "$STATE_FILE"
+	fi
+}
+
+save_state() {
+	if [ -n "$STATE_FILE" ]; then
+		cat > "$STATE_FILE" <<EOF
+PREV_AER=$AER_COUNT
+PREV_BUS_HUNG=$BUS_HUNG_COUNT
+PREV_L1_SER=$L1_SER_COUNT
+PREV_R18_CIDX=$R18_CIDX
+PREV_R19_CIDX=$R19_CIDX
+PREV_R9_CIDX=$R9_CIDX
+PREV_R9_DIDX=$R9_DIDX
+EOF
+	fi
+}
+
+check_once() {
+	hfile="$1"
+	if [ ! -r "$hfile" ]; then
+		echo "ERROR: cannot read health file: $hfile" >&2
+		return 1
+	fi
+
+	PLAN="unknown"
+	NPU_ACTIVE=0
+	HIF2=0
+	BUS_HUNG=0
+	AER_PENDING=0
+	AER_COUNT=0
+	BUS_HUNG_COUNT=0
+	L1_SER_COUNT=0
+	SW_TOKEN_USED=0
+	SW_TOKEN_POOL_SIZE=0
+	SW_TOKEN_START=0
+
+	R18_CIDX=0; R18_DIDX=0; R18_QUEUED=0; R18_STALL_MS=0
+	R19_CIDX=0; R19_DIDX=0; R19_QUEUED=0; R19_STALL_MS=0; R5G_NAME="ring19_5g"
+	R21_CIDX=0; R21_DIDX=0; R21_QUEUED=0; R21_STALL_MS=0
+	R9_CIDX=0;  R9_DIDX=0;  R9_QUEUED=0;  R9_STALL_MS=0; R9_DIDX_FROZEN_MS=0
+
+	while IFS= read -r line; do
+		case "$line" in
+			ring\ *)
+				rname=""
+				rcidx=0; rdidx=0; rqueued=0; rstall=0; rfrozen=0
+				for tok in $line; do
+					case "$tok" in
+						name=*) rname="${tok#name=}" ;;
+						cidx=*) rcidx="$(safe_uint "${tok#cidx=}" 0)" ;;
+						didx=*) rdidx="$(safe_uint "${tok#didx=}" 0)" ;;
+						host_queued=*) rqueued="$(safe_uint "${tok#host_queued=}" 0)" ;;
+						queued=*) rqueued="$(safe_uint "${tok#queued=}" 0)" ;;
+						stall_ms=*) rstall="$(safe_uint "${tok#stall_ms=}" 0)" ;;
+						didx_frozen_ms=*) rfrozen="$(safe_uint "${tok#didx_frozen_ms=}" 0)" ;;
+					esac
+				done
+				case "$rname" in
+					ring18_6g)
+						R18_CIDX="$rcidx"; R18_DIDX="$rdidx"
+						R18_QUEUED="$rqueued"; R18_STALL_MS="$rstall"
+						;;
+					ring19_5g|ring21_5g)
+						R5G_NAME="$rname"
+						R19_CIDX="$rcidx"; R19_DIDX="$rdidx"
+						R19_QUEUED="$rqueued"; R19_STALL_MS="$rstall"
+						;;
+					ring21_2g|ring19_2g)
+						R21_CIDX="$rcidx"; R21_DIDX="$rdidx"
+						R21_QUEUED="$rqueued"; R21_STALL_MS="$rstall"
+						;;
+					ring9_txfree)
+						R9_CIDX="$rcidx"; R9_DIDX="$rdidx"
+						R9_QUEUED="$rqueued"; R9_STALL_MS="$rstall"
+						R9_DIDX_FROZEN_MS="$rfrozen"
+						;;
+				esac
+				;;
+			*=*)
+				k="${line%%=*}"
+				v="${line#*=}"
+				case "$k" in
+					plan) PLAN="$v" ;;
+					npu_active) NPU_ACTIVE="$(safe_uint "$v" 0)" ;;
+					hif2) HIF2="$(safe_uint "$v" 0)" ;;
+					bus_hung) BUS_HUNG="$(safe_uint "$v" 0)" ;;
+					aer_reset_pending) AER_PENDING="$(safe_uint "$v" 0)" ;;
+					aer_count) AER_COUNT="$(safe_uint "$v" 0)" ;;
+					bus_hung_count) BUS_HUNG_COUNT="$(safe_uint "$v" 0)" ;;
+					l1_ser_count) L1_SER_COUNT="$(safe_uint "$v" 0)" ;;
+					sw_token_used|sw_token_count) SW_TOKEN_USED="$(safe_uint "$v" 0)" ;;
+					sw_token_pool_size|sw_token_size) SW_TOKEN_POOL_SIZE="$(safe_uint "$v" 0)" ;;
+					sw_token_start|hw_token_start) SW_TOKEN_START="$(safe_uint "$v" 0)" ;;
+				esac
+				;;
+		esac
+	done < "$hfile"
+
+	REASONS=""
+	add_reason() {
+		if [ -z "$REASONS" ]; then
+			REASONS="$1"
+		else
+			REASONS="${REASONS},$1"
+		fi
+	}
+
+	# Criterion 1: 5G NPU TX1 (Ring 19 in Plan 2 / Ring 21 in Plan 1) CIDX/DIDX stall > threshold ms
+	if [ "$R19_STALL_MS" -gt "$STALL_MS_THRESH" ]; then
+		if [ "$R5G_NAME" = "ring21_5g" ]; then
+			add_reason "RING21_5G_STALL(${R19_STALL_MS}ms>${STALL_MS_THRESH}ms,cidx=${R19_CIDX},didx=${R19_DIDX})"
+		else
+			add_reason "RING19_STALL(${R19_STALL_MS}ms>${STALL_MS_THRESH}ms,cidx=${R19_CIDX},didx=${R19_DIDX})"
+		fi
+	fi
+
+	# Criterion 2: Ring 9 (NPU TXFREE) host backlog stall OR hardware DIDX freeze under TX activity
+	if [ "$R9_STALL_MS" -gt "$STALL_MS_THRESH" ]; then
+		add_reason "RING9_TXFREE_HOST_STALL(${R9_STALL_MS}ms>${STALL_MS_THRESH}ms,cidx=${R9_CIDX},didx=${R9_DIDX})"
+	elif [ "$R9_DIDX_FROZEN_MS" -gt "$STALL_MS_THRESH" ]; then
+		tx_active=0
+		if [ "$R18_CIDX" -ne "$R18_DIDX" ] || [ "$R19_CIDX" -ne "$R19_DIDX" ]; then
+			tx_active=1
+		elif [ -n "$PREV_R18_CIDX" ] && [ -n "$PREV_R19_CIDX" ]; then
+			if [ "$R18_CIDX" -ne "$PREV_R18_CIDX" ] || [ "$R19_CIDX" -ne "$PREV_R19_CIDX" ]; then
+				tx_active=1
+			fi
+		fi
+		if [ "$tx_active" -eq 1 ]; then
+			add_reason "RING9_TXFREE_DIDX_FROZEN(${R9_DIDX_FROZEN_MS}ms>${STALL_MS_THRESH}ms,cidx=${R9_CIDX},didx=${R9_DIDX})"
+		fi
+	elif [ -n "$PREV_R9_CIDX" ] && [ -n "$PREV_R9_DIDX" ]; then
+		if [ "$R9_CIDX" -eq "$PREV_R9_CIDX" ] && [ "$R9_DIDX" -eq "$PREV_R9_DIDX" ]; then
+			if [ "$R18_CIDX" -ne "$PREV_R18_CIDX" ] || [ "$R19_CIDX" -ne "$PREV_R19_CIDX" ]; then
+				add_reason "RING9_TXFREE_FROZEN_UNDER_TX(r9_cidx=${R9_CIDX},r9_didx=${R9_DIDX})"
+			fi
+		fi
+	fi
+
+	# Criterion 3: Global SW token pool leak / saturation (tokens starting at sw_token_start)
+	SW_TOKEN_PCT=0
+	if [ "$SW_TOKEN_POOL_SIZE" -gt 0 ]; then
+		SW_TOKEN_PCT=$(( (SW_TOKEN_USED * 100) / SW_TOKEN_POOL_SIZE ))
+		if [ "$SW_TOKEN_PCT" -ge "$SW_TOKEN_PCT_THRESH" ]; then
+			add_reason "SW_TOKEN_POOL_LEAK(${SW_TOKEN_USED}/${SW_TOKEN_POOL_SIZE}=${SW_TOKEN_PCT}%>=${SW_TOKEN_PCT_THRESH}%,start=${SW_TOKEN_START})"
+		fi
+	fi
+
+	# Criterion 4: PCIe AER / CmpltTO / bus_hung active or incrementing
+	if [ "$BUS_HUNG" -ne 0 ] || [ "$AER_PENDING" -ne 0 ]; then
+		add_reason "PCIE_BUS_HUNG_OR_AER_PENDING(bus_hung=${BUS_HUNG},aer_pending=${AER_PENDING})"
+	fi
+	if [ -n "$PREV_AER" ]; then
+		if [ "$AER_COUNT" -gt "$PREV_AER" ]; then
+			add_reason "PCIE_AER_INCREMENTED(${PREV_AER}->${AER_COUNT})"
+		fi
+	elif [ "$AER_COUNT" -gt 0 ]; then
+		add_reason "PCIE_AER_NONZERO(aer_count=${AER_COUNT})"
+	fi
+	if [ -n "$PREV_BUS_HUNG" ]; then
+		if [ "$BUS_HUNG_COUNT" -gt "$PREV_BUS_HUNG" ]; then
+			add_reason "PCIE_BUS_HUNG_INCREMENTED(${PREV_BUS_HUNG}->${BUS_HUNG_COUNT})"
+		fi
+	elif [ "$BUS_HUNG_COUNT" -gt 0 ]; then
+		add_reason "PCIE_BUS_HUNG_NONZERO(bus_hung_count=${BUS_HUNG_COUNT})"
+	fi
+
+	PREV_AER="$AER_COUNT"
+	PREV_BUS_HUNG="$BUS_HUNG_COUNT"
+	PREV_L1_SER="$L1_SER_COUNT"
+	PREV_R18_CIDX="$R18_CIDX"
+	PREV_R19_CIDX="$R19_CIDX"
+	PREV_R9_CIDX="$R9_CIDX"
+	PREV_R9_DIDX="$R9_DIDX"
+	save_state
+
+	if [ -n "$REASONS" ]; then
+		summary="STATUS=ALERT plan=${PLAN} npu=${NPU_ACTIVE} reasons=${REASONS}"
+		printf '%s\n' "$summary"
+		log_alert "$summary"
+		print_manual_plan1_guide
+		return 2
+	fi
+
+	printf 'STATUS=OK plan=%s npu=%s r18_stall_ms=%s r19_stall_ms=%s r21_stall_ms=%s r9_stall_ms=%s r9_didx_frozen_ms=%s sw_tokens=%s/%s(%s%%) aer=%s bus_hung=%s l1_ser=%s\n' \
+		"$PLAN" "$NPU_ACTIVE" "$R18_STALL_MS" "$R19_STALL_MS" "$R21_STALL_MS" "$R9_STALL_MS" "$R9_DIDX_FROZEN_MS" \
+		"$SW_TOKEN_USED" "$SW_TOKEN_POOL_SIZE" "$SW_TOKEN_PCT" \
+		"$AER_COUNT" "$BUS_HUNG_COUNT" "$L1_SER_COUNT"
+	return 0
+}
+
+load_state
+
+if [ "$MODE" = "once" ]; then
+	HFILE="$(discover_health_file || true)"
+	if [ -z "$HFILE" ]; then
+		echo "ERROR: mt7996 plan2_health debugfs node not found" >&2
+		exit 1
+	fi
+	check_once "$HFILE"
+	exit $?
+fi
+
+HFILE=""
+while true; do
+	if [ -z "$HFILE" ] || [ ! -r "$HFILE" ]; then
+		HFILE="$(discover_health_file || true)"
+	fi
+	if [ -n "$HFILE" ]; then
+		check_once "$HFILE" || true
+	else
+		echo "WARN: waiting for mt7996 plan2_health debugfs node" >&2
+	fi
+	sleep "$INTERVAL"
+done

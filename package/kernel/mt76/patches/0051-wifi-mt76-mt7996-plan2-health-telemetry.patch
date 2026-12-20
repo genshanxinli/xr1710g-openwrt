@@ -1,0 +1,308 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: add read-only plan2_health C3 telemetry debugfs
+
+Expose a lightweight read-only debugfs node "plan2_health" under the
+mt7996 debugfs directory so userspace (e.g. xr1710g-wifi-plan-watchdog)
+can inspect C3 downgrade criteria without adding any data-path locks,
+per-packet hot-path instructions, or background kernel timers:
+
+- On-demand ring snapshots for 6G (Ring 18), 5G (Ring 19 in Plan 2 / Ring 21
+  in Plan 1), 2.4G (Ring 21 in Plan 2 / Ring 19 in Plan 1), and Ring 9
+  (NPU TXFREE): hw_idx, ndesc, cidx, didx, host_queued, stall_ms (non-zero
+  starting on the 2nd sample via last_sample_ns), and for Ring 9 TXFREE
+  also didx_frozen_ms to distinguish host refill backlog from hardware
+  DIDX freeze. Resets snapshot state when bus_hung or aer_reset_pending.
+- Lockless global SW token pool snapshot (READ_ONCE on sw_token_used,
+  sw_token_pool_size, sw_token_start, wed_token_count, rx_token_size).
+- Cold-path cumulative atomic counters for PCIe0/PCIe2 AER (aer_count),
+  bus_hung transitions (bus_hung_count), and L1 SER starts (l1_ser_count).
+
+Renumbered from Lane 5 slot 0046 to 0051 after mainline mt76 2026-12-17
+occupied slots 0046..0050. mutex_init(&dev->plan2_health.lock) is placed
+before mt7996_init_debugfs() and mt7996_set_hw_init_done(dev, true),
+preserving mainline 0047 init ordering.
+
+Origin: local, xr1710g round3
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+index 3d9f28c088..d2a5748828 100644
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1333,6 +1333,178 @@ static int mt7996_token_info_read(struct seq_file *s, void *data)
+ 	return 0;
+ }
+ 
++static void
++mt7996_plan2_ring_show(struct seq_file *s, const char *name, const char *role,
++		       struct mt76_queue *q, bool is_rx, bool mmio_ok,
++		       u64 now_ns, u32 *last_cidx, u32 *last_didx,
++		       u64 *last_sample_ns, u64 *stall_since_ns,
++		       u64 *didx_frozen_since_ns, bool *valid)
++{
++	u32 cidx = 0, didx = 0, hw_idx = 0;
++	int ndesc = 0, host_queued = 0;
++	u64 stall_ms = 0, didx_frozen_ms = 0;
++
++	if (!mmio_ok) {
++		*stall_since_ns = 0;
++		*didx_frozen_since_ns = 0;
++		*valid = false;
++	}
++
++	if (q && q->ndesc) {
++		hw_idx = q->hw_idx;
++		ndesc = q->ndesc;
++		host_queued = READ_ONCE(q->queued);
++
++		if (mmio_ok && q->regs) {
++			bool pending, stuck;
++
++			cidx = readl(&q->regs->cpu_idx);
++			didx = readl(&q->regs->dma_idx);
++			if (is_rx) {
++				/* Host-side RX/TXFREE refill backlog stall */
++				pending = ((cidx + 1) % (u32)ndesc) != didx;
++				stuck = *valid && cidx == *last_cidx;
++
++				/* Hardware-side DIDX freeze duration */
++				if (*valid && didx == *last_didx) {
++					if (!*didx_frozen_since_ns)
++						*didx_frozen_since_ns =
++							*last_sample_ns ? *last_sample_ns : now_ns;
++					didx_frozen_ms = div_u64(
++						now_ns - *didx_frozen_since_ns,
++						NSEC_PER_MSEC);
++				} else {
++					*didx_frozen_since_ns = 0;
++				}
++			} else {
++				pending = cidx != didx;
++				stuck = *valid && didx == *last_didx;
++				*didx_frozen_since_ns = 0;
++			}
++
++			if (pending && stuck) {
++				if (!*stall_since_ns)
++					*stall_since_ns =
++						*last_sample_ns ? *last_sample_ns : now_ns;
++				stall_ms = div_u64(now_ns - *stall_since_ns,
++						   NSEC_PER_MSEC);
++			} else {
++				*stall_since_ns = 0;
++			}
++			*last_cidx = cidx;
++			*last_didx = didx;
++			*last_sample_ns = now_ns;
++			*valid = true;
++		}
++	}
++
++	if (is_rx)
++		seq_printf(s,
++			   "ring name=%s role=%s hw_idx=%u ndesc=%d cidx=%u didx=%u host_queued=%d stall_ms=%llu didx_frozen_ms=%llu\n",
++			   name, role, hw_idx, ndesc, cidx, didx, host_queued,
++			   stall_ms, didx_frozen_ms);
++	else
++		seq_printf(s,
++			   "ring name=%s role=%s hw_idx=%u ndesc=%d cidx=%u didx=%u host_queued=%d stall_ms=%llu\n",
++			   name, role, hw_idx, ndesc, cidx, didx, host_queued,
++			   stall_ms);
++}
++
++static int mt7996_plan2_health_read(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = dev_get_drvdata(s->private);
++	struct mt76_dev *mdev = &dev->mt76;
++	bool npu_active = mt76_npu_device_active(mdev);
++	bool bus_hung = !!atomic_read(&mdev->bus_hung);
++	bool aer_pending = !!atomic_read(&dev->aer_reset_pending);
++	bool mmio_ok = !bus_hung && !aer_pending;
++	struct mt76_queue *q_6g = mdev->phys[MT_BAND2] ?
++				  mdev->phys[MT_BAND2]->q_tx[0] : NULL;
++	struct mt76_queue *q_5g = mdev->phys[MT_BAND1] ?
++				  mdev->phys[MT_BAND1]->q_tx[0] : NULL;
++	struct mt76_queue *q_2g = mdev->phys[MT_BAND0] ?
++				  mdev->phys[MT_BAND0]->q_tx[0] : NULL;
++	struct mt76_queue *q_txfree = &mdev->q_rx[MT_RXQ_TXFREE_BAND0];
++	const char *plan = "legacy";
++	const char *name_5g, *name_2g;
++	u64 now_ns;
++
++	if (dev->hif2 && is_mt7996(mdev) && npu_active && q_5g &&
++	    mt76_queue_is_npu_tx(q_5g)) {
++		if (q_5g->hw_idx == MT7996_TXQ_BAND1)
++			plan = "plan2";
++		else if (q_5g->hw_idx == MT7996_TXQ_BAND2)
++			plan = "plan1";
++	}
++
++	name_5g = (q_5g && q_5g->hw_idx == MT7996_TXQ_BAND2) ?
++		  "ring21_5g" : "ring19_5g";
++	name_2g = (q_2g && q_2g->hw_idx == MT7996_TXQ_BAND1) ?
++		  "ring19_2g" : "ring21_2g";
++
++	seq_printf(s, "plan=%s\n", plan);
++	seq_printf(s, "npu_active=%u\n", npu_active ? 1 : 0);
++	seq_printf(s, "hif2=%u\n", dev->hif2 ? 1 : 0);
++	seq_printf(s, "bus_hung=%u\n", bus_hung ? 1 : 0);
++	seq_printf(s, "aer_reset_pending=%u\n", aer_pending ? 1 : 0);
++	seq_printf(s, "aer_count=%d\n",
++		   atomic_read(&dev->plan2_health.aer_count));
++	seq_printf(s, "bus_hung_count=%d\n",
++		   atomic_read(&dev->plan2_health.bus_hung_count));
++	seq_printf(s, "l1_ser_count=%d\n",
++		   atomic_read(&dev->plan2_health.l1_ser_count));
++	/* Lockless global SW token pool snapshot: zero data-path lock contention. */
++	seq_printf(s, "sw_token_used=%u\n", READ_ONCE(mdev->token_count));
++	seq_printf(s, "sw_token_pool_size=%u\n", READ_ONCE(mdev->token_size));
++	seq_printf(s, "sw_token_start=%u\n", READ_ONCE(mdev->token_start));
++	seq_printf(s, "wed_token_count=%u\n", READ_ONCE(mdev->wed_token_count));
++	seq_printf(s, "rx_token_size=%u\n", READ_ONCE(mdev->rx_token_size));
++
++	mutex_lock(&dev->plan2_health.lock);
++	now_ns = ktime_get_ns();
++	mt7996_plan2_ring_show(s, "ring18_6g",
++			       q_6g && mt76_queue_is_npu_tx(q_6g) ?
++			       "npu_tx0" : "host_dma",
++			       q_6g, false, mmio_ok, now_ns,
++			       &dev->plan2_health.ring18_6g.last_cidx,
++			       &dev->plan2_health.ring18_6g.last_didx,
++			       &dev->plan2_health.ring18_6g.last_sample_ns,
++			       &dev->plan2_health.ring18_6g.stall_since_ns,
++			       &dev->plan2_health.ring18_6g.didx_frozen_since_ns,
++			       &dev->plan2_health.ring18_6g.valid);
++	mt7996_plan2_ring_show(s, name_5g,
++			       q_5g && mt76_queue_is_npu_tx(q_5g) ?
++			       "npu_tx1" : "host_dma",
++			       q_5g, false, mmio_ok, now_ns,
++			       &dev->plan2_health.ring19_5g.last_cidx,
++			       &dev->plan2_health.ring19_5g.last_didx,
++			       &dev->plan2_health.ring19_5g.last_sample_ns,
++			       &dev->plan2_health.ring19_5g.stall_since_ns,
++			       &dev->plan2_health.ring19_5g.didx_frozen_since_ns,
++			       &dev->plan2_health.ring19_5g.valid);
++	mt7996_plan2_ring_show(s, name_2g,
++			       q_2g && mt76_queue_is_npu_tx(q_2g) ?
++			       "npu_tx" : "host_dma",
++			       q_2g, false, mmio_ok, now_ns,
++			       &dev->plan2_health.ring21_2g.last_cidx,
++			       &dev->plan2_health.ring21_2g.last_didx,
++			       &dev->plan2_health.ring21_2g.last_sample_ns,
++			       &dev->plan2_health.ring21_2g.stall_since_ns,
++			       &dev->plan2_health.ring21_2g.didx_frozen_since_ns,
++			       &dev->plan2_health.ring21_2g.valid);
++	mt7996_plan2_ring_show(s, "ring9_txfree", "npu_txfree",
++			       q_txfree, true, mmio_ok, now_ns,
++			       &dev->plan2_health.ring9_txfree.last_cidx,
++			       &dev->plan2_health.ring9_txfree.last_didx,
++			       &dev->plan2_health.ring9_txfree.last_sample_ns,
++			       &dev->plan2_health.ring9_txfree.stall_since_ns,
++			       &dev->plan2_health.ring9_txfree.didx_frozen_since_ns,
++			       &dev->plan2_health.ring9_txfree.valid);
++	mutex_unlock(&dev->plan2_health.lock);
++
++	return 0;
++}
++
+ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -1376,6 +1548,8 @@ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ 				    mt7996_rdd_monitor);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "token_info", dir,
+ 				    mt7996_token_info_read);
++	debugfs_create_devm_seqfile(dev->mt76.dev, "plan2_health", dir,
++				    mt7996_plan2_health_read);
+ 
+ 	dev->debugfs_dir = dir;
+ 
+diff --git a/mt7996/init.c b/mt7996/init.c
+index 9640efb224..4d6bd71d06 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1912,6 +1912,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
+ 	hrtimer_setup(&dev->cntdwn_timer, mt7996_mcu_beacon_cntdwn_timer,
+ 		      CLOCK_BOOTTIME, HRTIMER_MODE_ABS_SOFT);
+ 	mutex_init(&dev->dump_mutex);
++	mutex_init(&dev->plan2_health.lock);
+ 	dev->vow_atf_en = true;
+ 
+ 	ret = mt7996_init_hardware(dev);
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 1e06f4aeda..3aea0d97c0 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3368,6 +3368,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		return;
+ 
+ 	npu_wdt = atomic_read(&dev->npu_wdt_recovering);
++	atomic_inc(&dev->plan2_health.l1_ser_count);
+ 
+ 	dev_info(dev->mt76.dev,"\n%s L1 SER recovery start.",
+ 		 wiphy_name(hw->wiphy));
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index 8f522e646d..c1fb5b9099 100644
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -559,8 +559,10 @@ void mt7996_pci_set_aer_bus_hung_ops(struct mt7996_dev *dev)
+ {
+ 	struct mt76_dev *mdev = &dev->mt76;
+ 
+-	if (!atomic_xchg(&mdev->bus_hung, 1))
++	if (!atomic_xchg(&mdev->bus_hung, 1)) {
++		atomic_inc(&dev->plan2_health.bus_hung_count);
+ 		dev_err(mdev->dev, "PCIe bus hung, disabling MMIO access\n");
++	}
+ 
+ 	if (READ_ONCE(mdev->bus) != &mt7996_aer_bus_hung_ops)
+ 		WRITE_ONCE(mdev->bus, &mt7996_aer_bus_hung_ops);
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 2d9fc47478..f6f91de412 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -766,6 +766,20 @@ struct mt7996_dev {
+ 	const struct mt76_bus_ops *mmio_raw_bus_ops;
+ 	const struct mt76_bus_ops *mmio_bus_ops;
+ 	atomic_t aer_reset_pending;
++	struct {
++		atomic_t aer_count;
++		atomic_t bus_hung_count;
++		atomic_t l1_ser_count;
++		struct mutex lock;
++		struct {
++			u32 last_cidx;
++			u32 last_didx;
++			u64 last_sample_ns;
++			u64 stall_since_ns;
++			u64 didx_frozen_since_ns;
++			bool valid;
++		} ring18_6g, ring19_5g, ring21_2g, ring9_txfree;
++	} plan2_health;
+ 	struct mt7996_phy phy;
+ 
+ 	/* monitor rx chain configured channel */
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index d7d00a4232..e703f87711 100644
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -421,6 +421,8 @@ static pci_ers_result_t mt7996_pci_error_detected(struct pci_dev *pdev,
+ 		return PCI_ERS_RESULT_DISCONNECT;
+ 
+ 	dev = container_of(mdev, struct mt7996_dev, mt76);
++	/* PCIe0 primary endpoint AER counter (distinct from PCIe2 HIF2). */
++	atomic_inc(&dev->plan2_health.aer_count);
+ 	dev_err(mdev->dev, "PCIe error detected, state: %d\n", state);
+ 
+ 	if (state == pci_channel_io_perm_failure) {
+@@ -544,6 +546,9 @@ static pci_ers_result_t mt7996_hif_error_detected(struct pci_dev *pdev,
+ 	u32 bridge_unc_unmasked;
+ 
+ 	dev_err(&pdev->dev, "PCIe HIF2 error detected, state: %d\n", state);
++	/* PCIe2 HIF2 endpoint AER counter (distinct from PCIe0 primary). */
++	if (dev)
++		atomic_inc(&dev->plan2_health.aer_count);
+ 
+ 	if (state == pci_channel_io_perm_failure) {
+ 		if (dev)

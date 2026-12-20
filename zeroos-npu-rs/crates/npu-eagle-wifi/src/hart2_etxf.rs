@@ -5,7 +5,7 @@
 //!
 //! Strict S0 invariants:
 //! - `#![no_std]`, `#![forbid(unsafe_code)]`, **zero panics**, **zero mul/div**.
-//! - Power-of-2 ring masks (`0x1FF` Band 0 / `0x3FF` Band 1 / `0x3FF` TDMA RX) eliminate
+//! - Power-of-2 ring masks (`0x3FF` Band 0 / `0x3FF` Band 1 / `0x3FF` TDMA RX) eliminate
 //!   all out-of-bounds branches.
 //! - Dual mode:
 //!   - `NpuTxMode::RxOnly` (`NPUTX=0`, `-DEAGLE_NO_TX_PUSH`): **never** pushes to Wi-Fi TX
@@ -132,6 +132,8 @@ pub struct EtxfStats {
     pub dma_addr_rejects: u32,
     pub didx_refreshes: u32,
     pub kicks: u32,
+    /// Count of inverted or out-of-range SPSC ring pointer anomalies detected in `alloc_band_spsc_checked`.
+    pub spsc_inverted_events: u32,
 }
 
 /// Compact 12 B per-batch scratchpad keeping `poll_band_batch` (in `.text.hot`) free of register spills.
@@ -207,6 +209,7 @@ impl EtxfState {
                 dma_addr_rejects: 0,
                 didx_refreshes: 0,
                 kicks: 0,
+                spsc_inverted_events: 0,
             },
         }
     }
@@ -229,7 +232,35 @@ impl EtxfState {
     /// pool and clear the cache. Must only be called by Hart 0 while Harts 1..=5 are
     /// quiesced (e.g. before a stop/reinit/reset) so pause/resume or reset paths never
     /// silently lose the up-to-7 cached tokens per band.
-    pub fn return_tok_cache_to_pool<H: MmioOps + CacheOps + HwMutexOps>(
+    ///
+    /// Return any unreturned slice of `tok_cache` still held by this hart after
+    /// `return_tok_cache_to_pool` (non-empty only when the token pool is completely full).
+    #[inline(always)]
+    pub fn unreturned_tok_slice(&self) -> &[u16] {
+        let pos = self.tok_pos as usize;
+        let avail = self.tok_avail as usize;
+        if pos < avail {
+            self.tok_cache.get(pos..avail).unwrap_or(&[])
+        } else {
+            &[]
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_tok_cache_for_test(&mut self, toks: &[u16]) {
+        let n = toks.len().min(self.tok_cache.len());
+        self.tok_cache[..n].copy_from_slice(&toks[..n]);
+        self.tok_pos = 0;
+        self.tok_avail = n as u8;
+    }
+
+    /// Quiesced-path return of any cached TX tokens back into `pool` before resetting
+    /// `EtxfState`. Retains any unpushed tail in `tok_cache[tok_pos..tok_avail]` so zero
+    /// tokens are silently dropped when the pool is full.
+    ///
+    /// Intentionally does NOT require `HwMutexOps`: worker harts are quiesced, keeping
+    /// Hart 0 strictly HW_MUTEX-free so Port 0 (shared with Hart 4) has zero concurrency.
+    pub fn return_tok_cache_to_pool<H: MmioOps + CacheOps>(
         &mut self,
         hal: &H,
         pool: TxTokenPool,
@@ -237,18 +268,30 @@ impl EtxfState {
         let pos = self.tok_pos as usize;
         let avail = self.tok_avail as usize;
         let mut returned = 0usize;
+        let mut total = 0usize;
         if pos < avail {
             if let Some(unused) = self.tok_cache.get(pos..avail) {
+                total = unused.len();
                 let elastic = TxTokenElasticPool::from_legacy(pool);
                 if elastic.is_elastic(hal) {
                     returned = elastic.h3_push_central_batch(hal, unused);
+                    if returned < total {
+                        let _ = elastic.h3_refill_spsc_queues(hal);
+                        if let Some(rest) = unused.get(returned..) {
+                            returned += elastic.h3_push_central_batch(hal, rest);
+                        }
+                    }
                 } else {
-                    returned = pool.free_batch_fenced(hal, unused);
+                    returned = pool.free_batch_quiesced(hal, unused);
                 }
             }
         }
-        self.tok_pos = 0;
-        self.tok_avail = 0;
+        if returned >= total {
+            self.tok_pos = 0;
+            self.tok_avail = 0;
+        } else {
+            self.tok_pos = (pos + returned) as u8;
+        }
         returned
     }
 
@@ -540,23 +583,29 @@ impl EtxfState {
         self.tx_dma_cached[b] = self.tx_cidx[b].wrapping_sub(mask);
     }
 
-    #[cold]
     #[inline(never)]
     fn derive_frame_tok_slow(
         tx_pkt_buf_base: u32,
         pkt_buf: u32,
         repl_tok: u16,
-    ) -> (u16, u32, bool) {
+    ) -> (u16, u32, bool, bool) {
+        if (repl_tok as u32) >= crate::bufid::TX_TOKEN_COUNT {
+            return (0u16, 0u32, false, false);
+        }
+        let rb = crate::to_dma_phys_addr(
+            tx_pkt_buf_base.wrapping_add((repl_tok as u32) << EAGLE_PKT_BUF_SHIFT),
+        );
+        if !crate::gate::gate_pkt_buf_range_ok(rb, 1u32 << EAGLE_PKT_BUF_SHIFT, 1) {
+            return (0u16, 0u32, false, false);
+        }
         let p_phys = crate::to_dma_phys_addr(pkt_buf);
         let b_phys = crate::to_dma_phys_addr(tx_pkt_buf_base);
         let derived = p_phys.wrapping_sub(b_phys) >> EAGLE_PKT_BUF_SHIFT;
         if p_phys >= b_phys && derived < crate::bufid::TX_TOKEN_COUNT {
-            let rb = crate::to_dma_phys_addr(
-                tx_pkt_buf_base.wrapping_add((repl_tok as u32) << EAGLE_PKT_BUF_SHIFT),
-            );
-            (derived as u16, rb, true)
+            (derived as u16, rb, true, true)
         } else {
-            (0u16, 0u32, false)
+            // `repl_tok` and `rb` are valid; only `pkt_buf` failed, so caller may roll back `tok_pos`.
+            (0u16, 0u32, false, true)
         }
     }
 
@@ -756,6 +805,9 @@ impl EtxfState {
         }
 
         if tok != crate::bufid::TX_TOKEN_HOST_SW {
+            if (tok as u32) >= crate::bufid::TX_TOKEN_COUNT {
+                return false;
+            }
             let hw_tok = if cfg.tx_pkt_buf_base != 0 {
                 let p_phys = crate::to_dma_phys_addr(pkt_buf);
                 let b_phys = crate::to_dma_phys_addr(cfg.tx_pkt_buf_base);
@@ -884,7 +936,9 @@ impl EtxfState {
             let tok = (tok_len & 0xFFFF) as u16;
             let pkt_len = (tok_len >> 16) & 0xFFFF;
 
-            if tok != 0xFFFF && pkt_len != 0 {
+            let tok_ok = tok == crate::bufid::TX_TOKEN_HOST_SW
+                || (tok as u32) < crate::bufid::TX_TOKEN_COUNT;
+            if tok != 0xFFFF && tok_ok && pkt_len != 0 {
                 if !self.ensure_tx_room(hal, cfg, b, 1) {
                     self.stats.tx_ring_full = self.stats.tx_ring_full.wrapping_add(1);
                     break;
@@ -1038,7 +1092,11 @@ impl EtxfState {
         // 6. Lock-free SPSC token pop from per-hart persistent 8-token cache (`0 HW_MUTEX`).
         if self.tok_pos >= self.tok_avail {
             let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
-            self.tok_avail = elastic.alloc_band_spsc(hal, my_band, &mut self.tok_cache) as u8;
+            let (taken, inverted) = elastic.alloc_band_spsc_checked(hal, my_band, &mut self.tok_cache);
+            if inverted {
+                self.stats.spsc_inverted_events = self.stats.spsc_inverted_events.wrapping_add(1);
+            }
+            self.tok_avail = taken as u8;
             self.tok_pos = 0;
             if self.tok_avail == 0 {
                 self.stats.token_empty = self.stats.token_empty.wrapping_add(1);
@@ -1049,25 +1107,41 @@ impl EtxfState {
         self.tok_pos = self.tok_pos.wrapping_add(1);
 
         // 7. Derive `frame_tok`, fill 256 B TXD + 16 B TX ring desc, swap `repl_buf` and rearm.
-        let (frame_tok, repl_buf, tok_valid) = if cfg.tx_pkt_buf_base != 0 {
+        let (frame_tok, repl_buf, tok_valid, keep_repl_tok) = if cfg.tx_pkt_buf_base != 0 {
             Self::derive_frame_tok_slow(cfg.tx_pkt_buf_base, pkt_buf, repl_tok)
         } else {
-            (repl_tok, 0u32, true)
+            (
+                repl_tok,
+                0u32,
+                (repl_tok as u32) < crate::bufid::TX_TOKEN_COUNT,
+                false,
+            )
         };
 
         if !tok_valid {
-            self.tok_pos = self.tok_pos.wrapping_sub(1);
+            // Only roll back `tok_pos` when `repl_tok` itself is valid (e.g. only `pkt_buf`
+            // was rejected); never roll back a corrupt/OOB `repl_tok` or this band livelocks.
+            if keep_repl_tok {
+                self.tok_pos = self.tok_pos.wrapping_sub(1);
+            }
             hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
             return FrameOutcome::Skipped;
         }
 
+        // Publish the STA-Q token->WCID mapping, `sent` counter and probe state
+        // BEFORE the TX descriptor becomes visible to the hardware.  A fast TXFREE
+        // can otherwise reach Hart 3 before `record_sent()` runs, causing
+        // `record_done_tok()` to see an invalid/old WCID and permanently leak the
+        // inflight counter (mirrors ClankerNPU `sta_q_sent_tok()` before
+        // `eagle_tx_ring_fill_fast()`).
+        StaQEngine::record_sent(hal, cfg.sta_q41_base, cfg.buf_state_base, wcid, frame_tok);
         if !self.tx_ring_fill_fast(hal, cfg, my_band, pkt_buf, pkt_len, w0, w2, frame_tok) {
+            StaQEngine::record_unsent(hal, cfg.sta_q41_base, cfg.buf_state_base, wcid, frame_tok);
             self.on_tx_ring_fill_fail(my_band);
             self.tok_pos = self.tok_pos.wrapping_sub(1);
             return FrameOutcome::Stop;
         }
 
-        StaQEngine::record_sent(hal, cfg.sta_q41_base, cfg.buf_state_base, wcid, frame_tok);
         if emlsr_slot != WCID_SLOT_INVALID {
             Self::emlsr_inc_sent_slot_slow(hal, &cfg.emlsr, emlsr_slot);
         }
@@ -1308,25 +1382,35 @@ impl EtxfState {
 
         // 5. Derive `frame_tok` from `pkt_buf`, fill 256 B TXD + 16 B TX ring desc,
         //    swap `repl_buf` into `td+8` and re-arm `td+4`.
-        let (frame_tok, repl_buf, tok_valid) = if cfg.tx_pkt_buf_base != 0 {
+        let (frame_tok, repl_buf, tok_valid, keep_repl_tok) = if cfg.tx_pkt_buf_base != 0 {
             Self::derive_frame_tok_slow(cfg.tx_pkt_buf_base, pkt_buf, repl_tok)
         } else {
-            (repl_tok, 0u32, true)
+            (
+                repl_tok,
+                0u32,
+                (repl_tok as u32) < crate::bufid::TX_TOKEN_COUNT,
+                false,
+            )
         };
 
         if !tok_valid {
-            self.tok_pos = self.tok_pos.wrapping_sub(1);
+            // Only roll back `tok_pos` when `repl_tok` itself is valid; never re-queue an OOB
+            // `repl_tok` or the TX queue permanently livelocks on the corrupt slot.
+            if keep_repl_tok {
+                self.tok_pos = self.tok_pos.wrapping_sub(1);
+            }
             hal.write32(td.wrapping_add(4), TDMA_DESC_REARM_WORD1);
             return FrameOutcome::Skipped;
         }
 
+        StaQEngine::record_sent(hal, cfg.sta_q41_base, cfg.buf_state_base, wcid, frame_tok);
         if !self.tx_ring_fill_fast(hal, cfg, band, pkt_buf, pkt_len, w0, w2, frame_tok) {
+            StaQEngine::record_unsent(hal, cfg.sta_q41_base, cfg.buf_state_base, wcid, frame_tok);
             self.on_tx_ring_fill_fail(band);
             self.tok_pos = self.tok_pos.wrapping_sub(1);
             return FrameOutcome::Stop;
         }
 
-        StaQEngine::record_sent(hal, cfg.sta_q41_base, cfg.buf_state_base, wcid, frame_tok);
         if emlsr_slot != WCID_SLOT_INVALID {
             Self::emlsr_inc_sent_slot_slow(hal, &cfg.emlsr, emlsr_slot);
         }
@@ -2178,5 +2262,104 @@ mod tests {
         assert_eq!(returned_legacy, 7);
         assert_eq!(st_legacy.tok_cache_len(), 0);
         assert_eq!(legacy.available(&hal), before_legacy + 7);
+    }
+
+    #[test]
+    fn oob_repl_tok_is_discarded_without_livelock_and_next_valid_tok_succeeds() {
+        let hal = MockHal::new();
+        hal.alias_dram_4x_8x.set(true);
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let tdma_ring = 0x4450_0000u32;
+        let cfg = EtxfConfig {
+            mode: NpuTxMode::FullOffload,
+            hif_base: hif,
+            tx_ring_reg_off: [0x0100, 0x0200],
+            tx_ring_desc_base: [0x4451_0000, 0x4452_0000],
+            tx_buf_space_pg: [0x4453_0000, 0x4454_0000],
+            txd_space: [0x4455_0000, 0x4456_0000],
+            tdma_rx_desc_base: [tdma_ring, 0],
+            tdma_rx_reg_base: [0, 0],
+            tx_stage_base: [0, 0],
+            tx_pkt_buf_base: 0,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            aqm_mode: StaQMode::FrameLimit,
+            emlsr: EmlsrTable::new(0, 0),
+            token_pool: TxTokenPool::new(0x4457_0000, crate::bufid::TX_TOKEN_COUNT, 0),
+        };
+
+        // Two ready TDMA descriptors (32 B stride each) on band 0.
+        for idx in 0..2u32 {
+            let td = tdma_ring + (idx << 5);
+            hal.write32(td, 0);
+            hal.write32(td + 4, (1u32 << 31) | 128); // DDONE=1, len=128
+            hal.write32(td + 8, 0x8428_0000 + idx * 0x1000);
+            hal.write32(td + 16, 1u32 << 14);
+        }
+
+        let mut st = EtxfState::new(7);
+        // Slot 0 has corrupt OOB token (>= TX_TOKEN_COUNT); slot 1 has valid token 42.
+        st.tok_cache[0] = crate::bufid::TX_TOKEN_COUNT as u16;
+        st.tok_cache[1] = 42;
+        st.tok_pos = 0;
+        st.tok_avail = 2;
+
+        // Single poll_band_batch(budget=4): frame 0 skips & discards corrupt slot 0 (no livelock),
+        // frame 1 immediately dispatches using valid slot 1 (token 42).
+        let sent = st.poll_band_batch(&hal, &cfg, 0, 0, 4);
+        assert_eq!(
+            sent, 1,
+            "frame 1 must dispatch after corrupt slot 0 is discarded (stats={:?}, tok_pos={}, tdma_idx={:?})",
+            st.stats, st.tok_pos, st.tdma_idx
+        );
+        assert_eq!(st.tok_pos, 2, "corrupt repl_tok must be discarded, not rolled back");
+
+        // Also verify derive_frame_tok_slow distinguishes bad repl_tok (keep=false)
+        // vs bad pkt_buf (keep=true).
+        let (_, _, ok_bad_tok, keep_bad_tok) =
+            EtxfState::derive_frame_tok_slow(0x8500_0000, 0x8500_1000, 0x7FFF);
+        assert!(!ok_bad_tok && !keep_bad_tok);
+        let (_, _, ok_bad_pkt, keep_bad_pkt) =
+            EtxfState::derive_frame_tok_slow(0x8500_0000, 0x8400_0000, 10);
+        assert!(!ok_bad_pkt && keep_bad_pkt);
+    }
+
+    #[test]
+    fn inverted_spsc_pointers_increment_etxf_anomaly_counter() {
+        let hal = MockHal::new();
+        hal.alias_dram_4x_8x.set(true);
+        let pool_base = 0x4460_0000u32;
+        let elastic = TxTokenElasticPool::new(pool_base, 8_192);
+        assert_eq!(elastic.init_elastic(&hal, 8_192), 8_192);
+        hal.write32(pool_base + TxTokenElasticPool::Q0_HEAD_OFF, 100);
+        hal.write32(pool_base + TxTokenElasticPool::Q0_TAIL_OFF, 99);
+
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let tdma_ring = 0x4450_0000u32;
+        let cfg = EtxfConfig {
+            mode: NpuTxMode::FullOffload,
+            hif_base: hif,
+            tx_ring_reg_off: [0x0100, 0x0200],
+            tx_ring_desc_base: [0x4451_0000, 0x4452_0000],
+            tx_buf_space_pg: [0x4453_0000, 0x4454_0000],
+            txd_space: [0x4455_0000, 0x4456_0000],
+            tdma_rx_desc_base: [tdma_ring, 0],
+            tdma_rx_reg_base: [0, 0],
+            tx_stage_base: [0, 0],
+            tx_pkt_buf_base: 0x8500_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::new(0, 0),
+            token_pool: TxTokenPool::new(pool_base, 8_192, 0),
+            aqm_mode: StaQMode::FrameLimit,
+        };
+        hal.write32(tdma_ring, 0);
+        hal.write32(tdma_ring + 4, (1u32 << 31) | 128);
+        hal.write32(tdma_ring + 8, 0x8500_1000);
+
+        let mut st = EtxfState::new(1);
+        let _ = st.poll_band_batch(&hal, &cfg, 0, 0, 1);
+        assert_eq!(st.stats.spsc_inverted_events, 1, "inverted SPSC must increment anomaly counter");
+        assert_eq!(st.tok_avail, 0, "inverted SPSC must return 0 tokens");
     }
 }

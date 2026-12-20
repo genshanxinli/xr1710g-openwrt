@@ -32,15 +32,16 @@ keeps band 2 -> wdma_idx 1 and allows band 0. MT_RXQ_TXFREE_BAND2
 (Ring 7) is deliberately kept for validating the 2.4G SW-token reclaim
 path on hardware.
 
-Depends on 0043 (per-queue NPU TX check) and on the plan2 NPU-side
-Buffer SRAM window reorder.
+[r3-integ: rebased onto mt76 2026-12-17 (8ff5a5a1); hoist Plan 2 NPU
+wdma_idx mapping ahead of WED branch so wed_hif2 cannot override
+MT_BAND2 -> wdma_idx 0 (NPU Plan 2 and WED are mutually exclusive).]
 
-Origin: local, xr1710g Wave 8 M3 plan 2
+Origin: local, xr1710g round3
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 
 diff --git a/mt7996/dma.c b/mt7996/dma.c
-index 642d0ca..4416626 100644
+index 642d0cafe2..4416626596 100644
 --- a/mt7996/dma.c
 +++ b/mt7996/dma.c
 @@ -51,6 +51,7 @@ int mt7996_init_tx_queues(struct mt7996_phy *phy, int idx, int n_desc,
@@ -103,7 +104,7 @@ index 642d0ca..4416626 100644
  				/* default bn1:ring19 bn2:ring21 */
  				TXQ_CONFIG(0, WFDMA0, MT_INT_TX_DONE_BAND0,
 diff --git a/mt7996/init.c b/mt7996/init.c
-index 5fcf587..cf1a5d7 100644
+index 5fcf587646..cf1a5d7616 100644
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
 @@ -843,7 +843,8 @@ static int mt7996_register_phy(struct mt7996_dev *dev, enum mt76_band_id band)
@@ -128,7 +129,7 @@ index 5fcf587..cf1a5d7 100644
  
  		ret = mt7996_init_tx_queues(mphy->priv, MT_TXQ_ID(band), size,
 diff --git a/mt7996/main.c b/mt7996/main.c
-index 56bef4e..2cf53f7 100644
+index 56bef4eca5..4cb27287c0 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
 @@ -4878,6 +4878,14 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
@@ -146,11 +147,17 @@ index 56bef4e..2cf53f7 100644
  	if (!mtk_wed_device_active(wed) &&
  	    mt7996_npu_bypass_5g_active(dev) &&
  	    msta_link->wcid.phy_idx == MT_BAND1)
-@@ -4891,10 +4899,26 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
- 	else
- #endif
- 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76) &&
--	    msta_link->wcid.phy_idx == MT_BAND2)
+@@ -4885,16 +4893,39 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 
+ 	path->type = DEV_PATH_MTK_WDMA;
+ 	path->dev = ctx->dev;
++	/*
++	 * Plan 2 NPU offload is mutually exclusive with WED offload: when
++	 * dual-HIF MT7996 NPU offload is active, the Plan 2 WDMA mapping
++	 * (6G/MT_BAND2 -> wdma_idx 0, 5G/MT_BAND1 -> wdma_idx 1) is
++	 * authoritative and must take precedence over wed_hif2->wdma_idx.
++	 */
++	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76) &&
 +	    dev->hif2) {
 +		switch (msta_link->wcid.phy_idx) {
 +		case MT_BAND2:
@@ -163,9 +170,17 @@ index 56bef4e..2cf53f7 100644
 +			path->mtk_wdma.wdma_idx = link->mt76.band_idx;
 +			break;
 +		}
-+	} else if (is_mt7996(&dev->mt76) &&
-+		   mt76_npu_device_active(&dev->mt76) &&
-+		   msta_link->wcid.phy_idx == MT_BAND2) {
++	} else
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	if (mtk_wed_device_active(wed))
+ 		path->mtk_wdma.wdma_idx = wed->wdma_idx;
+ 	else
+ #endif
+-	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76) &&
+-	    msta_link->wcid.phy_idx == MT_BAND2)
++	if (is_mt7996(&dev->mt76) &&
++	    mt76_npu_device_active(&dev->mt76) &&
++	    msta_link->wcid.phy_idx == MT_BAND2) {
 +		/* Single-PCIe original semantics. */
  		path->mtk_wdma.wdma_idx = 1;
 -	else
@@ -176,7 +191,7 @@ index 56bef4e..2cf53f7 100644
  	path->mtk_wdma.queue = 0;
  	path->mtk_wdma.wcid = msta_link->wcid.idx;
 diff --git a/mt7996/npu.c b/mt7996/npu.c
-index 036cec8..5d4585d 100644
+index 036cec8470..5d4585d604 100644
 --- a/mt7996/npu.c
 +++ b/mt7996/npu.c
 @@ -189,8 +189,12 @@ static int mt7996_npu_txrx_offload_init(struct mt7996_dev *dev,

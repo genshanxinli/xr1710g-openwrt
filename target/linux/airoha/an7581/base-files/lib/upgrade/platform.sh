@@ -383,6 +383,10 @@ platform_do_upgrade() {
 			fit_do_upgrade "$1"
 			;;
 		gemtek,xr1710g-ubi)
+			# A/B snapshot & bootcount arming are intentionally orchestrated
+			# outside stage2 RAMFS (via `xr1710g-ab-backup snapshot && arm`
+			# before `scripts/flash-gate.sh --run`) so insufficient UBI space
+			# or missing RAMFS binaries can never abort an active sysupgrade.
 			gemtek_prepare_factory
 			fit_do_upgrade "$1"
 			;;
@@ -398,6 +402,16 @@ platform_pre_upgrade() {
 	case "$board" in
 	nokia,xg-040g-md)
 		nokia_initial_setup
+		;;
+	gemtek,xr1710g-ubi)
+		# Non-blocking slot visibility hint prior to stage2 RAMFS pivot.
+		if command -v fw_printenv >/dev/null 2>&1; then
+			local ab_slot
+			ab_slot="$(fw_printenv -n ab_slot 2>/dev/null || echo fit)"
+			if [ "$ab_slot" = "fit_backup" ]; then
+				v "xr1710g: currently booting from fallback slot 'fit_backup'; sysupgrade writes 'fit' (ensure 'xr1710g-ab-backup arm' or 'reset-slot fit' was run)"
+			fi
+		fi
 		;;
 	*)
 		;;

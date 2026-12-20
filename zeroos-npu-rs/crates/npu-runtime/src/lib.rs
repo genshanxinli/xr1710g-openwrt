@@ -91,6 +91,58 @@ impl Neon4WifiHooks for NullNeon4Hooks {
     fn poll_hart5_etxf<H: MmioOps + CacheOps + CycleCounter>(&mut self, _hal: &H) -> u32 { 0 }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct Hart7TickResult {
+    pub tun5_acked: bool,
+    pub ft_processed: bool,
+    pub frag5_reclaimed: u32,
+    pub tun7_acked: bool,
+    pub tr471_tx: u32,
+    pub frag7_reclaimed: u32,
+}
+
+impl Hart7TickResult {
+    #[inline(always)]
+    pub const fn had_event(&self) -> bool {
+        self.tun5_acked
+            || self.ft_processed
+            || self.frag5_reclaimed != 0
+            || self.tun7_acked
+            || self.tr471_tx != 0
+            || self.frag7_reclaimed != 0
+    }
+}
+
+/// Shared consolidated Hart 7 control-plane tick body reused verbatim by both
+/// `npu-firmware::run_hart7_tr471` and `n23-sim-tests::chaos_wave9_h7`.
+///
+/// Trait bounds intentionally omit `HwMutexOps` so Hart 7 (`7 % 4 == 3`) is statically
+/// prevented from acquiring any hardware mutex.
+#[inline(always)]
+pub fn poll_hart7_consolidated_tick<H: MmioOps + CacheOps + CycleCounter + HartInfo>(
+    tunnel_h5: &mut TunnelEngine,
+    fasttab: &mut FastTable,
+    tunnel_h7: &mut TunnelEngine,
+    tr471: &mut Tr471Engine,
+    hal: &H,
+) -> Hart7TickResult {
+    let now_cyc = hal.mcycle();
+    let tun5_acked = tunnel_h5.poll_mib_cmd_clanker_v1(hal, 5, TUN_CLANKER_FEAT_ALL);
+    let ft_processed = fasttab.poll_mib(hal, hal).is_some();
+    let frag5_reclaimed = tunnel_h5.frag.sweep_timeouts(now_cyc);
+    let tun7_acked = tunnel_h7.poll_mib_cmd_clanker_v1(hal, 7, TUN_CLANKER_FEAT_ALL);
+    let tr471_tx = tr471.poll_bridge_egress(hal);
+    let frag7_reclaimed = tunnel_h7.frag.sweep_timeouts(now_cyc);
+    Hart7TickResult {
+        tun5_acked,
+        ft_processed,
+        frag5_reclaimed,
+        tun7_acked,
+        tr471_tx,
+        frag7_reclaimed,
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum PlicDispatchOutcome {
     NotExternalIrq,

@@ -74,7 +74,11 @@ pub const EAGLE_RRO_PARTICULAR_SESSION: u32 = 1_024;
 pub const EAGLE_RRO_ADDR_ELEM_SLOTS: usize = 128;
 pub const EAGLE_ICV_ERR_WORDS: u32 = 1_026;
 pub const EAGLE_TOKEN_ID_MIN: u32 = 0x07FF;
-pub const EAGLE_TOKEN_ID_MAX: u32 = 0x7000;
+/// Token ID ceiling accepted by `WaitTokenIdSize`. Hardware FPU/token SRAM only
+/// owns `8,192` slots (`MT7996_HW_TOKEN_SIZE` / `EAGLE_TX_TOKEN_SRAM_SLOTS`);
+/// jumbo ids (`13,056..13,311`) belong to the Host SW token space and are never
+/// allocated by the NPU. Keep this aligned with `TX_TOKEN_COUNT`.
+pub const EAGLE_TOKEN_ID_MAX: u32 = EAGLE_TX_TOKEN_SRAM_SLOTS;
 pub const EAGLE_NPU_VERSION: u32 = (7u32 << 16) | 8;
 /// Maximum RX BufIDs fitting in Buffer SRAM Block 138 (`0x6000` B with 12 B header): `(0x6000 - 12) / 2 = 12_282`.
 pub const RX_BUFID_SRAM_CAPACITY: u32 = (0x6000 - 12) / 2;

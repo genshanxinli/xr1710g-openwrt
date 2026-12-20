@@ -35,6 +35,7 @@ pub const AIROHA_PPE_ATTR_HOST_REQ: u16 = 3;
 pub const AIROHA_PPE_ATTR_STATS: u16 = 4;
 pub const AIROHA_PPE_ATTR_APPLIED: u16 = 5;
 pub const AIROHA_PPE_ATTR_MISSED: u16 = 6;
+pub const AIROHA_PPE_ATTR_MATCHED: u16 = 7;
 
 #[allow(dead_code)]
 pub const AIROHA_PPE_RW_F_BIDIR: u16 = 1 << 0;
@@ -375,6 +376,16 @@ pub fn encode_ppe_get_stats(family_id: u16, seq: u32) -> Vec<u8> {
 pub struct PpeBatchResult {
     pub applied: u32,
     pub missed: u32,
+    /// Bit `i` set means request `i` of the batch matched a flow (applied or
+    /// pending).  For `CMD_MIGRATE_HOST` the kernel has no per-request match
+    /// bitmap and always reports 0 here while still sending the attribute.
+    pub matched_mask: u32,
+    /// True when the kernel reply carried `AIROHA_PPE_ATTR_MATCHED`.  The
+    /// current kernel always includes it (even when all requests miss or the
+    /// command has no bitmap), so its presence is the capability flag that
+    /// distinguishes "all requests missed" from a legacy kernel that cannot
+    /// attribute results per request.
+    pub matched_present: bool,
 }
 
 fn iter_nlas(mut slice: &[u8]) -> Vec<(u16, &[u8])> {
@@ -429,7 +440,10 @@ pub fn parse_ctrl_family_id(buf: &[u8]) -> Result<u16, String> {
 pub fn parse_ppe_applied_missed(buf: &[u8]) -> Result<PpeBatchResult, String> {
     if let Some(code) = parse_nl_error(buf)? {
         if code == 0 {
-            return Ok(PpeBatchResult::default());
+            // We never set NLM_F_ACK on these requests; a bare ACK means the
+            // kernel did not send the command reply, so there is no result to
+            // report and treating it as an empty success would hide errors.
+            return Err("airoha_ppe genl reply missing (unexpected NLMSG_ERROR ack 0)".to_string());
         }
         return Err(format!("airoha_ppe genl error {code}"));
     }
@@ -443,6 +457,9 @@ pub fn parse_ppe_applied_missed(buf: &[u8]) -> Result<PpeBatchResult, String> {
             res.applied = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
         } else if ty == AIROHA_PPE_ATTR_MISSED && payload.len() >= 4 {
             res.missed = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+        } else if ty == AIROHA_PPE_ATTR_MATCHED && payload.len() >= 4 {
+            res.matched_mask = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            res.matched_present = true;
         }
     }
     Ok(res)
@@ -593,6 +610,36 @@ impl PpeGenlBackend {
         }
         Err(format!("genl reply seq mismatch (expected {expected_seq})"))
     }
+
+    /// Record a GENL failure using a fresh monotonic timestamp and invalidate
+    /// the cached `family_id` when the kernel signals `-ENOENT` (-2) or
+    /// `-EOPNOTSUPP` (-95), so the next call re-resolves via CTRL_CMD_GETFAMILY.
+    fn note_err(&mut self, err: &str, fallback_now: u64) {
+        let code = parse_nl_err_code(err);
+        if matches!(code, Some(-2) | Some(-95)) || err.contains("family") {
+            self.family_id = None;
+        }
+        let err_now = xr_sys::monotonic_ns().unwrap_or(fallback_now);
+        self.limiter.record_err(err_now);
+    }
+}
+
+/// Extract the trailing signed kernel error code from netlink/genl error
+/// strings such as `"airoha_ppe genl error -2"` or
+/// `"airoha_ppe get_stats error -95"`.
+fn parse_nl_err_code(err: &str) -> Option<i32> {
+    for marker in ["error ", "errno "] {
+        if let Some((_, tail)) = err.rsplit_once(marker) {
+            let token = tail
+                .split(|c: char| !(c == '-' || c.is_ascii_digit()))
+                .next()
+                .unwrap_or("");
+            if let Ok(code) = token.parse::<i32>() {
+                return Some(code);
+            }
+        }
+    }
+    None
 }
 
 impl PpeControlBackend for PpeGenlBackend {
@@ -604,27 +651,32 @@ impl PpeControlBackend for PpeGenlBackend {
         let fam = match self.ensure_ready() {
             Ok(f) => f,
             Err(e) => {
-                self.limiter.record_err(now);
+                self.note_err(&e, now);
                 return Err(e);
             }
         };
-        let mut total = PpeBatchResult::default();
-        for chunk in reqs.chunks(AIROHA_PPE_MAX_REWEIGHT_BATCH) {
-            self.seq = self.seq.wrapping_add(1);
-            let msg = encode_ppe_reweight_batch(fam, self.seq, chunk)?;
-            match self.roundtrip(&msg).and_then(|r| parse_ppe_applied_missed(&r)) {
-                Ok(part) => {
-                    total.applied += part.applied;
-                    total.missed += part.missed;
-                }
-                Err(e) => {
-                    self.limiter.record_err(now);
-                    return Err(e);
-                }
+        // The kernel reply carries a single 32-bit per-request match bitmap,
+        // so one call covers exactly one Genl batch of 1..=32 requests.  Larger
+        // inputs are rejected instead of silently aliasing the bitmap bits of
+        // subsequent chunks; callers that need more submit multiple batches.
+        if reqs.is_empty() || reqs.len() > AIROHA_PPE_MAX_REWEIGHT_BATCH {
+            return Err(format!(
+                "reweight batch size {} out of 1..={AIROHA_PPE_MAX_REWEIGHT_BATCH}",
+                reqs.len()
+            ));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let msg = encode_ppe_reweight_batch(fam, self.seq, reqs)?;
+        match self.roundtrip(&msg).and_then(|r| parse_ppe_applied_missed(&r)) {
+            Ok(res) => {
+                self.limiter.record_ok();
+                Ok(res)
+            }
+            Err(e) => {
+                self.note_err(&e, now);
+                Err(e)
             }
         }
-        self.limiter.record_ok();
-        Ok(total)
     }
 
     fn migrate_host(&mut self, req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String> {
@@ -635,7 +687,7 @@ impl PpeControlBackend for PpeGenlBackend {
         let fam = match self.ensure_ready() {
             Ok(f) => f,
             Err(e) => {
-                self.limiter.record_err(now);
+                self.note_err(&e, now);
                 return Err(e);
             }
         };
@@ -647,18 +699,36 @@ impl PpeControlBackend for PpeGenlBackend {
                 Ok(res)
             }
             Err(e) => {
-                self.limiter.record_err(now);
+                self.note_err(&e, now);
                 Err(e)
             }
         }
     }
 
     fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String> {
-        let fam = self.ensure_ready()?;
+        let now = xr_sys::monotonic_ns().unwrap_or(0);
+        if !self.limiter.try_acquire(now, 1) {
+            return Err("ppe genl rate-limited/backoff".to_string());
+        }
+        let fam = match self.ensure_ready() {
+            Ok(f) => f,
+            Err(e) => {
+                self.note_err(&e, now);
+                return Err(e);
+            }
+        };
         self.seq = self.seq.wrapping_add(1);
         let msg = encode_ppe_get_stats(fam, self.seq);
-        let rsp = self.roundtrip(&msg)?;
-        parse_ppe_stats_reply(&rsp)
+        match self.roundtrip(&msg).and_then(|r| parse_ppe_stats_reply(&r)) {
+            Ok(stats) => {
+                self.limiter.record_ok();
+                Ok(stats)
+            }
+            Err(e) => {
+                self.note_err(&e, now);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -680,6 +750,8 @@ impl PpeControlBackend for MockPpeBackend {
         Ok(PpeBatchResult {
             applied: reqs.len() as u32,
             missed: 0,
+            matched_mask: if reqs.len() >= 32 { u32::MAX } else { (1u32 << reqs.len()) - 1 },
+            matched_present: true,
         })
     }
 
@@ -689,6 +761,8 @@ impl PpeControlBackend for MockPpeBackend {
         Ok(PpeBatchResult {
             applied: 1,
             missed: 0,
+            matched_mask: 0,
+            matched_present: true,
         })
     }
 
@@ -928,7 +1002,7 @@ impl QdmaShaperBackend for QdmaNetlinkBackend {
         // Restore default mq root (handle 8001: matches xr-net-tuning) + fq_codel leaf qdiscs.
         let _ = self.run_tc(&["qdisc", "del", "dev", &self.wan_dev, "root"]);
         self.run_tc(&["qdisc", "replace", "dev", &self.wan_dev, "root", "handle", "8001:", "mq"])?;
-        for q in 1u8..=8 {
+        for q in 1u32..=32 {
             let parent = format!("8001:{q:x}");
             let _ = self.run_tc(&[
                 "qdisc", "replace", "dev", &self.wan_dev, "parent", &parent, "fq_codel",
@@ -1033,13 +1107,42 @@ mod tests {
         assert_eq!(msg[16], AIROHA_PPE_CMD_REWEIGHT_BATCH);
         assert!(encode_ppe_reweight_batch(33, 2, &[req; 33]).is_err());
 
-        // Applied/missed reply decoding.
+        // Applied/missed reply decoding: absence of MATCHED marks a legacy reply.
         let mut rattrs = Vec::new();
         push_nla(&mut rattrs, AIROHA_PPE_ATTR_APPLIED, &5u32.to_ne_bytes());
         push_nla(&mut rattrs, AIROHA_PPE_ATTR_MISSED, &1u32.to_ne_bytes());
         let rmsg = build_genl_msg(33, 0, 2, AIROHA_PPE_CMD_REWEIGHT_BATCH, 1, &rattrs);
         let parsed = parse_ppe_applied_missed(&rmsg).unwrap();
-        assert_eq!(parsed, PpeBatchResult { applied: 5, missed: 1 });
+        assert_eq!(
+            parsed,
+            PpeBatchResult { applied: 5, missed: 1, matched_mask: 0, matched_present: false }
+        );
+
+        // Current kernel always sends MATCHED, including for an all-miss batch.
+        let mut mattrs = Vec::new();
+        push_nla(&mut mattrs, AIROHA_PPE_ATTR_APPLIED, &0u32.to_ne_bytes());
+        push_nla(&mut mattrs, AIROHA_PPE_ATTR_MISSED, &2u32.to_ne_bytes());
+        push_nla(&mut mattrs, AIROHA_PPE_ATTR_MATCHED, &0x2u32.to_ne_bytes());
+        let mmsg = build_genl_msg(33, 0, 3, AIROHA_PPE_CMD_REWEIGHT_BATCH, 1, &mattrs);
+        let mparsed = parse_ppe_applied_missed(&mmsg).unwrap();
+        assert_eq!(
+            mparsed,
+            PpeBatchResult { applied: 0, missed: 2, matched_mask: 2, matched_present: true }
+        );
+
+        // Bare NLMSG_ERROR acks (code 0) and error replies must fail, never
+        // masquerade as an empty success.
+        let mut ack = Vec::new();
+        ack.extend_from_slice(&20u32.to_ne_bytes());
+        ack.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        ack.extend_from_slice(&0u16.to_ne_bytes());
+        ack.extend_from_slice(&4u32.to_ne_bytes());
+        ack.extend_from_slice(&0u32.to_ne_bytes());
+        ack.extend_from_slice(&0i32.to_ne_bytes());
+        assert!(parse_ppe_applied_missed(&ack).is_err());
+        let mut nack = ack.clone();
+        nack[16..20].copy_from_slice(&(-22i32).to_ne_bytes());
+        assert!(parse_ppe_applied_missed(&nack).unwrap_err().contains("-22"));
 
         // Stats reply decoding.
         let stats = AirohaPpeReweightStats { reweight_ok: 42, migrate_host_ok: 9, ..Default::default() };
@@ -1085,5 +1188,40 @@ mod tests {
         tb.record_err(2_000_000_000);
         assert!(!tb.try_acquire(3_000_000_000, 1)); // in 2s backoff
         assert!(tb.try_acquire(5_000_000_000, 1)); // backoff expired
+    }
+
+    fn build_nlmsg_error_pkt(code: i32) -> [u8; 20] {
+        let mut pkt = [0u8; 20];
+        pkt[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        pkt[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        pkt[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        pkt[16..20].copy_from_slice(&code.to_ne_bytes());
+        pkt
+    }
+
+    #[test]
+    fn ppe_genl_get_stats_respects_limiter_and_invalidates_family_on_enoent() {
+        let mut backend = PpeGenlBackend::new();
+
+        // Non-ENOENT/EOPNOTSUPP error (-EINVAL = -22) must NOT invalidate family_id.
+        backend.family_id = Some(33);
+        let einval_err = parse_ppe_applied_missed(&build_nlmsg_error_pkt(-22)).unwrap_err();
+        backend.note_err(&einval_err, 1_000_000_000);
+        assert_eq!(backend.family_id, Some(33));
+
+        // Real NLMSG_ERROR(-2 / -ENOENT) via parse_ppe_applied_missed clears family_id.
+        let enoent_err = parse_ppe_applied_missed(&build_nlmsg_error_pkt(-2)).unwrap_err();
+        backend.note_err(&enoent_err, 1_000_000_000);
+        assert_eq!(backend.family_id, None);
+
+        // Real NLMSG_ERROR(-95 / -EOPNOTSUPP) via parse_ppe_stats_reply clears family_id.
+        backend.family_id = Some(44);
+        let eopnotsupp_err = parse_ppe_stats_reply(&build_nlmsg_error_pkt(-95)).unwrap_err();
+        backend.note_err(&eopnotsupp_err, 1_000_000_000);
+        assert_eq!(backend.family_id, None);
+
+        // Immediately calling get_stats() while backed off must be rate-limited without touching socket.
+        let err = backend.get_stats().unwrap_err();
+        assert!(err.contains("rate-limited/backoff"), "unexpected err: {err}");
     }
 }

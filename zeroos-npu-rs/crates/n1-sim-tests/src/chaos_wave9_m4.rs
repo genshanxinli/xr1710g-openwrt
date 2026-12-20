@@ -1,25 +1,22 @@
 //! Wave 9 M4 100,000-Frame Elastic Lock-Free SPSC TX Token Pool & Concurrency Chaos Suite.
 //!
-//! Compiles and passes directly on baseline `0c8efea8be` against the locked Contract A
-//! ABI layout (`H3_CENTRAL(7,168) + Q0(512) + Q1(512) = 8,192` slots in exact `0x4020 B`
-//! Buffer SRAM type-18 region), while `PATCHES/post-lane1-chaos-wireup.patch` switches
-//! the pool harness directly onto Agent 1's `npu_eagle_wifi::bufid::TxTokenElasticPool`.
+//! Directly tests production `npu_eagle_wifi::bufid::TxTokenElasticPool` against the locked
+//! Contract A ABI layout (`H3_CENTRAL(7,168) + Q0(512) + Q1(512) = 8,192` slots in exact
+//! `0x4020 B` Buffer SRAM type-18 region).
 //!
 //! Verified invariants across 100,000+ frames:
 //! 1. Exact `0x4020 = 16,416 B` zero-SRAM-delta layout & 8,192 full-capacity cold boot / `nputx0` (0 overflow).
-//! 2. 100,000-frame dual-band (Hart 2 6G + Hart 5 5G + Hart 3 EC3L) lock-free SPSC chaos
-//!    with zero HW_MUTEX acquisitions and strict token conservation (0 leak, 0 duplicate, 0 OOB).
+//! 2. 100,000-frame adversarial interleaved dual-band (Hart 2 6G + Hart 5 5G + Hart 3 EC3L) lock-free SPSC
+//!    chaos with zero HW_MUTEX acquisitions and strict token conservation (0 leak, 0 duplicate, 0 OOB >= 8192).
 //! 3. Single-band directional bursts: 6G (Band 0) 5,632 in-flight and 5G (Band 1) 5,632 in-flight
 //!    (+83.3% vs static 4096/4096 split; 2,048 TDMA RX parked + 5,632 in-flight + 512 peer queue = 8,192).
-//! 4. Hart 3 zero-TXDONE refill guarantee: `h3_refill_spsc_queues()` runs every poll even when
-//!    0 new TXDONE reports arrive, preventing Q0/Q1 consumer starvation.
+//! 4. Hart 3 zero-TXDONE refill guarantee & 3-pool-full (`Q0 + Q1 + H3_CENTRAL`) zero-drop emergency
+//!    parking + recovery + inverted SPSC pointer (`head > tail`) rejection.
 //! 5. Per-hart private 8-token cache (`tok_cache: [u16; 8]`) never writes `q0_tail`/`q1_tail`
 //!    (SPSC single-producer ownership strictly enforced by bus write-owner assertion).
 //! 6. L1 SER recovery: `Quiesce(1..=5) -> clear H2/H5 tok_cache -> scan TDMA RX excluding bitset ->
 //!    init_elastic_excluding_bitset` preserves exact 8,192 token conservation across 16 consecutive resets.
-//! 7. `txq[0]` 64-slot Host-SW TXFREE reservation: `ppe_wifi_buf_enqueue` stops when free slots <= 64,
-//!    preventing PPE-miss traffic from head-of-line blocking Host-SW TXFREE reports.
-//! 8. 5-hart quiesce busy-mask (`1..=5`) handshake race test under staggered Hart 1..5 epochs.
+//! 7. `txq[0]` 64-slot Host-SW TXFREE reservation & 5-hart quiesce busy-mask (`1..=5`) race test.
 
 #![forbid(unsafe_code)]
 
@@ -64,202 +61,6 @@ const _: () = {
 };
 
 /// Reference Contract A `TxTokenElasticPool` layout implementation for pre-Lane-1 verification.
-/// Enforces strict SPSC ownership (`q0_head`: H2 only, `q1_head`: H5 only, `q0_tail`/`q1_tail`/`h3_top`: H3 only).
-#[derive(Copy, Clone, Debug)]
-pub struct ContractAElasticPool {
-    pub base: u32,
-}
-
-impl ContractAElasticPool {
-    pub const fn new(base: u32) -> Self {
-        Self { base }
-    }
-
-    pub fn init_elastic<H: MmioOps + CacheOps>(&self, hal: &H, total: u32) -> u32 {
-        self.init_elastic_excluding_bitset(hal, total, &[])
-    }
-
-    pub fn init_elastic_excluding_bitset<H: MmioOps + CacheOps>(
-        &self,
-        hal: &H,
-        total: u32,
-        excluded: &[u32],
-    ) -> u32 {
-        let limit = total.min(ELASTIC_TOTAL_TOKENS);
-        hal.write32(self.base + OFF_Q0_HEAD, 0);
-        hal.write32(self.base + OFF_Q0_TAIL, 0);
-        hal.write32(self.base + OFF_Q1_HEAD, 0);
-        hal.write32(self.base + OFF_Q1_TAIL, 0);
-        hal.write32(self.base + OFF_H3_TOP, 0);
-
-        let mut q0_tail = 0u32;
-        let mut q1_tail = 0u32;
-        let mut h3_top = 0u32;
-        let mut written = 0u32;
-
-        let mut id = 0u32;
-        while id < limit {
-            let w = (id >> 5) as usize;
-            let bit = 1u32 << (id & 31);
-            let is_excl = excluded.get(w).is_some_and(|&word| (word & bit) != 0);
-            if !is_excl {
-                if q0_tail < ELASTIC_TX_Q_SLOTS {
-                    hal.write16(self.base + OFF_Q0_RING + ((q0_tail & ELASTIC_TX_Q_MASK) << 1), id as u16);
-                    q0_tail += 1;
-                } else if q1_tail < ELASTIC_TX_Q_SLOTS {
-                    hal.write16(self.base + OFF_Q1_RING + ((q1_tail & ELASTIC_TX_Q_MASK) << 1), id as u16);
-                    q1_tail += 1;
-                } else if h3_top < ELASTIC_TX_CENTRAL_SLOTS {
-                    hal.write16(self.base + OFF_H3_CENTRAL + (h3_top << 1), id as u16);
-                    h3_top += 1;
-                }
-                written += 1;
-            }
-            id += 1;
-        }
-        hal.wmb();
-        hal.write32(self.base + OFF_Q0_TAIL, q0_tail);
-        hal.write32(self.base + OFF_Q1_TAIL, q1_tail);
-        hal.write32(self.base + OFF_H3_TOP, h3_top);
-        hal.write32(self.base + OFF_MAGIC, ELASTIC_MAGIC);
-        hal.fence_rw();
-        written
-    }
-
-    pub fn pop_init_central<H: MmioOps>(&self, hal: &H) -> Option<u16> {
-        self.h3_pop_central_one(hal)
-    }
-
-    pub fn h3_pop_central_one<H: MmioOps>(&self, hal: &H) -> Option<u16> {
-        let top = hal.read32(self.base + OFF_H3_TOP);
-        if top == 0 {
-            return None;
-        }
-        let next_top = top - 1;
-        let tok = hal.read16(self.base + OFF_H3_CENTRAL + (next_top << 1));
-        hal.write32(self.base + OFF_H3_TOP, next_top);
-        Some(tok)
-    }
-
-    /// Consumer (Hart 2 for band 0, Hart 5 for band 1): reads tail, pops up to `out.len()`,
-    /// writes ONLY `q{band}_head` (NEVER writes tail!).
-    pub fn alloc_band_spsc<H: MmioOps + CacheOps>(
-        &self,
-        hal: &H,
-        band: u8,
-        out: &mut [u16],
-    ) -> usize {
-        if out.is_empty() || band > 1 {
-            return 0;
-        }
-        let (head_off, tail_off, ring_off) = if band == 0 {
-            (OFF_Q0_HEAD, OFF_Q0_TAIL, OFF_Q0_RING)
-        } else {
-            (OFF_Q1_HEAD, OFF_Q1_TAIL, OFF_Q1_RING)
-        };
-        let mut head = hal.read32(self.base + head_off);
-        let tail = hal.read32(self.base + tail_off);
-        let avail = tail.wrapping_sub(head);
-        if avail == 0 {
-            return 0;
-        }
-        hal.rmb();
-        let take = (avail as usize).min(out.len());
-        let mut i = 0usize;
-        while i < take {
-            let slot = head & ELASTIC_TX_Q_MASK;
-            out[i] = hal.read16(self.base + ring_off + (slot << 1));
-            head = head.wrapping_add(1);
-            i += 1;
-        }
-        hal.fence_rw();
-        hal.write32(self.base + head_off, head);
-        take
-    }
-
-    /// Producer (Hart 3 only): push reclaimed tokens into `H3_CENTRAL` LIFO stack.
-    pub fn h3_push_central_batch<H: MmioOps>(&self, hal: &H, toks: &[u16]) -> usize {
-        let mut top = hal.read32(self.base + OFF_H3_TOP);
-        let mut pushed = 0usize;
-        for &tok in toks {
-            if (tok as u32) >= ELASTIC_TOTAL_TOKENS {
-                continue;
-            }
-            if top >= ELASTIC_TX_CENTRAL_SLOTS {
-                break;
-            }
-            hal.write16(self.base + OFF_H3_CENTRAL + (top << 1), tok);
-            top += 1;
-            pushed += 1;
-        }
-        hal.write32(self.base + OFF_H3_TOP, top);
-        pushed
-    }
-
-    /// Producer (Hart 3 only): refill Q0 and Q1 from `H3_CENTRAL` whenever `used < 512`.
-    /// Must be invoked at the tail of every `poll_txdone` cycle even when 0 TXDONE arrived.
-    pub fn h3_refill_spsc_queues<H: MmioOps + CacheOps>(&self, hal: &H) -> u32 {
-        let mut top = hal.read32(self.base + OFF_H3_TOP);
-        if top == 0 {
-            return 0;
-        }
-        let mut q0_tail = hal.read32(self.base + OFF_Q0_TAIL);
-        let q0_head = hal.read32(self.base + OFF_Q0_HEAD);
-        let mut q1_tail = hal.read32(self.base + OFF_Q1_TAIL);
-        let q1_head = hal.read32(self.base + OFF_Q1_HEAD);
-        hal.rmb();
-
-        let mut moved = 0u32;
-        let q0_free = ELASTIC_TX_Q_SLOTS.saturating_sub(q0_tail.wrapping_sub(q0_head));
-        let q1_free = ELASTIC_TX_Q_SLOTS.saturating_sub(q1_tail.wrapping_sub(q1_head));
-        let mut rem0 = q0_free;
-        let mut rem1 = q1_free;
-
-        // Round-robin refill prevents either band from starving under central pressure.
-        while top > 0 && (rem0 > 0 || rem1 > 0) {
-            if rem0 > 0 && top > 0 {
-                top -= 1;
-                let tok = hal.read16(self.base + OFF_H3_CENTRAL + (top << 1));
-                hal.write16(self.base + OFF_Q0_RING + ((q0_tail & ELASTIC_TX_Q_MASK) << 1), tok);
-                q0_tail = q0_tail.wrapping_add(1);
-                rem0 -= 1;
-                moved += 1;
-            }
-            if rem1 > 0 && top > 0 {
-                top -= 1;
-                let tok = hal.read16(self.base + OFF_H3_CENTRAL + (top << 1));
-                hal.write16(self.base + OFF_Q1_RING + ((q1_tail & ELASTIC_TX_Q_MASK) << 1), tok);
-                q1_tail = q1_tail.wrapping_add(1);
-                rem1 -= 1;
-                moved += 1;
-            }
-        }
-        if moved > 0 {
-            hal.wmb();
-            hal.write32(self.base + OFF_Q0_TAIL, q0_tail);
-            hal.write32(self.base + OFF_Q1_TAIL, q1_tail);
-            hal.write32(self.base + OFF_H3_TOP, top);
-        }
-        moved
-    }
-
-    pub fn available_band<H: MmioOps>(&self, hal: &H, band: u8) -> u32 {
-        if band == 0 {
-            hal.read32(self.base + OFF_Q0_TAIL).wrapping_sub(hal.read32(self.base + OFF_Q0_HEAD))
-        } else {
-            hal.read32(self.base + OFF_Q1_TAIL).wrapping_sub(hal.read32(self.base + OFF_Q1_HEAD))
-        }
-    }
-
-    pub fn central_len<H: MmioOps>(&self, hal: &H) -> u32 {
-        hal.read32(self.base + OFF_H3_TOP)
-    }
-
-    pub fn total_stored<H: MmioOps>(&self, hal: &H) -> u32 {
-        self.available_band(hal, 0) + self.available_band(hal, 1) + self.central_len(hal)
-    }
-}
-
 /// Per-hart private 8-token local cache (never returns unused tokens to SPSC `tail`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PerHartTokCache {
@@ -382,95 +183,138 @@ mod tests {
         let mut total_reclaimed: u32 = 0;
         let mut host_in_non_sw_allocs: u32 = 0;
 
-        // Track exact tail write counts to prove H2/H5 never touch q0_tail or q1_tail.
-        let mut expected_q0_tail_writes = 0u32;
-        let mut expected_q1_tail_writes = 0u32;
+        // Deterministic adversarial interleaving scheduler across H2, H5, and H3:
+        // picks randomized fine-grained micro-steps (including single-slot SPSC wraparounds,
+        // asymmetric single-band bursts, 0-TXDONE refills, and occasional host_in_non_sw pops)
+        // rather than a fixed H2 -> H5 -> H3 sequential loop.
+        let mut q0_tail_writes_observed = 0u32;
+        let mut q1_tail_writes_observed = 0u32;
 
         while total_tx_frames < 100_000 {
-            // Alternate asymmetric bursts between Band 0 (6G/H2) and Band 1 (5G/H5).
             let phase = (total_tx_frames / 8_000) % 4;
-            let (h2_budget, h5_budget) = match phase {
-                0 => (16u32, 4u32),  // 6G heavy
-                1 => (4u32, 16u32),  // 5G heavy
-                2 => (12u32, 12u32), // Dual-band balanced
-                _ => (24u32, 0u32),  // Pure 6G burst
+            let action = rng.range(100);
+            let q0_tail_before = bus
+                .stats()
+                .write32_counts
+                .get(&(SRAM_ELASTIC_BASE + OFF_Q0_TAIL))
+                .copied()
+                .unwrap_or(0);
+            let q1_tail_before = bus
+                .stats()
+                .write32_counts
+                .get(&(SRAM_ELASTIC_BASE + OFF_Q1_TAIL))
+                .copied()
+                .unwrap_or(0);
+
+            // Weight H2 vs H5 vs H3 actions adversarially by traffic phase
+            let (h2_cut, h5_cut) = match phase {
+                0 => (48u64, 60u64), // 6G heavy burst
+                1 => (12u64, 60u64), // 5G heavy burst
+                2 => (32u64, 64u64), // Dual-band symmetric
+                _ => (62u64, 62u64), // Pure 6G burst (H5 starved/idle)
             };
 
-            let q0_tail_before = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q0_TAIL)).copied().unwrap_or(0);
-            let q1_tail_before = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q1_TAIL)).copied().unwrap_or(0);
-
-            for _ in 0..h2_budget {
-                if total_tx_frames >= 100_000 {
-                    break;
+            if action < h2_cut {
+                let burst = (rng.range(12) as u32) + 1;
+                for _ in 0..burst {
+                    if total_tx_frames >= 100_000 {
+                        break;
+                    }
+                    if let Some(tok) = c_h2.alloc_one(&pool, &hal2, 0) {
+                        assert!((tok as u32) < ELASTIC_TOTAL_TOKENS, "OOB token {tok}");
+                        assert!(!parked_set.contains(&tok), "allocated TDMA-parked token {tok}");
+                        assert!(inflight_set.insert(tok), "duplicate token {tok} allocated on H2");
+                        inflight.push(tok);
+                        total_tx_frames += 1;
+                    } else {
+                        break;
+                    }
                 }
-                if let Some(tok) = c_h2.alloc_one(&pool, &hal2, 0) {
-                    assert!(!parked_set.contains(&tok), "allocated TDMA-parked token {tok}");
-                    assert!(inflight_set.insert(tok), "duplicate token {tok} allocated on H2");
-                    inflight.push(tok);
-                    total_tx_frames += 1;
+                // SPSC single-producer invariant: H2 MUST NOT write q0_tail or q1_tail!
+                let q0_after = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q0_TAIL)).copied().unwrap_or(0);
+                let q1_after = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q1_TAIL)).copied().unwrap_or(0);
+                assert_eq!(q0_after, q0_tail_before, "H2 illegally wrote q0_tail");
+                assert_eq!(q1_after, q1_tail_before, "H2 illegally wrote q1_tail");
+            } else if action < h5_cut {
+                let burst = (rng.range(12) as u32) + 1;
+                for _ in 0..burst {
+                    if total_tx_frames >= 100_000 {
+                        break;
+                    }
+                    if let Some(tok) = c_h5.alloc_one(&pool, &hal5, 1) {
+                        assert!((tok as u32) < ELASTIC_TOTAL_TOKENS, "OOB token {tok}");
+                        assert!(!parked_set.contains(&tok), "allocated TDMA-parked token {tok}");
+                        assert!(inflight_set.insert(tok), "duplicate token {tok} allocated on H5");
+                        inflight.push(tok);
+                        total_tx_frames += 1;
+                    } else {
+                        break;
+                    }
                 }
-            }
-            for _ in 0..h5_budget {
-                if total_tx_frames >= 100_000 {
-                    break;
-                }
-                if let Some(tok) = c_h5.alloc_one(&pool, &hal5, 1) {
-                    assert!(!parked_set.contains(&tok), "allocated TDMA-parked token {tok}");
-                    assert!(inflight_set.insert(tok), "duplicate token {tok} allocated on H5");
-                    inflight.push(tok);
-                    total_tx_frames += 1;
-                }
-            }
-
-            // SPSC single-producer invariant: H2/H5 MUST NOT write q0_tail or q1_tail!
-            let q0_tail_after_consumers = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q0_TAIL)).copied().unwrap_or(0);
-            let q1_tail_after_consumers = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q1_TAIL)).copied().unwrap_or(0);
-            assert_eq!(q0_tail_after_consumers, q0_tail_before, "H2/H5 illegally wrote q0_tail");
-            assert_eq!(q1_tail_after_consumers, q1_tail_before, "H2/H5 illegally wrote q1_tail");
-
-            // Occasional rare host_in_non_sw allocation directly from H3_CENTRAL (0 frozen reserve).
-            if rng.range(64) == 0 {
-                if let Some(tok) = pool.h3_pop_central_one(&hal3) {
-                    assert!(!parked_set.contains(&tok));
-                    assert!(inflight_set.insert(tok));
-                    inflight.push(tok);
-                    host_in_non_sw_allocs += 1;
-                }
-            }
-
-            // Hart 3 TXDONE reclaim: sometimes 0 reports arrive (must STILL refill Q0/Q1!).
-            let reclaim_n = if rng.range(5) == 0 {
-                0
+                // SPSC single-producer invariant: H5 MUST NOT write q0_tail or q1_tail!
+                let q0_after = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q0_TAIL)).copied().unwrap_or(0);
+                let q1_after = bus.stats().write32_counts.get(&(SRAM_ELASTIC_BASE + OFF_Q1_TAIL)).copied().unwrap_or(0);
+                assert_eq!(q0_after, q0_tail_before, "H5 illegally wrote q0_tail");
+                assert_eq!(q1_after, q1_tail_before, "H5 illegally wrote q1_tail");
             } else {
-                (rng.range(32) as usize + 1).min(inflight.len())
-            };
-            if reclaim_n > 0 {
-                let mut batch = [0u16; 32];
-                for slot in batch.iter_mut().take(reclaim_n) {
-                    let idx = rng.range(inflight.len() as u64) as usize;
-                    let tok = inflight.swap_remove(idx);
-                    assert!(inflight_set.remove(&tok));
-                    *slot = tok;
+                // Hart 3 interleaved action: occasional rare host_in_non_sw pop + TXDONE reclaim + refill
+                if rng.range(16) == 0 {
+                    if let Some(tok) = pool.h3_pop_central_one(&hal3) {
+                        assert!((tok as u32) < ELASTIC_TOTAL_TOKENS, "OOB token {tok}");
+                        assert!(!parked_set.contains(&tok));
+                        assert!(inflight_set.insert(tok));
+                        inflight.push(tok);
+                        host_in_non_sw_allocs += 1;
+                    }
                 }
-                let pushed = pool.h3_push_central_batch(&hal3, &batch[..reclaim_n]);
-                assert_eq!(pushed, reclaim_n);
-                total_reclaimed += reclaim_n as u32;
-            }
-            // Mandatory tail refill regardless of whether reclaim_n == 0.
-            let moved = pool.h3_refill_spsc_queues(&hal3);
-            if moved > 0 {
-                expected_q0_tail_writes += 1;
-                expected_q1_tail_writes += 1;
+                let reclaim_n = if rng.range(5) == 0 {
+                    0
+                } else {
+                    (rng.range(32) as usize + 1).min(inflight.len())
+                };
+                if reclaim_n > 0 {
+                    let mut batch = [0u16; 32];
+                    for slot in batch.iter_mut().take(reclaim_n) {
+                        let idx = rng.range(inflight.len() as u64) as usize;
+                        let tok = inflight.swap_remove(idx);
+                        assert!(inflight_set.remove(&tok));
+                        *slot = tok;
+                    }
+                    let mut park = [0u16; 32];
+                    let mut park_len = 0usize;
+                    let mut overflow_drops = 0u32;
+                    let pushed = pool.h3_push_central_batch_or_park(
+                        &hal3,
+                        &batch[..reclaim_n],
+                        &mut park,
+                        &mut park_len,
+                        &mut overflow_drops,
+                    );
+                    assert_eq!(overflow_drops, 0, "overflow park must not drop under 8,192 conservation");
+                    assert_eq!(pushed + park_len, reclaim_n, "zero-drop reclaim invariant");
+                    assert_eq!(park_len, 0, "2048 parked TDMA tokens leave headroom in normal chaos");
+                    total_reclaimed += reclaim_n as u32;
+                }
+                let moved = pool.h3_refill_spsc_queues(&hal3);
+                if moved > 0 {
+                    q0_tail_writes_observed += 1;
+                    q1_tail_writes_observed += 1;
+                }
             }
 
-            // Conservation invariant at every step:
+            // Conservation invariant at EVERY interleaved micro-step:
             // stored(Q0 + Q1 + H3_CENTRAL) + cached(H2 + H5) + inflight + parked == 8,192.
-            let conserved = (pool.available_band(&hal3, 0usize) + pool.available_band(&hal3, 1usize) + pool.central_len(&hal3))
+            let conserved = (pool.available_band(&hal3, 0usize)
+                + pool.available_band(&hal3, 1usize)
+                + pool.central_len(&hal3))
                 + c_h2.cached_len()
                 + c_h5.cached_len()
                 + inflight.len() as u32
                 + TDMA_RX_PARKED_TOKENS;
-            assert_eq!(conserved, 8_192, "token conservation violated at tx={total_tx_frames}");
+            assert_eq!(
+                conserved, 8_192,
+                "token conservation violated at tx={total_tx_frames}"
+            );
         }
 
         // Drain all remaining in-flight tokens and verify full conservation.
@@ -490,7 +334,7 @@ mod tests {
         assert_eq!(total_tx_frames, 100_000);
         assert_eq!(total_reclaimed, total_tx_frames + host_in_non_sw_allocs);
         assert!(host_in_non_sw_allocs > 0);
-        assert!(expected_q0_tail_writes > 0 && expected_q1_tail_writes > 0);
+        assert!(q0_tail_writes_observed > 0 && q1_tail_writes_observed > 0);
         assert_eq!(
             (pool.available_band(&hal3, 0usize) + pool.available_band(&hal3, 1usize) + pool.central_len(&hal3)) + c_h2.cached_len() + c_h5.cached_len() + TDMA_RX_PARKED_TOKENS,
             8_192
@@ -704,5 +548,50 @@ mod tests {
         assert_eq!(active_epoch, 0);
         busy[5] = false;
         assert_eq!(read_busy_mask(&busy), 0);
+    }
+
+    #[test]
+    fn test_wave9_3pool_full_emergency_park_recovery_and_inverted_spsc_guard() {
+        let bus = SimBus::new();
+        let hal0 = bus.hal::<0>();
+        let hal2 = bus.hal::<2>();
+        let hal3 = bus.hal::<3>();
+        let pool = TxTokenElasticPool::new(SRAM_ELASTIC_BASE, ELASTIC_TOTAL_TOKENS);
+
+        // 1. Fill Q0 (512) + Q1 (512) + H3_CENTRAL (7,168) to 100% capacity (8,192).
+        assert_eq!(pool.init_elastic(&hal0, ELASTIC_TOTAL_TOKENS), 8_192);
+        assert_eq!(pool.available_band(&hal3, 0), 512);
+        assert_eq!(pool.available_band(&hal3, 1), 512);
+        assert_eq!(pool.central_len(&hal3), 7_168);
+
+        // Simulate 3-pool-full overflow push (e.g. concurrent reclaim while Q0+Q1+H3_CENTRAL are all full):
+        // zero valid tokens may be dropped — all 4 must park in the emergency buffer.
+        let mut park = [0u16; 32];
+        let mut park_len = 0usize;
+        let extra = [100u16, 200u16, 300u16, 400u16];
+        let mut overflow_drops = 0u32;
+        let pushed = pool.h3_push_central_batch_or_park(&hal3, &extra, &mut park, &mut park_len, &mut overflow_drops);
+        assert_eq!(overflow_drops, 0);
+        assert_eq!(pushed, 0);
+        assert_eq!(park_len, 4, "all 4 overflow tokens must be parked, never dropped");
+        assert_eq!(&park[..park_len], &extra);
+
+        // Once Hart 2 consumes 8 tokens from Q0, Hart 3 drains parked tokens back with 0 loss.
+        let mut consumed = [0u16; 8];
+        assert_eq!(pool.alloc_band_spsc(&hal2, 0, &mut consumed), 8);
+        assert_eq!(pool.h3_refill_spsc_queues(&hal3), 8);
+        let recovered = pool.h3_push_central_batch(&hal3, &park[..park_len]);
+        assert_eq!(recovered, 4, "all 4 parked tokens must recover once Q0 frees room");
+
+        // 2. Inverted SPSC pointer guard: if Q0_HEAD > Q0_TAIL (delta > TX_Q_SLOTS),
+        // alloc_band_spsc MUST return 0 instead of fabricating 512 bogus tokens!
+        let cur_tail = hal3.read32(SRAM_ELASTIC_BASE + OFF_Q0_TAIL);
+        hal2.write32(SRAM_ELASTIC_BASE + OFF_Q0_HEAD, cur_tail.wrapping_add(1));
+        let mut bogus = [0u16; 8];
+        assert_eq!(
+            pool.alloc_band_spsc(&hal2, 0, &mut bogus),
+            0,
+            "inverted SPSC head > tail must fail closed with 0 tokens"
+        );
     }
 }

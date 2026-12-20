@@ -7,13 +7,34 @@
 
 set -u
 
-PKG_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+PKG_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd)
 DAE="$PKG_DIR/files/usr/sbin/npu-moonshot-dae-guard"
 SOE="$PKG_DIR/files/usr/sbin/npu-moonshot-soe-ipsec"
 CTL="$PKG_DIR/files/usr/sbin/npu-moonshot-ctl"
 LIB="$PKG_DIR/files/usr/share/npu-moonshot/common.sh"
 MAKEFILE="$PKG_DIR/Makefile"
 export NPU_MOONSHOT_LIB="$LIB"
+
+# SMOKE_MODE controls whether Mode A [rust-xr-box] runs in addition to the
+# shared legacy-shell fixtures:
+#   both (default, or auto) = Mode B [legacy-shell] + Mode A [rust-xr-box]
+#   legacy                  = Mode B [legacy-shell] only (skip Mode A)
+SMOKE_MODE="${SMOKE_MODE:-both}"
+case "$SMOKE_MODE" in
+both|auto|legacy) ;;
+*)
+	printf 'smoke: invalid SMOKE_MODE=%s (supported: both, auto, legacy)\n' "$SMOKE_MODE" >&2
+	exit 2
+	;;
+esac
+CURRENT_TRACK="legacy-shell"
+RUST_PASS=0
+RUST_FAIL=0
+LEGACY_PASS=0
+LEGACY_FAIL=0
+RUST_STATUS="skipped"
+LEGACY_STATUS="skipped"
 
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/npu-moonshot-smoke.XXXXXX") ||
 	{
@@ -32,12 +53,22 @@ trap cleanup 0 1 2 15
 
 ok() {
 	PASS=$((PASS + 1))
-	printf 'PASS: %s\n' "$1"
+	if [ "$CURRENT_TRACK" = "rust-xr-box" ]; then
+		RUST_PASS=$((RUST_PASS + 1))
+	else
+		LEGACY_PASS=$((LEGACY_PASS + 1))
+	fi
+	printf 'PASS [%s]: %s\n' "$CURRENT_TRACK" "$1"
 }
 
 bad() {
 	FAIL=$((FAIL + 1))
-	printf 'FAIL: %s\n' "$1"
+	if [ "$CURRENT_TRACK" = "rust-xr-box" ]; then
+		RUST_FAIL=$((RUST_FAIL + 1))
+	else
+		LEGACY_FAIL=$((LEGACY_FAIL + 1))
+	fi
+	printf 'FAIL [%s]: %s\n' "$CURRENT_TRACK" "$1"
 	if [ -s "$ERR" ]; then
 		sed 's/^/  stderr: /' "$ERR" | head -n 8
 	fi
@@ -151,10 +182,21 @@ fi
 if grep -q 'npu-moonshot-ctl' "$MAKEFILE" &&
 	grep -q 'npu-moonshot-soe-ipsec' "$MAKEFILE" &&
 	grep -q 'npu-moonshot-dae-guard' "$MAKEFILE"; then
-	ok "Makefile installs all three helpers"
+	ok "Makefile installs all three legacy helpers"
 else
-	bad "Makefile installs all three helpers"
+	bad "Makefile installs all three legacy helpers"
 fi
+if grep -q '$(1)/usr/share/npu-moonshot/legacy' "$MAKEFILE"; then
+	ok "Makefile installs legacy helpers under /usr/share/npu-moonshot/legacy (F30)"
+else
+	bad "Makefile installs legacy helpers under /usr/share/npu-moonshot/legacy (F30)"
+fi
+if grep -q '$(1)/usr/sbin' "$MAKEFILE"; then
+	bad "Makefile must not install into /usr/sbin (collides with xr-box symlinks)"
+else
+	ok "Makefile has zero /usr/sbin path collision with xr-box"
+fi
+LEGACY_STATUS="ran"
 
 # ---------------------------------------------------------------------------
 # 2. Common shell library
@@ -1061,5 +1103,77 @@ else
 	bad "XR1710G board DTS missing: $XR1710G_DTS"
 fi
 
-printf '\nSmoke summary: pass=%s fail=%s\n' "$PASS" "$FAIL"
+# ---------------------------------------------------------------------------
+# 7. Mode A: Deployed Rust xr-box multi-call contract verification (F30)
+# ---------------------------------------------------------------------------
+detect_xr_box_bin() {
+	if [ -n "${XR_BOX_BIN:-}" ] && [ -x "${XR_BOX_BIN}" ]; then
+		printf '%s\n' "$XR_BOX_BIN"
+		return 0
+	fi
+	smoke_dir="$REPO_ROOT"
+	smoke_depth=0
+	while [ "$smoke_depth" -le 5 ] && [ -n "$smoke_dir" ]; do
+		for smoke_cand in \
+			"$smoke_dir/package/utils/xr-box/src/target/release/xr-box" \
+			"$smoke_dir/package/utils/xr-box/src/target/debug/xr-box"; do
+			if [ -x "$smoke_cand" ]; then
+				printf '%s\n' "$smoke_cand"
+				return 0
+			fi
+		done
+		[ "$smoke_dir" = "/" ] && break
+		smoke_dir="$(dirname "$smoke_dir")"
+		smoke_depth=$((smoke_depth + 1))
+	done
+	if command -v xr-box >/dev/null 2>&1; then
+		command -v xr-box
+		return 0
+	fi
+	return 1
+}
+
+if [ "$SMOKE_MODE" = "both" ] || [ "$SMOKE_MODE" = "auto" ]; then
+	CURRENT_TRACK="rust-xr-box"
+	DETECTED_XR_BOX="$(detect_xr_box_bin 2>/dev/null || true)"
+	if [ -n "$DETECTED_XR_BOX" ] && [ -x "$DETECTED_XR_BOX" ]; then
+		RUST_STATUS="ran($DETECTED_XR_BOX)"
+		printf '\n== Mode A [rust-xr-box]: deployed Rust xr-box contract (%s) ==\n' "$DETECTED_XR_BOX"
+		XR_LINK_DIR="$BASE/xr-box-links"
+		mkdir -p "$XR_LINK_DIR" "$SYS_DAE/proc/4242"
+		printf 'dae\n' >"$SYS_DAE/proc/4242/comm"
+		ln -sf "$DETECTED_XR_BOX" "$XR_LINK_DIR/npu-moonshot-ctl"
+		ln -sf "$DETECTED_XR_BOX" "$XR_LINK_DIR/npu-moonshot-dae-guard"
+		ln -sf "$DETECTED_XR_BOX" "$XR_LINK_DIR/npu-moonshot-soe-ipsec"
+
+		run_ok "xr-box --help lists ctl/dae-guard/soe-ipsec applets" "$DETECTED_XR_BOX" --help
+		assert_grep "xr-box advertises npu-moonshot-ctl" "npu-moonshot-ctl" "$OUT"
+		assert_grep "xr-box advertises npu-moonshot-dae-guard" "npu-moonshot-dae-guard" "$OUT"
+		assert_grep "xr-box advertises npu-moonshot-soe-ipsec" "npu-moonshot-soe-ipsec" "$OUT"
+
+		run_ok "argv[0]=npu-moonshot-ctl --mock-transport --dry-run status" \
+			"$XR_LINK_DIR/npu-moonshot-ctl" --mock-transport --debugfs "$DBG" --dry-run status
+
+		run_ok "argv[0]=npu-moonshot-dae-guard strict check passes on healthy fixture" \
+			env NPU_SYSROOT="$SYS_DAE" PATH="$BIN_DAE:$PATH" \
+			"$XR_LINK_DIR/npu-moonshot-dae-guard" check --lan br-lan --wan pppoe-wan --strict
+		run_fail "argv[0]=npu-moonshot-dae-guard fails when shaper qdisc is present" \
+			env NPU_SYSROOT="$SYS_DAE" PATH="$BIN_DAE:$PATH" FAKE_SHAPER=1 \
+			"$XR_LINK_DIR/npu-moonshot-dae-guard" check --lan br-lan --wan pppoe-wan
+
+		run_ok "argv[0]=npu-moonshot-soe-ipsec status reports state contract" \
+			"$XR_LINK_DIR/npu-moonshot-soe-ipsec" status
+		assert_grep "xr-box soe-ipsec status prints state_file" "state_file=" "$OUT"
+		assert_grep "xr-box soe-ipsec status prints state_present" "state_present=" "$OUT"
+
+		run_ok "xr-box ai-qos self-test passes offline" "$DETECTED_XR_BOX" ai-qos self-test
+		assert_grep "xr-box ai-qos self-test reports PASS" "PASS" "$OUT"
+	else
+		RUST_STATUS="skipped(no-host-xr-box-bin)"
+		printf '\nSKIP [rust-xr-box]: host xr-box binary not found (set XR_BOX_BIN=/path/to/xr-box to run Mode A)\n'
+	fi
+fi
+
+printf '\nSmoke summary (targets: rust-xr-box=%s, legacy-shell=%s): pass=%s fail=%s (rust_pass=%s rust_fail=%s legacy_pass=%s legacy_fail=%s)\n' \
+	"$RUST_STATUS" "$LEGACY_STATUS" "$PASS" "$FAIL" "$RUST_PASS" "$RUST_FAIL" "$LEGACY_PASS" "$LEGACY_FAIL"
 [ "$FAIL" -eq 0 ]

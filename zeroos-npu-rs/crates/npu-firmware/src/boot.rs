@@ -1,7 +1,10 @@
 //! AN7581 8-Hart boot assembly (`crt0_boot.S`) and machine-mode trap/CSR helpers.
 
-use npu_hal_iface::{regs, MmioOps};
+use npu_hal_iface::regs;
+#[cfg(any(target_arch = "riscv32", test))]
+use npu_hal_iface::MmioOps;
 
+#[cfg(test)]
 use npu_plic_timer::{timer_by_irq, An7581Plic, An7581Timer};
 
 /// Number of RV32IMC harts on AN7581.
@@ -155,9 +158,12 @@ pub struct NpuTrapDecision {
 
 /// Deterministic machine-mode trap classification for `npu_trap_dispatch`.
 ///
-/// Checks the asynchronous interrupt bit (`mcause & 0x8000_0000`) FIRST so non-MEI
-/// async interrupts (e.g. MTI=7, MSI=3) never fall through into synchronous
-/// instruction stepping; instead they return `mepc` unchanged and mask their `mie` bit.
+/// Pure-polling harts (Harts 0..=5 and 7) boot with `mstatus.MIE = 0` and `mie = 0`;
+/// Hart 6 installs its dedicated `op_trap_vector` for AOT Timer 1 watchdog IRQs.
+/// Consequently, any asynchronous interrupt reaching `npu_trap_dispatch`—including
+/// `MCAUSE_MACHINE_EXT_IRQ` (MEI)—is unexpected: return `mepc` unchanged (never step
+/// instructions on an async interrupt) and mask the offending `mie` bit instead of
+/// silently claiming and discarding a PLIC source.
 #[inline(always)]
 pub const fn decide_npu_trap(mcause: u32, mepc: u32, insn_hw: u16) -> NpuTrapDecision {
     if (mcause & 0x8000_0000) != 0 {
@@ -165,7 +171,7 @@ pub const fn decide_npu_trap(mcause: u32, mepc: u32, insn_hw: u16) -> NpuTrapDec
             return NpuTrapDecision {
                 resume_pc: mepc,
                 is_ext_irq: true,
-                clear_mie_bit: None,
+                clear_mie_bit: Some(MIE_MEIE_BIT),
                 record_sync_trap: false,
             };
         }
@@ -196,23 +202,12 @@ pub const fn decide_npu_trap(mcause: u32, mepc: u32, insn_hw: u16) -> NpuTrapDec
     }
 }
 
-/// Enable machine external interrupts (`mie = 0x800`, `mstatus.MIE = 1`; compiler barrier).
-#[inline(always)]
-pub fn enable_machine_external_irq() {
-    write_mie(MIE_MEIE_BIT);
-    #[cfg(target_arch = "riscv32")]
-    unsafe {
-        core::arch::asm!("csrsi mstatus, 8", options(nostack, preserves_flags));
-    }
-}
-
-/// Unified external-IRQ dispatch helper (host-testable & used by `npu_trap_dispatch`):
-/// 1. Claims pending source from `PLIC_CLAIM_REG`.
-/// 2. If the source is one of AN7581's 4 hardware timers (18..=21), clears the
-///    timer interrupt latch in `NPU_TIMER0_BASE` BEFORE completing PLIC claim so
-///    level-triggered timer IRQs cannot re-fire in an interrupt storm.
-/// 3. Invokes optional custom ISR hook `custom_isr(src)`.
-/// 4. Unconditionally completes the claim on `PLIC_CLAIM_REG`.
+/// Host-testable PLIC + Timer ack-before-complete ordering helper.
+///
+/// Production harts 0..=5 and 7 are pure-polling (`crt0_boot.S` masks `mstatus.MIE`
+/// and clears `mie = 0`); Hart 6 handles Timer 1 watchdog IRQs exclusively through
+/// `op_sandbox.rs::op_trap_dispatch`.
+#[cfg(test)]
 #[inline(always)]
 pub fn dispatch_unified_ext_irq<M: MmioOps, F: FnOnce(u32)>(
     mmio: &M,
@@ -259,12 +254,15 @@ pub extern "C" fn npu_trap_dispatch(mcause: u32, mepc: u32, _sp: u32, _ra: u32) 
         0x0013
     };
     let dec = decide_npu_trap(mcause, mepc, insn_hw);
-    if dec.is_ext_irq {
-        let _ = dispatch_unified_ext_irq(&RawTrapMmio, None::<fn(u32)>);
-        return dec.resume_pc;
-    }
     if let Some(bit) = dec.clear_mie_bit {
         clear_mie_bits(bit);
+        if dec.is_ext_irq {
+            // Unexpected MEI on a pure-polling hart: mask MEIE and record in NDBG
+            // rather than silently claiming and dropping a PLIC interrupt source.
+            let hart = an7581_npu_hal::read_mhartid() as u8;
+            let _ = npu_mbox_sram::ndbg::NdbgWindow::new()
+                .record_trap(&RawTrapMmio, hart, mcause, mepc, 0, _ra, _sp);
+        }
         return dec.resume_pc;
     }
     if dec.record_sync_trap {
@@ -363,11 +361,11 @@ mod tests {
 
     #[test]
     fn decide_npu_trap_handles_non_mei_async_irqs_without_stepping_mepc() {
-        // MEI (0x8000_000B)
+        // MEI (0x8000_000B) on pure-polling trap vector: unexpected, mask MEIE without stepping mepc
         let mei = decide_npu_trap(regs::MCAUSE_MACHINE_EXT_IRQ, 0x8400_0400, 0x0013);
         assert!(mei.is_ext_irq);
         assert_eq!(mei.resume_pc, 0x8400_0400);
-        assert_eq!(mei.clear_mie_bit, None);
+        assert_eq!(mei.clear_mie_bit, Some(MIE_MEIE_BIT));
         assert!(!mei.record_sync_trap);
 
         // MTI (0x8000_0007): must NOT step mepc, must mask mie bit 7

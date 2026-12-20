@@ -7,7 +7,11 @@
 # Usage (from the OpenWrt/moonshot tree root):
 #   cat docs/npu-moonshot/rust-v4/xr1710g-rust-v4.defconfig.fragment >> .config
 #   make defconfig
-#   bash docs/npu-moonshot/rust-v4/verify-xr1710g-dotconfig.sh --strict-diff
+#   bash docs/npu-moonshot/rust-v4/verify-xr1710g-dotconfig.sh --strict-openwrt --strict-diff
+#
+# Note (Round 3 F30): `xr-box` owns `/usr/sbin/npu-moonshot-{ctl,dae-guard,soe-ipsec}`;
+# legacy shell scripts from `package/utils/npu-moonshot` (when selected) install
+# only under `/usr/share/npu-moonshot/legacy/` with zero `/usr/sbin` overlap.
 #
 # The fragment contains package/toolchain and top-level OpenWrt kernel policy
 # selections. Board/target kernel cleanup (MMC off, CE off, EXT4/JBD2 off,

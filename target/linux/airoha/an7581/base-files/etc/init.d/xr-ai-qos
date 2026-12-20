@@ -18,6 +18,8 @@ CGROUP_ROOT="${XR_CGROUP_ROOT:-/sys/fs/cgroup}"
 CTL_SLICE="$CGROUP_ROOT/ctl.slice"
 RUN_DIR="/var/run/xr-ai-qos"
 STOP_SENTINEL="$RUN_DIR/stopped"
+RAM_DEFAULTS="$RUN_DIR/ram_defaults"
+LAN_CONF="$RUN_DIR/lan.conf"
 LOG_TAG="xr-ai-qos"
 
 log_info() {
@@ -52,6 +54,7 @@ load_cfg() {
 	config_get WAN_UP_MBIT main wan_up_mbit 1000
 	config_get WAN_DOWN_MBIT main wan_down_mbit 2500
 	config_get_bool AI_QOS_GATE main ai_qos_gate 0
+	config_get GATE_PKTS main gate_pkts 16
 	config_get_bool PPE_GENL main ppe_genl 1
 	config_get_bool QDMA_SHAPING main qdma_shaping 1
 	config_get_bool NPU_AQM_DYNAMIC main npu_aqm_dynamic 1
@@ -59,6 +62,13 @@ load_cfg() {
 	valid_ifname "$WAN_DEV" || WAN_DEV="wan"
 	valid_uint "$WAN_UP_MBIT" || WAN_UP_MBIT="1000"
 	valid_uint "$WAN_DOWN_MBIT" || WAN_DOWN_MBIT="2500"
+	case "$GATE_PKTS" in
+	""|*[!0-9]*) GATE_PKTS="16" ;;
+	*)
+		[ "$GATE_PKTS" -lt 2 ] 2>/dev/null && GATE_PKTS="2"
+		[ "$GATE_PKTS" -gt 32 ] 2>/dev/null && GATE_PKTS="32"
+		;;
+	esac
 }
 
 restore_default_wan_qdisc() {
@@ -70,8 +80,11 @@ restore_default_wan_qdisc() {
 	# Restore hardware default mq root (handle 8001: matches xr-net-tuning) + fq_codel leaf qdiscs.
 	tc qdisc del dev "$dev" root 2>/dev/null || true
 	if tc qdisc replace dev "$dev" root handle 8001: mq 2>/dev/null; then
-		for q in 1 2 3 4 5 6 7 8; do
-			tc qdisc replace dev "$dev" parent "8001:$q" fq_codel 2>/dev/null || true
+		q=1
+		while [ "$q" -le 32 ]; do
+			# tc parses classid minor as hex: 1..31 -> 1:1..1:1f, 32 -> 1:20.
+			tc qdisc replace dev "$dev" parent "8001:$(printf '%x' "$q")" fq_codel 2>/dev/null || true
+			q=$((q + 1))
 		done
 	else
 		tc qdisc replace dev "$dev" root fq_codel 2>/dev/null || true
@@ -79,27 +92,233 @@ restore_default_wan_qdisc() {
 	log_info "restored default mq+fq_codel qdisc on $dev"
 }
 
+# Remember the pre-upset UCI value of a RAM-only option the first time we
+# change it, so stop_service()/disabled start can restore the exact prior
+# state (empty value = option was not set).
+record_ram_default() {
+	local key="$1" cur="$2"
+	mkdir -p "$RUN_DIR"
+	[ -f "$RAM_DEFAULTS" ] || : > "$RAM_DEFAULTS"
+	grep -q "^$key=" "$RAM_DEFAULTS" && return 0
+	printf '%s=%s\n' "$key" "$cur" >> "$RAM_DEFAULTS"
+}
+
 ensure_flow_classifier() {
-	if [ -x /etc/init.d/xr1710g-flow-cls ]; then
-		/etc/init.d/xr1710g-flow-cls start 2>/dev/null || \
-			log_info "WARN: xr1710g-flow-cls start returned non-zero (continuing)"
-		if [ ! -e /sys/fs/bpf/tc/globals/xr_aiqos_cfg ]; then
-			log_info "WARN: /sys/fs/bpf/tc/globals/xr_aiqos_cfg not pinned yet"
+	if [ ! -x /etc/init.d/xr1710g-flow-cls ]; then
+		return 0
+	fi
+	# The TC-BPF micro-tree must be attached in BOTH live and dry_run modes:
+	# in live mode for pre-PPE-bind classification/gating, and in dry_run
+	# mode for real classification + xr_host_stats_map + RingBuf telemetry.
+	# Enable xr1710g-flow-cls in RAM (no commit) so `start` attaches clsact
+	# and creates/preserves pinned maps instead of hitting the disabled
+	# cleanup_pins branch.
+	if [ "$DRY_RUN" = "1" ] || [ "$PPE_GENL" = "1" ]; then
+		if [ "$(uci -q get xr1710g-flow-cls.classifier.enabled 2>/dev/null || echo 0)" != "1" ]; then
+			record_ram_default CLS_ENABLED "$(uci -q get xr1710g-flow-cls.classifier.enabled 2>/dev/null || true)"
+			if uci -q set xr1710g-flow-cls.classifier.enabled=1; then
+				log_info "enabled xr1710g-flow-cls in RAM (required for classification/dry_run telemetry)"
+			else
+				log_info "WARN: failed to set xr1710g-flow-cls.classifier.enabled in RAM"
+			fi
 		fi
 	fi
+	# Re-attach to the pinned maps (flow-cls start keeps existing pins so the
+	# running xr-npud and flow_stats GC stay bound to the live map inodes).
+	/etc/init.d/xr1710g-flow-cls start 2>/dev/null || \
+		log_info "WARN: xr1710g-flow-cls start returned non-zero (continuing)"
+	if [ ! -e /sys/fs/bpf/tc/globals/xr_aiqos_cfg ]; then
+		log_info "WARN: /sys/fs/bpf/tc/globals/xr_aiqos_cfg not pinned yet"
+	fi
+}
+
+# True when the supplied nft ruleset text has a gated flow-offload rule whose
+# mark mask requires the AI-QoS ready bit (0x20000000).  The mask may be
+# combined with dae_guard (0x40000000), yielding e.g. `mark & 0x60000000 ==
+# 0x60000000`; the mask/mark values are compared numerically, not by literal.
+gate_rule_active() {
+	local rules="$1" line mask mark
+	[ -n "$rules" ] || return 1
+	line="$(printf '%s\n' "$rules" | grep -E 'meta mark & 0x[0-9a-fA-F]+ == 0x[0-9a-fA-F]+.*flow (add|offload) @ft' | head -n1)"
+	[ -n "$line" ] || return 1
+	mask="$(printf '%s\n' "$line" | sed -n 's/.*meta mark & \(0x[0-9a-fA-F]*\).*/\1/p')"
+	mark="$(printf '%s\n' "$line" | sed -n 's/.*== \(0x[0-9a-fA-F]*\).*/\1/p')"
+	[ -n "$mask" ] && [ -n "$mark" ] || return 1
+	[ $(( mask & 0x20000000 )) -ne 0 ] && [ $(( mark & 0x20000000 )) -ne 0 ]
+}
+
+ensure_offload_gate() {
+	local rules
+	[ "$DRY_RUN" = "1" ] && return 0
+	[ "$PPE_GENL" = "1" ] || return 0
+	# Without the delay gate, PPE binds flows after the very first packets and
+	# later packets bypass the br-lan TC-BPF classifier completely, so every
+	# Genl reweight misses.  Enable the gate in RAM and make sure fw4 has
+	# emitted the gated flow-offload rule.  fw4 itself only emits the gated
+	# rule while the classifier state file and xr_aiqos_cfg pin exist, so a
+	# failed classifier start can never leave offload gated with no marker.
+	if [ -x /etc/init.d/firewall ] && command -v nft >/dev/null 2>&1; then
+		rules="$(nft list table inet fw4 2>/dev/null || true)"
+		if ! gate_rule_active "$rules"; then
+			if [ "$(uci -q get firewall.@defaults[0].ai_qos_gate 2>/dev/null || echo 0)" != "1" ]; then
+				record_ram_default FW_GATE "$(uci -q get firewall.@defaults[0].ai_qos_gate 2>/dev/null || true)"
+				if uci -q set firewall.@defaults[0].ai_qos_gate=1; then
+					log_info "enabled firewall ai_qos_gate in RAM (required for pre-PPE-bind reweight)"
+				else
+					log_info "WARN: failed to set firewall.@defaults[0].ai_qos_gate in RAM"
+				fi
+			fi
+			/etc/init.d/firewall reload 2>/dev/null || \
+				log_info "WARN: firewall reload failed while enabling ai_qos_gate"
+		fi
+	fi
+}
+
+enforce_live_defaults() {
+	[ "$DRY_RUN" = "1" ] && return 0
+	if [ "$AI_QOS_GATE" != "1" ] && [ "$PPE_GENL" = "1" ]; then
+		record_ram_default AI_GATE "$(uci -q get xr-ai-qos.main.ai_qos_gate 2>/dev/null || true)"
+		AI_QOS_GATE=1
+		if ! uci -q set xr-ai-qos.main.ai_qos_gate=1; then
+			log_info "WARN: failed to set xr-ai-qos.main.ai_qos_gate in RAM"
+		fi
+		log_info "enabled ai_qos_gate in RAM for live AI QoS"
+	fi
+}
+
+# Undo RAM-only UCI changes made by start_service().  Called from
+# stop_service() and from the disabled start path so stop/start is symmetric.
+# If flow-cls was only enabled in RAM by this service it is stopped (filters
+# detached, pins dropped) and fw4 is reloaded whenever the loaded ruleset
+# still contains a gated flow-offload rule, so offload can never stay gated
+# after the classifier that sets the ready mark is gone.
+revert_ram_defaults() {
+	local key val cls_restored=0 cls_prev="" fw_restored=0 rules
+
+	[ -f "$RAM_DEFAULTS" ] || return 0
+	while IFS='=' read -r key val; do
+		case "$key" in
+		CLS_ENABLED)
+			if [ -n "$val" ]; then
+				uci -q set "xr1710g-flow-cls.classifier.enabled=$val" 2>/dev/null || true
+			else
+				uci -q delete xr1710g-flow-cls.classifier.enabled 2>/dev/null || true
+			fi
+			cls_restored=1
+			cls_prev="$val"
+			;;
+		FW_GATE)
+			if [ -n "$val" ]; then
+				uci -q set "firewall.@defaults[0].ai_qos_gate=$val" 2>/dev/null || true
+			else
+				uci -q delete firewall.@defaults[0].ai_qos_gate 2>/dev/null || true
+			fi
+			fw_restored=1
+			;;
+		AI_GATE)
+			if [ -n "$val" ]; then
+				uci -q set "xr-ai-qos.main.ai_qos_gate=$val" 2>/dev/null || true
+			else
+				uci -q delete xr-ai-qos.main.ai_qos_gate 2>/dev/null || true
+			fi
+			;;
+		esac
+	done < "$RAM_DEFAULTS"
+	rm -f "$RAM_DEFAULTS"
+
+	if [ "$cls_restored" = 1 ] && [ "$cls_prev" != "1" ] && \
+	    [ -x /etc/init.d/xr1710g-flow-cls ]; then
+		# enabled is now back to 0/absent: restart runs the disabled path,
+		# which detaches the recorded filters and removes the pinned maps.
+		/etc/init.d/xr1710g-flow-cls restart 2>/dev/null || true
+	fi
+
+	if [ "$cls_restored" = 1 ] || [ "$fw_restored" = 1 ]; then
+		if [ -x /etc/init.d/firewall ] && command -v nft >/dev/null 2>&1; then
+			rules="$(nft list table inet fw4 2>/dev/null || true)"
+			if gate_rule_active "$rules"; then
+				/etc/init.d/firewall reload 2>/dev/null || true
+			fi
+		fi
+	fi
+}
+
+write_lan_subnet_conf() {
+	local raw_ips tok lan_ip="" lan_mask="" raw_v6 lan_v6=""
+	mkdir -p "$RUN_DIR"
+	# OpenWrt config_generate emits `list ipaddr '192.168.1.1/24'` (CIDR, no netmask),
+	# while legacy configs use `option ipaddr` + `option netmask`. Support both.
+	raw_ips="$(uci -q get network.lan.ipaddr 2>/dev/null || true)"
+	for tok in $raw_ips; do
+		case "$tok" in
+		*.*.*.*)
+			lan_ip="$tok"
+			break
+			;;
+		esac
+	done
+	case "$lan_ip" in
+	*/*)
+		# CIDR form already carries prefix length; omit stale netmask.
+		lan_mask=""
+		;;
+	*)
+		lan_mask="$(uci -q get network.lan.netmask 2>/dev/null || true)"
+		[ -n "$lan_mask" ] || lan_ip=""
+		;;
+	esac
+
+	raw_v6="$(uci -q get network.lan.ip6prefix 2>/dev/null || true)"
+	[ -n "$raw_v6" ] || raw_v6="$(uci -q get network.lan.ip6addr 2>/dev/null || true)"
+	for tok in $raw_v6; do
+		case "$tok" in
+		*:*/*)
+			lan_v6="$tok"
+			break
+			;;
+		esac
+	done
+
+	{
+		printf 'gate_pkts=%s\n' "${GATE_PKTS:-16}"
+		if [ -n "$lan_ip" ]; then
+			printf 'lan_ip=%s\n' "$lan_ip"
+		fi
+		if [ -n "$lan_mask" ]; then
+			printf 'lan_mask=%s\n' "$lan_mask"
+		fi
+		if [ -n "$lan_v6" ]; then
+			printf 'lan_v6_prefix=%s\n' "$lan_v6"
+		fi
+	} > "$LAN_CONF.tmp" && mv -f "$LAN_CONF.tmp" "$LAN_CONF"
 }
 
 start_service() {
 	load_cfg
 
 	if [ "$ENABLED" != "1" ]; then
+		# If the service was previously running fused, make sure a plain
+		# xr-npud replaces the --ai-qos instance.
+		if [ -f "/var/run/xr-ai-qos/active" ] && [ -x /etc/init.d/xr-cgroup2 ]; then
+			: > "$STOP_SENTINEL"
+			/etc/init.d/xr-cgroup2 restart 2>/dev/null || true
+			rm -f "/var/run/xr-ai-qos/active"
+			if [ "$QDMA_SHAPING" = "1" ]; then
+				restore_default_wan_qdisc "$WAN_DEV"
+			fi
+		fi
+		[ -z "${SHUTDOWN:-}" ] && revert_ram_defaults
 		log_info "disabled in UCI (xr-ai-qos.main.enabled=0)"
 		return 0
 	fi
 
 	mkdir -p "$RUN_DIR"
 	rm -f "$STOP_SENTINEL"
+	write_lan_subnet_conf
+	enforce_live_defaults
 	ensure_flow_classifier
+	ensure_offload_gate
+	: > "$RUN_DIR/active"
 
 	# Preferred single-process fusion: reload xr-cgroup2 so xr-npud starts with --ai-qos.
 	if [ "$MODE" != "standalone" ] && [ -x /etc/init.d/xr-cgroup2 ]; then
@@ -137,6 +356,7 @@ stop_service() {
 	mkdir -p "$RUN_DIR"
 	# Mark AI QoS stopped so xr-cgroup2 drops --ai-qos instead of relaunching HTB.
 	: > "$STOP_SENTINEL"
+	rm -f "$RUN_DIR/active" "$LAN_CONF" "$LAN_CONF.tmp"
 
 	if [ "$MODE" != "standalone" ] && [ -x /etc/init.d/xr-cgroup2 ] && [ -z "${SHUTDOWN:-}" ]; then
 		/etc/init.d/xr-cgroup2 restart 2>/dev/null || true
@@ -144,6 +364,7 @@ stop_service() {
 	if [ "$DRY_RUN" != "1" ] && [ "$QDMA_SHAPING" = "1" ]; then
 		restore_default_wan_qdisc "$WAN_DEV"
 	fi
+	[ -z "${SHUTDOWN:-}" ] && revert_ram_defaults
 }
 
 service_triggers() {

@@ -829,6 +829,10 @@ class TestWave9M4StrictGates(unittest.TestCase):
 84009000 g     F .text     00000800 cold_hart3_host_queues
 84009800 g     F .text     00000400 cold_hart4_pg_rings
 8400a000 g     F .text     00000100 run_hart1_erxd
+8400a200 g     F .text     00000100 run_hart2_etxf
+8400a300 g     F .text     00000100 run_hart3_ec3l
+8400a400 g     F .text     00000100 run_hart4_erfl
+8400a500 g     F .text     00000100 run_hart5_etxf1
 8400a100 g     F .text     00000100 delay_cycles
 """
         disasm = """
@@ -864,6 +868,22 @@ class TestWave9M4StrictGates(unittest.TestCase):
 8400a000: 000000ef      jal     ra, 0x84000100 <poll_hart1_erxd_disjoint>
 8400a004: 000000ef      jal     ra, 0x8400a100 <delay_cycles>
 8400a008: 00008067      ret
+
+8400a200 <run_hart2_etxf>:
+8400a200: 000000ef      jal     ra, 0x84000900 <poll_hart2_etxf_disjoint>
+8400a204: 00008067      ret
+
+8400a300 <run_hart3_ec3l>:
+8400a300: 000000ef      jal     ra, 0x84001100 <poll_hart3_ec3l_disjoint>
+8400a304: 00008067      ret
+
+8400a400 <run_hart4_erfl>:
+8400a400: 000000ef      jal     ra, 0x84001400 <poll_hart4_erfl_disjoint>
+8400a404: 00008067      ret
+
+8400a500 <run_hart5_etxf1>:
+8400a500: 000000ef      jal     ra, 0x84000d00 <poll_hart5_etxf_disjoint>
+8400a504: 00008067      ret
 
 8400a100 <delay_cycles>:
 8400a100: 00008067      ret
@@ -1018,6 +1038,431 @@ class TestWave9M4StrictGates(unittest.TestCase):
         self.assertIn("hot_fn_bad", dram_fails[0])
         self.assertIn("0x441b0040", dram_fails[0])
 
+    def test_wave9_two_pass_bfs_order_independent_and_no_slow_wildcard(self) -> None:
+        # Graph: poll_hart1_erxd calls `abort_mseg_chain` (cold, sorted FIRST!) and `z_warm_caller`
+        # (warm, sorted SECOND), and BOTH call `shared_hot_helper` + `unlisted_hot_func_slow`.
+        # With two-pass BFS, `shared_hot_helper` MUST be counted in H1 hot closure (never dropped
+        # just because the cold node visited it first), and `unlisted_hot_func_slow` MUST NOT be
+        # pruned now that the broad `"_slow"` wildcard is removed.
+        syms = "\n".join([
+            "84001000 g     F .text.hot 00000100 poll_hart1_erxd",
+            "84001100 g     F .text 00000100 abort_mseg_chain",
+            "84001200 g     F .text 00000100 z_warm_caller",
+            "84001300 g     F .text 00000200 shared_hot_helper",
+            "84001500 g     F .text 00000180 unlisted_hot_func_slow",
+            "84002000 g     F .text.hot 00000080 poll_hart3_ec3l",
+            "84002100 g     F .text.hot 00000080 poll_hart4_erfl",
+        ])
+        disasm = """
+84001000 <poll_hart1_erxd>:
+84001000: 000000ef      jal     ra, 0x84001100 <abort_mseg_chain>
+84001004: 000000ef      jal     ra, 0x84001200 <z_warm_caller>
+84001008: 00008067      ret
+
+84001100 <abort_mseg_chain>:
+84001100: 000000ef      jal     ra, 0x84001300 <shared_hot_helper>
+84001104: 00008067      ret
+
+84001200 <z_warm_caller>:
+84001200: 000000ef      jal     ra, 0x84001300 <shared_hot_helper>
+84001204: 000000ef      jal     ra, 0x84001500 <unlisted_hot_func_slow>
+84001208: 00008067      ret
+
+84001300 <shared_hot_helper>:
+84001300: 00008067      ret
+
+84001500 <unlisted_hot_func_slow>:
+84001500: 00008067      ret
+
+84002000 <poll_hart3_ec3l>:
+84002000: 00008067      ret
+
+84002100 <poll_hart4_erfl>:
+84002100: 00008067      ret
+"""
+        self.assertFalse(gates.is_wave9_per_hart_cold_symbol("unlisted_hot_func_slow"))
+        self.assertTrue(gates.is_wave9_per_hart_cold_symbol("v3_rxd_mseg_slow"))
+        stats, fails, union_set, _ = gates.audit_wave9_per_hart_icache("nputx0", disasm, syms)
+        self.assertEqual(fails, [])
+        self.assertIn("shared_hot_helper", union_set)
+        self.assertIn("unlisted_hot_func_slow", union_set)
+        self.assertNotIn("abort_mseg_chain", union_set)
+        # H1 warm closure: 0x100 + 0x100 + 0x200 + 0x180 = 0x580 = 1408 B
+        self.assertEqual(stats["H1"]["bytes"], 0x580)
+
+    def test_required_hot_symbols_rejects_substring_spoof(self) -> None:
+        spoof_bounds = {
+            "foo_poll_hart1_erxd_fake": (0x84001000, 0x80),
+            "poll_hart1_erxd_fake": (0x84001080, 0x80),
+            "poll_hart3_ec3l_disjoint": (0x84001100, 0x80),
+        }
+        fails = gates.audit_required_hot_symbols(
+            "nputx0",
+            spoof_bounds,
+            ["poll_hart1_erxd", "poll_hart3_ec3l"],
+            hot_start=0x84001000,
+            hot_end=0x84002000,
+        )
+        self.assertEqual(len(fails), 1)
+        self.assertIn("poll_hart1_erxd", fails[0])
+        self.assertFalse(gates.matches_hot_root("poll_hart1_erxd_fake", "poll_hart1_erxd"))
+        self.assertFalse(gates.is_cold_subgraph_symbol("cold_hart3_host_queues_evil"))
+        self.assertTrue(gates.matches_hot_root("poll_hart1_erxd_disjoint", "poll_hart1_erxd"))
+
+    def test_outer_loop_rejects_memcpy_and_memmove(self) -> None:
+        self.assertFalse(gates.is_outer_loop_allowed_callee("memcpy"))
+        self.assertFalse(gates.is_outer_loop_allowed_callee("memmove"))
+
+    def test_hart067_no_hw_mutex_gate(self) -> None:
+        syms = "\n".join([
+            "84003000 g     F .text 00000040 npu_firmware::run_hart0",
+            "84003100 g     F .text 00000040 npu_firmware::run_hart6_governance",
+            "84003200 g     F .text 00000040 npu_firmware::run_hart7_tr471",
+            "84003300 g     F .text 00000040 helper_fn",
+            "84003400 g     F .text 00000040 npu_hw_mutex_lock",
+        ])
+        clean_disasm = """
+84003000 <npu_firmware::run_hart0>:
+84003000: 000000ef      jal     ra, 0x84003300 <helper_fn>
+84003004: 00008067      ret
+
+84003100 <npu_firmware::run_hart6_governance>:
+84003100: 00008067      ret
+
+84003200 <npu_firmware::run_hart7_tr471>:
+84003200: 00008067      ret
+
+84003300 <helper_fn>:
+84003300: 00008067      ret
+
+84003400 <npu_hw_mutex_lock>:
+84003400: 00008067      ret
+"""
+        self.assertEqual(gates.audit_hart067_no_hw_mutex("nputx1", clean_disasm, syms), [])
+
+        dirty_disasm = clean_disasm.replace(
+            "84003300 <helper_fn>:\n84003300: 00008067      ret",
+            "84003300 <helper_fn>:\n84003300: 000000ef      jal     ra, 0x84003400 <npu_hw_mutex_lock>\n84003304: 00008067      ret",
+        )
+        dirty_fails = gates.audit_hart067_no_hw_mutex("nputx1", dirty_disasm, syms)
+        self.assertEqual(len(dirty_fails), 1)
+        self.assertIn("run_hart0", dirty_fails[0])
+        self.assertIn("npu_hw_mutex_lock", dirty_fails[0])
+
+    def test_sram_hot_bss_containment_and_elf_layout_meta(self) -> None:
+        # 1) __sram_hot outside [__bss_start, __bss_end] must fail
+        out_of_bss = {
+            "__bss_start": 0x3E900200,
+            "__sram_hot_start": 0x3E900100,
+            "__sram_hot_end": 0x3E902200,
+            "__bss_end": 0x3E902000,
+        }
+        fails = gates.audit_sram_hot_bounds("nputx1", out_of_bss)
+        self.assertEqual(len(fails), 2)
+
+        # 2) Build minimal synthetic ELF32 with SRAM_HOT_LAYOUT_META in .rodata
+        def build_mini_elf(meta_u32s: list[int]) -> bytes:
+            import struct as _st
+
+            rodata = _st.pack("<14I", *meta_u32s)
+            strtab = b"\x00SRAM_HOT_LAYOUT_META\x00"
+            shstrtab = b"\x00.rodata\x00.symtab\x00.strtab\x00.shstrtab\x00"
+            ro_off = 52
+            sym_off = ro_off + len(rodata)
+            symtab = _st.pack("<IIIBBH", 0, 0, 0, 0, 0, 0) + _st.pack(
+                "<IIIBBH", 1, 0x84010000, len(rodata), 0x11, 0, 1
+            )
+            str_off = sym_off + len(symtab)
+            shstr_off = str_off + len(strtab)
+            shoff = shstr_off + len(shstrtab)
+            ehdr = _st.pack(
+                "<16sHHIIIIIHHHHHH",
+                b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+                2, 243, 1, 0, 0, shoff, 0, 52, 0, 0, 40, 5, 4,
+            )
+            shdrs = b"".join([
+                _st.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                _st.pack("<IIIIIIIIII", 1, 1, 2, 0x84010000, ro_off, len(rodata), 0, 0, 4, 0),
+                _st.pack("<IIIIIIIIII", 9, 2, 0, 0, sym_off, len(symtab), 3, 1, 4, 16),
+                _st.pack("<IIIIIIIIII", 17, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),
+                _st.pack("<IIIIIIIIII", 25, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0),
+            ])
+            return ehdr + rodata + symtab + strtab + shstrtab + shdrs
+
+        sym_map = {
+            "__bss_start": 0x3E900100,
+            "__sram_hot_start": 0x3E900100,
+            "__sram_hot_end": 0x3E900300,
+            "__bss_end": 0x3E900800,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            good_elf = Path(td) / "good.elf"
+            good_meta = [512, 64, 0, 64, 64, 64, 128, 64, 192, 64, 256, 64, 320, 192]
+            good_elf.write_bytes(build_mini_elf(good_meta))
+            self.assertEqual(gates.audit_sram_hot_bounds("nputx1", sym_map, elf_path=good_elf), [])
+
+            bad_elf = Path(td) / "bad.elf"
+            # Overlap h2 (off=32 < h1_end=64) and misaligned h2 (32 % 64 != 0)
+            bad_meta = [512, 64, 0, 64, 32, 64, 128, 64, 192, 64, 256, 64, 320, 192]
+            bad_elf.write_bytes(build_mini_elf(bad_meta))
+            bad_fails = gates.audit_sram_hot_bounds("nputx1", sym_map, elf_path=bad_elf)
+            self.assertGreaterEqual(len(bad_fails), 2)
+
+            # Missing __bss_start must fail closed when auditing a real ELF
+            no_bss_start = {k: v for k, v in sym_map.items() if k != "__bss_start"}
+            miss_fails = gates.audit_sram_hot_bounds("nputx1", no_bss_start, elf_path=good_elf)
+            self.assertEqual(len(miss_fails), 1)
+            self.assertIn("__bss_start", miss_fails[0])
+
+    def test_wave9_h2_h5_per_batch_closure_hard_gate(self) -> None:
+        # H2/H5 warm closure is well under 6,144 B (0x400 = 1024 B), but
+        # `drain_host_staged_band` + its unique warm callee `pb_warm_helper` push
+        # `per_batch_bytes` to 0x1900 (6,400 B > 6,144 B budget), which MUST fail.
+        syms = "\n".join([
+            "84001000 g     F .text.hot 00000100 poll_hart1_erxd",
+            "84001100 g     F .text.hot 00000400 poll_hart2_etxf",
+            "84001500 g     F .text.hot 00000400 poll_hart5_etxf",
+            "84001900 g     F .text 00001000 drain_host_staged_band",
+            "84002900 g     F .text 00000500 pb_warm_helper",
+            "84001a00 g     F .text.hot 00000080 poll_hart3_ec3l",
+            "84001b00 g     F .text.hot 00000080 poll_hart4_erfl",
+        ])
+        disasm = """
+84001000 <poll_hart1_erxd>:
+84001000: 00008067      ret
+
+84001100 <poll_hart2_etxf>:
+84001100: 000000ef      jal     ra, 0x84001900 <drain_host_staged_band>
+84001104: 00008067      ret
+
+84001500 <poll_hart5_etxf>:
+84001500: 000000ef      jal     ra, 0x84001900 <drain_host_staged_band>
+84001504: 00008067      ret
+
+84001900 <drain_host_staged_band>:
+84001900: 000000ef      jal     ra, 0x84002900 <pb_warm_helper>
+84001904: 00008067      ret
+
+84002900 <pb_warm_helper>:
+84002900: 00008067      ret
+
+84001a00 <poll_hart3_ec3l>:
+84001a00: 00008067      ret
+
+84001b00 <poll_hart4_erfl>:
+84001b00: 00008067      ret
+"""
+        stats, fails, _, _ = gates.audit_wave9_per_hart_icache("nputx1", disasm, syms)
+        self.assertEqual(stats["H2"]["bytes"], 0x400)
+        self.assertEqual(stats["H2"]["per_batch_bytes"], 0x1900)
+        self.assertEqual(stats["H5"]["per_batch_bytes"], 0x1900)
+        pb_fails = [f for f in fails if "per-batch closure" in f]
+        self.assertEqual(len(pb_fails), 2, f"both H2 and H5 must fail per-batch gate, got {fails}")
+
+    def test_freshness_watches_symbol_order_and_abi_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            crates = ws / "crates"
+            crates.mkdir()
+            (ws / "scripts").mkdir()
+            (ws / "generated").mkdir()
+            (ws / "ci").mkdir()
+            elf = ws / "npu-firmware.elf"
+            elf.write_bytes(b"elf")
+            old_t = elf.stat().st_mtime - 10.0
+            os.utime(elf, (old_t, old_t))
+            for rel in (
+                "scripts/symbol-order.txt",
+                "generated/airoha_npu_abi_gen.h",
+                "ci/verify_c11_abi_crosscheck.c",
+            ):
+                target = ws / rel
+                target.write_text("updated\n", encoding="utf-8")
+                fails = gates.check_elf_freshness(elf, crates)
+                self.assertEqual(len(fails), 1, f"{rel} must trigger staleness")
+                self.assertIn(rel, fails[0])
+                target.unlink()
+
+
+    def test_wave9_pass2_scans_cold_subgraphs_for_memset_and_outlined(self) -> None:
+        syms = "\n".join([
+            "84001000 g     F .text.hot 00000100 poll_hart1_erxd",
+            "84001100 g     F .text.hot 00000100 poll_hart2_etxf",
+            "84001200 g     F .text.hot 00000100 poll_hart3_ec3l",
+            "84001300 g     F .text.hot 00000100 poll_hart4_erfl",
+            "84002000 g     F .text 00000100 cold_hart3_host_queues",
+            "84002100 g     F .text 00000100 cold_hart4_pg_rings",
+            "84002200 g     F .text 00000040 memset",
+            "84002240 g     F .text 00000040 OUTLINED_FUNCTION_0",
+        ])
+        disasm = """
+84001000 <poll_hart1_erxd>:
+84001000: 00008067      ret
+
+84001100 <poll_hart2_etxf>:
+84001100: 00008067      ret
+
+84001200 <poll_hart3_ec3l>:
+84001200: 000000ef      jal     ra, 0x84002000 <cold_hart3_host_queues>
+84001204: 00008067      ret
+
+84001300 <poll_hart4_erfl>:
+84001300: 000000ef      jal     ra, 0x84002100 <cold_hart4_pg_rings>
+84001304: 00008067      ret
+
+84002000 <cold_hart3_host_queues>:
+84002000: 000000ef      jal     ra, 0x84002200 <memset>
+84002004: 00008067      ret
+
+84002100 <cold_hart4_pg_rings>:
+84002100: 000000ef      jal     ra, 0x84002240 <OUTLINED_FUNCTION_0>
+84002104: 00008067      ret
+
+84002200 <memset>:
+84002200: 00008067      ret
+
+84002240 <OUTLINED_FUNCTION_0>:
+84002240: 00008067      ret
+"""
+        _, fails, _, _ = gates.audit_wave9_per_hart_icache("nputx1", disasm, syms)
+        self.assertTrue(
+            any("H3_hot" in f and "hot path calls <memset>" in f for f in fails),
+            f"cold_hart3_host_queues -> memset must fail Pass 2, got {fails}",
+        )
+        self.assertTrue(
+            any("H4_hot" in f and "OUTLINED_FUNCTION" in f for f in fails),
+            f"cold_hart4_pg_rings -> OUTLINED_FUNCTION_0 must fail Pass 2, got {fails}",
+        )
+
+    def test_wave9_h2_h5_per_batch_unpruned_and_derive_frame_tok_in_hot(self) -> None:
+        syms = "\n".join([
+            "84001000 g     F .text.hot 00000100 poll_hart1_erxd",
+            "84001100 g     F .text.hot 00000400 poll_hart2_etxf",
+            "84001500 g     F .text.hot 00000100 derive_frame_tok_slow",
+            "84001600 g     F .text 00000200 drain_host_staged_band",
+            "84001800 g     F .text 00000d00 tx_ring_push_host_txd_ch",
+            "84002500 g     F .text 00000900 dma_copy",
+            "84001a00 g     F .text.hot 00000100 poll_hart3_ec3l",
+            "84001b00 g     F .text.hot 00000100 poll_hart4_erfl",
+            "84001c00 g     F .text.hot 00000400 poll_hart5_etxf",
+        ])
+        disasm = """
+84001000 <poll_hart1_erxd>:
+84001000: 00008067      ret
+
+84001100 <poll_hart2_etxf>:
+84001100: 000000ef      jal     ra, 0x84001500 <derive_frame_tok_slow>
+84001104: 000000ef      jal     ra, 0x84001600 <drain_host_staged_band>
+84001108: 00008067      ret
+
+84001500 <derive_frame_tok_slow>:
+84001500: 00008067      ret
+
+84001600 <drain_host_staged_band>:
+84001600: 000000ef      jal     ra, 0x84001800 <tx_ring_push_host_txd_ch>
+84001604: 00008067      ret
+
+84001800 <tx_ring_push_host_txd_ch>:
+84001800: 000000ef      jal     ra, 0x84002500 <dma_copy>
+84001804: 00008067      ret
+
+84002500 <dma_copy>:
+84002500: 00008067      ret
+
+84001a00 <poll_hart3_ec3l>:
+84001a00: 00008067      ret
+
+84001b00 <poll_hart4_erfl>:
+84001b00: 00008067      ret
+
+84001c00 <poll_hart5_etxf>:
+84001c00: 000000ef      jal     ra, 0x84001500 <derive_frame_tok_slow>
+84001c04: 000000ef      jal     ra, 0x84001600 <drain_host_staged_band>
+84001c08: 00008067      ret
+"""
+        stats, fails, _, _ = gates.audit_wave9_per_hart_icache("nputx1", disasm, syms)
+        # tdma_fast_closure MUST include derive_frame_tok_slow (0x400 + 0x100 = 0x500)
+        self.assertEqual(stats["H2"]["bytes"], 0x500)
+        # full_per_batch_closure MUST include drain_host_staged_band + tx_ring_push_host_txd_ch + dma_copy
+        # 0x500 + 0x200 + 0xd00 + 0x900 = 0x1d00 = 7424 B > 6144 B budget
+        self.assertEqual(stats["H2"]["per_batch_bytes"], 0x1D00)
+        pb_fails = [f for f in fails if "per-batch closure" in f]
+        self.assertEqual(len(pb_fails), 2, f"unpruned per-batch closure must fail for H2 and H5, got {fails}")
+
+    def test_wave9_outer_loop_anti_escape_catches_hart5_and_missing_root(self) -> None:
+        syms, disasm = self._clean_wave9_syms_and_disasm()
+        # Clean fixture with all 5 outer loops must pass
+        self.assertEqual(gates.audit_outer_loop_anti_escape("nputx1", disasm, syms), [])
+
+        # Inject unlisted callee into run_hart5_etxf1 -> must fail
+        evil_disasm = disasm.replace(
+            "8400a504: 00008067      ret",
+            "8400a504: 000000ef      jal     ra, 0x84020000 <evil_escape_fn>\n8400a508: 00008067      ret",
+        )
+        fails = gates.audit_outer_loop_anti_escape("nputx1", evil_disasm, syms)
+        self.assertTrue(
+            any("run_hart5_etxf1" in f and "evil_escape_fn" in f for f in fails),
+            f"run_hart5_etxf1 -> evil_escape_fn must fail anti-escape gate, got {fails}",
+        )
+
+        # Omit run_hart5_etxf1 -> missing required outer loop root must fail
+        missing_disasm = disasm.split("8400a500 <run_hart5_etxf1>:")[0]
+        missing_fails = gates.audit_outer_loop_anti_escape("nputx1", missing_disasm, syms)
+        self.assertTrue(
+            any("missing required outer loop root `run_hart5_etxf1`" in f for f in missing_fails),
+            f"missing run_hart5_etxf1 must fail, got {missing_fails}",
+        )
+
+    def test_wave9_h2_per_batch_counts_check_enqueue_ecn_slow_and_enforces_6144(self) -> None:
+        syms = "\n".join([
+            "84001000 g     F .text.hot 00000100 poll_hart1_erxd",
+            "84001100 g     F .text.hot 00000c00 poll_hart2_etxf",
+            "84001d00 g     F .text     00000600 check_enqueue_ecn_slow",
+            "84002300 g     F .text     00000700 parse_ip_and_ecn",
+            "84002a00 g     F .text     00000400 remark_dscp_from_wdma_qos",
+            "84001a00 g     F .text.hot 00000100 poll_hart3_ec3l",
+            "84001b00 g     F .text.hot 00000100 poll_hart4_erfl",
+            "84001c00 g     F .text.hot 00000100 poll_hart5_etxf",
+        ])
+        disasm = """
+84001000 <poll_hart1_erxd>:
+84001000: 00008067      ret
+
+84001100 <poll_hart2_etxf>:
+84001100: 000000ef      jal     ra, 0x84001d00 <check_enqueue_ecn_slow>
+84001104: 000000ef      jal     ra, 0x84002a00 <remark_dscp_from_wdma_qos>
+84001108: 00008067      ret
+
+84001d00 <check_enqueue_ecn_slow>:
+84001d00: 000000ef      jal     ra, 0x84002300 <parse_ip_and_ecn>
+84001d04: 00008067      ret
+
+84002300 <parse_ip_and_ecn>:
+84002300: 00008067      ret
+
+84002a00 <remark_dscp_from_wdma_qos>:
+84002a00: 00008067      ret
+
+84001a00 <poll_hart3_ec3l>:
+84001a00: 00008067      ret
+
+84001b00 <poll_hart4_erfl>:
+84001b00: 00008067      ret
+
+84001c00 <poll_hart5_etxf>:
+84001c00: 00008067      ret
+"""
+        stats, fails, _, _ = gates.audit_wave9_per_hart_icache("nputx1", disasm, syms)
+        # warm = 0xc00 (3072 B)
+        self.assertEqual(stats["H2"]["bytes"], 0xC00)
+        # per_batch MUST include check_enqueue_ecn_slow (0x600) + parse_ip_and_ecn (0x700) = 0x1900 (6400 B > 6144 B)
+        self.assertEqual(stats["H2"]["per_batch_bytes"], 0x1900)
+        # full_reachable MUST include remark_dscp_from_wdma_qos (0x400) too = 0x1d00 (7424 B <= 8192 B)
+        self.assertEqual(stats["H2"]["full_reachable_bytes"], 0x1D00)
+        self.assertTrue(
+            any("H2 per-batch closure 6400 B > 6144 B" in f for f in fails),
+            f"check_enqueue_ecn_slow pushing per_batch > 6144 B must fail, got {fails}",
+        )
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,618 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: round-1 audit fixes for PPE/QDMA/HTB/PSE/XSK
+Origin: local, xr1710g round1
+
+Fix issues found in the M1-M4 full audit:
+- HTB offload: accept leaves under a parent class (sch_htb passes the
+  parent minor, not TC_HTB_CLASSID_ROOT, for non-root leaves).
+- PSE CDM4 reservation: program fixed q4..9 weights before clamping q0..1
+  against the shared-pool headroom so all CDM4 reservations are counted;
+  guard PSE threshold subtraction against u32 underflow.
+- XSK: return AF_XDP completions for in-flight TX entries recycled on
+  unbind timeout; do not touch TX descriptors while TX DMA is still
+  running; recover a halted RX queue on a fresh bind.
+- PPE: enable the DS-Lite parser bit alongside 6RD; restore full tuple
+  validation in flow_entry_update(); invalidate the old slot via
+  invalidate_entry() and abort the rebind on failure; reject Generic
+  Netlink commands during NPU recovery; use READ_ONCE() in the tuning
+  setter; skip tunnel guardrail on bridge entries; continue port-flow
+  invalidation after a removal error.
+- PPE UNBIND hint: key hints by the software bucket index (matching
+  flow_commit_entry), clear stale hints on tuple mismatch, and expose
+  hint_hit/hint_stale/hint_miss/hint_collision debugfs counters.
+- PPE TOS/ECN: the PPE rewrites the full IP TOS byte from AIROHA_FOE_IB2_DSCP.
+  The flowtable HW offload key now carries the observed ECN next to the
+  DSCP (996-07); derive dsfield from key->tos as DSCP|ECN so bound packets
+  keep their ECN bits (observed on silicon: 0xbb was rewritten to 0xb8).
+- Genl reweight: return a per-request matched bitmap
+  (AIROHA_PPE_ATTR_MATCHED) so the userspace controller can send one
+  batched request per tick and still attribute applied/missed per flow.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -280,6 +280,7 @@
+ 	struct xsk_buff_pool *xsk_pool;
+ 	struct net_device *xsk_netdev;
+ 	bool xsk_halted;
++	bool xsk_recovering;
+ 	bool xdp_redirect;
+ 
+ 	struct list_head tx_list;
+@@ -821,6 +822,10 @@
+ 	atomic64_t reweight_err;
+ 	atomic64_t migrate_host_ok;
+ 	atomic64_t migrate_host_skipped;
++	atomic64_t hint_hit;
++	atomic64_t hint_stale;
++	atomic64_t hint_miss;
++	atomic64_t hint_collision;
+ 
+ 	struct dentry *debugfs_dir;
+ 	struct dentry *fe_debugfs_dir;
+@@ -1100,6 +1105,7 @@
+ 	AIROHA_PPE_ATTR_STATS,
+ 	AIROHA_PPE_ATTR_APPLIED,
+ 	AIROHA_PPE_ATTR_MISSED,
++	AIROHA_PPE_ATTR_MATCHED,
+ 	__AIROHA_PPE_ATTR_MAX,
+ };
+ #define AIROHA_PPE_ATTR_MAX		(__AIROHA_PPE_ATTR_MAX - 1)
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -509,14 +509,14 @@
+ 	airoha_fe_rmw(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK,
+ 		      FIELD_PREP(PSE_ALLRSV_MASK, all_rsv));
+ 
+-	/* modify hthd */
++	/* modify hthd (guard against u32 underflow on misconfigured reserve) */
+ 	fq_limit = airoha_fe_get(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK);
+-	tmp = fq_limit - all_rsv - 0x20;
++	tmp = fq_limit > all_rsv + 0x20 ? fq_limit - all_rsv - 0x20 : 0;
+ 	airoha_fe_rmw(eth, REG_PSE_SHARE_USED_THD,
+ 		      PSE_SHARE_USED_HTHD_MASK,
+ 		      FIELD_PREP(PSE_SHARE_USED_HTHD_MASK, tmp));
+ 
+-	tmp = fq_limit - all_rsv - 0x100;
++	tmp = fq_limit > all_rsv + 0x100 ? fq_limit - all_rsv - 0x100 : 0;
+ 	airoha_fe_rmw(eth, REG_PSE_SHARE_USED_THD,
+ 		      PSE_SHARE_USED_MTHD_MASK,
+ 		      FIELD_PREP(PSE_SHARE_USED_MTHD_MASK, tmp));
+@@ -667,9 +667,13 @@
+ 	 */
+ 	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM3]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM3, q, 0);
+-	/* CDM4: q0..1 carry 10G QDMA1 traffic; honor pse_cdm4_rsv_pages
+-	 * capped against remaining PSE shared-pool headroom.
++	/* CDM4: q4..9 fixed weight first, then q0..1 (10G QDMA1 traffic)
++	 * capped against remaining PSE shared-pool headroom so every CDM4
++	 * reservation is accounted for before clamping.
+ 	 */
++	for (q = 4; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
++		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
++					 pse_port_weight[FE_PSE_PORT_CDM4]);
+ 	{
+ 		u32 fq_limit = airoha_fe_get(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK);
+ 		u32 all_rsv = airoha_fe_get_pse_all_rsv(eth);
+@@ -677,7 +681,7 @@
+ 		u32 target = clamp_t(u32, pse_cdm4_rsv_pages,
+ 				     PSE_QUEUE_RSV_PAGES, 256);
+ 
+-		for (q = 0; q < 2; q++)
++		for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
+ 			orig_sum += airoha_fe_get_pse_queue_rsv_pages(eth,
+ 								      FE_PSE_PORT_CDM4,
+ 								      q);
+@@ -692,9 +696,6 @@
+ 			airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+ 						 weight);
+ 	}
+-	for (q = 4; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
+-		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+-					 pse_port_weight[FE_PSE_PORT_CDM4]);
+ 	if (airoha_ppe_is_enabled(eth, 1)) {
+ 		/* PPE2 */
+ 		for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_PPE2]; q++) {
+@@ -5247,6 +5248,8 @@
+ 	"qdma_ch3_fwd_tx_pkts",
+ 	"qdma_tx_queued",
+ 	"qdma_rx0_queued",
++	"lro_enabled",
++	"lro_ring_count",
+ };
+ 
+ static int airoha_ethtool_get_sset_count(struct net_device *netdev, int sset)
+@@ -5338,6 +5341,16 @@
+ 		tx_queued += max(READ_ONCE(qdma->q_tx[i].queued), 0);
+ 	data[idx++] = tx_queued;
+ 	data[idx++] = max(READ_ONCE(qdma->q_rx[0].queued), 0);
++	{
++		int lro_rings = 0, lro_id = qdma - &eth->qdma[0];
++
++		for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++)
++			if (qdma->q_rx[i].ndesc &&
++			    airoha_qdma_is_lro_qid(qdma, i))
++				lro_rings++;
++		data[idx++] = airoha_fe_lro_is_enabled(eth, lro_id) ? 1 : 0;
++		data[idx++] = lro_rings;
++	}
+ 
+ 	WARN_ON_ONCE(idx != ARRAY_SIZE(airoha_ethtool_stats_keys));
+ }
+@@ -5823,8 +5836,21 @@
+ 	u8 channel;
+ 	int err;
+ 
+-	if (opt->command != TC_HTB_NODE_MODIFY &&
+-	    opt->parent_classid != TC_HTB_CLASSID_ROOT) {
++	/* sch_htb passes the parent class minor (not TC_HTB_CLASSID_ROOT)
++	 * for leaves below a class (e.g. `parent 1:1 classid 1:10`), so
++	 * accept any valid class minor for LEAF_ALLOC_QUEUE while keeping
++	 * the strict root check for the other commands.
++	 */
++	if (opt->command == TC_HTB_NODE_MODIFY) {
++		/* NODE_MODIFY carries no parent_classid; validated below. */
++	} else if (opt->command == TC_HTB_LEAF_ALLOC_QUEUE) {
++		if (opt->parent_classid != TC_HTB_CLASSID_ROOT &&
++		    (!opt->parent_classid ||
++		     opt->parent_classid > AIROHA_NUM_QOS_CHANNELS)) {
++			NL_SET_ERR_MSG_MOD(opt->extack, "invalid parent classid");
++			return -EINVAL;
++		}
++	} else if (opt->parent_classid != TC_HTB_CLASSID_ROOT) {
+ 		NL_SET_ERR_MSG_MOD(opt->extack, "invalid parent classid");
+ 		return -EINVAL;
+ 	}
+@@ -6586,6 +6612,10 @@
+ 			if (txq->queued)
+ 				txq->queued--;
+ 			list_add_tail(&te->list, &txq->tx_list);
++			/* Retired in-flight entry: return its completion to the
++			 * AF_XDP CQ so userspace TX ring slots are not leaked.
++			 */
++			xsk_tx_completed(old_pool, 1);
+ 		}
+ 	}
+ 	spin_unlock_bh(&txq->lock);
+@@ -6649,8 +6679,45 @@
+ 		return -EINVAL;
+ 
+ 	q = &qdma->q_rx[queue_id];
+-	if (READ_ONCE(q->xsk_halted))
+-		return pool ? -EIO : 0;
++	if (READ_ONCE(q->xsk_halted)) {
++		if (!pool)
++			return 0;
++		/* Recover a halted queue on a fresh bind: rx_isolate() cleared
++		 * the HW ring size/base and left NAPI disabled. Reset software
++		 * queue state and restore the HW ring programming; the normal
++		 * bind path below re-registers xdp_rxq and refills the ring.
++		 */
++		int qid = q - &qdma->q_rx[0];
++		int thr;
++
++		dev_kfree_skb(q->skb);
++		q->skb = NULL;
++		q->head = 0;
++		q->tail = 0;
++		q->queued = 0;
++		q->rx_drop_chain = false;
++		q->rx_frame_descs = 0;
++		for (i = 0; i < q->ndesc; i++) {
++			struct airoha_queue_entry *e = &q->entry[i];
++
++			e->buf = NULL;
++			e->skb = NULL;
++			e->xsk_buff = NULL;
++			e->xsk_pool = NULL;
++			e->dma_type = AIROHA_DMA_UNMAPPED;
++		}
++		airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), q->desc_dma);
++		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid),
++				RX_RING_SIZE_MASK,
++				FIELD_PREP(RX_RING_SIZE_MASK, q->ndesc));
++		thr = clamp(q->ndesc >> 3, 1, 32);
++		airoha_qdma_rmw(qdma, REG_RX_RING_SIZE(qid), RX_RING_THR_MASK,
++				FIELD_PREP(RX_RING_THR_MASK, thr));
++		if (xdp_rxq_info_is_reg(&q->xdp_rxq))
++			xdp_rxq_info_unreg(&q->xdp_rxq);
++		q->xsk_recovering = true;
++		WRITE_ONCE(q->xsk_halted, false);
++	}
+ 
+ 	if (!q->ndesc || airoha_qdma_is_lro_queue(q) || q->rx_coherent)
+ 		return -EOPNOTSUPP;
+@@ -6686,7 +6753,10 @@
+ 			return err;
+ 	}
+ 
+-	napi_disable(&q->napi);
++	if (q->xsk_recovering)
++		q->xsk_recovering = false;
++	else
++		napi_disable(&q->napi);
+ 
+ 	/* Drain in-flight XSK TX descriptors before unmapping the old pool.
+ 	 * This runs while RX DMA still owns the RX buffers, so a timeout can
+@@ -6857,8 +6927,12 @@
+ 			netdev_err(netdev,
+ 				   "xsk queue %u: unbind RX DMA stop timed out (%d); isolating queue and restoring QDMA\n",
+ 				   queue_id, err);
++			/* TX DMA may still be running here (tx_dma_stopped is
++			 * false): only recycle TX entries if the engine was
++			 * already quiesced; otherwise quarantine them.
++			 */
+ 			airoha_qdma_xsk_tx_isolate(q, q->xsk_pool, queue_id,
+-						   true);
++						   tx_dma_stopped);
+ 			airoha_qdma_xsk_rx_isolate(netdev, qdma, q, queue_id);
+ 			airoha_qdma_rx_dma_start(qdma);
+ 			if (tx_dma_stopped)
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -312,6 +312,12 @@
+ 
+ static struct airoha_ppe *airoha_ppe_genl_inst;
+ 
++static bool airoha_ppe_genl_unavailable(const struct airoha_ppe *ppe)
++{
++	return !ppe || READ_ONCE(ppe->deinit) || READ_ONCE(ppe->recovering) ||
++	       READ_ONCE(ppe->npu_failed) || !rcu_access_pointer(ppe->eth->npu);
++}
++
+ static unsigned int ppe_bind_rate = 5;
+ static unsigned int ppe_bnd_age_tcp = 60;
+ static unsigned int ppe_bnd_age_udp = 60;
+@@ -378,8 +384,10 @@
+ 	mutex_lock(&flow_offload_mutex);
+ 	WRITE_ONCE(*(unsigned int *)kp->arg, v);
+ 	ppe = airoha_ppe_genl_inst;
+-	if (ppe && !ppe->deinit && !ppe->recovering && !ppe->npu_failed &&
+-	    rcu_access_pointer(ppe->eth->npu))
++	if (ppe && !READ_ONCE(ppe->deinit) && !READ_ONCE(ppe->recovering) &&
++	    !READ_ONCE(ppe->npu_failed) &&
++	    rcu_dereference_protected(ppe->eth->npu,
++				      lockdep_is_held(&flow_offload_mutex)))
+ 		apply(ppe, v);
+ 	mutex_unlock(&flow_offload_mutex);
+ 
+@@ -503,7 +511,8 @@
+ 
+ 		airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
+ 		airoha_fe_set(eth, REG_PPE_PPE_FLOW_CFG(i),
+-			      PPE_FLOW_CFG_IP6_6RD_MASK);
++			      PPE_FLOW_CFG_IP6_6RD_MASK |
++			      PPE_FLOW_CFG_IP4_DSLITE_MASK);
+ 	}
+ 
+ 	spin_lock_bh(&ppe_lock);
+@@ -743,6 +752,12 @@
+ 					      &info)) {
+ 			if (has_prio && !TC_H_MAJ(prio))
+ 				priority = prio % AIROHA_NUM_QOS_QUEUES;
++			/* dsfield carries DSCP | observed ECN (see the
++			 * FLOW_DISSECTOR_KEY_IP handling in
++			 * airoha_ppe_flow_offload_replace): the PPE rewrites the
++			 * full TOS byte from AIROHA_FOE_IB2_DSCP, so the ECN
++			 * bits must be part of this field.
++			 */
+ 			val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, info.idx) |
+ 			       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
+ 					  FE_PSE_PORT_CDM4) |
+@@ -2235,14 +2250,15 @@
+ 			if (old_hwe &&
+ 			    !((old_hwe->ib1 ^ e->data.ib1) &
+ 			      AIROHA_FOE_IB1_BIND_PACKET_TYPE) &&
+-			    airoha_ppe_foe_compare_entry(e, old_hwe)) {
+-				struct airoha_foe_entry inv = e->data;
+-
+-				inv.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+-				inv.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+-						      AIROHA_FOE_STATE_INVALID);
+-				airoha_ppe_foe_commit_entry(ppe, &inv, e->hash,
+-							    false);
++			    airoha_ppe_foe_compare_entry(e, old_hwe) &&
++			    airoha_ppe_foe_invalidate_entry(ppe, old_hwe,
++							    e->hash)) {
++				/* Could not retire the old slot: abort the
++				 * rebind so no live BIND entry is orphaned.
++				 */
++				err = -EIO;
++				commit_done = true;
++				break;
+ 			}
+ 		}
+ 
+@@ -2264,10 +2280,13 @@
+ 	}
+ 
+ 	if (commit_done) {
++		u32 sw_index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
++
+ 		if (ppe->foe_unb_hint &&
+-		    hash < AIROHA_PPE_HINT_HASH_MASK &&
+-		    (ppe->foe_unb_hint[index] & AIROHA_PPE_HINT_HASH_MASK) == hash)
+-			ppe->foe_unb_hint[index] = AIROHA_PPE_HINT_NONE;
++		    sw_index < airoha_ppe_get_total_num_entries(ppe) &&
++		    (ppe->foe_unb_hint[sw_index] &
++		     AIROHA_PPE_HINT_HASH_MASK) == hash)
++			ppe->foe_unb_hint[sw_index] = AIROHA_PPE_HINT_NONE;
+ 		goto unlock;
+ 	}
+ 
+@@ -2283,11 +2302,26 @@
+ 	 * waiting out the 100 ms foe_check_time lockout window.
+ 	 */
+ 	if (!commit_done && ppe->foe_unb_hint &&
+-	    hash < AIROHA_PPE_HINT_HASH_MASK &&
++	    hash < airoha_ppe_get_total_num_entries(ppe) &&
+ 	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) ==
+-		    AIROHA_FOE_STATE_UNBIND)
+-		ppe->foe_unb_hint[index] = hash |
+-			(rx_wlan ? AIROHA_PPE_HINT_RX_WLAN : 0);
++		    AIROHA_FOE_STATE_UNBIND) {
++		/* Key the hint by the software bucket index (the same index
++		 * flow_commit_entry() derives from e->data), never by the raw
++		 * RXD4 hardware slot.  Slot indexes can alias another flow's
++		 * software bucket and pollute it.
++		 */
++		u32 sw_index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
++		u16 prev;
++
++		if (sw_index < airoha_ppe_get_total_num_entries(ppe)) {
++			prev = ppe->foe_unb_hint[sw_index];
++			if (prev != AIROHA_PPE_HINT_NONE &&
++			    (prev & AIROHA_PPE_HINT_HASH_MASK) != hash)
++				atomic64_inc(&ppe->hint_collision);
++			ppe->foe_unb_hint[sw_index] = hash |
++				(rx_wlan ? AIROHA_PPE_HINT_RX_WLAN : 0);
++		}
++	}
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -2416,7 +2450,9 @@
+ 	} else if (!e->soe_flow.sa && ppe->foe_unb_hint) {
+ 		u16 hint = ppe->foe_unb_hint[hash];
+ 
+-		if (hint != AIROHA_PPE_HINT_NONE) {
++		if (hint == AIROHA_PPE_HINT_NONE) {
++			atomic64_inc(&ppe->hint_miss);
++		} else {
+ 			u32 hint_hash = hint & AIROHA_PPE_HINT_HASH_MASK;
+ 			bool rx_wlan = !!(hint & AIROHA_PPE_HINT_RX_WLAN);
+ 			struct airoha_foe_entry *hwe;
+@@ -2426,6 +2462,7 @@
+ 			    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) !=
+ 				    AIROHA_FOE_STATE_UNBIND) {
+ 				ppe->foe_unb_hint[hash] = AIROHA_PPE_HINT_NONE;
++				atomic64_inc(&ppe->hint_stale);
+ 			} else if (!((hwe->ib1 ^ e->data.ib1) &
+ 				     AIROHA_FOE_IB1_BIND_PACKET_TYPE) &&
+ 				   airoha_ppe_foe_compare_entry(e, hwe)) {
+@@ -2435,9 +2472,17 @@
+ 				 */
+ 				if (!airoha_ppe_foe_commit_entry(ppe, &e->data,
+ 								 hint_hash,
+-								 rx_wlan))
++								 rx_wlan)) {
+ 					airoha_ppe_foe_claim_entry(ppe, e,
+ 								   hint_hash);
++					atomic64_inc(&ppe->hint_hit);
++				} else {
++					atomic64_inc(&ppe->hint_stale);
++				}
++			} else {
++				/* Tuple no longer matches: drop the stale hint. */
++				ppe->foe_unb_hint[hash] = AIROHA_PPE_HINT_NONE;
++				atomic64_inc(&ppe->hint_stale);
+ 			}
+ 		}
+ 	}
+@@ -2672,7 +2717,7 @@
+ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+ 					     struct airoha_flow_table_entry *e)
+ {
+-	u32 ib1, state;
++	struct airoha_foe_entry *hwe_p, hwe;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+@@ -2686,18 +2731,22 @@
+ 	if (!list_empty(&e->soe_bind_node))
+ 		goto unlock;
+ 
+-	if (airoha_ppe_foe_get_ib1_locked(ppe, e->hash, &ib1))
++	/* Restore full payload validation: a HW slot may have been reused by
++	 * another 5-tuple while this SW entry still points at it.
++	 */
++	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++	if (!hwe_p)
+ 		goto unlock;
+ 
+-	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
+-	if (state != AIROHA_FOE_STATE_BIND ||
+-	    ((ib1 ^ e->data.ib1) &
+-	     (AIROHA_FOE_IB1_BIND_PACKET_TYPE | AIROHA_FOE_IB1_BIND_UDP))) {
++	memcpy(&hwe, hwe_p, sizeof(hwe));
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) !=
++		    AIROHA_FOE_STATE_BIND ||
++	    !airoha_ppe_foe_compare_entry(e, &hwe)) {
+ 		e->hash = 0xffff;
+ 		goto unlock;
+ 	}
+ 
+-	e->data.ib1 = ib1;
++	e->data.ib1 = hwe.ib1;
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -2895,7 +2944,12 @@
+ 		struct flow_match_ip match;
+ 
+ 		flow_rule_match_ip(rule, &match);
+-		dsfield = match.key->tos & match.mask->tos;
++		/* The match key/mask only constrain the DSCP bits for flowtable
++		 * offload; the key also carries the observed ECN bits so that the
++		 * PPE TOS rewrite (from AIROHA_FOE_IB2_DSCP) preserves ECN.
++		 */
++		dsfield = (match.key->tos & match.mask->tos) |
++			  (match.key->tos & INET_ECN_MASK & ~match.mask->tos);
+ 	}
+ 
+ 	switch (addr_type) {
+@@ -3462,8 +3516,14 @@
+ 		if (!found)
+ 			return;
+ 
+-		if (airoha_ppe_flow_offload_remove(eth, e))
+-			return;
++		if (airoha_ppe_flow_offload_remove(eth, e)) {
++			dev_warn_ratelimited(eth->dev,
++					     "PPE invalidate: failed to remove flow on gdm%u\n",
++					     gdm_id);
++			/* Keep scanning: do not leave later flows stale. */
++			cond_resched();
++			continue;
++		}
+ 		cond_resched();
+ 	}
+ }
+@@ -4064,10 +4124,15 @@
+ 	struct airoha_foe_mac_info_common *l2;
+ 	u32 *data, *ib2, pse_port;
+ 
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++
+ 	airoha_foe_entry_fields(hwe, &data, &ib2, &l2);
+ 
+-	/* Guardrail 1: never modify SOE or tunnel entries. */
+-	if (*data & AIROHA_FOE_TUNNEL)
++	/* Guardrail 1: never modify SOE or tunnel entries.  Bridge entries
++	 * reuse `data` for the bridge payload, where the tunnel bit has no
++	 * meaning; check it only for routed/tunnelled L3 entries.
++	 */
++	if (type != PPE_PKT_TYPE_BRIDGE && (*data & AIROHA_FOE_TUNNEL))
+ 		return -EACCES;
+ 
+ 	pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2);
+@@ -4112,7 +4177,9 @@
+ 	}
+ 
+ 	/* Guardrail 4: IB2_DSCP rewrite is strictly opt-in and preserves
+-	 * the low 2-bit ECN field.
++	 * the low 2-bit ECN field.  The PPE writes the full TOS byte from
++	 * IB2_DSCP; the ECN bits stored here (originally the flow's observed
++	 * ECN) are preserved so the wire ECN is not cleared.
+ 	 */
+ 	if (set_dscp) {
+ 		u8 old_dsfield = FIELD_GET(AIROHA_FOE_IB2_DSCP, *ib2);
+@@ -4208,12 +4275,14 @@
+ 		NLA_POLICY_EXACT_LEN(sizeof(struct airoha_ppe_reweight_stats)),
+ 	[AIROHA_PPE_ATTR_APPLIED] = { .type = NLA_U32 },
+ 	[AIROHA_PPE_ATTR_MISSED] = { .type = NLA_U32 },
++	[AIROHA_PPE_ATTR_MATCHED] = { .type = NLA_U32 },
+ };
+ 
+ static struct genl_family airoha_ppe_genl_family;
+ 
+-static int airoha_ppe_genl_reply_counts(struct genl_info *info, u8 cmd,
+-					u32 applied, u32 missed)
++static int airoha_ppe_genl_reply_counts_mask(struct genl_info *info, u8 cmd,
++					     u32 applied, u32 missed,
++					     u32 matched_mask)
+ {
+ 	struct sk_buff *msg;
+ 	void *hdr;
+@@ -4229,7 +4298,8 @@
+ 	}
+ 
+ 	if (nla_put_u32(msg, AIROHA_PPE_ATTR_APPLIED, applied) ||
+-	    nla_put_u32(msg, AIROHA_PPE_ATTR_MISSED, missed)) {
++	    nla_put_u32(msg, AIROHA_PPE_ATTR_MISSED, missed) ||
++	    nla_put_u32(msg, AIROHA_PPE_ATTR_MATCHED, matched_mask)) {
+ 		nlmsg_free(msg);
+ 		return -EMSGSIZE;
+ 	}
+@@ -4238,6 +4308,12 @@
+ 	return genlmsg_reply(msg, info);
+ }
+ 
++static int airoha_ppe_genl_reply_counts(struct genl_info *info, u8 cmd,
++					u32 applied, u32 missed)
++{
++	return airoha_ppe_genl_reply_counts_mask(info, cmd, applied, missed, 0);
++}
++
+ static int airoha_ppe_genl_validate_reweight(const struct airoha_ppe_reweight_req *req)
+ {
+ 	const u16 valid_flags = AIROHA_PPE_RW_F_BIDIR |
+@@ -4310,7 +4386,7 @@
+ 	struct rhashtable_iter iter;
+ 	struct airoha_ppe *ppe;
+ 	struct nlattr *attr;
+-	u32 applied = 0, missed = 0;
++	u32 applied = 0, missed = 0, matched_mask = 0;
+ 	int rem, nreqs = 0, i, err = 0;
+ 	unsigned int visited = 0;
+ 
+@@ -4365,7 +4441,7 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 	ppe = airoha_ppe_genl_inst;
+-	if (!ppe || ppe->deinit) {
++	if (airoha_ppe_genl_unavailable(ppe)) {
+ 		mutex_unlock(&flow_offload_mutex);
+ 		err = -ENODEV;
+ 		goto out_free;
+@@ -4408,12 +4484,16 @@
+ 		if (!matched[i]) {
+ 			atomic64_inc(&ppe->reweight_miss);
+ 			missed++;
++		} else if (i < 32) {
++			matched_mask |= 1U << i;
+ 		}
+ 	}
+ 	mutex_unlock(&flow_offload_mutex);
+ 
+-	err = airoha_ppe_genl_reply_counts(info, AIROHA_PPE_CMD_REWEIGHT_BATCH,
+-					   applied, missed);
++	err = airoha_ppe_genl_reply_counts_mask(info,
++						AIROHA_PPE_CMD_REWEIGHT_BATCH,
++						applied, missed,
++						matched_mask);
+ out_free:
+ 	kfree(reqs);
+ 	return err;
+@@ -4486,7 +4566,7 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 	ppe = airoha_ppe_genl_inst;
+-	if (!ppe || ppe->deinit) {
++	if (airoha_ppe_genl_unavailable(ppe)) {
+ 		mutex_unlock(&flow_offload_mutex);
+ 		return -ENODEV;
+ 	}
+@@ -4550,7 +4630,7 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 	ppe = airoha_ppe_genl_inst;
+-	if (!ppe || ppe->deinit) {
++	if (airoha_ppe_genl_unavailable(ppe)) {
+ 		mutex_unlock(&flow_offload_mutex);
+ 		return -ENODEV;
+ 	}
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -236,6 +236,10 @@
+ 	seq_printf(m, "reweight_err: %lld\n", (long long)atomic64_read(&ppe->reweight_err));
+ 	seq_printf(m, "migrate_host_ok: %lld\n", (long long)atomic64_read(&ppe->migrate_host_ok));
+ 	seq_printf(m, "migrate_host_skipped: %lld\n", (long long)atomic64_read(&ppe->migrate_host_skipped));
++	seq_printf(m, "hint_hit: %lld\n", (long long)atomic64_read(&ppe->hint_hit));
++	seq_printf(m, "hint_stale: %lld\n", (long long)atomic64_read(&ppe->hint_stale));
++	seq_printf(m, "hint_miss: %lld\n", (long long)atomic64_read(&ppe->hint_miss));
++	seq_printf(m, "hint_collision: %lld\n", (long long)atomic64_read(&ppe->hint_collision));
+ 
+ 	return 0;
+ }

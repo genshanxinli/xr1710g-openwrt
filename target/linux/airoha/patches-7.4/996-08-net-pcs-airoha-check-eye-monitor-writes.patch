@@ -1,0 +1,200 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: pcs: airoha: propagate eye monitor regmap write errors
+Origin: local, xr1710g round1
+
+an7581_pcs_eye_read() ignored every regmap update/clear/set error and
+could return 0 ("state: ok") after a partial register program. Capture
+errors on each write and jump to the restore path.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -2052,79 +2052,123 @@
+ 	 * values were only validated on AN7583 silicon: confirm them on the
+ 	 * bench before treating the absolute openings as calibrated data.
+ 	 */
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
+-			   AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTFOREVER |
+-			   AIROHA_PCS_PMA_CNTLEN,
+-			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, 0xff) |
+-			   FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0xf8));
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0,
+-			   AIROHA_PCS_PMA_X_MAX | AIROHA_PCS_PMA_X_MIN,
+-			   FIELD_PREP(AIROHA_PCS_PMA_X_MAX, 0x234) |
+-			   FIELD_PREP(AIROHA_PCS_PMA_X_MIN, 0x1c0));
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_1,
+-			   AIROHA_PCS_PMA_INDEX_MODE, 0);
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2,
+-			   AIROHA_PCS_PMA_EYEDUR,
+-			   FIELD_PREP(AIROHA_PCS_PMA_EYEDUR, 0x44c));
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3,
+-			   AIROHA_PCS_PMA_EYE_NEXTPTS |
+-			   AIROHA_PCS_PMA_EYE_NEXTPTS_TOGGLE |
+-			   AIROHA_PCS_PMA_EYE_NEXTPTS_SEL,
+-			   AIROHA_PCS_PMA_EYE_NEXTPTS);
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0,
+-			   AIROHA_PCS_PMA_EYECNT_VTH | AIROHA_PCS_PMA_EYECNT_HTH,
+-			   FIELD_PREP(AIROHA_PCS_PMA_EYECNT_VTH, 0x4) |
+-			   FIELD_PREP(AIROHA_PCS_PMA_EYECNT_HTH, 0x4));
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1,
+-			   AIROHA_PCS_PMA_EO_VTH | AIROHA_PCS_PMA_EO_HTH,
+-			   FIELD_PREP(AIROHA_PCS_PMA_EO_VTH, 0x4) |
+-			   FIELD_PREP(AIROHA_PCS_PMA_EO_HTH, 0x4));
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
+-			   AIROHA_PCS_PMA_DATA_SHIFT, 0);
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
++				 AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTFOREVER |
++				 AIROHA_PCS_PMA_CNTLEN,
++				 FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, 0xff) |
++				 FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0xf8));
++	if (ret)
++		goto restore;
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0,
++				 AIROHA_PCS_PMA_X_MAX | AIROHA_PCS_PMA_X_MIN,
++				 FIELD_PREP(AIROHA_PCS_PMA_X_MAX, 0x234) |
++				 FIELD_PREP(AIROHA_PCS_PMA_X_MIN, 0x1c0));
++	if (ret)
++		goto restore;
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_1,
++				 AIROHA_PCS_PMA_INDEX_MODE, 0);
++	if (ret)
++		goto restore;
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2,
++				 AIROHA_PCS_PMA_EYEDUR,
++				 FIELD_PREP(AIROHA_PCS_PMA_EYEDUR, 0x44c));
++	if (ret)
++		goto restore;
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3,
++				 AIROHA_PCS_PMA_EYE_NEXTPTS |
++				 AIROHA_PCS_PMA_EYE_NEXTPTS_TOGGLE |
++				 AIROHA_PCS_PMA_EYE_NEXTPTS_SEL,
++				 AIROHA_PCS_PMA_EYE_NEXTPTS);
++	if (ret)
++		goto restore;
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0,
++				 AIROHA_PCS_PMA_EYECNT_VTH | AIROHA_PCS_PMA_EYECNT_HTH,
++				 FIELD_PREP(AIROHA_PCS_PMA_EYECNT_VTH, 0x4) |
++				 FIELD_PREP(AIROHA_PCS_PMA_EYECNT_HTH, 0x4));
++	if (ret)
++		goto restore;
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1,
++				 AIROHA_PCS_PMA_EO_VTH | AIROHA_PCS_PMA_EO_HTH,
++				 FIELD_PREP(AIROHA_PCS_PMA_EO_VTH, 0x4) |
++				 FIELD_PREP(AIROHA_PCS_PMA_EO_HTH, 0x4));
++	if (ret)
++		goto restore;
++	ret = regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
++				 AIROHA_PCS_PMA_DATA_SHIFT, 0);
++	if (ret)
++		goto restore;
+ 
+ 	/* Run a single eye-top sampling cycle. */
+-	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
+-			  AIROHA_PCS_PMA_DISB_EYE_RESET_PLU_O);
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
+-			AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
+-	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
+-			  AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
+-	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
+-			  AIROHA_PCS_PMA_DISB_EYE_TOP_EN);
+-	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
+-			  AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
+-			AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
++	ret = regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
++				AIROHA_PCS_PMA_DISB_EYE_RESET_PLU_O);
++	if (ret)
++		goto restore;
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			      AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	if (ret)
++		goto restore;
++	ret = regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++				AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	if (ret)
++		goto restore;
++	ret = regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
++				AIROHA_PCS_PMA_DISB_EYE_TOP_EN);
++	if (ret)
++		goto restore;
++	ret = regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++				AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
++	if (ret)
++		goto restore;
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			      AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
++	if (ret)
++		goto restore;
+ 
+ 	usleep_range(5500, 6000);
+ 
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2,
+-			AIROHA_PCS_PMA_DISB_DA_XPON_CDR_PR_PIEYE |
+-			AIROHA_PCS_PMA_DISB_DA_XPON_RX_DAC_EYE);
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7,
+-			AIROHA_PCS_PMA_DISB_EYECNT_RX_RST_B);
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
+-			AIROHA_PCS_PMA_DISB_EYEDUR_INIT_B);
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
+-			AIROHA_PCS_PMA_DISB_EYEDUR_EN);
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2,
++			      AIROHA_PCS_PMA_DISB_DA_XPON_CDR_PR_PIEYE |
++			      AIROHA_PCS_PMA_DISB_DA_XPON_RX_DAC_EYE);
++	if (ret)
++		goto restore;
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7,
++			      AIROHA_PCS_PMA_DISB_EYECNT_RX_RST_B);
++	if (ret)
++		goto restore;
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++			      AIROHA_PCS_PMA_DISB_EYEDUR_INIT_B);
++	if (ret)
++		goto restore;
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++			      AIROHA_PCS_PMA_DISB_EYEDUR_EN);
++	if (ret)
++		goto restore;
+ 
+ 	/* Latch the FLL values and toggle the read-back bank. */
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FLL_6,
+-			AIROHA_PCS_PMA_LNX_SW_FLL_4_LATCH_EN |
+-			AIROHA_PCS_PMA_LNX_SW_FLL_3_LATCH_EN |
+-			AIROHA_PCS_PMA_LNX_SW_FLL_2_LATCH_EN |
+-			AIROHA_PCS_PMA_LNX_SW_FLL_1_LATCH_EN);
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FLL_6,
++			      AIROHA_PCS_PMA_LNX_SW_FLL_4_LATCH_EN |
++			      AIROHA_PCS_PMA_LNX_SW_FLL_3_LATCH_EN |
++			      AIROHA_PCS_PMA_LNX_SW_FLL_2_LATCH_EN |
++			      AIROHA_PCS_PMA_LNX_SW_FLL_1_LATCH_EN);
++	if (ret)
++		goto restore;
+ 	usleep_range(50, 100);
+-	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FLL_6,
+-			  AIROHA_PCS_PMA_LNX_SW_FLL_4_LATCH_EN |
+-			  AIROHA_PCS_PMA_LNX_SW_FLL_3_LATCH_EN |
+-			  AIROHA_PCS_PMA_LNX_SW_FLL_2_LATCH_EN |
+-			  AIROHA_PCS_PMA_LNX_SW_FLL_1_LATCH_EN);
+-	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
+-			  AIROHA_PCS_PMA_RO_TOGGLE);
++	ret = regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FLL_6,
++				AIROHA_PCS_PMA_LNX_SW_FLL_4_LATCH_EN |
++				AIROHA_PCS_PMA_LNX_SW_FLL_3_LATCH_EN |
++				AIROHA_PCS_PMA_LNX_SW_FLL_2_LATCH_EN |
++				AIROHA_PCS_PMA_LNX_SW_FLL_1_LATCH_EN);
++	if (ret)
++		goto restore;
++	ret = regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
++				AIROHA_PCS_PMA_RO_TOGGLE);
++	if (ret)
++		goto restore;
+ 	usleep_range(100, 200);
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
+-			AIROHA_PCS_PMA_RO_TOGGLE);
++	ret = regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
++			      AIROHA_PCS_PMA_RO_TOGGLE);
++	if (ret)
++		goto restore;
+ 
+ 	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_5, &val);
+ 	if (ret)

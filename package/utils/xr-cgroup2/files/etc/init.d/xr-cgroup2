@@ -220,9 +220,12 @@ start_service() {
 		aqm_en=1
 		if command -v uci >/dev/null 2>&1; then
 			ai_en="$(uci -q get xr-ai-qos.@global[0].enabled 2>/dev/null || echo 0)"
+			case "$ai_en" in 1|true|yes|on) ai_en=1 ;; *) ai_en=0 ;; esac
 			ai_mode="$(uci -q get xr-ai-qos.@global[0].mode 2>/dev/null || echo fused)"
 			ai_dry="$(uci -q get xr-ai-qos.@global[0].dry_run 2>/dev/null || echo 1)"
+			case "$ai_dry" in 0|false|no|off) ai_dry=0 ;; *) ai_dry=1 ;; esac
 			ai_gate="$(uci -q get xr-ai-qos.@global[0].ai_qos_gate 2>/dev/null || echo 0)"
+			case "$ai_gate" in 1|true|yes|on) ai_gate=1 ;; *) ai_gate=0 ;; esac
 			wan_dev="$(uci -q get xr-ai-qos.@global[0].wan_dev 2>/dev/null || echo wan)"
 			wan_up="$(uci -q get xr-ai-qos.@global[0].wan_up_mbit 2>/dev/null || echo 1000)"
 			wan_down="$(uci -q get xr-ai-qos.@global[0].wan_down_mbit 2>/dev/null || echo 2500)"

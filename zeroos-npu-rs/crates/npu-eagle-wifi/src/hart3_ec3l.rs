@@ -135,6 +135,9 @@ pub struct Ec3lStats {
     pub last_host_in_pkt_phys: u32,
     /// Last failing address recorded with `dma_addr_rejects` (X-ray diagnostic).
     pub last_rejected_addr: u32,
+    /// Count of valid reclaimed tokens dropped only when Q0+Q1+H3_CENTRAL AND the
+    /// 32-slot emergency park buffer are simultaneously full (expected 0 under conservation).
+    pub overflow_drops: u32,
 }
 
 /// Compact read-only metadata passed by reference to TXDONE report helpers to keep
@@ -167,6 +170,10 @@ pub struct Ec3lState {
     /// Hart 3 private batch scratch buffer reused across `poll_txdone`, `drain_ppe_wifi_buf`,
     /// `drain_out_txq_band`, and `drain_out_mseg` to eliminate stack `[0u16; 16]` `<memset>` calls.
     scratch_ids: [u16; EC3L_BUFFERED_TOK_MAX],
+    /// Hart 3 private emergency park buffer for reclaimed elastic tokens when Q0+Q1+H3_CENTRAL
+    /// are simultaneously 100% full (zero-drop invariant; drained automatically on next poll).
+    emergency_toks: [u16; 32],
+    emergency_len: u16,
     pub stats: Ec3lStats,
 }
 
@@ -186,6 +193,8 @@ impl Ec3lState {
             in_ridx: [0, 0],
             txdone_pending: [0; EC3L_BUFFERED_TOK_MAX],
             scratch_ids: [0; EC3L_BUFFERED_TOK_MAX],
+            emergency_toks: [0; 32],
+            emergency_len: 0,
             stats: Ec3lStats {
                 txdone_reports: 0,
                 tokens_reclaimed: 0,
@@ -205,6 +214,7 @@ impl Ec3lState {
                 host_in_non_sw_frames: 0,
                 last_host_in_pkt_phys: 0,
                 last_rejected_addr: 0,
+                overflow_drops: 0,
             },
         }
     }
@@ -280,26 +290,140 @@ impl Ec3lState {
 
     /// Classify whether a non-terminator 15-bit TXDONE token belongs to the host SW range
     /// (`ClankerNPU/npu_wifi_eagle_dp.c:1833-1878`): `tok >= npu_limit` (or the explicit
-    /// `TX_TOKEN_HOST_SW` marker) is host-SW. When `npu_limit == 8192`
-    /// (`MT7996_HW_TOKEN_SIZE`) tokens `8192..24575` (including jumbo ids `13056..13311`) are
-    /// ALWAYS host-SW; jumbo tokens are NPU-owned only when `npu_limit > TX_JUMBO_FIRST`
-    /// (e.g. `13312`, or `0` normalized to `13312`).
+    /// `TX_TOKEN_HOST_SW` marker) is host-SW. NPU owns `[0, npu_limit)` where `npu_limit` is
+    /// clamped to `<= TX_TOKEN_COUNT` (`8192`); tokens `>= 8192` are always host-SW.
     #[inline(always)]
     const fn is_host_sw_token(tok: u16, npu_limit: u16) -> bool {
         tok == TX_TOKEN_HOST_SW || tok >= npu_limit
     }
 
-    /// Unified Type-6/24 TXDONE report processor (merges buffered small-report, large two-pass,
-    /// and no-host-forward paths into one parameterized loop without `IntoIter<u16, 2>::next`).
-    ///
-    /// Preserves exact semantics:
-    /// - When `check_host_fwd && meta.tok_count <= EC3L_BUFFERED_TOK_MAX`: single-pass read,
-    ///   buffering NPU tokens on stack and forwarding to `txq[0]` before reclaiming any token.
-    /// - When `check_host_fwd && meta.tok_count > EC3L_BUFFERED_TOK_MAX`: Pass 1 scans for any
-    ///   host-SW token without mutation; forwards to `txq[0]` first; Pass 2 reclaims all tokens.
-    /// - When `!check_host_fwd`: single-pass direct token reclaim.
+    /// Number of valid TX tokens currently parked in Hart 3's emergency overflow buffer.
+    #[inline(always)]
+    pub const fn emergency_parked_len(&self) -> usize {
+        self.emergency_len as usize
+    }
+
+    /// Quiesced-path flush of any parked `emergency_toks` back into `pool` before
+    /// resetting `Ec3lState` (e.g. `should_reset_wifi_states` in Hart 0).
+    /// Intentionally does NOT require `HwMutexOps` so Hart 0 stays strictly HW_MUTEX-free.
+    pub fn flush_emergency_to_pool<H: MmioOps + CacheOps>(
+        &mut self,
+        hal: &H,
+        pool: TxTokenPool,
+    ) -> usize {
+        let len = (self.emergency_len as usize).min(self.emergency_toks.len());
+        if len == 0 {
+            self.emergency_len = 0;
+            return 0;
+        }
+        let elastic = TxTokenElasticPool::from_legacy(pool);
+        if elastic.is_elastic(hal) {
+            let before = len;
+            self.drain_emergency_tokens(hal, elastic);
+            before.saturating_sub(self.emergency_len as usize)
+        } else if let Some(slice) = self.emergency_toks.get(..len) {
+            let pushed = pool.free_batch_quiesced(hal, slice);
+            if pushed >= len {
+                self.emergency_len = 0;
+            } else if pushed > 0 {
+                let rem = len - pushed;
+                let mut i = 0usize;
+                while i < rem {
+                    if let Some(val) = self.emergency_toks.get(pushed + i).copied() {
+                        if let Some(dst) = self.emergency_toks.get_mut(i) {
+                            *dst = val;
+                        }
+                    }
+                    i += 1;
+                }
+                self.emergency_len = rem as u16;
+            }
+            pushed
+        } else {
+            0
+        }
+    }
+
+    /// Quiesced-path parking of any unreturned H2/H5 `tok_cache` tokens when the token pool
+    /// is completely full during reset. Any token that cannot fit in `emergency_toks`
+    /// increments `self.stats.overflow_drops` (never silently discarded).
+    pub fn park_tokens_quiesced(&mut self, toks: &[u16]) -> usize {
+        let mut parked = 0usize;
+        let mut len = (self.emergency_len as usize).min(self.emergency_toks.len());
+        let mut i = 0usize;
+        while i < toks.len() {
+            if len < self.emergency_toks.len() {
+                if let Some(slot) = self.emergency_toks.get_mut(len) {
+                    *slot = toks[i];
+                }
+                len += 1;
+                parked += 1;
+            } else {
+                self.stats.overflow_drops = self.stats.overflow_drops.wrapping_add(1);
+            }
+            i += 1;
+        }
+        self.emergency_len = len as u16;
+        parked
+    }
+
+    /// Reset `Ec3lState` for a Wi-Fi re-init while strictly preserving any parked
+    /// `emergency_toks` (and `stats.overflow_drops`) if the pool was full during flush,
+    /// guaranteeing 100% token conservation across resets with zero silent drops.
+    pub fn reset_preserving_emergency(&mut self) {
+        let len = (self.emergency_len as usize).min(self.emergency_toks.len());
+        let saved_drops = self.stats.overflow_drops;
+        if len == 0 {
+            *self = Self::new();
+            self.stats.overflow_drops = saved_drops;
+            return;
+        }
+        let saved_toks = self.emergency_toks;
+        *self = Self::new();
+        self.emergency_toks = saved_toks;
+        self.emergency_len = len as u16;
+        self.stats.overflow_drops = saved_drops;
+    }
+
+    /// Cold-path drain of `emergency_toks` back into `H3_CENTRAL` once Q0/Q1 consume tokens.
+    #[cold]
+    #[inline(never)]
+    fn drain_emergency_tokens<H: MmioOps + CacheOps>(
+        &mut self,
+        hal: &H,
+        elastic: TxTokenElasticPool,
+    ) {
+        let len = (self.emergency_len as usize).min(self.emergency_toks.len());
+        if len == 0 {
+            self.emergency_len = 0;
+            return;
+        }
+        let _ = elastic.h3_refill_spsc_queues(hal);
+        if let Some(slice) = self.emergency_toks.get(..len) {
+            let pushed = elastic.h3_push_central_batch(hal, slice);
+            if pushed >= len {
+                self.emergency_len = 0;
+            } else if pushed > 0 {
+                let rem = len - pushed;
+                let mut i = 0usize;
+                while i < rem {
+                    if let Some(val) = self.emergency_toks.get(pushed + i).copied() {
+                        if let Some(dst) = self.emergency_toks.get_mut(i) {
+                            *dst = val;
+                        }
+                    }
+                    i += 1;
+                }
+                self.emergency_len = rem as u16;
+            }
+        }
+    }
+
+    /// Reclaim `toks` into either the Wave 9 elastic pool (with zero-drop emergency parking
+    /// if `Q0 + Q1 + H3_CENTRAL` are simultaneously full) or the legacy locked token pool.
     #[inline(never)]
     fn reclaim_tx_tokens<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
         hal: &H,
         cfg: &Ec3lConfig,
         is_elastic: bool,
@@ -310,9 +434,46 @@ impl Ec3lState {
         }
         if is_elastic {
             let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
-            let _ = elastic.h3_push_central_batch(hal, toks);
+            let mut park_len = (self.emergency_len as usize).min(self.emergency_toks.len());
+            let _ = elastic.h3_push_central_batch_or_park(
+                hal,
+                toks,
+                &mut self.emergency_toks,
+                &mut park_len,
+                &mut self.stats.overflow_drops,
+            );
+            self.emergency_len = park_len as u16;
         } else {
             let _ = cfg.token_pool.free_batch_fenced(hal, toks);
+        }
+    }
+
+    /// Disjoint-field reclaim helper for `self.scratch_ids[..len]`.
+    #[inline(always)]
+    fn reclaim_scratch_tokens<H: MmioOps + CacheOps + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        cfg: &Ec3lConfig,
+        is_elastic: bool,
+        len: usize,
+    ) {
+        let n = len.min(self.scratch_ids.len());
+        if n == 0 {
+            return;
+        }
+        if is_elastic {
+            let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
+            let mut park_len = (self.emergency_len as usize).min(self.emergency_toks.len());
+            let _ = elastic.h3_push_central_batch_or_park(
+                hal,
+                &self.scratch_ids[..n],
+                &mut self.emergency_toks,
+                &mut park_len,
+                &mut self.stats.overflow_drops,
+            );
+            self.emergency_len = park_len as u16;
+        } else {
+            let _ = cfg.token_pool.free_batch_fenced(hal, &self.scratch_ids[..n]);
         }
     }
 
@@ -496,7 +657,7 @@ impl Ec3lState {
         *free_len += 1;
         self.stats.tokens_reclaimed = self.stats.tokens_reclaimed.wrapping_add(1);
         if *free_len >= self.scratch_ids.len() {
-            Self::reclaim_tx_tokens(hal, cfg, is_elastic, &self.scratch_ids);
+            self.reclaim_scratch_tokens(hal, cfg, is_elastic, self.scratch_ids.len());
             *free_len = 0;
         }
         true
@@ -873,6 +1034,9 @@ impl Ec3lState {
         let is_elastic = elastic.is_elastic(hal);
         if cfg.txdone_desc_base == 0 || budget == 0 {
             if is_elastic {
+                if self.emergency_len != 0 {
+                    self.drain_emergency_tokens(hal, elastic);
+                }
                 let _ = elastic.h3_refill_spsc_queues(hal);
             }
             return 0;
@@ -952,11 +1116,12 @@ impl Ec3lState {
         }
 
         if free_len > 0 {
-            if let Some(rem) = self.scratch_ids.get(..free_len) {
-                Self::reclaim_tx_tokens(hal, cfg, is_elastic, rem);
-            }
+            self.reclaim_scratch_tokens(hal, cfg, is_elastic, free_len);
         }
         if is_elastic {
+            if self.emergency_len != 0 {
+                self.drain_emergency_tokens(hal, elastic);
+            }
             let _ = elastic.h3_refill_spsc_queues(hal);
         }
         if pending_kick > 0 {
@@ -1089,13 +1254,13 @@ impl Ec3lState {
             cfg.tx_pkt_buf_base.wrapping_add((t as u32) << EAGLE_PKT_BUF_SHIFT),
         );
         if !crate::gate::gate_pkt_buf_range_ok(npu_buf, len, 1) {
-            Self::reclaim_tx_tokens(hal, cfg, is_elastic, &[t]);
+            self.reclaim_tx_tokens(hal, cfg, is_elastic, &[t]);
             self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
             self.stats.last_rejected_addr = npu_buf;
             return Some((false, 0xFFFF, 0));
         }
         if !hal.dma_copy(dma_copy_ch::HOST_IN, pkt_phys, npu_buf, len) {
-            Self::reclaim_tx_tokens(hal, cfg, is_elastic, &[t]);
+            self.reclaim_tx_tokens(hal, cfg, is_elastic, &[t]);
             self.stats.dma_copy_timeouts = self.stats.dma_copy_timeouts.wrapping_add(1);
             return None;
         }
@@ -2508,5 +2673,144 @@ mod tests {
         assert_eq!(st.drain_out_txq_band(&hal, &cfg, 1), 1);
         assert_eq!(st.txq_ridx[1], 1);
         assert_eq!(rx_pool.available(&hal), avail_before + 1);
+    }
+
+    #[test]
+    fn ec3l_emergency_park_partial_and_full_drain_preserves_every_token() {
+        let hal = MockHal::new();
+        let pool_base = 0x4480_0000u32;
+        let legacy = TxTokenPool::new(pool_base, crate::bufid::TX_TOKEN_COUNT, 0);
+        let elastic = TxTokenElasticPool::from_legacy(legacy);
+        // Fill all 3 pools completely: Q0=512, Q1=512, H3_CENTRAL=7,168 (total=8,192).
+        assert_eq!(elastic.init_elastic(&hal, 8_192), 8_192);
+        assert_eq!(elastic.available_total(&hal), 8_192);
+
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let cfg = Ec3lConfig {
+            hif_base: hif,
+            txdone_reg_off: 0x0200,
+            txdone_desc_base: 0x4482_0000,
+            txdone_ring_size: 16,
+            txdone_ids_base: 0x4483_0000,
+            npu_token_limit: TX_TOKEN_COUNT as u16,
+            rx_pkt_buf_base: 0x4800_0000,
+            tx_pkt_buf_base: 0x8CC0_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::new(0, 0),
+            token_pool: legacy,
+            rx_bufid_pool: RxBufIdPool::new(0x4484_0000, 64),
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
+        };
+
+        let mut st = Ec3lState::new();
+        let overflow_toks = [101u16, 102, 103, 104, 105];
+        st.reclaim_tx_tokens(&hal, &cfg, true, &overflow_toks);
+        assert_eq!(st.emergency_parked_len(), 5, "all 5 overflow tokens must park when 3 pools are full");
+
+        // Consume exactly 2 tokens from Q0 -> drain_emergency_tokens must push 2 and compact the remaining 3.
+        let mut out2 = [0u16; 2];
+        assert_eq!(elastic.alloc_band_spsc(&hal, 0, &mut out2), 2);
+        st.drain_emergency_tokens(&hal, elastic);
+        assert_eq!(st.emergency_parked_len(), 3, "partial drain must compact remaining 3 tokens");
+        assert_eq!(st.emergency_toks[0], 103);
+        assert_eq!(st.emergency_toks[1], 104);
+        assert_eq!(st.emergency_toks[2], 105);
+
+        // Consume 4 more tokens from Q0 -> drain_emergency_tokens must flush remaining 3 completely.
+        let mut out4 = [0u16; 4];
+        assert_eq!(elastic.alloc_band_spsc(&hal, 0, &mut out4), 4);
+        st.drain_emergency_tokens(&hal, elastic);
+        assert_eq!(st.emergency_parked_len(), 0, "all parked tokens must drain to zero");
+        assert_eq!(elastic.available_total(&hal), 8_192 - 6 + 5);
+    }
+
+    #[test]
+    fn ec3l_flush_emergency_to_pool_preserves_tokens_and_counts_overflow_drops() {
+        let hal = MockHal::new();
+        let pool_base = 0x4490_0000u32;
+        let legacy = TxTokenPool::new(pool_base, 8_192, 0);
+        let elastic = TxTokenElasticPool::new(pool_base, 8_192);
+        assert_eq!(elastic.init_elastic(&hal, 8_192), 8_192);
+        assert_eq!(elastic.available_total(&hal), 8_192);
+
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO + 0x3000).unwrap();
+        let cfg = Ec3lConfig {
+            hif_base: hif,
+            txdone_reg_off: 0x0200,
+            txdone_desc_base: 0x4482_0000,
+            txdone_ring_size: 16,
+            txdone_ids_base: 0x4483_0000,
+            npu_token_limit: TX_TOKEN_COUNT as u16,
+            rx_pkt_buf_base: 0x4800_0000,
+            tx_pkt_buf_base: 0x8CC0_0000,
+            sta_q41_base: 0,
+            buf_state_base: 0,
+            emlsr: EmlsrTable::new(0, 0),
+            token_pool: legacy,
+            rx_bufid_pool: RxBufIdPool::new(0x4484_0000, 64),
+            txq_base: [0, 0],
+            mseg_base: [0, 0],
+            tx_stage_base: [0, 0],
+        };
+
+        let mut st = Ec3lState::new();
+        let extra: [u16; 35] = core::array::from_fn(|i| 200 + i as u16);
+        st.reclaim_tx_tokens(&hal, &cfg, true, &extra);
+        assert_eq!(st.emergency_parked_len(), 32);
+        assert_eq!(st.stats.overflow_drops, 3, "excess beyond 32-slot park must be counted");
+
+        let mut drained = [0u16; 32];
+        assert_eq!(elastic.alloc_band_spsc(&hal, 0, &mut drained), 32);
+        let flushed = st.flush_emergency_to_pool(&hal, legacy);
+        assert_eq!(flushed, 32);
+        assert_eq!(st.emergency_parked_len(), 0);
+        assert_eq!(elastic.available_total(&hal), 8_192, "100% conservation across reset flush");
+    }
+
+    #[test]
+    fn quiesced_reset_preserves_emergency_and_etxf_tokens_when_pool_is_full() {
+        let hal = MockHal::new();
+        let pool_base = 0x4490_0000u32;
+        let legacy = TxTokenPool::new(pool_base, 8_192, 0);
+        let elastic = TxTokenElasticPool::new(pool_base, 8_192);
+        assert_eq!(elastic.init_elastic(&hal, 8_192), 8_192);
+        assert_eq!(elastic.available_total(&hal), 8_192);
+
+        // Simulate a full pool + 4 cached tokens in EtxfState + 6 parked tokens in Ec3lState.
+        let mut etxf = crate::hart2_etxf::EtxfState::new(0x1234);
+        etxf.seed_tok_cache_for_test(&[500, 501, 502, 503]);
+
+        let mut ec3l = Ec3lState::new();
+        ec3l.park_tokens_quiesced(&[600, 601, 602, 603, 604, 605]);
+        assert_eq!(ec3l.emergency_parked_len(), 6);
+
+        // Step 1: Etxf return_tok_cache_to_pool when pool is completely full -> retains all 4!
+        let ret = etxf.return_tok_cache_to_pool(&hal, legacy);
+        assert_eq!(ret, 0);
+        assert_eq!(etxf.unreturned_tok_slice(), &[500, 501, 502, 503]);
+
+        // Step 2: Park unreturned Etxf tokens into Ec3l and clear Etxf cache.
+        let parked = ec3l.park_tokens_quiesced(etxf.unreturned_tok_slice());
+        assert_eq!(parked, 4);
+        etxf.clear_tok_cache();
+        assert_eq!(ec3l.emergency_parked_len(), 10);
+
+        // Step 3: Flush while pool is STILL full -> 0 flushed, reset_preserving_emergency keeps all 10!
+        assert_eq!(ec3l.flush_emergency_to_pool(&hal, legacy), 0);
+        ec3l.stats.txdone_reports = 777;
+        ec3l.reset_preserving_emergency();
+        assert_eq!(ec3l.stats.txdone_reports, 0, "regular stats reset");
+        assert_eq!(ec3l.emergency_parked_len(), 10, "parked tokens preserved across reset");
+        assert_eq!(ec3l.stats.overflow_drops, 0);
+
+        // Step 4: Once Q0 drains 10 slots, flush recovers all 10 with 100% conservation.
+        let mut drained = [0u16; 10];
+        assert_eq!(elastic.alloc_band_spsc(&hal, 0, &mut drained), 10);
+        assert_eq!(ec3l.flush_emergency_to_pool(&hal, legacy), 10);
+        assert_eq!(ec3l.emergency_parked_len(), 0);
+        assert_eq!(elastic.available_total(&hal), 8_192);
     }
 }

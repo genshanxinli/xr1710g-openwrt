@@ -168,28 +168,50 @@ WAVE9_COLD_SUBGRAPH_ROOTS: set[str] = {
 # Verified rare/cold/error-recovery subgraphs pruned ONLY from per-hart hot L1 I-Cache
 # working-set size/span calculation (still scanned in full for OUTLINED_FUNCTION_*,
 # <memset>, and unresolved indirect jumps so zero safety/codegen checks are relaxed).
-WAVE9_PER_HART_COLD_PRUNE_SUBSTRS: tuple[str, ...] = (
-    "_slow",
-    "cold_hart3_host_queues",
-    "cold_hart4_pg_rings",
-    "abort_mseg_chain",
-    "push_mseg_chain",
-    "free_msdu_page_chain",
-    "drain_host_staged_band",
-    "tx_ring_push_host_txd_ch",
-    "remark_dscp_from_wdma_qos",
-    "tdma_probe_or_recheck_w1",
-    "parse_ip_and_ecn",
-    "try_mark_ce_at",
-    "classify_ecn_loc",
-    "DmaRingOps>::dma_copy",
+# Every entry is matched on an explicit identifier boundary (`(?:^|::)token(?:$|<|::<)`)
+# with an audited rationale; broad wildcards such as `"_slow"` are forbidden.
+WAVE9_PER_HART_COLD_PRUNE_TABLE: tuple[tuple[str, str], ...] = (
+    ("cold_hart3_host_queues", "Hart 3 cold host-queue subgraph"),
+    ("cold_hart4_pg_rings", "Hart 4 cold PG-ring subgraph"),
+    ("drain_emergency_tokens", "Hart 3 cold 3-pool-full emergency token drain"),
+    ("h3_push_central_overflow_slow", "Hart 3 cold 3-pool-full overflow refill and park"),
+    ("emlsr_on_tx_done_cached_slow", "Hart 3 cold EMLSR TX-done update"),
+    ("abort_mseg_chain", "Hart 1 cold multi-segment abort path"),
+    ("push_mseg_chain", "Hart 1 cold multi-segment push path"),
+    ("free_msdu_page_chain", "Hart 1 cold MSDU page chain free path"),
+    ("v3_rxd_mseg_slow", "Hart 1 cold RRO v3 multi-segment RXD path"),
+    ("rro_elem_sig_retry_slow", "Hart 1 cold RRO signature retry path"),
+    ("rro_elem_abort_budget_slow", "Hart 1 cold RRO budget abort path"),
+    ("rro_elem_abort_page_slow", "Hart 1 cold RRO page abort path"),
+    ("emlsr_inc_sent_slot_slow", "Hart 2/5 cold EMLSR sent-slot update"),
+    ("emlsr_route_slot_no_reroute_slow", "Hart 2/5 cold EMLSR route fallback"),
+    ("emlsr_route_slot_slow", "Hart 2/5 cold EMLSR reroute fallback"),
+    ("drain_host_staged_band", "Hart 2/5 per-batch host-staged drain (reported separately)"),
+    ("tx_ring_push_host_txd_ch", "Hart 2/5 per-batch host TXD push (hard-gated in per_batch_bytes <= 6,144 B)"),
+    ("remark_dscp_from_wdma_qos", "Hart 2/5 off-by-default DSCP remarking (MIB30 bit3=0 default; hard-gated in full_reach <= 8,192 B)"),
+    ("tdma_probe_or_recheck_w1", "Hart 2/5 W1 probe/recheck cold path (non-steady-state; hard-gated in full_reach <= 8,192 B)"),
+    ("check_enqueue_codel_slow", "Hart 2/5 CoDel AQM slow path (hard-gated in per_batch_bytes <= 6,144 B)"),
+    ("check_enqueue_ecn_slow", "Hart 2/5 ECN AQM slow path (hard-gated in per_batch_bytes <= 6,144 B)"),
+    ("parse_ip_and_ecn", "Hart 2/5 IP/ECN header parser (hard-gated in per_batch_bytes <= 6,144 B)"),
+    ("try_mark_ce_at", "Hart 2/5 ECN CE marking (hard-gated in per_batch_bytes <= 6,144 B)"),
+    ("classify_ecn_loc", "Hart 2/5 ECN locator (hard-gated in per_batch_bytes <= 6,144 B)"),
+    ("dma_copy", "Cold DmaRingOps::dma_copy helper (hard-gated in per_batch_bytes <= 6,144 B)"),
 )
+WAVE9_PER_HART_COLD_PRUNE_SUBSTRS: tuple[str, ...] = tuple(
+    tok for tok, _ in WAVE9_PER_HART_COLD_PRUNE_TABLE
+)
+WAVE9_NO_HW_MUTEX_HART_ROOTS: tuple[str, ...] = (
+    "run_hart0",
+    "run_hart6_governance",
+    "run_hart7_tr471",
+)
+HW_MUTEX_SYMBOL_RE = re.compile(r"(?:hw_mutex|HwMutexOps|HwMutexGuard)", re.IGNORECASE)
 WAVE9_OUTER_LOOP_PREFIXES: tuple[str, ...] = (
-    "run_hart1",
-    "run_hart2",
-    "run_hart3",
-    "run_hart4",
-    "run_hart5",
+    "run_hart1_erxd",
+    "run_hart2_etxf",
+    "run_hart3_ec3l",
+    "run_hart4_erfl",
+    "run_hart5_etxf1",
 )
 # Explicit allowlist for direct callees of outer datapath loops (`run_hart1..5`).
 # Any unlisted direct callee triggers outer-loop anti-escape failure.
@@ -221,8 +243,6 @@ WAVE9_OUTER_LOOP_CALLEE_ALLOWLIST: tuple[str, ...] = (
     "add_counter",
     "set_counter",
     "inc_counter",
-    "memcpy",
-    "memmove",
     "sram_hot",
 )
 # Type-like allowlist entries are intentionally empty so `NdbgWindow::definitely_hidden`
@@ -814,6 +834,9 @@ def check_elf_freshness(
         ws_root / "Cargo.lock",
         ws_root / ".cargo" / "config.toml",
         ws_root / "scripts" / "build_dual_mode.sh",
+        ws_root / "scripts" / "symbol-order.txt",
+        ws_root / "generated" / "airoha_npu_abi_gen.h",
+        ws_root / "ci" / "verify_c11_abi_crosscheck.c",
     ):
         _check_file(top_file)
 
@@ -941,7 +964,7 @@ def extract_target_symbol(insn: str) -> str | None:
 
 def matches_hot_root(fn_name: str, req_sym: str) -> bool:
     """Match hot-path root symbol on identifier or Rust `::` boundary."""
-    return re.search(rf"(?:^|::){re.escape(req_sym)}(?:$|::|<|_)", fn_name) is not None
+    return re.search(rf"(?:^|::){re.escape(req_sym)}(?:_disjoint)?(?:$|::|<)", fn_name) is not None
 
 
 def audit_transitive_hot_divrem(
@@ -1287,7 +1310,66 @@ def is_cold_subgraph_symbol(fn_name: str) -> bool:
 def is_wave9_per_hart_cold_symbol(fn_name: str) -> bool:
     if is_cold_subgraph_symbol(fn_name):
         return True
-    return any(tok in fn_name for tok in WAVE9_PER_HART_COLD_PRUNE_SUBSTRS)
+    for tok, _ in WAVE9_PER_HART_COLD_PRUNE_TABLE:
+        if re.search(rf"(?:^|::){re.escape(tok)}(?:$|<|::<)", fn_name) is not None:
+            return True
+    return False
+
+
+def audit_required_hot_symbols(
+    mode: str,
+    func_bounds: dict[str, tuple[int, int]],
+    required_hot: list[str],
+    hot_start: int,
+    hot_end: int,
+) -> list[str]:
+    """Verify every required hot root symbol exists as a real function symbol inside
+    `[hot_start, hot_end)` using exact identifier-boundary matching (`matches_hot_root`),
+    rejecting substring spoofs such as `foo_poll_hart1_erxd_fake`."""
+    failures: list[str] = []
+    for req_sym in required_hot:
+        matched_in_hot = any(
+            matches_hot_root(fn_name, req_sym) and hot_start <= addr < hot_end
+            for fn_name, (addr, _sz) in func_bounds.items()
+        )
+        if not matched_in_hot:
+            failures.append(
+                f"[{mode}] Hot shim {req_sym} not inside [0x{hot_start:08x}, 0x{hot_end:08x})"
+            )
+    return failures
+
+
+def audit_hart067_no_hw_mutex(
+    mode: str,
+    disasm_demangled: str,
+    syms_demangled: str | None = None,
+) -> list[str]:
+    """Verify Hart 0, Hart 6, and Hart 7 (`run_hart0*`, `run_hart6*`, `run_hart7*`) have
+    ZERO reachable HW_MUTEX calls in the compiled ELF call graph (proving zero HW_MUTEX
+    Port-0 concurrency between Hart 0 and Hart 4 and zero HW_MUTEX use on governance/TR-471)."""
+    callees, _, _ = build_wave9_callgraph(disasm_demangled, syms_demangled)
+    failures: list[str] = []
+    for pref in WAVE9_NO_HW_MUTEX_HART_ROOTS:
+        roots = sorted(fn for fn in callees if matches_hot_root(fn, pref))
+        if not roots:
+            failures.append(f"[{mode}] HW_MUTEX zero-concurrency gate missing root `{pref}`")
+            continue
+        visited: set[str] = set(roots)
+        q: deque[tuple[str, list[str]]] = deque((r, [r]) for r in roots)
+        hits: list[str] = []
+        while q:
+            fn, path = q.popleft()
+            for nxt in sorted(callees.get(fn, ())):
+                if HW_MUTEX_SYMBOL_RE.search(nxt):
+                    hits.append(" -> ".join(path + [nxt]))
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append((nxt, path + [nxt]))
+        if hits:
+            failures.append(
+                f"[{mode}] `{pref}` reaches forbidden HW_MUTEX symbol(s) ({len(hits)}): {hits[:4]}"
+            )
+    return failures
 
 
 def is_outer_loop_allowed_callee(callee: str) -> bool:
@@ -1349,20 +1431,31 @@ def audit_wave9_per_hart_icache(
             per_hart_stats[hk] = {"funcs": 0, "bytes": 0, "span": 0, "budget": budget}
             continue
 
-        visited: set[str] = set()
-        hot_visited: set[str] = set()
-        q: deque[tuple[str, bool]] = deque()
-        for r in roots:
-            visited.add(r)
-            hot_visited.add(r)
-            q.append((r, True))
+        # Pass 1 (order-independent warm-only BFS): traverse strictly non-cold edges so a hot
+        # callee reachable through both a cold node and a warm node is NEVER dropped due to
+        # traversal order.
+        hot_visited: set[str] = set(roots)
+        warm_q: deque[str] = deque(roots)
+        while warm_q:
+            fn = warm_q.popleft()
+            for nxt in sorted(callees.get(fn, ())):
+                if hk in ("H3_hot", "H4_hot") and is_cold_subgraph_symbol(nxt):
+                    continue
+                if is_wave9_per_hart_cold_symbol(nxt):
+                    continue
+                if nxt not in hot_visited:
+                    hot_visited.add(nxt)
+                    warm_q.append(nxt)
 
+        # Pass 2 (full reachable BFS): scan ALL warm + cold-pruned callees for
+        # OUTLINED_FUNCTION_*, <memset>, and unauthorized indirect jumps.
+        visited: set[str] = set(roots)
+        full_q: deque[str] = deque(roots)
         outlined_hits: list[str] = []
         memset_hits: list[str] = []
         indirect_hits: list[str] = []
-
-        while q:
-            fn, in_hot_ws = q.popleft()
+        while full_q:
+            fn = full_q.popleft()
             if OUTLINED_FUNC_RE.search(fn):
                 outlined_hits.append(fn)
             if MEMSET_FUNC_RE.search(fn):
@@ -1371,14 +1464,9 @@ def audit_wave9_per_hart_icache(
                 if not any(matches_hot_root(fn, asym) or fn == asym for asym in allowed_indirect_syms):
                     indirect_hits.append(f"{mnem}@{hex(iaddr)}({fn})")
             for nxt in sorted(callees.get(fn, ())):
-                if hk in ("H3_hot", "H4_hot") and is_cold_subgraph_symbol(nxt):
-                    continue
-                nxt_hot = in_hot_ws and not is_wave9_per_hart_cold_symbol(nxt)
-                if nxt_hot and nxt not in hot_visited:
-                    hot_visited.add(nxt)
                 if nxt not in visited:
                     visited.add(nxt)
-                    q.append((nxt, nxt_hot))
+                    full_q.append(nxt)
 
         total_bytes = 0
         min_addr: int | None = None
@@ -1394,10 +1482,48 @@ def audit_wave9_per_hart_icache(
             else:
                 failures.append(f"[{mode}] Wave9 M4 {hk} symbol `{fn}` missing size in ELF symbol table")
 
+        # For H2/H5, also compute:
+        # 1) `per_batch_bytes`: warm closure + unpruned BFS from `drain_host_staged_band`,
+        #    `check_enqueue_ecn_slow`, and `check_enqueue_codel_slow` (all active per-batch
+        #    host-TX + STA-Q ECN/CoDel paths), hard-gated against `<= budget` (6,144 B) & 8 KiB.
+        # 2) `full_reachable_bytes`: Pass 2 completely unpruned closure (`visited`, including
+        #    off-by-default DSCP remark / W1 probe / eMLSR cold fallbacks), hard-gated against
+        #    the 8 KiB single-hart L1 I-Cache hardware ceiling and always reported in the table.
+        per_batch_visited: set[str] = set(hot_visited)
+        if hk in ("H2", "H5"):
+            pb_roots = sorted(
+                fn
+                for fn in visited
+                if re.search(
+                    r"(?:^|::)(?:drain_host_staged_band|check_enqueue_ecn_slow|check_enqueue_codel_slow)(?:$|<|::<)",
+                    fn,
+                )
+            )
+            pb_q: deque[str] = deque()
+            for r in pb_roots:
+                if r not in per_batch_visited:
+                    per_batch_visited.add(r)
+                    pb_q.append(r)
+            while pb_q:
+                fn = pb_q.popleft()
+                for nxt in sorted(callees.get(fn, ())):
+                    if nxt not in per_batch_visited:
+                        per_batch_visited.add(nxt)
+                        pb_q.append(nxt)
+        per_batch_bytes = sum(
+            func_bounds[fn][1] for fn in per_batch_visited if fn in func_bounds
+        )
+        full_reachable_bytes = sum(
+            func_bounds[fn][1] for fn in visited if fn in func_bounds
+        )
+
         span = (max_end - min_addr) if (min_addr is not None and max_end > min_addr) else 0
         per_hart_stats[hk] = {
             "funcs": len(hot_visited),
             "bytes": total_bytes,
+            "per_batch_bytes": per_batch_bytes,
+            "full_reachable_bytes": full_reachable_bytes,
+            "full_reachable_funcs": len(visited),
             "span": span,
             "budget": budget,
         }
@@ -1409,8 +1535,21 @@ def audit_wave9_per_hart_icache(
             )
         elif total_bytes > budget:
             failures.append(
-                f"[{mode}] Wave9 M4 {hk} closure {total_bytes} B > {budget} B target budget ({len(visited)} fn)"
+                f"[{mode}] Wave9 M4 {hk} closure {total_bytes} B > {budget} B target budget ({len(hot_visited)} fn)"
             )
+        if hk in ("H2", "H5"):
+            if per_batch_bytes > WAVE9_PER_HART_HARD_CAP_BYTES:
+                failures.append(
+                    f"[{mode}] Wave9 M4 {hk} per-batch closure {per_batch_bytes} B > {WAVE9_PER_HART_HARD_CAP_BYTES} B single-hart L1 I-Cache hard ceiling"
+                )
+            elif per_batch_bytes > budget:
+                failures.append(
+                    f"[{mode}] Wave9 M4 {hk} per-batch closure {per_batch_bytes} B > {budget} B target budget ({len(per_batch_visited)} fn)"
+                )
+            if full_reachable_bytes > WAVE9_PER_HART_HARD_CAP_BYTES:
+                failures.append(
+                    f"[{mode}] Wave9 M4 {hk} full reachable closure {full_reachable_bytes} B > {WAVE9_PER_HART_HARD_CAP_BYTES} B single-hart L1 I-Cache hard ceiling ({len(visited)} fn)"
+                )
         if span > WAVE9_PER_HART_SPAN_CAP_BYTES:
             failures.append(
                 f"[{mode}] Wave9 M4 {hk} hot physical span {span} B > {WAVE9_PER_HART_SPAN_CAP_BYTES} B L1 I-Cache span limit"
@@ -1440,10 +1579,15 @@ def audit_outer_loop_anti_escape(
     """Wave 9 M4 Gate 3b: prevent hiding hot code by moving callees out of `poll_hart*` into `run_hart1..5`."""
     callees, _, _ = build_wave9_callgraph(disasm_demangled, syms_demangled)
     failures: list[str] = []
-    outer_funcs = sorted(
-        fn for fn in callees if any(matches_hot_root(fn, pref) for pref in WAVE9_OUTER_LOOP_PREFIXES)
-    )
-    for outer in outer_funcs:
+    outer_funcs_set: set[str] = set()
+    for pref in WAVE9_OUTER_LOOP_PREFIXES:
+        matched = sorted(fn for fn in callees if matches_hot_root(fn, pref))
+        if not matched:
+            failures.append(
+                f"[{mode}] Wave9 M4 outer-loop anti-escape missing required outer loop root `{pref}`"
+            )
+        outer_funcs_set.update(matched)
+    for outer in sorted(outer_funcs_set):
         for callee in sorted(callees.get(outer, ())):
             if not is_outer_loop_allowed_callee(callee):
                 failures.append(
@@ -1452,11 +1596,71 @@ def audit_outer_loop_anti_escape(
     return failures
 
 
-def audit_sram_hot_bounds(mode: str, sym_map: dict[str, int]) -> list[str]:
-    """Wave 9 M4 Gate 4a: verify Data SRAM `.sram_hot` bounds, 64 B alignment, and `.bss` ceiling."""
+def read_elf32_symbol_bytes(elf_path: pathlib.Path, sym_name: str, expected_len: int) -> bytes | None:
+    """Read `expected_len` raw bytes for a defined ELF32 little-endian symbol directly from `elf_path`."""
+    data = elf_path.read_bytes()
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return None
+    e_shoff = struct.unpack_from("<I", data, 32)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 46)
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 40:
+        return None
+
+    sections: list[tuple[int, int, int, int, int, int]] = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        if off + 40 > len(data):
+            return None
+        sh_name, sh_type, _sh_flags, sh_addr, sh_offset, sh_size, sh_link = struct.unpack_from(
+            "<IIIIIII", data, off
+        )
+        sections.append((sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link))
+
+    for _sh_name, sh_type, _sh_addr, sh_offset, sh_size, sh_link in sections:
+        if sh_type != 2:  # SHT_SYMTAB
+            continue
+        if sh_link >= len(sections):
+            continue
+        _, _, _, str_off, str_size, _ = sections[sh_link]
+        strtab = data[str_off : str_off + str_size]
+        count = sh_size // 16
+        for idx in range(count):
+            st_name, st_value, st_size, _st_info, _st_other, st_shndx = struct.unpack_from(
+                "<IIIBBH", data, sh_offset + idx * 16
+            )
+            if st_name >= len(strtab):
+                continue
+            end_nul = strtab.find(b"\x00", st_name)
+            name = strtab[st_name : end_nul if end_nul != -1 else len(strtab)].decode(
+                "utf-8", errors="ignore"
+            )
+            if name != sym_name:
+                continue
+            if st_size < expected_len or st_shndx >= len(sections):
+                return None
+            _, _, sec_addr, sec_off, sec_size, _ = sections[st_shndx]
+            if st_value < sec_addr:
+                return None
+            rel = st_value - sec_addr
+            if rel + expected_len > sec_size:
+                return None
+            file_off = sec_off + rel
+            return data[file_off : file_off + expected_len]
+    return None
+
+
+def audit_sram_hot_bounds(
+    mode: str,
+    sym_map: dict[str, int],
+    elf_path: pathlib.Path | None = None,
+) -> list[str]:
+    """Wave 9 M4 Gate 4a: verify Data SRAM `.sram_hot` bounds, `.bss` containment,
+    64 B alignment, and (when `elf_path` is provided) ELF-level `SRAM_HOT_LAYOUT_META`
+    partition offsets/sizes/non-overlap."""
     failures: list[str] = []
     s_start = sym_map.get("__sram_hot_start")
     s_end = sym_map.get("__sram_hot_end")
+    bss_start = sym_map.get("__bss_start")
     bss_end = sym_map.get("__bss_end", 0)
     if s_start is None or s_end is None or s_end <= s_start:
         return [f"[{mode}] Wave9 M4 missing or empty .sram_hot symbols (__sram_hot_start/__sram_hot_end)"]
@@ -1481,10 +1685,63 @@ def audit_sram_hot_bounds(mode: str, sym_map: dict[str, int]) -> list[str]:
         failures.append(
             f"[{mode}] Wave9 M4 .sram_hot size {size} B is not a multiple of {SRAM_HOT_ALIGN} B"
         )
+    if bss_start is None:
+        if elf_path is not None:
+            failures.append(
+                f"[{mode}] Wave9 M4 missing __bss_start symbol for .sram_hot lower-bound check"
+            )
+    elif s_start < bss_start:
+        failures.append(
+            f"[{mode}] Wave9 M4 __sram_hot_start=0x{s_start:08x} < __bss_start=0x{bss_start:08x}"
+        )
     if bss_end == 0 or bss_end >= 0x3E904000:
         failures.append(
             f"[{mode}] Wave9 M4 __bss_end=0x{bss_end:08x} >= 0x3E904000"
         )
+    elif s_end > bss_end:
+        failures.append(
+            f"[{mode}] Wave9 M4 __sram_hot_end=0x{s_end:08x} > __bss_end=0x{bss_end:08x}"
+        )
+
+    if elf_path is not None:
+        raw = read_elf32_symbol_bytes(elf_path, "SRAM_HOT_LAYOUT_META", 56)
+        if raw is None:
+            failures.append(
+                f"[{mode}] Wave9 M4 missing or invalid SRAM_HOT_LAYOUT_META (56 B) in ELF"
+            )
+        else:
+            vals = struct.unpack("<14I", raw)
+            meta_total, meta_align = vals[0], vals[1]
+            if meta_align != SRAM_HOT_ALIGN:
+                failures.append(
+                    f"[{mode}] Wave9 M4 SRAM_HOT_LAYOUT_META align={meta_align} != {SRAM_HOT_ALIGN}"
+                )
+            if meta_total > SRAM_HOT_MAX_SIZE or meta_total != size:
+                failures.append(
+                    f"[{mode}] Wave9 M4 SRAM_HOT_LAYOUT_META total_size={meta_total} mismatch .sram_hot span={size}"
+                )
+            names = ("h1", "h2", "h3", "h4", "h5", "shared")
+            prev_end = 0
+            for idx, pname in enumerate(names):
+                p_off = vals[2 + idx * 2]
+                p_sz = vals[3 + idx * 2]
+                if (p_off % SRAM_HOT_ALIGN) != 0:
+                    failures.append(
+                        f"[{mode}] Wave9 M4 .sram_hot partition `{pname}` offset {p_off} not {SRAM_HOT_ALIGN}-byte aligned"
+                    )
+                if p_sz == 0:
+                    failures.append(
+                        f"[{mode}] Wave9 M4 .sram_hot partition `{pname}` size is 0"
+                    )
+                if p_off < prev_end:
+                    failures.append(
+                        f"[{mode}] Wave9 M4 .sram_hot partition `{pname}` offset {p_off} overlaps previous end {prev_end}"
+                    )
+                if p_off + p_sz > meta_total:
+                    failures.append(
+                        f"[{mode}] Wave9 M4 .sram_hot partition `{pname}` [{p_off}, {p_off + p_sz}) exceeds total {meta_total}"
+                    )
+                prev_end = p_off + p_sz
     return failures
 
 
@@ -1652,7 +1909,6 @@ def check_variant(
 
     # Parse linker symbols
     sym_map: dict[str, int] = {}
-    hot_syms_found: list[str] = []
     for line in syms.splitlines():
         m = re.match(
             r"^([0-9a-f]{8,16})\s+.*\s+(__image_end|__stack7|__bss_start|__bss_end|__data_start|__data_end|__sram_priv_end|__sram_hot_start|__sram_hot_end|__text_hot_start|__text_hot_end|__dram_bss_start|__dram_bss_end)$",
@@ -1660,17 +1916,7 @@ def check_variant(
         )
         if m:
             sym_map[m.group(2)] = int(m.group(1), 16)
-        for hot_name in (
-            "poll_hart1_erxd",
-            "poll_hart2_etxf",
-            "poll_hart3_ec3l",
-            "poll_hart4_erfl",
-            "poll_hart5_etxf",
-        ):
-            if hot_name in line:
-                addr_m = re.match(r"^([0-9a-f]{8,16})\s+", line.strip())
-                if addr_m:
-                    hot_syms_found.append(f"{hot_name}@0x{int(addr_m.group(1), 16):08x}")
+    func_bounds_demangled = parse_func_symbols_table(syms_demangled)
 
     # Gate 1: RV32A = 0
     rv32a_hits = RV32A_RE.findall(disasm)
@@ -1687,20 +1933,14 @@ def check_variant(
         text_hot_size = hot_end - hot_start
 
     # Verify required S0 hot shims live inside [__text_hot_start, __text_hot_end)
+    # using exact parsed function symbol matching (never raw substring matching).
     required_hot = ["poll_hart1_erxd", "poll_hart3_ec3l", "poll_hart4_erfl"]
     if mode == "nputx1":
-        required_hot.append("poll_hart2_etxf")
+        required_hot.extend(["poll_hart2_etxf", "poll_hart5_etxf"])
     if hot_start is not None and hot_end is not None:
-        for req_sym in required_hot:
-            matched_in_hot = False
-            for entry in hot_syms_found:
-                name, addr_s = entry.split("@")
-                addr = int(addr_s, 16)
-                if name == req_sym and hot_start <= addr < hot_end:
-                    matched_in_hot = True
-                    break
-            if not matched_in_hot:
-                failures.append(f"[{mode}] Hot shim {req_sym} not inside [0x{hot_start:08x}, 0x{hot_end:08x})")
+        failures.extend(
+            audit_required_hot_symbols(mode, func_bounds_demangled, required_hot, hot_start, hot_end)
+        )
 
     # Gate 3: div/rem = 0 in hot path (split hardware divu/remu vs software __*div*/*mod*)
     all_hw_divrem, all_soft_divrem = count_hw_and_soft_divrem(disasm)
@@ -1848,6 +2088,9 @@ def check_variant(
     if bss_end + 0x1000 > 0x3E907800:
         failures.append(f"[{mode}] __bss_end + 0x1000 = 0x{bss_end + 0x1000:08x} > 0x3E907800")
 
+    # Gate 6a: Hart 0 / Hart 6 / Hart 7 zero-HW_MUTEX concurrency proof
+    failures.extend(audit_hart067_no_hw_mutex(mode, disasm_demangled, syms_demangled))
+
     # Gate 6b: Wave 9 M4 per-hart 8 KiB private L1 I-Cache, anti-escape, .sram_hot & .dram_bss audit
     w9_per_hart, w9_icache_fails, w9_union_set, w9_union_bytes = audit_wave9_per_hart_icache(
         mode, disasm_demangled, syms_demangled
@@ -1855,7 +2098,7 @@ def check_variant(
     if strict_wave9_m4:
         failures.extend(w9_icache_fails)
         failures.extend(audit_outer_loop_anti_escape(mode, disasm_demangled, syms_demangled))
-        failures.extend(audit_sram_hot_bounds(mode, sym_map))
+        failures.extend(audit_sram_hot_bounds(mode, sym_map, elf_path=elf))
         failures.extend(
             audit_hot_dram_bss_access(
                 mode, disasm_demangled, syms_demangled, w9_union_set, dram_bss_start, dram_bss_end
@@ -2085,13 +2328,17 @@ def print_size_table(r1: ModeReport, r0: ModeReport) -> None:
         print(f"{short:<56} {zone:<5} {hf.size_bytes:>9} {hf.insns:>7} {hf.stack_frame_bytes:>10} {hf.sp_mem_ops:>8}")
 
     print("\n=== Wave 9 Per-Hart Private 8 KiB L1 I-Cache Trend (nputx1) ===")
-    print(f"{'Hart':<10} {'Funcs':>7} {'Closure (B)':>13} {'Span (B)':>11} {'Budget (B)':>12}")
-    print("-" * 58)
+    print(f"{'Hart':<10} {'Funcs':>7} {'warm (B)':>10} {'per_batch(B)':>13} {'full_reach(B)':>14} {'Span (B)':>10} {'Budget (B)':>12}")
+    print("-" * 82)
     for hk, st in r1.wave9_per_hart.items():
+        pb = st.get("per_batch_bytes", st["bytes"])
+        pb_str = f"{pb:,}" if pb != st["bytes"] else "-"
+        fr = st.get("full_reachable_bytes", st["bytes"])
+        fr_str = f"{fr:,}"
         print(
-            f"{hk:<10} {st['funcs']:>7} {st['bytes']:>13,} {st['span']:>11,} {st['budget']:>12,}"
+            f"{hk:<10} {st['funcs']:>7} {st['bytes']:>10,} {pb_str:>13} {fr_str:>14} {st['span']:>10,} {st['budget']:>12,}"
         )
-    print(f"{'UNION':<10} {r1.wave9_union_funcs:>7} {r1.wave9_union_bytes:>13,} {'(trend)':>11} {'informational':>12}")
+    print(f"{'UNION':<10} {r1.wave9_union_funcs:>7} {r1.wave9_union_bytes:>10,} {'-':>13} {'-':>14} {'(trend)':>10} {'informational':>12}")
 
     print("\n=== SHA256 Manifest ===")
     print(f"  nputx1 en7581_MT7996_npu_rv32.bin : {r1.rv32_sha256}")

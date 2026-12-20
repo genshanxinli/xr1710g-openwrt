@@ -12,7 +12,7 @@ use std::fs;
 use std::process::Command;
 
 use crate::common::sysroot_path;
-use crate::dae_guard::find_blocking_tc_shaper;
+use crate::dae_guard::{find_blocking_tc_shaper, DAE_RESERVED_MARK_BITS};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const TMPFS_MAX_MIB: u64 = 512;
@@ -408,10 +408,16 @@ fn read_gates(sysroot: &str) -> GateStatus {
     let ai_qos_status_present =
         sysroot_path(sysroot, "/var/run/xr-ai-qos/status.json").exists();
 
-    // Mirror fw4.uc dae_offload_match() validation & fallback to 0x40000000.
+    // Mirror fw4.uc dae_offload_match() validation (including mutual exclusion
+    // against reserved AI-QoS / FlowSense bits 0x20000000 | 0x80000000) and
+    // fallback to 0x40000000.
     let mut nmask = parse_fw4_hex_mark(fw_opts.get("dae_offload_mask")).unwrap_or(DEFAULT_DAE_MARK);
     let mut nmark = parse_fw4_hex_mark(fw_opts.get("dae_offload_mark")).unwrap_or(DEFAULT_DAE_MARK);
-    if nmask == 0 || (nmark & (u32::MAX ^ nmask)) != 0 {
+    if nmask == 0
+        || (nmark & (u32::MAX ^ nmask)) != 0
+        || (nmask & DAE_RESERVED_MARK_BITS) != 0
+        || (nmark & DAE_RESERVED_MARK_BITS) != 0
+    {
         nmask = DEFAULT_DAE_MARK;
         nmark = DEFAULT_DAE_MARK;
     }
@@ -434,9 +440,12 @@ fn read_gates(sysroot: &str) -> GateStatus {
             .unwrap_or_else(|| DEFAULT_DAE_MARK_HEX.to_string())
     };
 
-    // Mirror fw4.uc ai_qos_gate_enabled() and flow_offload_gate().
-    let ai_active = ai_qos_gate_opt
-        || (xr_ai_qos_enabled && xr_ai_qos_gate && flow_cls_state_present && xr_aiqos_cfg_pinned);
+    // Mirror Round 3 fw4.uc ai_qos_gate_enabled() and flow_offload_gate():
+    // both explicit ai_qos_gate and xr-ai-qos auto-gate require the TC-BPF
+    // classifier state file and pinned xr_aiqos_cfg map, else fail-open.
+    let ai_active = flow_cls_state_present
+        && xr_aiqos_cfg_pinned
+        && (ai_qos_gate_opt || (xr_ai_qos_enabled && xr_ai_qos_gate));
 
     let (effective_mode, effective_mark, effective_mask, dae_ct_mask, dae_ct_mark, ai_mask, ai_mark, soe_exempt) =
         match (dae_guard, ai_active) {
@@ -1794,5 +1803,161 @@ config zone
         assert_eq!(g.effective_mode, "dae_only");
         assert_eq!(g.dae_offload_mark, "0x40000000");
         assert_eq!(g.dae_offload_mask, "0x40000000");
+    }
+
+    // 19b. Reserved AI-QoS / FlowSense mark bits (0x20000000 | 0x80000000 = 0xA0000000)
+    // must fall back to 0x40000000/0x40000000, matching fw4.uc and dae_guard.rs.
+    #[test]
+    fn reserved_dae_mark_mask_bits_fall_back_to_default() {
+        let conflicting: &[(&str, &str)] = &[
+            ("0x20000000", "0x20000000"),
+            ("0x80000000", "0x80000000"),
+            ("0xa0000000", "0xa0000000"),
+            ("0xA0000000", "0xA0000000"),
+            ("0x60000000", "0x60000000"),
+            ("0x00000000", "0x20000000"),
+            ("0x00000000", "0x80000000"),
+            ("0x40000000", "0x60000000"),
+            ("0x40000000", "0xc0000000"),
+            ("0x40000000", "0xffffffff"),
+            ("0x20000000", "0x40000000"),
+            ("0x80000000", "0x40000000"),
+            ("0x00000000", "0x00000000"),
+        ];
+        for (idx, &(mark, mask)) in conflicting.iter().enumerate() {
+            let sr = TempSysroot::new(&format!("mark_rsv_{idx}"));
+            sr.write(
+                "etc/config/firewall",
+                &format!(
+                    "config defaults\n\toption dae_guard '1'\n\toption dae_offload_mark '{mark}'\n\toption dae_offload_mask '{mask}'\n"
+                ),
+            );
+            let g = read_gates(sr.path());
+            assert_eq!(g.effective_mode, "dae_only", "case {mark}/{mask}");
+            assert_eq!(g.dae_offload_mark, "0x40000000", "case {mark}/{mask}");
+            assert_eq!(g.dae_offload_mask, "0x40000000", "case {mark}/{mask}");
+            assert_eq!(g.effective_mark.as_deref(), Some("0x40000000"), "case {mark}/{mask}");
+            assert_eq!(g.effective_mask.as_deref(), Some("0x40000000"), "case {mark}/{mask}");
+            assert_eq!(g.dae_ct_mark.as_deref(), Some("0x40000000"), "case {mark}/{mask}");
+            assert_eq!(g.dae_ct_mask.as_deref(), Some("0x40000000"), "case {mark}/{mask}");
+            assert!(!crate::dae_guard::valid_mark_mask(mark, mask), "dae_guard mismatch for {mark}/{mask}");
+
+            // Combined mode (ai_qos_gate active) must also combine fallback 0x40000000 | 0x20000000 = 0x60000000.
+            sr.write(
+                "etc/config/xr-ai-qos",
+                "config global\n\toption enabled '1'\n\toption ai_qos_gate '1'\n",
+            );
+            sr.write("var/run/xr1710g-flow-cls.state", "active\n");
+            sr.write("sys/fs/bpf/tc/globals/xr_aiqos_cfg", "pinned");
+            let gc = read_gates(sr.path());
+            assert_eq!(gc.effective_mode, "combined", "combined case {mark}/{mask}");
+            assert_eq!(gc.dae_offload_mark, "0x40000000", "combined case {mark}/{mask}");
+            assert_eq!(gc.dae_offload_mask, "0x40000000", "combined case {mark}/{mask}");
+            assert_eq!(gc.effective_mark.as_deref(), Some("0x60000000"), "combined case {mark}/{mask}");
+            assert_eq!(gc.effective_mask.as_deref(), Some("0x60000000"), "combined case {mark}/{mask}");
+        }
+
+        // Valid non-overlapping custom mark/mask pairs must remain accepted.
+        let allowed: &[(&str, &str, &str, &str)] = &[
+            ("0x40000000", "0x40000000", "0x40000000", "0x40000000"),
+            ("0x10000000", "0x10000000", "0x10000000", "0x10000000"),
+            ("0x40000000", "0x50000000", "0x40000000", "0x50000000"),
+            ("0x0", "0x40000000", "0x0", "0x40000000"),
+            ("0x5fffffff", "0x5fffffff", "0x5fffffff", "0x5fffffff"),
+            ("0x00000001", "0x00000001", "0x1", "0x1"),
+        ];
+        for (idx, &(mark, mask, exp_mark, exp_mask)) in allowed.iter().enumerate() {
+            let sr = TempSysroot::new(&format!("mark_ok_{idx}"));
+            sr.write(
+                "etc/config/firewall",
+                &format!(
+                    "config defaults\n\toption dae_guard '1'\n\toption dae_offload_mark '{mark}'\n\toption dae_offload_mask '{mask}'\n"
+                ),
+            );
+            let g = read_gates(sr.path());
+            assert_eq!(g.effective_mode, "dae_only", "allowed case {mark}/{mask}");
+            assert_eq!(g.dae_offload_mark, exp_mark, "allowed case {mark}/{mask}");
+            assert_eq!(g.dae_offload_mask, exp_mask, "allowed case {mark}/{mask}");
+            assert!(crate::dae_guard::valid_mark_mask(mark, mask), "dae_guard mismatch for {mark}/{mask}");
+        }
+    }
+
+    // 20. Explicit firewall.@defaults[0].ai_qos_gate=1 must fail-open unless
+    // both classifier state file and pinned xr_aiqos_cfg map exist (Round 3 fw4.uc).
+    #[test]
+    fn explicit_ai_qos_gate_fails_open_without_state_or_pin() {
+        // Missing both state and pin -> unconditional (never ai_only / soe_exempt)
+        let sr_none = TempSysroot::new("gates_exp_none");
+        sr_none.write(
+            "etc/config/firewall",
+            "config defaults\n\toption flow_offloading '1'\n\toption ai_qos_gate '1'\n",
+        );
+        let g_none = read_gates(sr_none.path());
+        assert!(g_none.ai_qos_gate_opt);
+        assert!(!g_none.flow_cls_state_present);
+        assert!(!g_none.xr_aiqos_cfg_pinned);
+        assert_eq!(g_none.effective_mode, "unconditional");
+        assert!(!g_none.soe_exempt);
+        assert_eq!(g_none.effective_mark, None);
+        assert_eq!(g_none.effective_mask, None);
+        assert_eq!(g_none.ai_mask, None);
+        assert_eq!(g_none.ai_mark, None);
+
+        // State present only (pin missing) -> unconditional
+        let sr_state = TempSysroot::new("gates_exp_state");
+        sr_state.write(
+            "etc/config/firewall",
+            "config defaults\n\toption flow_offloading '1'\n\toption ai_qos_gate '1'\n",
+        );
+        sr_state.write("var/run/xr1710g-flow-cls.state", "active\n");
+        let g_state = read_gates(sr_state.path());
+        assert!(g_state.flow_cls_state_present);
+        assert!(!g_state.xr_aiqos_cfg_pinned);
+        assert_eq!(g_state.effective_mode, "unconditional");
+        assert!(!g_state.soe_exempt);
+
+        // Pin present only (state missing) -> unconditional
+        let sr_pin = TempSysroot::new("gates_exp_pin");
+        sr_pin.write(
+            "etc/config/firewall",
+            "config defaults\n\toption flow_offloading '1'\n\toption ai_qos_gate '1'\n",
+        );
+        sr_pin.write("sys/fs/bpf/tc/globals/xr_aiqos_cfg", "pinned");
+        let g_pin = read_gates(sr_pin.path());
+        assert!(!g_pin.flow_cls_state_present);
+        assert!(g_pin.xr_aiqos_cfg_pinned);
+        assert_eq!(g_pin.effective_mode, "unconditional");
+        assert!(!g_pin.soe_exempt);
+
+        // With dae_guard=1 and explicit ai_qos_gate=1, missing pin -> dae_only (not combined)
+        let sr_dae = TempSysroot::new("gates_exp_dae_nopin");
+        sr_dae.write(
+            "etc/config/firewall",
+            "config defaults\n\toption dae_guard '1'\n\toption ai_qos_gate '1'\n",
+        );
+        sr_dae.write("var/run/xr1710g-flow-cls.state", "active\n");
+        let g_dae = read_gates(sr_dae.path());
+        assert_eq!(g_dae.effective_mode, "dae_only");
+        assert_eq!(g_dae.effective_mark.as_deref(), Some("0x40000000"));
+        assert_eq!(g_dae.effective_mask.as_deref(), Some("0x40000000"));
+        assert_eq!(g_dae.ai_mask, None);
+        assert_eq!(g_dae.ai_mark, None);
+        assert!(g_dae.soe_exempt);
+
+        // Both state and pin present -> explicit ai_qos_gate engages (even without xr-ai-qos)
+        sr_dae.write("sys/fs/bpf/tc/globals/xr_aiqos_cfg", "pinned");
+        let g_comb = read_gates(sr_dae.path());
+        assert_eq!(g_comb.effective_mode, "combined");
+        assert_eq!(g_comb.effective_mark.as_deref(), Some("0x60000000"));
+        assert_eq!(g_comb.effective_mask.as_deref(), Some("0x60000000"));
+        assert_eq!(g_comb.ai_mark.as_deref(), Some("0x20000000"));
+        assert!(g_comb.soe_exempt);
+
+        sr_state.write("sys/fs/bpf/tc/globals/xr_aiqos_cfg", "pinned");
+        let g_ai = read_gates(sr_state.path());
+        assert_eq!(g_ai.effective_mode, "ai_only");
+        assert_eq!(g_ai.effective_mark.as_deref(), Some("0x20000000"));
+        assert_eq!(g_ai.effective_mask.as_deref(), Some("0x20000000"));
+        assert!(g_ai.soe_exempt);
     }
 }

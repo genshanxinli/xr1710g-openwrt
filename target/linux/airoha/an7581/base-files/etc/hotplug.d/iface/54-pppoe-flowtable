@@ -1,6 +1,17 @@
 #!/bin/sh
 # Keep the PPPoE l3_device registered in fw4's inet flowtable after 20-firewall reloads.
 
+# F23: yield to unified Rust xr-hotplug (iface/51-xr-hotplug) when installed
+# for the default wan interface (51-xr-hotplug reloads fw4, which invokes the
+# firewall/54-pppoe-flowtable include script). Preserve PF_IFACE overrides and
+# explicit XR_LEGACY_HOTPLUG_FORCE=1 fallback.
+if [ "${XR_LEGACY_HOTPLUG_FORCE:-0}" != "1" ] &&
+	[ "${PF_IFACE:-wan}" = "wan" ] &&
+	[ -x /usr/sbin/xr-hotplug ] &&
+	[ -f /etc/hotplug.d/iface/51-xr-hotplug ]; then
+	exit 0
+fi
+
 [ "$ACTION" = ifup ] || [ "$ACTION" = ifupdate ] || exit 0
 [ "$INTERFACE" = "${PF_IFACE:-wan}" ] || exit 0
 

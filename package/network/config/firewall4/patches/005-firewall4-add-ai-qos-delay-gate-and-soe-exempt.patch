@@ -1,5 +1,5 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
-Subject: [PATCH] firewall4: add ai_qos_gate delay-gate and SOE secpath exemption
+Subject: [PATCH] firewall4: add ai_qos_gate delay-gate, SOE secpath exemption, and mark mutual-exclusion
 Origin: local, xr1710g wave9
 
 Add UCI defaults option ai_qos_gate (default 0, fail-open). When enabled:
@@ -7,37 +7,49 @@ Add UCI defaults option ai_qos_gate (default 0, fail-open). When enabled:
   the AI QoS delay gate so SOE hardware offload is never blocked.
 - Gate TCP/UDP flow offload on meta mark & 0x20000000 == 0x20000000
   (or combined 0x60000000 when dae_guard is also enabled).
+- The gate only engages while the TC-BPF classifier is actually attached
+  (state file + pinned xr_aiqos_cfg map); this guard applies to both the
+  explicit ai_qos_gate option and the xr-ai-qos UCI auto-enable path, so a
+  stale runtime option can never leave flow offload disabled.
+- The AI gate is applied to table inet fw4 only; table bridge fw4_bridge
+  keeps dae gating because the br-lan classifier never marks port-to-port
+  bridged frames.
+- Enforce global skb->mark mutual exclusion in dae_offload_match(): reject
+  dae_offload_mark/mask overlapping reserved AI-QoS (0x20000000) or legacy
+  FlowSense elephant (0x80000000) bits with a warning and fall back to
+  0x40000000/0x40000000.
 ---
 
 --- a/root/usr/share/firewall4/templates/ruleset.uc
 +++ b/root/usr/share/firewall4/templates/ruleset.uc
-@@ -1,7 +1,7 @@
+@@ -1,7 +1,8 @@
  {%
  	let flowtable_devices = fw4.resolve_offload_devices();
  	let bridge_flowtable_devices = fw4.resolve_bridge_offload_devices();
 -	let dae_offload_match = fw4.dae_offload_match();
 +	let offload_gate = fw4.flow_offload_gate();
++	let bridge_offload_gate = fw4.flow_offload_gate(true);
  	let available_helpers = filter(fw4.helpers(), h => h.available);
  	let defined_ipsets = fw4.ipsets();
  	let zones_with_limits = filter(fw4.zones(), z => z.log_limit);
-@@ -26,9 +26,13 @@
+@@ -26,9 +27,13 @@
  
  	chain forward {
  		type filter hook forward priority filter; policy accept;
 -{%  if (dae_offload_match): %}
 -		meta l4proto { tcp, udp } meta mark & {{ dae_offload_match.mask }} == {{ dae_offload_match.mark }} flow offload @ft;
 -		meta l4proto { tcp, udp } ct mark & {{ dae_offload_match.mask }} == {{ dae_offload_match.mark }} flow offload @ft;
-+{%  if (offload_gate): %}
-+		meta mark & {{ offload_gate.mask }} == {{ offload_gate.mark }} meta l4proto { tcp, udp } flow offload @ft;
-+{%   if (offload_gate.dae_ct_mask && offload_gate.ai_mask): %}
-+		meta mark & {{ offload_gate.ai_mask }} == {{ offload_gate.ai_mark }} ct mark & {{ offload_gate.dae_ct_mask }} == {{ offload_gate.dae_ct_mark }} meta l4proto { tcp, udp } flow offload @ft;
-+{%   elif (offload_gate.dae_ct_mask): %}
-+		meta l4proto { tcp, udp } ct mark & {{ offload_gate.dae_ct_mask }} == {{ offload_gate.dae_ct_mark }} flow offload @ft;
++{%  if (bridge_offload_gate): %}
++		meta mark & {{ bridge_offload_gate.mask }} == {{ bridge_offload_gate.mark }} meta l4proto { tcp, udp } flow offload @ft;
++{%   if (bridge_offload_gate.dae_ct_mask && bridge_offload_gate.ai_mask): %}
++		meta mark & {{ bridge_offload_gate.ai_mask }} == {{ bridge_offload_gate.ai_mark }} ct mark & {{ bridge_offload_gate.dae_ct_mask }} == {{ bridge_offload_gate.dae_ct_mark }} meta l4proto { tcp, udp } flow offload @ft;
++{%   elif (bridge_offload_gate.dae_ct_mask): %}
++		meta l4proto { tcp, udp } ct mark & {{ bridge_offload_gate.dae_ct_mask }} == {{ bridge_offload_gate.dae_ct_mark }} flow offload @ft;
 +{%   endif %}
  {%  else %}
  		meta l4proto { tcp, udp } flow offload @ft;
  {%  endif %}
-@@ -173,9 +177,16 @@
+@@ -173,9 +178,16 @@
  		type filter hook forward priority filter; policy {{ fw4.forward_policy(true) }};
  
  {% if (length(flowtable_devices) > 0): %}
@@ -59,20 +71,63 @@ Add UCI defaults option ai_qos_gate (default 0, fail-open). When enabled:
  {% endif %}
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -767,6 +767,51 @@
+@@ -762,11 +762,94 @@
+ 		if (nmask == 0 || (nmark & (0xFFFFFFFF ^ nmask)) != 0) {
+ 			nmask = 0x40000000;
+ 			nmark = 0x40000000;
++		} else if ((nmask & 0xA0000000) != 0 || (nmark & 0xA0000000) != 0) {
++			this.warn(
++				"dae_offload_mark/mask (%s/%s) overlaps reserved AI-QoS/FlowSense bits (0x20000000|0x80000000); falling back to 0x40000000/0x40000000",
++				mark, mask
++			);
++			nmask = 0x40000000;
++			nmark = 0x40000000;
+ 		}
+ 
  		return { mask: this.hex(nmask), mark: this.hex(nmark) };
  	},
  
-+	flow_offload_gate: function() {
++	ai_qos_gate_enabled: function() {
++		// Offload may only be gated while the TC-BPF classifier is actually
++		// attached (state file + pinned config map); otherwise the gated
++		// rule would match no packet and silently disable flow offload.
++		// This guard applies to the explicit firewall option too, so a
++		// runtime `uci set firewall.@defaults[0].ai_qos_gate=1` can never
++		// outlive the classifier it depends on.
++		if (!fs.access("/var/run/xr1710g-flow-cls.state") ||
++		    !fs.access("/sys/fs/bpf/tc/globals/xr_aiqos_cfg"))
++			return false;
++
++		if (this.default_option("ai_qos_gate"))
++			return true;
++
++		// Also honour the xr-ai-qos master switch so enabling the AI QoS
++		// delay gate in one UCI file is enough for fw4 to gate offload.
++		let cur = uci.cursor();
++		let auto_gate = false;
++		cur.load("xr-ai-qos");
++		cur.foreach("xr-ai-qos", "global", function(s) {
++			if (s.enabled === "1" && s.ai_qos_gate === "1")
++				auto_gate = true;
++		});
++		return auto_gate;
++	},
++
++	flow_offload_gate: function(bridge) {
 +		let dae = this.dae_offload_match();
-+		let ai_gate = !!this.default_option("ai_qos_gate");
++		// The TC-BPF classifier is attached to br-lan and only observes
++		// routed (L3) frames; port-to-port bridged frames never carry its
++		// 0x20000000 ready mark.  Gating table bridge fw4_bridge on that
++		// mark would silently disable bridge flow offloading, so the AI
++		// gate only applies to table inet fw4 (bridge keeps dae gating).
++		let ai_gate = bridge ? false : this.ai_qos_gate_enabled();
 +
 +		if (!dae && !ai_gate)
 +			return null;
 +
 +		if (dae && !ai_gate) {
 +			return {
-+				soe_exempt: false,
++				soe_exempt: true,
 +				mask: dae.mask,
 +				mark: dae.mark,
 +				dae_ct_mask: dae.mask,
@@ -111,7 +166,7 @@ Add UCI defaults option ai_qos_gate (default 0, fail-open). When enabled:
  	read_state: function() {
  		let fd = fs.open(STATEFILE, "r");
  		let state = null;
-@@ -2299,6 +2344,7 @@
+@@ -2299,6 +2382,7 @@
  			dae_l2_intercept: [ "bool", "0" ],
  			dae_offload_mark: [ "string", "0x40000000" ],
  			dae_offload_mask: [ "string", "0x40000000" ],

@@ -84,7 +84,16 @@ static void fill_event(struct xr_flow_event *e, __u8 family, __u8 proto)
 static void test_abi_contract_c(void)
 {
 	assert(sizeof(struct xr_flow_event) == 192);
-	assert(sizeof(struct xr_aiqos_cfg) == 32);
+	assert(offsetof(struct xr_flow_event, tail) == 188);
+	assert(sizeof(struct xr_aiqos_cfg) == 48);
+	assert(XR_AIQOS_CFG_VERSION == 3U);
+	assert(offsetof(struct xr_aiqos_cfg, htb_major) == 24);
+	assert(offsetof(struct xr_aiqos_cfg, lan_v6_prefix_len) == 28);
+	assert(offsetof(struct xr_aiqos_cfg, lan_net) == 32);
+	assert(offsetof(struct xr_aiqos_cfg, lan_mask) == 36);
+	assert(offsetof(struct xr_aiqos_cfg, lan_v6_prefix) == 40);
+	assert(XR_AIQOS_DEFAULT_GATE_PKTS == 16U);
+	assert(XR_FLOW_KEY_SIZE == 48U);
 	assert(sizeof(struct xr_tree_node) == 16);
 	assert(sizeof(struct xr_host_key) == 20);
 	assert(sizeof(struct xr_host_action) == 16);
@@ -849,6 +858,396 @@ static void test_hash_gc_sweep_mock(void)
 	assert(cur_idle == base_idle);
 }
 
+static void test_lan_subnet_matching(void)
+{
+	struct xr_aiqos_cfg cfg = {};
+	__be32 addr[4] = {};
+
+	/* Fallback (cfg unset): RFC1918 / CGNAT / ULA match; public rejected */
+	inet_pton(AF_INET, "192.168.10.5", &addr[0]);
+	assert(xr_is_lan_host(&cfg, 4, addr) == 1);
+	inet_pton(AF_INET, "10.0.0.2", &addr[0]);
+	assert(xr_is_lan_host(&cfg, 4, addr) == 1);
+	inet_pton(AF_INET, "172.20.1.9", &addr[0]);
+	assert(xr_is_lan_host(&cfg, 4, addr) == 1);
+	inet_pton(AF_INET, "100.64.1.2", &addr[0]);
+	assert(xr_is_lan_host(&cfg, 4, addr) == 1);
+	inet_pton(AF_INET, "8.8.8.8", &addr[0]);
+	assert(xr_is_lan_host(&cfg, 4, addr) == 0);
+
+	/* Explicit IPv4 LAN subnet overrides RFC1918 fallback (supports custom/public LANs) */
+	inet_pton(AF_INET, "203.0.113.0", &cfg.lan_net);
+	inet_pton(AF_INET, "255.255.255.0", &cfg.lan_mask);
+	inet_pton(AF_INET, "203.0.113.42", &addr[0]);
+	assert(xr_is_lan_host(&cfg, 4, addr) == 1);
+	inet_pton(AF_INET, "192.168.10.5", &addr[0]);
+	assert(xr_is_lan_host(&cfg, 4, addr) == 0);
+
+	/* IPv6 GUA /64 prefix + ULA/LL fallback */
+	memset(addr, 0, sizeof(addr));
+	inet_pton(AF_INET6, "2001:db8:abcd:1::1234", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 0);
+	inet_pton(AF_INET6, "2001:db8:abcd:1::", addr);
+	cfg.lan_v6_prefix[0] = addr[0];
+	cfg.lan_v6_prefix[1] = addr[1];
+	cfg.lan_v6_prefix_len = 64;
+	inet_pton(AF_INET6, "2001:db8:abcd:1::9999", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 1);
+	inet_pton(AF_INET6, "2001:db8:abcd:2::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 0);
+	inet_pton(AF_INET6, "fd12:3456:789a::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 1);
+
+	/* m7: constant-mask fast paths for /60, /56, /48, /32 */
+	cfg.lan_v6_prefix_len = 60;
+	inet_pton(AF_INET6, "2001:db8:abcd:f::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 1);
+	inet_pton(AF_INET6, "2001:db8:abcd:10::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 0);
+
+	cfg.lan_v6_prefix_len = 56;
+	inet_pton(AF_INET6, "2001:db8:abcd:ff::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 1);
+	inet_pton(AF_INET6, "2001:db8:abce:0::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 0);
+
+	cfg.lan_v6_prefix_len = 48;
+	inet_pton(AF_INET6, "2001:db8:abcd:ffff::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 1);
+	inet_pton(AF_INET6, "2001:db8:abce::1", addr);
+	assert(xr_is_lan_host(&cfg, 6, addr) == 0);
+
+	/* M4: xr_select_lan_host_ip must never fall back to blind WAN peer selection */
+	{
+		struct xr_aiqos_cfg empty_cfg = {};
+		__be32 s4[4] = {}, d4[4] = {}, out[4] = {};
+
+		/* Configured LAN overrides regardless of direction */
+		inet_pton(AF_INET, "8.8.8.8", &s4[0]);
+		inet_pton(AF_INET, "203.0.113.42", &d4[0]);
+		assert(xr_select_lan_host_ip(&cfg, 4, s4, d4, 443, 54321, out) == 1);
+		assert(out[0] == d4[0]);
+
+		/* Public<->Public with ephemeral ports & unset LAN: return 0 (no WAN pollution) */
+		inet_pton(AF_INET, "1.1.1.1", &s4[0]);
+		inet_pton(AF_INET, "8.8.8.8", &d4[0]);
+		assert(xr_select_lan_host_ip(&empty_cfg, 4, s4, d4, 51000, 52000, out) == 0);
+
+		/* Public<->Public with well-known server port hint picks client side */
+		assert(xr_select_lan_host_ip(&empty_cfg, 4, s4, d4, 443, 54321, out) == 1);
+		assert(out[0] == d4[0]);
+		assert(xr_select_lan_host_ip(&empty_cfg, 4, s4, d4, 54321, 443, out) == 1);
+		assert(out[0] == s4[0]);
+
+		/* Unconfigured IPv6 GUA<->GUA with ephemeral ports returns 0 */
+		memset(s4, 0, sizeof(s4));
+		memset(d4, 0, sizeof(d4));
+		inet_pton(AF_INET6, "2606:4700:4700::1111", s4);
+		inet_pton(AF_INET6, "2001:4860:4860::8888", d4);
+		assert(xr_select_lan_host_ip(&empty_cfg, 6, s4, d4, 51000, 52000, out) == 0);
+	}
+}
+
+static void test_ready_mark_and_gate_semantics(void)
+{
+	/* M1/B2/A2: ENABLE_GATE holds READY mark until total_packets >= gate_pkts even for deterministic rules */
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_ENABLE_GATE, 1, 1, 1, 16) == 0);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_ENABLE_GATE, 1, 1, 15, 16) == 0);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_ENABLE_GATE, 1, 1, 16, 16) == 1);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_ENABLE_GATE, 1, 0, 16, 16) == 0);
+
+	/* Watchdog fail-open (gate_active=0) releases READY immediately even when ENABLE_GATE is set */
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_ENABLE_GATE, 0, 0, 1, 16) == 1);
+
+	/* B2: DRY_RUN + ENABLE_GATE still enforces gate_pkts holding and fail-open */
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_DRY_RUN | XR_AIQOS_FLAG_ENABLE_GATE, 1, 1, 1, 16) == 0);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_DRY_RUN | XR_AIQOS_FLAG_ENABLE_GATE, 1, 1, 16, 16) == 1);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_DRY_RUN | XR_AIQOS_FLAG_ENABLE_GATE, 0, 0, 1, 16) == 1);
+
+	/* Custom gate_pkts=8 honored */
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_ENABLE_GATE, 1, 1, 7, 8) == 0);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_ENABLE_GATE, 1, 1, 8, 8) == 1);
+
+	/* When ENABLE_GATE is off (e.g. ai_qos_gate=0), READY mark is immediate */
+	assert(xr_should_set_ready_mark(0, 1, 0, 1, 16) == 1);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_DRY_RUN, 1, 0, 1, 16) == 1);
+}
+
+static void test_cross_language_differential_vectors(void)
+{
+	/*
+	 * F12 shared differential vectors mirrored 1:1 in xr-box/src/micro_ml.rs
+	 * (cross_language_guardrail_vectors_match_c_microtree).
+	 */
+	struct xr_tree_node force_rt[XR_AIQOS_MAX_MODEL_NODES];
+	struct xr_tree_node force_ctrl[XR_AIQOS_MAX_MODEL_NODES];
+	struct xr_cls_result res;
+	__s32 feat[XR_AIQOS_NUM_FEATURES];
+
+	memset(force_rt, 0, sizeof(force_rt));
+	force_rt[0].is_leaf = 1;
+	force_rt[0].leaf_class = XR_AIQOS_CLS_REALTIME;
+	force_rt[0].leaf_dscp = XR_AIQOS_DSCP_REALTIME;
+	force_rt[0].confidence_pm = 1000;
+
+	memset(force_ctrl, 0, sizeof(force_ctrl));
+	force_ctrl[0].is_leaf = 1;
+	force_ctrl[0].leaf_class = XR_AIQOS_CLS_CONTROL;
+	force_ctrl[0].leaf_dscp = XR_AIQOS_DSCP_CONTROL;
+	force_ctrl[0].confidence_pm = 1000;
+
+	/* V1: Legit small symmetric steady UDP VoIP -> stays REALTIME (0, EF 46) */
+	memset(feat, 0, sizeof(feat));
+	feat[XR_FEAT_PROTO] = 17;
+	feat[XR_FEAT_LEN_MEAN] = 120;
+	feat[XR_FEAT_HIST_SMALL_PM] = 900;
+	feat[XR_FEAT_IAT_MEAN_US] = 20000;
+	feat[XR_FEAT_PKT_SYM_PM] = 900;
+	assert(xr_eval_model_array(force_rt, feat, 64000ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_REALTIME && res.dscp == 46);
+
+	/* V2: QUIC asymmetric large-MTU UDP (even with byte_asym=900, hist_mtu=750) -> VIDEO (3, 18), NEVER Bulk */
+	memset(feat, 0, sizeof(feat));
+	feat[XR_FEAT_PROTO] = 17;
+	feat[XR_FEAT_LEN_MEAN] = 1250;
+	feat[XR_FEAT_HIST_LARGE_PM] = 125;
+	feat[XR_FEAT_HIST_MTU_PM] = 750;
+	feat[XR_FEAT_IAT_MEAN_US] = 2000;
+	feat[XR_FEAT_PKT_SYM_PM] = 200;
+	feat[XR_FEAT_BYTE_ASYM_PM] = 900;
+	assert(xr_eval_model_array(force_rt, feat, 2000000ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+
+	/* V3: QUIC symmetric large-MTU UDP (pkt_sym=500) -> PROXY (2, 26) */
+	feat[XR_FEAT_PKT_SYM_PM] = 500;
+	assert(xr_eval_model_array(force_rt, feat, 100000ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+	/* V4: QUIC boundary pkt_sym=499 -> VIDEO (3, 18) */
+	feat[XR_FEAT_PKT_SYM_PM] = 499;
+	assert(xr_eval_model_array(force_rt, feat, 100000ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+
+	/* V5: Realtime with len_mean=401 -> demoted to PROXY (2, 26) */
+	memset(feat, 0, sizeof(feat));
+	feat[XR_FEAT_PROTO] = 17;
+	feat[XR_FEAT_LEN_MEAN] = 401;
+	feat[XR_FEAT_IAT_MEAN_US] = 20000;
+	feat[XR_FEAT_PKT_SYM_PM] = 900;
+	assert(xr_eval_model_array(force_rt, feat, 6400ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+	/* V6: Realtime with high packet rate (iat_mean_us=999 < 1000) -> demoted to PROXY (2, 26) */
+	feat[XR_FEAT_LEN_MEAN] = 120;
+	feat[XR_FEAT_IAT_MEAN_US] = 999;
+	assert(xr_eval_model_array(force_rt, feat, 6400ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+	/* V7: Control with bytes=32768 -> stays CONTROL (1, 34); bytes=32769 -> demoted to PROXY (2, 26) */
+	memset(feat, 0, sizeof(feat));
+	feat[XR_FEAT_PROTO] = 6;
+	feat[XR_FEAT_LEN_MEAN] = 120;
+	assert(xr_eval_model_array(force_ctrl, feat, 32768ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+	assert(xr_eval_model_array(force_ctrl, feat, 32769ULL, &res) == 1);
+	assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+	/* V8..V20: M5 full-pipeline deterministic + guardrail parity with Rust predict_forest() */
+	{
+		__u16 hist_small[4] = { 16, 0, 0, 0 };
+		__u16 hist_large[4] = { 0, 0, 8, 8 };
+
+		/* V8/V9: DNS small -> CONTROL (1, 34); jumbo 1400B -> PROXY (2, 26) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 54321, 53, 0, 120, 120,
+					     120, 1, 0, hist_small, 1, 0, 120, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+		assert(xr_eval_flow_pipeline(force_rt, 17, 54321, 53, 0, 1400, 1400,
+					     1400, 1, 0, hist_large, 1, 0, 1400, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V10: NTP small -> CONTROL; bytes > 32768 -> PROXY */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 123, 55000, 0, 90, 90,
+					     90, 1, 0, hist_small, 1, 0, 90, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+		assert(xr_eval_flow_pipeline(force_rt, 17, 123, 55000, 0, 90, 90,
+					     90 * 16, 16, 15 * 10000000ULL, hist_small, 8, 8,
+					     40000, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V11/V12: CS6 (dscp=48) small -> CONTROL; 1200B -> PROXY */
+		assert(xr_eval_flow_pipeline(force_rt, 6, 51234, 22, 48, 96, 96,
+					     96, 1, 0, hist_small, 1, 0, 96, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+		assert(xr_eval_flow_pipeline(force_rt, 6, 51234, 22, 48, 1200, 1200,
+					     1200, 1, 0, hist_large, 1, 0, 1200, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V13: EF (dscp=46) small UDP (<=400B) -> REALTIME (0, 46) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46, 120, 120,
+					     16 * 120, 16, 15 * 15000000ULL, hist_small,
+					     8, 8, 1920, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_REALTIME && res.dscp == 46);
+
+		/* V14: EF UDP first-pkt 120B then 1400B, asymmetric (2:14) -> VIDEO (3, 18) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46, 120, 1400,
+					     16 * 120, 16, 15 * 15000000ULL, hist_small,
+					     2, 14, 3000, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+
+		/* V15: EF UDP first-pkt 120B then 1400B, symmetric (8:8) -> PROXY (2, 26) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46, 120, 1400,
+					     16 * 120, 16, 15 * 15000000ULL, hist_small,
+					     8, 8, 3000, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V16: EF UDP first-pkt large 600B, asymmetric (2:14) -> VIDEO (3, 18) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46, 600, 600,
+					     16 * 600, 16, 15 * 15000000ULL, hist_large,
+					     2, 14, 9600, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+
+		/* V17: EF UDP first-pkt large 1400B, symmetric (8:8) -> PROXY (2, 26) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46, 1400, 1400,
+					     16 * 1400, 16, 15 * 15000000ULL, hist_large,
+					     8, 8, 22400, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V18: EF UDP first-pkt 450B then 600B, asymmetric (2:14) -> VIDEO (3, 18) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46, 450, 600,
+					     16 * 500, 16, 15 * 15000000ULL, hist_small,
+					     2, 14, 8000, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+
+		/* V19: EF UDP mid-size 450B (401..512), asymmetric (2:14) -> PROXY (2, 26) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46, 450, 450,
+					     16 * 450, 16, 15 * 15000000ULL, hist_small,
+					     2, 14, 7200, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V20: EF TCP (proto=6) large 600B, asymmetric (2:14) -> PROXY (2, 26) */
+		assert(xr_eval_flow_pipeline(force_rt, 6, 40000, 443, 46, 600, 600,
+					     16 * 600, 16, 15 * 15000000ULL, hist_large,
+					     2, 14, 9600, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V23: DNS (dport=53) + EF (dscp=46) jumbo 1400B asymmetric UDP -> PROXY (2, 26) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 53, 46, 1400, 1400,
+					     16 * 1400, 16, 15 * 15000000ULL, hist_large,
+					     2, 14, 22400, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V24: NTP (sport=123) + EF (dscp=46) jumbo 1025B asymmetric UDP -> PROXY (2, 26) */
+		assert(xr_eval_flow_pipeline(force_rt, 17, 123, 50000, 46, 1025, 1025,
+					     16 * 1025, 16, 15 * 15000000ULL, hist_large,
+					     2, 14, 16400, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V25/V26: Sub-microsecond IAT (500ns, 999ns, 1us) EF UDP -> PROXY; 1000us -> REALTIME */
+		{
+			struct xr_flow_feat_in fin;
+			__s32 sub_feat[XR_AIQOS_NUM_FEATURES];
+			const __u64 per_pkt_ns[4] = { 500ULL, 999ULL, 1000ULL, 1000000ULL };
+			const __u8 exp_cls[4] = {
+				XR_AIQOS_CLS_PROXY, XR_AIQOS_CLS_PROXY,
+				XR_AIQOS_CLS_PROXY, XR_AIQOS_CLS_REALTIME
+			};
+			const __u8 exp_dscp[4] = { 26, 26, 26, 46 };
+			int k;
+
+			for (k = 0; k < 4; k++) {
+				memset(&fin, 0, sizeof(fin));
+				fin.proto = 17;
+				fin.sample_packets = 16;
+				fin.len_sum = 16 * 120;
+				fin.len_sq_sum = 16 * 120 * 120;
+				fin.len_min = 120;
+				fin.len_max = 120;
+				fin.len_hist[0] = 16;
+				fin.iat_sum_ns = 15ULL * per_pkt_ns[k];
+				fin.iat_min_ns = per_pkt_ns[k];
+				fin.iat_max_ns = per_pkt_ns[k];
+				fin.fwd_packets = 8;
+				fin.rev_packets = 8;
+				fin.fwd_bytes = 960;
+				fin.rev_bytes = 960;
+				xr_extract_features(&fin, sub_feat);
+				if (k < 3)
+					assert(sub_feat[XR_FEAT_IAT_MEAN_US] == 1);
+				else
+					assert(sub_feat[XR_FEAT_IAT_MEAN_US] == 1000);
+				assert(xr_eval_flow_pipeline(force_rt, 17, 40000, 27015, 46,
+							     120, 120, 16 * 120, 16,
+							     fin.iat_sum_ns, hist_small,
+							     8, 8, 1920, sub_feat, &res) == 1);
+				assert(res.class_id == exp_cls[k] && res.dscp == exp_dscp[k]);
+			}
+		}
+	}
+
+	/* V21/V22: Full 6-class coverage (DefaultMixed=4 and BulkElephant=5) mirrored 1:1 in Rust */
+	{
+		struct xr_tree_node force_def[XR_AIQOS_MAX_MODEL_NODES];
+		struct xr_tree_node force_bulk[XR_AIQOS_MAX_MODEL_NODES];
+
+		memset(force_def, 0, sizeof(force_def));
+		force_def[0].is_leaf = 1;
+		force_def[0].leaf_class = XR_AIQOS_CLS_DEFAULT;
+		force_def[0].leaf_dscp = XR_AIQOS_DSCP_DEFAULT;
+		force_def[0].confidence_pm = 700;
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 6;
+		feat[XR_FEAT_LEN_MEAN] = 500;
+		assert(xr_eval_model_array(force_def, feat, 4000ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_DEFAULT && res.dscp == 0);
+
+		memset(force_bulk, 0, sizeof(force_bulk));
+		force_bulk[0].is_leaf = 1;
+		force_bulk[0].leaf_class = XR_AIQOS_CLS_BULK;
+		force_bulk[0].leaf_dscp = XR_AIQOS_DSCP_BULK;
+		force_bulk[0].confidence_pm = 920;
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 6;
+		feat[XR_FEAT_LEN_MEAN] = 1450;
+		feat[XR_FEAT_HIST_MTU_PM] = 900;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 950;
+		assert(xr_eval_model_array(force_bulk, feat, 1500000ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_BULK && res.dscp == 8);
+	}
+}
+
+static void test_l2_vlan_pppoe_key_isolation(void)
+{
+	__u16 vlan_tci = 0xFFFF, inner_tci = 0xFFFF, pppoe_sid = 0xFFFF, pad = 0xFFFF;
+	__u16 raw[2] = { 0, 0 };
+
+	/* 1. Untagged non-PPPoE -> all L2 key fields zero */
+	xr_pack_l2_flow_key(0, raw, 0, &vlan_tci, &inner_tci, &pppoe_sid, &pad);
+	assert(vlan_tci == 0 && inner_tci == 0 && pppoe_sid == 0 && pad == 0);
+
+	/* 2. Single VLAN: PCP/DEI asymmetry (PCP=3 vs PCP=5 DEI=1) must map to same 12-bit VID */
+	raw[0] = (3U << 13) | 100U;
+	xr_pack_l2_flow_key(1, raw, 0, &vlan_tci, &inner_tci, &pppoe_sid, &pad);
+	assert(vlan_tci == 100U && inner_tci == 0U && pppoe_sid == 0U && pad == 0U);
+	raw[0] = (5U << 13) | (1U << 12) | 100U;
+	xr_pack_l2_flow_key(1, raw, 0, &vlan_tci, &inner_tci, &pppoe_sid, &pad);
+	assert(vlan_tci == 100U && inner_tci == 0U);
+
+	/* 3. Different VIDs isolate flows */
+	raw[0] = (5U << 13) | 200U;
+	xr_pack_l2_flow_key(1, raw, 0, &vlan_tci, &inner_tci, &pppoe_sid, &pad);
+	assert(vlan_tci == 200U);
+
+	/* 4. QinQ (e.g. hw-stripped outer VLAN + inner VLAN) + PPPoE session ID */
+	raw[0] = (7U << 13) | 10U;
+	raw[1] = (2U << 13) | (1U << 12) | 300U;
+	xr_pack_l2_flow_key(2, raw, 0x1234U, &vlan_tci, &inner_tci, &pppoe_sid, &pad);
+	assert(vlan_tci == 10U && inner_tci == 300U && pppoe_sid == 0x1234U && pad == 0U);
+
+	/* 5. Distinct PPPoE session IDs on identical QinQ isolate flows */
+	xr_pack_l2_flow_key(2, raw, 0x5678U, &vlan_tci, &inner_tci, &pppoe_sid, &pad);
+	assert(vlan_tci == 10U && inner_tci == 300U && pppoe_sid == 0x5678U && pad == 0U);
+}
+
 int main(void)
 {
 	test_abi_contract_c();
@@ -862,6 +1261,10 @@ int main(void)
 	test_socket_eagain_no_kick();
 	test_invalid_event();
 	test_hash_gc_sweep_mock();
-	printf("test_flowsense: all 11 test suites passed\n");
+	test_lan_subnet_matching();
+	test_ready_mark_and_gate_semantics();
+	test_cross_language_differential_vectors();
+	test_l2_vlan_pppoe_key_isolation();
+	printf("test_flowsense: all 15 test suites passed\n");
 	return 0;
 }

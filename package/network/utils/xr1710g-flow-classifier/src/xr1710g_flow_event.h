@@ -64,14 +64,21 @@
 #define XR_AIQOS_DSCP_DEFAULT		0U	/* CS0  */
 #define XR_AIQOS_DSCP_BULK		8U	/* CS1  */
 
-/* xr_aiqos_cfg constants */
-#define XR_AIQOS_CFG_VERSION		2U
+/* xr_aiqos_cfg constants (v3: 48 B with LAN IPv4/IPv6 subnet fields) */
+#define XR_AIQOS_CFG_VERSION		3U
 #define XR_AIQOS_FLAG_ENABLE_DSCP	(1U << 0)
 #define XR_AIQOS_FLAG_ENABLE_GATE	(1U << 1)
 #define XR_AIQOS_FLAG_ENABLE_HOST_CHAN	(1U << 2)
-#define XR_AIQOS_DEFAULT_GATE_PKTS	8U
+#define XR_AIQOS_FLAG_ELEPHANT_MARK	(1U << 3) /* opt-in legacy BIT(31) elephant mark */
+#define XR_AIQOS_FLAG_DRY_RUN		(1U << 4) /* classify + telemetry only, no DSCP/chan mutation */
+#define XR_AIQOS_ACTIVE_FLAGS_MASK	(XR_AIQOS_FLAG_ENABLE_DSCP | \
+					 XR_AIQOS_FLAG_ENABLE_GATE | \
+					 XR_AIQOS_FLAG_ENABLE_HOST_CHAN | \
+					 XR_AIQOS_FLAG_DRY_RUN)
+#define XR_AIQOS_DEFAULT_GATE_PKTS	16U
 #define XR_AIQOS_DEFAULT_WATCHDOG_MS	10000U
 #define XR_AIQOS_DEFAULT_HTB_MAJOR	1U
+#define XR_FLOW_KEY_SIZE		48U
 
 /* xr_model_nodes constants: 8 trees x 8 nodes (depth <= 3) */
 #define XR_AIQOS_NUM_TREES		8U
@@ -159,9 +166,14 @@ struct xr_flow_event {
 	__u16 pad16;
 	__u32 sample_packets;
 	__u32 pad32;
+	__u8 tail[4];
 };
 
-/* Pinned map 1: /sys/fs/bpf/tc/globals/xr_aiqos_cfg (ARRAY, 1 entry, 32 B) */
+/* Pinned map 1: /sys/fs/bpf/tc/globals/xr_aiqos_cfg (ARRAY, 1 entry, 48 B)
+ * First 32 bytes (version..htb_major + lan_v6_prefix_len at offset 28) stay
+ * strictly ABI-compatible with v2 32 B prefix; tail bytes 32..47 carry the
+ * real LAN IPv4/IPv6 subnet configured from OpenWrt UCI (zero = fallback to
+ * RFC1918/CGNAT/ULA). */
 struct xr_aiqos_cfg {
 	__u32 version;
 	__u32 flags;
@@ -169,7 +181,10 @@ struct xr_aiqos_cfg {
 	__u32 watchdog_ms;
 	__u64 heartbeat_ns;
 	__u32 htb_major;
-	__u32 reserved;
+	__u32 lan_v6_prefix_len;	/* 0 = unset (fallback ULA/link-local), 1..64 = active prefix bits */
+	__be32 lan_net;			/* network-order IPv4 LAN network (0 = unset) */
+	__be32 lan_mask;		/* network-order IPv4 LAN mask (0 = unset) */
+	__be32 lan_v6_prefix[2];	/* network-order top 64 bits of IPv6 LAN prefix */
 };
 
 /* Pinned map 2: /sys/fs/bpf/tc/globals/xr_model_nodes (ARRAY, 64 entries, 16 B) */
@@ -224,11 +239,11 @@ struct xr_flow_metrics {
 	__u64 reserved;
 };
 
-/* Compile-time ABI size assertions (Wave 9 M4 Contract C) */
+/* Compile-time ABI size assertions (Wave 9 M4 Contract C / R3) */
 _Static_assert(sizeof(struct xr_flow_event) == 192,
 	       "xr_flow_event must remain 192 bytes");
-_Static_assert(sizeof(struct xr_aiqos_cfg) == 32,
-	       "xr_aiqos_cfg must be 32 bytes");
+_Static_assert(sizeof(struct xr_aiqos_cfg) == 48,
+	       "xr_aiqos_cfg must be 48 bytes");
 _Static_assert(sizeof(struct xr_tree_node) == 16,
 	       "xr_tree_node must be 16 bytes");
 _Static_assert(sizeof(struct xr_host_key) == 20,

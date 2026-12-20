@@ -44,6 +44,7 @@
     .equ SAVE_CAUSE,        0x58
     .equ SAVE_MEPC,         0x5C
     .equ SAVE_MTVAL,        0x60
+    .equ SAVE_MSTATUS,      0x64
 
     .section .text.op_entry, "ax", @progbits
     .option push
@@ -62,9 +63,12 @@ op_enter:
     li      t0, OP_PRIV_HI
     bgeu    a0, t0, .Lop_bad_entry
 .Lop_entry_ok:
-    csrci   mstatus, 8
+    /* Atomically clear mstatus.MIE (bit 3) and save caller's prior MIE bit. */
+    csrrci  t1, mstatus, 8
+    andi    t1, t1, 8
 
     li      t0, OP_SAVE_BASE
+    sw      t1, SAVE_MSTATUS(t0)
     sw      sp, SAVE_SP(t0)
     sw      ra, SAVE_RA(t0)
     sw      s0, SAVE_S0(t0)
@@ -102,32 +106,14 @@ op_enter:
     csrsi   mstatus, 8
     jalr    ra, 0(t3)
 
-    /* Normal return: mask IRQs before touching OP_SAVE. */
+    /* Normal return: mask IRQs before touching OP_SAVE, then share restore epilogue. */
     csrci   mstatus, 8
     li      t0, OP_SAVE_BASE
     sw      a0, SAVE_RET(t0)
     csrr    t1, mcycle
     sw      t1, SAVE_END(t0)
     sw      zero, SAVE_ACTIVE(t0)
-
-    lw      a0, SAVE_RET(t0)
-    lw      ra, SAVE_RA(t0)
-    lw      s0, SAVE_S0(t0)
-    lw      s1, SAVE_S1(t0)
-    lw      s2, SAVE_S2(t0)
-    lw      s3, SAVE_S3(t0)
-    lw      s4, SAVE_S4(t0)
-    lw      s5, SAVE_S5(t0)
-    lw      s6, SAVE_S6(t0)
-    lw      s7, SAVE_S7(t0)
-    lw      s8, SAVE_S8(t0)
-    lw      s9, SAVE_S9(t0)
-    lw      s10, SAVE_S10(t0)
-    lw      s11, SAVE_S11(t0)
-    lw      gp, SAVE_GP(t0)
-    lw      tp, SAVE_TP(t0)
-    lw      sp, SAVE_SP(t0)
-    ret
+    j       .Lop_restore
 .Lop_bad_entry:
     li      a0, 0xF0000002
     ret
@@ -145,6 +131,7 @@ op_abort_leave:
     sw      zero, SAVE_ACTIVE(t0)
     li      t1, 1
     sw      t1, SAVE_ABORTED(t0)
+.Lop_restore:
     lw      a0, SAVE_RET(t0)
     lw      ra, SAVE_RA(t0)
     lw      s0, SAVE_S0(t0)
@@ -162,6 +149,10 @@ op_abort_leave:
     lw      gp, SAVE_GP(t0)
     lw      tp, SAVE_TP(t0)
     lw      sp, SAVE_SP(t0)
+    lw      t1, SAVE_MSTATUS(t0)
+    beqz    t1, .Lop_ret_done
+    csrsi   mstatus, 8
+.Lop_ret_done:
     ret
     .size op_abort_leave, . - op_abort_leave
 

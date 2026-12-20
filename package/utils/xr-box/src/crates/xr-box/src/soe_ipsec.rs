@@ -2,7 +2,7 @@
 //!
 //! Path B precheck/install/rollback/status for Airoha EN7581 SOE IPv4 ESP packet offload.
 //! Executes real `ip xfrm state/policy` operations and verifies exit codes;
-//! never writes router Flash (state kept in RAM `/var/run/npu-moonshot-soe-ipsec.state`).
+//! never writes router Flash (state kept in RAM `/var/run/npu-moonshot/soe-ipsec.state`).
 
 use std::fs;
 use std::path::Path;
@@ -37,10 +37,10 @@ impl SoeConfig {
             .key_hex
             .strip_prefix("0x")
             .ok_or("key_hex must start with 0x")?;
-        // AES-GCM-128 (16B+4B salt = 40 hex) or AES-GCM-256 (32B+4B salt = 72 hex)
-        if hex.len() != 40 && hex.len() != 72 {
+        // AES-GCM-128/192/256 key + 4B salt: 20/28/36 bytes = 40/56/72 hex chars
+        if hex.len() != 40 && hex.len() != 56 && hex.len() != 72 {
             return Err(format!(
-                "expected 20-byte (40 hex) or 36-byte (72 hex) AES-GCM key+salt, got {} hex chars",
+                "expected 20-byte (40 hex), 28-byte (56 hex) or 36-byte (72 hex) AES-GCM key+salt, got {} hex chars",
                 hex.len()
             ));
         }
@@ -63,6 +63,14 @@ fn run_ip_xfrm(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// ICV length (bits) passed to `ip xfrm state add` for rfc4106(gcm(aes)).
+/// Fixed at 128 bits independently of the AES key length (128/192/256).
+pub const PPE_IPSEC_ICV_BITS: &str = "128";
+
+fn ppe_ipsec_icv_bits() -> String {
+    PPE_IPSEC_ICV_BITS.to_string()
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut sysroot = std::env::var("NPU_SYSROOT").unwrap_or_default();
     let mut dev = "wan".to_string();
@@ -71,7 +79,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut spi_out: u32 = 0;
     let mut spi_in: u32 = 0;
     let mut key_file = String::new();
-    let mut state_file = "/var/run/npu-moonshot-soe-ipsec.state".to_string();
+    let mut state_file = "/var/run/npu-moonshot/soe-ipsec.state".to_string();
     let mut dry_run = false;
 
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
@@ -147,12 +155,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             let spi_out_hex = format!("0x{:08x}", cfg.spi_out);
             let spi_in_hex = format!("0x{:08x}", cfg.spi_in);
+            // `ip xfrm state add ... aead rfc4106(gcm(aes)) <key> <icv-len>`
+            // takes the ICV length in bits (64, 96 or 128), NOT the key size;
+            // the AEAD key length is derived from the key argument itself
+            // (20/28/36 bytes -> AES-128/192/256).  The kernel's rfc4106
+            // handler and airoha_soe.c both reject any ICV length other than
+            // 64/96/128, so always use 128-bit ICV.
+            let icv_bits = ppe_ipsec_icv_bits();
             let out_state = vec![
                 "xfrm".into(), "state".into(), "add".into(),
                 "src".into(), cfg.local_ip.clone(), "dst".into(), cfg.remote_ip.clone(),
                 "proto".into(), "esp".into(), "spi".into(), spi_out_hex.clone(),
                 "mode".into(), "tunnel".into(), "aead".into(), "rfc4106(gcm(aes))".into(),
-                cfg.key_hex.clone(), "128".into(),
+                cfg.key_hex.clone(), icv_bits.to_string(),
                 "offload".into(), "packet".into(), "dev".into(), cfg.dev.clone(), "dir".into(), "out".into(),
             ];
             let in_state = vec![
@@ -160,7 +175,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "src".into(), cfg.remote_ip.clone(), "dst".into(), cfg.local_ip.clone(),
                 "proto".into(), "esp".into(), "spi".into(), spi_in_hex.clone(),
                 "mode".into(), "tunnel".into(), "aead".into(), "rfc4106(gcm(aes))".into(),
-                cfg.key_hex.clone(), "128".into(),
+                cfg.key_hex.clone(), icv_bits.to_string(),
                 "offload".into(), "packet".into(), "dev".into(), cfg.dev.clone(), "dir".into(), "in".into(),
             ];
             let out_pol = vec![
@@ -184,10 +199,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            run_ip_xfrm(&out_state)?;
-            run_ip_xfrm(&in_state)?;
-            run_ip_xfrm(&out_pol)?;
-            run_ip_xfrm(&in_pol)?;
+            let rollback_cmds = [
+                vec!["xfrm".into(), "policy".into(), "delete".into(), "src".into(), format!("{}/32", cfg.remote_ip), "dst".into(), format!("{}/32", cfg.local_ip), "dir".into(), "in".into()],
+                vec!["xfrm".into(), "policy".into(), "delete".into(), "src".into(), format!("{}/32", cfg.local_ip), "dst".into(), format!("{}/32", cfg.remote_ip), "dir".into(), "out".into()],
+                vec!["xfrm".into(), "state".into(), "delete".into(), "src".into(), cfg.remote_ip.clone(), "dst".into(), cfg.local_ip.clone(), "proto".into(), "esp".into(), "spi".into(), spi_in_hex.clone()],
+                vec!["xfrm".into(), "state".into(), "delete".into(), "src".into(), cfg.local_ip.clone(), "dst".into(), cfg.remote_ip.clone(), "proto".into(), "esp".into(), "spi".into(), spi_out_hex.clone()],
+            ];
+            let install_steps: [(Vec<String>, &str); 4] = [
+                (out_state, "outbound SA"),
+                (in_state, "inbound SA"),
+                (out_pol, "outbound policy"),
+                (in_pol, "inbound policy"),
+            ];
+            for (step, name) in &install_steps {
+                if let Err(e) = run_ip_xfrm(step) {
+                    for c in &rollback_cmds {
+                        let _ = Command::new("ip").args(c).status();
+                    }
+                    return Err(format!("failed to install {name}: {e} (rolled back)"));
+                }
+            }
 
             let st_path = sysroot_path(&sysroot, &state_file);
             if let Some(parent) = st_path.parent() {
@@ -212,6 +243,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
                 return Ok(());
             }
+            let st_path = if st_path.exists() {
+                st_path
+            } else {
+                let legacy = sysroot_path(&sysroot, "/var/run/npu-moonshot-soe-ipsec.state");
+                if legacy.exists() { legacy } else { st_path }
+            };
             if let Ok(raw) = fs::read_to_string(&st_path) {
                 let mut local = "";
                 let mut remote = "";
@@ -230,8 +267,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         vec!["xfrm".into(), "state".into(), "delete".into(), "src".into(), local.into(), "dst".into(), remote.into(), "proto".into(), "esp".into(), "spi".into(), spi_out_s.into()],
                         vec!["xfrm".into(), "state".into(), "delete".into(), "src".into(), remote.into(), "dst".into(), local.into(), "proto".into(), "esp".into(), "spi".into(), spi_in_s.into()],
                     ];
+                    let mut failed = false;
                     for c in &cmds {
-                        run_ip_xfrm(c)?;
+                        if let Err(e) = run_ip_xfrm(c) {
+                            let msg = e.to_ascii_lowercase();
+                            if !(msg.contains("no such") || msg.contains("not found") || msg.contains("cannot find")) {
+                                eprintln!("soe-ipsec rollback warning: {e}");
+                                failed = true;
+                            }
+                        }
+                    }
+                    if failed {
+                        return Err("rollback incomplete; keeping state file for retry".to_string());
                     }
                 }
                 fs::remove_file(&st_path).map_err(|e| format!("remove state: {e}"))?;
@@ -241,9 +288,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "status" => {
             let st_path = sysroot_path(&sysroot, &state_file);
-            match fs::read_to_string(&st_path) {
-                Ok(s) => print!("{s}"),
-                Err(_) => println!("soe-ipsec: no active state file"),
+            let legacy = sysroot_path(&sysroot, "/var/run/npu-moonshot-soe-ipsec.state");
+            let path = if st_path.exists() { st_path } else { legacy };
+            match fs::read_to_string(&path) {
+                Ok(s) => {
+                    println!("state_file={}", path.display());
+                    println!("state_present=1");
+                    print!("{s}");
+                }
+                Err(_) => {
+                    println!("state_file={}", path.display());
+                    println!("state_present=0");
+                }
             }
             Ok(())
         }
@@ -267,8 +323,31 @@ mod tests {
         };
         assert!(valid.validate().is_ok());
 
+        let mut k192 = valid.clone();
+        k192.key_hex = format!("0x{}", "ab".repeat(28));
+        assert!(k192.validate().is_ok());
+
         let mut bad = valid.clone();
         bad.key_hex = "0x1234".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn soe_ipsec_icv_is_fixed_128_bits_for_all_aes_keys() {
+        // 128/192/256-bit AES-GCM keys (20/28/36 bytes + IOC) must all get
+        // a 128-bit ICV: the kernel rejects 192/256 as ICV lengths.
+        assert_eq!(ppe_ipsec_icv_bits(), "128");
+        for bytes in [20usize, 28, 36] {
+            let cfg = SoeConfig {
+                dev: "wan".into(),
+                local_ip: "192.0.2.1".into(),
+                remote_ip: "198.51.100.1".into(),
+                spi_out: 0x1001,
+                spi_in: 0x1002,
+                key_hex: format!("0x{}", "ab".repeat(bytes)),
+            };
+            assert!(cfg.validate().is_ok(), "{bytes}-byte key must validate");
+            assert_eq!(ppe_ipsec_icv_bits(), "128");
+        }
     }
 }

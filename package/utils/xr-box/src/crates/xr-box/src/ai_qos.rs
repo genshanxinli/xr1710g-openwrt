@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -21,8 +22,9 @@ use crate::abi::MIB13_MAGIC_VAL;
 use crate::bpf_maps::{
     heartbeat_tick, BpfMapsBackend, LinuxBpfMaps, MockBpfMaps, XrAiqosCfg, XrClassifiedFlow,
     XrFlowMetrics, XrFlowTupleKey, XrHostAction, XrHostKey, XrHostStats, XR_AIQOS_CFG_VERSION,
-    XR_AIQOS_F_ENABLE_DSCP, XR_AIQOS_F_ENABLE_GATE, XR_AIQOS_F_ENABLE_HOST_CHAN,
-    XR_HOST_ACT_F_DEMOTE_TO_BULK, XR_HOST_ACT_F_HEAVY_BULKER,
+    XR_AIQOS_DEFAULT_GATE_PKTS, XR_AIQOS_F_DRY_RUN, XR_AIQOS_F_ENABLE_DSCP,
+    XR_AIQOS_F_ENABLE_GATE, XR_AIQOS_F_ENABLE_HOST_CHAN, XR_HOST_ACT_F_DEMOTE_TO_BULK,
+    XR_HOST_ACT_F_HEAVY_BULKER,
 };
 use crate::common::{parse_u32, valid_ifname};
 use crate::micro_ml::{
@@ -181,6 +183,7 @@ pub struct AiQosController {
     hosts: BTreeMap<XrHostKey, TrackedHost>,
     used_chans: BTreeMap<u8, XrHostKey>,
     reweighted_flows: BTreeMap<XrFlowTupleKey, (u8, u8, u64)>,
+    reweight_miss_until: BTreeMap<XrFlowTupleKey, u64>,
     pub tick_count: u64,
     pub ppe_reweights: u64,
     pub ppe_migrations: u64,
@@ -189,29 +192,199 @@ pub struct AiQosController {
     pub last_status_write_tick: u64,
     model_uploaded: bool,
     htb_ready: bool,
+    last_map_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LanSubnetCfg {
+    lan_net: u32,
+    lan_mask: u32,
+    lan_v6_prefix: [u32; 2],
+    lan_v6_prefix_len: u32,
+    gate_pkts: Option<u32>,
+}
+
+fn parse_ipv4_ne(s: &str) -> Option<u32> {
+    let ip: Ipv4Addr = s.trim().parse().ok()?;
+    Some(u32::from_ne_bytes(ip.octets()))
+}
+
+fn parse_ipv4_cidr_or_pair(ip_s: Option<&str>, mask_s: Option<&str>) -> Option<(u32, u32)> {
+    let raw = ip_s?.trim();
+    if let Some((addr_part, plen_part)) = raw.split_once('/') {
+        let ip = parse_ipv4_ne(addr_part)?;
+        let plen: u32 = plen_part.trim().parse().ok()?;
+        if plen == 0 || plen > 32 {
+            return None;
+        }
+        let host_mask: u32 = if plen == 32 { !0u32 } else { !0u32 << (32 - plen) };
+        let mask_ne = u32::from_ne_bytes(host_mask.to_be_bytes());
+        return Some((ip & mask_ne, mask_ne));
+    }
+    let ip = parse_ipv4_ne(raw)?;
+    let mask = parse_ipv4_ne(mask_s?)?;
+    if mask == 0 {
+        return None;
+    }
+    Some((ip & mask, mask))
+}
+
+fn parse_ipv6_prefix(s: &str) -> Option<([u32; 2], u32)> {
+    let trimmed = s.trim();
+    let (addr_s, len_s) = trimmed.split_once('/')?;
+    let plen: u32 = len_s.trim().parse().ok()?;
+    if plen == 0 || plen > 64 {
+        return None;
+    }
+    let ip: Ipv6Addr = addr_s.trim().parse().ok()?;
+    let oct = ip.octets();
+    let w0 = u32::from_ne_bytes([oct[0], oct[1], oct[2], oct[3]]);
+    let w1 = u32::from_ne_bytes([oct[4], oct[5], oct[6], oct[7]]);
+    Some(([w0, w1], plen))
+}
+
+fn parse_lan_conf_str(text: &str) -> LanSubnetCfg {
+    let mut ip_s: Option<&str> = None;
+    let mut mask_s: Option<&str> = None;
+    let mut v6_s: Option<&str> = None;
+    let mut gate_pkts: Option<u32> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('\'').trim_matches('"');
+            match k.trim() {
+                "lan_ip" | "ipaddr" => ip_s = Some(v),
+                "lan_mask" | "netmask" => mask_s = Some(v),
+                "lan_v6_prefix" | "ip6prefix" | "ip6addr" => v6_s = Some(v),
+                "gate_pkts" => {
+                    if let Ok(gp) = v.parse::<u32>() {
+                        gate_pkts = Some(gp.clamp(2, 32));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = LanSubnetCfg {
+        gate_pkts,
+        ..Default::default()
+    };
+    if let Some((net, mask)) = parse_ipv4_cidr_or_pair(ip_s, mask_s) {
+        out.lan_net = net;
+        out.lan_mask = mask;
+    }
+    if let Some((pfx, plen)) = v6_s.and_then(parse_ipv6_prefix) {
+        out.lan_v6_prefix = pfx;
+        out.lan_v6_prefix_len = plen;
+    }
+    out
+}
+
+fn parse_uci_network_lan(text: &str) -> LanSubnetCfg {
+    let mut in_lan = false;
+    let mut ip_s: Option<String> = None;
+    let mut mask_s: Option<String> = None;
+    let mut v6_s: Option<String> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(kw) = parts.next() else {
+            continue;
+        };
+        if kw == "config" {
+            let sec_type = parts.next().unwrap_or("");
+            let sec_name = parts.next().unwrap_or("").trim_matches('\'').trim_matches('"');
+            in_lan = sec_type == "interface" && sec_name == "lan";
+            continue;
+        }
+        if !in_lan || (kw != "option" && kw != "list") {
+            continue;
+        }
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().unwrap_or("").trim_matches('\'').trim_matches('"');
+        match key {
+            "ipaddr" => {
+                if ip_s.is_none() && val.contains('.') {
+                    ip_s = Some(val.to_string());
+                }
+            }
+            "netmask" => mask_s = Some(val.to_string()),
+            "ip6prefix" | "ip6addr" => {
+                if v6_s.is_none() && val.contains(':') && val.contains('/') {
+                    v6_s = Some(val.to_string());
+                }
+            }
+            // Note: `ip6assign '60'` alone carries no prefix address; do not guess
+            // a GUA prefix and let BPF safely fall back to ULA/LL until a real
+            // prefix is present.
+            _ => {}
+        }
+    }
+    let mut out = LanSubnetCfg::default();
+    if let Some((net, mask)) = parse_ipv4_cidr_or_pair(ip_s.as_deref(), mask_s.as_deref()) {
+        out.lan_net = net;
+        out.lan_mask = mask;
+    }
+    if let Some((pfx, plen)) = v6_s.as_deref().and_then(parse_ipv6_prefix) {
+        out.lan_v6_prefix = pfx;
+        out.lan_v6_prefix_len = plen;
+    }
+    out
+}
+
+fn detect_lan_subnet(lan_conf_path: &str, network_uci_path: &str) -> LanSubnetCfg {
+    let mut parsed = fs::read_to_string(lan_conf_path)
+        .ok()
+        .map(|text| parse_lan_conf_str(&text))
+        .unwrap_or_default();
+    if parsed.lan_mask == 0 && parsed.lan_v6_prefix_len == 0 {
+        if let Ok(text) = fs::read_to_string(network_uci_path) {
+            let uci_lan = parse_uci_network_lan(&text);
+            parsed.lan_net = uci_lan.lan_net;
+            parsed.lan_mask = uci_lan.lan_mask;
+            parsed.lan_v6_prefix = uci_lan.lan_v6_prefix;
+            parsed.lan_v6_prefix_len = uci_lan.lan_v6_prefix_len;
+        }
+    }
+    parsed
 }
 
 impl AiQosController {
     pub fn new(cfg: AiQosConfig) -> Result<Self, String> {
         let nodes = load_or_builtin_forest(&cfg.tree_conf_path)?;
         let engine = MicroMlEngine::new(nodes)?;
-        // In dry_run mode, never set kernel mutation flags (strictly read-only).
+        // In dry_run mode, set XR_AIQOS_F_DRY_RUN so TC-BPF executes real
+        // classification & host_stats telemetry while strictly skipping DSCP
+        // rewrites and host_chan priority mutation. `ai_qos_gate` is strictly
+        // orthogonal so gate_pkts holding and watchdog fail-open can be
+        // observed in dry_run mode when enabled.
         let mut flags = if cfg.dry_run {
-            0
+            XR_AIQOS_F_DRY_RUN
         } else {
             XR_AIQOS_F_ENABLE_DSCP | XR_AIQOS_F_ENABLE_HOST_CHAN
         };
-        if !cfg.dry_run && cfg.ai_qos_gate {
+        if cfg.ai_qos_gate {
             flags |= XR_AIQOS_F_ENABLE_GATE;
         }
+        let lan = detect_lan_subnet("/var/run/xr-ai-qos/lan.conf", "/etc/config/network");
+        let gate_pkts = lan.gate_pkts.unwrap_or(XR_AIQOS_DEFAULT_GATE_PKTS);
         let bpf_cfg = XrAiqosCfg {
             version: XR_AIQOS_CFG_VERSION,
             flags,
-            gate_pkts: 8,
+            gate_pkts,
             watchdog_ms: 10_000,
             heartbeat_ns: 0,
             htb_major: 1,
-            reserved: 0,
+            lan_v6_prefix_len: lan.lan_v6_prefix_len,
+            lan_net: lan.lan_net,
+            lan_mask: lan.lan_mask,
+            lan_v6_prefix: lan.lan_v6_prefix,
         };
         Ok(Self {
             cfg,
@@ -221,6 +394,7 @@ impl AiQosController {
             hosts: BTreeMap::new(),
             used_chans: BTreeMap::new(),
             reweighted_flows: BTreeMap::new(),
+            reweight_miss_until: BTreeMap::new(),
             tick_count: 0,
             ppe_reweights: 0,
             ppe_migrations: 0,
@@ -229,6 +403,7 @@ impl AiQosController {
             last_status_write_tick: 0,
             model_uploaded: false,
             htb_ready: false,
+            last_map_gen: 0,
         })
     }
 
@@ -251,17 +426,31 @@ impl AiQosController {
             return 0;
         };
         let mut drops = 0u64;
+        // Legacy fast path: explicit `rx_drops=N` token per gdm line.
+        // Only fall back to the last numeric token on lines that contain the
+        // literal word "drop" without an explicit `rx_drops=`.
         for line in text.lines() {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("drop") {
-                if let Some(num) = line
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let mut picked = None;
+            for tok in &tokens {
+                if let Some(v) = tok.strip_prefix("rx_drops=") {
+                    if let Ok(n) = v.parse::<u64>() {
+                        picked = Some(n);
+                        break;
+                    }
+                }
+            }
+            if picked.is_none()
+                && line.to_ascii_lowercase().contains("drop")
+            {
+                picked = line
                     .split(|c: char| !c.is_ascii_digit())
                     .filter(|s| !s.is_empty())
                     .last()
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    drops = drops.saturating_add(num);
-                }
+                    .and_then(|s| s.parse::<u64>().ok());
+            }
+            if let Some(n) = picked {
+                drops = drops.saturating_add(n);
             }
         }
         drops
@@ -287,7 +476,34 @@ impl AiQosController {
             self.htb_ready = true;
         }
 
-        if maps.available() && !self.cfg.dry_run {
+        // Refresh pinned BPF map handles once per tick and detect tc-bpf reload
+        // (inode/generation change) so static model nodes and active host
+        // isolation actions are re-pushed into the freshly created maps.
+        maps.refresh();
+        let map_gen = maps.map_generation();
+        if map_gen != self.last_map_gen {
+            self.last_map_gen = map_gen;
+            self.model_uploaded = false;
+            if !self.cfg.dry_run && maps.available() {
+                for (&ch, &key) in &self.used_chans {
+                    let act = XrHostAction {
+                        wan_chan: ch,
+                        flags: XR_HOST_ACT_F_HEAVY_BULKER | XR_HOST_ACT_F_DEMOTE_TO_BULK,
+                        max_dscp: TrafficClass::BulkElephant.dscp(),
+                        pad: 0,
+                        reserved: [0; 3],
+                    };
+                    let _ = maps.set_host_action(&key, &act);
+                }
+            }
+        }
+
+        // Upload model nodes and feed heartbeat in both active and dry_run modes:
+        // in dry_run mode, `XR_AIQOS_F_DRY_RUN` skips DSCP/priority/host_chan
+        // rewrites while `XR_AIQOS_F_ENABLE_GATE` remains orthogonal (controlled
+        // independently by `ai_qos_gate`) so delay-gate and watchdog fail-open
+        // semantics are exercised identically.
+        if maps.available() {
             if !self.model_uploaded && maps.upload_model_nodes(&self.engine.nodes).is_ok() {
                 self.model_uploaded = true;
             }
@@ -374,7 +590,11 @@ impl AiQosController {
                 }
                 if self.cfg.ppe_genl {
                     let req = AirohaPpeMigrateHostReq::for_host(&key, ch, PPE_EGRESS_WAN_QDMA1, 64);
-                    if ppe.migrate_host(&req).is_ok() {
+                    // CMD_MIGRATE_HOST has no per-request match bitmap
+                    // (matched_mask is always 0); `applied` counts migrated
+                    // entries and `missed` counts deferred ones, so only a
+                    // reply with at least one migrated entry counts.
+                    if matches!(ppe.migrate_host(&req), Ok(r) if r.applied > 0) {
                         self.ppe_migrations += 1;
                     }
                 }
@@ -409,7 +629,7 @@ impl AiQosController {
                     PPE_EGRESS_WAN_QDMA1,
                     64,
                 );
-                if ppe.migrate_host(&req).is_ok() {
+                if matches!(ppe.migrate_host(&req), Ok(r) if r.applied > 0) {
                     self.ppe_migrations += 1;
                 }
             }
@@ -431,11 +651,22 @@ impl AiQosController {
             let flows = maps
                 .list_classified_flows(AIROHA_PPE_MAX_REWEIGHT_BATCH * 2)
                 .unwrap_or_default();
+            // Up to AIROHA_PPE_MAX_REWEIGHT_BATCH (32) flows are submitted in
+            // one Genl batch per tick; the kernel replies with a per-request
+            // `matched_mask` so a permanently-unbound flow (e.g. SSH traffic
+            // that never creates a PPE entry) only backs off itself and cannot
+            // starve other flows from being cached as reweighted.
             let mut batch: Vec<AirohaPpeReweightReq> = Vec::new();
             let mut pending_marks: Vec<(XrFlowTupleKey, u8, u8)> = Vec::new();
+            let mut sent = 0usize;
             for flow in flows {
-                if batch.len() >= AIROHA_PPE_MAX_REWEIGHT_BATCH {
+                if sent >= AIROHA_PPE_MAX_REWEIGHT_BATCH {
                     break;
+                }
+                if let Some(&until) = self.reweight_miss_until.get(&flow.key) {
+                    if self.tick_count < until {
+                        continue;
+                    }
                 }
                 let cls = TrafficClass::from_id(flow.cls_id).unwrap_or(TrafficClass::DefaultMixed);
                 let qid = cls.qid();
@@ -473,13 +704,81 @@ impl AiQosController {
                     reserved1: [0; 4],
                 });
                 pending_marks.push((flow.key, qid, target_ch));
+                sent += 1;
             }
             if !batch.is_empty() {
-                if let Ok(res) = ppe.reweight_batch(&batch) {
-                    self.ppe_reweights = self.ppe_reweights.saturating_add(res.applied as u64);
-                    if res.applied > 0 {
-                        for (k, q, ch) in pending_marks {
-                            self.reweighted_flows.insert(k, (q, ch, self.tick_count));
+                // `pending_marks` is aligned 1:1 with `batch` (one request per
+                // flow).  Consume them pairwise so every flow gets its own
+                // applied/missed verdict.
+                let marked: Vec<(AirohaPpeReweightReq, XrFlowTupleKey, u8, u8)> = batch
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, req)| {
+                        let (k, q, ch) = pending_marks[i];
+                        (req, k, q, ch)
+                    })
+                    .collect();
+                // One batched Genl request per tick (<= 32 entries) instead of
+                // 32 single-entry requests: each request makes the kernel walk
+                // the whole flow table, so per-flow submission would multiply
+                // the cost of a 16K-entry table by 32.  The kernel reports a
+                // `matched_mask` bit per request index, so each flow still
+                // gets its own verdict: bit set -> cached as reweighted;
+                // bit clear -> that flow has no PPE entry yet, back off for
+                // 5 ticks so it cannot crowd out other flows.  Kernels without
+                // the MATCHED attribute return mask 0: fall back to per-flow
+                // submission only in that case.
+                let reqs: Vec<AirohaPpeReweightReq> = marked.iter().map(|(r, _, _, _)| *r).collect();
+                match ppe.reweight_batch(&reqs) {
+                    Ok(res) if res.matched_present => {
+                        // Current kernel always sends AIROHA_PPE_ATTR_MATCHED,
+                        // so the per-request bitmap is authoritative even when
+                        // it is all-zero (all flows missed): back those flows
+                        // off without re-submitting them one by one.
+                        self.ppe_reweights =
+                            self.ppe_reweights.saturating_add(res.applied as u64);
+                        for (i, (_req, k, q, ch)) in marked.iter().enumerate() {
+                            let matched = (res.matched_mask & (1u32 << i)) != 0;
+                            if matched {
+                                self.reweighted_flows.insert(*k, (*q, *ch, self.tick_count));
+                                self.reweight_miss_until.remove(k);
+                            } else {
+                                self.reweight_miss_until
+                                    .insert(*k, self.tick_count.saturating_add(5));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        // Legacy kernel without AIROHA_PPE_ATTR_MATCHED: no
+                        // per-request attribution, so fall back to one request
+                        // per flow to keep each verdict attributable (cost is
+                        // bounded by the 32-entry batch and only applies to
+                        // older kernels).
+                        for (req, k, q, ch) in marked {
+                            match ppe.reweight_batch(std::slice::from_ref(&req)) {
+                                Ok(r) => {
+                                    self.ppe_reweights =
+                                        self.ppe_reweights.saturating_add(r.applied as u64);
+                                    if r.applied > 0 || r.matched_mask != 0 {
+                                        self.reweighted_flows
+                                            .insert(k, (q, ch, self.tick_count));
+                                        self.reweight_miss_until.remove(&k);
+                                    } else {
+                                        self.reweight_miss_until
+                                            .insert(k, self.tick_count.saturating_add(5));
+                                    }
+                                }
+                                Err(_) => {
+                                    self.reweight_miss_until
+                                        .insert(k, self.tick_count.saturating_add(2));
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for (_req, k, _q, _ch) in &marked {
+                            self.reweight_miss_until
+                                .insert(*k, self.tick_count.saturating_add(2));
                         }
                     }
                 }
@@ -487,6 +786,10 @@ impl AiQosController {
             if self.reweighted_flows.len() > 2048 {
                 let cutoff = self.tick_count.saturating_sub(120);
                 self.reweighted_flows.retain(|_, (_, _, t)| *t >= cutoff);
+            }
+            if self.reweight_miss_until.len() > 2048 {
+                let now_tick = self.tick_count;
+                self.reweight_miss_until.retain(|_, until| *until > now_tick);
             }
         }
 
@@ -525,8 +828,9 @@ impl AiQosController {
     }
 
     pub fn shutdown(&mut self, maps: &mut dyn BpfMapsBackend, qdma: &mut dyn QdmaShaperBackend) {
-        // Immediately drop BPF delay-gate & flags (instant fail-open without waiting 10 s watchdog).
-        if !self.cfg.dry_run && maps.available() {
+        // Immediately drop BPF delay-gate & flags (including XR_AIQOS_F_DRY_RUN)
+        // for instant fail-open without waiting for the 10 s watchdog.
+        if maps.available() {
             let mut failopen = self.bpf_cfg;
             failopen.flags = 0;
             failopen.heartbeat_ns = 0;
@@ -611,6 +915,7 @@ pub fn run_self_test() -> Result<(), String> {
             daddr: XrHostKey::from_ipv4_octets([1, 1, 1, 1]).ip,
             sport: 44444u16.to_be(),
             dport: 443u16.to_be(),
+            ..Default::default()
         },
         cls_id: TrafficClass::InteractiveProxy as u8,
         cls_dscp: TrafficClass::InteractiveProxy.dscp(),
@@ -718,7 +1023,10 @@ pub fn run_daemon_with_transport(
 ) -> Result<(), String> {
     xr_sys::install_term_handler();
     let mut ctrl = AiQosController::new(cfg.clone())?;
-    let mut maps: Box<dyn BpfMapsBackend> = if use_mock || cfg.dry_run {
+    // In dry_run mode (!use_mock), still open real LinuxBpfMaps so TC-BPF
+    // receives XR_AIQOS_F_DRY_RUN + heartbeat_ns for live classification and
+    // host_stats observation without mutating DSCP, PPE, or QDMA hardware.
+    let mut maps: Box<dyn BpfMapsBackend> = if use_mock {
         Box::new(MockBpfMaps::default())
     } else {
         Box::new(LinuxBpfMaps::open(None))
@@ -897,5 +1205,210 @@ mod tests {
         let n = run_replay(&tmp).unwrap();
         assert_eq!(n, 2);
         let _ = fs::remove_file(&tmp);
+    }
+
+    /// Backend that reports a current-kernel reply with an all-zero matched
+    /// bitmap (every request missed) and counts how many Genl batches were sent.
+    #[derive(Default)]
+    struct AllMissPpe {
+        batches: usize,
+        reqs: usize,
+    }
+    impl PpeControlBackend for AllMissPpe {
+        fn reweight_batch(
+            &mut self,
+            reqs: &[AirohaPpeReweightReq],
+        ) -> Result<crate::netlink_qos::PpeBatchResult, String> {
+            self.batches += 1;
+            self.reqs += reqs.len();
+            Ok(crate::netlink_qos::PpeBatchResult {
+                applied: 0,
+                missed: reqs.len() as u32,
+                matched_mask: 0,
+                matched_present: true,
+            })
+        }
+        fn migrate_host(
+            &mut self,
+            _req: &AirohaPpeMigrateHostReq,
+        ) -> Result<crate::netlink_qos::PpeBatchResult, String> {
+            Ok(crate::netlink_qos::PpeBatchResult::default())
+        }
+        fn get_stats(&mut self) -> Result<crate::netlink_qos::AirohaPpeReweightStats, String> {
+            Ok(Default::default())
+        }
+    }
+
+    #[test]
+    fn all_miss_batch_uses_matched_present_and_does_not_fall_back_per_flow() {
+        let tmp = std::env::temp_dir().join(format!("xr-aiqos-allmiss-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.status_path = tmp.join("status.json");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = AllMissPpe::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+        for i in 0..5u16 {
+            maps.classified_flows.push(XrClassifiedFlow {
+                key: XrFlowTupleKey {
+                    family: crate::bpf_maps::AF_INET,
+                    proto: 6,
+                    pad: 0,
+                    saddr: XrHostKey::from_ipv4_octets([192, 168, 1, 20 + i as u8]).ip,
+                    daddr: XrHostKey::from_ipv4_octets([93, 184, 216, 34 + i as u8]).ip,
+                    sport: (40000 + i).to_be(),
+                    dport: 443u16.to_be(),
+                    ..Default::default()
+                },
+                cls_id: TrafficClass::DefaultMixed as u8,
+                cls_dscp: TrafficClass::DefaultMixed.dscp(),
+                last_seen_ns: 1_000_000_000,
+            });
+        }
+        let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        // Current kernel answered with MATCHED present: exactly one batch of 5,
+        // no per-flow single-entry fallback.
+        assert_eq!(ppe.batches, 1);
+        assert_eq!(ppe.reqs, 5);
+        assert!(ctrl.reweighted_flows.is_empty());
+        assert_eq!(ctrl.reweight_miss_until.len(), 5);
+        // Backed-off flows are skipped on the next tick.
+        let _ = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ppe.batches, 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dry_run_sets_dry_run_flag_and_gate_pkts_16() {
+        let tmp = std::env::temp_dir().join(format!("xr-aiqos-dryrun-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        // Case 1: dry_run=true + ai_qos_gate=true MUST preserve XR_AIQOS_F_ENABLE_GATE
+        // orthogonally while keeping DSCP and HOST_CHAN disabled.
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = true;
+        cfg.ai_qos_gate = true;
+        cfg.status_path = tmp.join("status.json");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        assert_eq!(ctrl.bpf_cfg.gate_pkts, 16);
+        assert_eq!(ctrl.bpf_cfg.flags, XR_AIQOS_F_DRY_RUN | XR_AIQOS_F_ENABLE_GATE);
+        assert_eq!(ctrl.bpf_cfg.flags & XR_AIQOS_F_ENABLE_DSCP, 0);
+        assert_eq!(ctrl.bpf_cfg.flags & XR_AIQOS_F_ENABLE_HOST_CHAN, 0);
+        assert_ne!(ctrl.bpf_cfg.flags & XR_AIQOS_F_ENABLE_GATE, 0);
+
+        // Case 2: dry_run=true + ai_qos_gate=false sets only XR_AIQOS_F_DRY_RUN.
+        let mut cfg_nogate = AiQosConfig::default();
+        cfg_nogate.dry_run = true;
+        cfg_nogate.ai_qos_gate = false;
+        let ctrl_nogate = AiQosController::new(cfg_nogate).unwrap();
+        assert_eq!(ctrl_nogate.bpf_cfg.flags, XR_AIQOS_F_DRY_RUN);
+        assert_eq!(ctrl_nogate.bpf_cfg.flags & XR_AIQOS_F_ENABLE_GATE, 0);
+
+        let mut maps = MockBpfMaps::default();
+        let host = XrHostKey::from_ipv4_octets([192, 168, 1, 77]);
+        let mut st = XrHostStats::default();
+        st.total_bytes = 50_000_000;
+        st.class_flows[TrafficClass::BulkElephant as usize] = 4;
+        maps.host_stats.insert(host, st);
+
+        let mut ppe = AllMissPpe::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        // Tick 1: dry_run MUST upload model nodes and push DRY_RUN|ENABLE_GATE + heartbeat_ns,
+        // while keeping xr_host_chan_map completely untouched.
+        let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(maps.model_upload_count, 1);
+        assert_eq!(maps.cfg.flags, XR_AIQOS_F_DRY_RUN | XR_AIQOS_F_ENABLE_GATE);
+        assert!(maps.cfg.heartbeat_ns > 0);
+        assert_eq!(maps.heartbeat_updates, 1);
+        assert!(maps.host_actions.is_empty());
+
+        // Shutdown: dry_run MUST clear flags and heartbeat_ns in kernel map.
+        ctrl.shutdown(&mut maps, &mut qdma);
+        assert_eq!(maps.cfg.flags, 0);
+        assert_eq!(maps.cfg.heartbeat_ns, 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn map_generation_change_reuploads_model_and_resyncs_host_actions() {
+        let tmp = std::env::temp_dir().join(format!("xr-aiqos-reload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.bulker_bytes_per_sec = 1_000_000;
+        cfg.status_path = tmp.join("status.json");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = AllMissPpe::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        let host = XrHostKey::from_ipv4_octets([192, 168, 1, 88]);
+        let mut st = XrHostStats::default();
+        st.total_bytes = 1_000_000;
+        st.class_flows[TrafficClass::BulkElephant as usize] = 2;
+        maps.host_stats.insert(host, st);
+
+        // Tick 1: initial model upload and baseline host stats.
+        let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(maps.model_upload_count, 1);
+
+        // Tick 2: heavy bulk traffic triggers isolation into xr_host_chan_map.
+        maps.host_stats.get_mut(&host).unwrap().total_bytes = 20_000_000;
+        let _ = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(maps.model_upload_count, 1);
+        assert!(maps.host_actions.contains_key(&host));
+
+        // Simulate tc-bpf reload recreating pinned maps (all-zero arrays, bumped generation).
+        maps.generation += 1;
+        maps.nodes = [crate::bpf_maps::XrTreeNode::default(); crate::bpf_maps::XR_MODEL_NODE_COUNT];
+        maps.host_actions.clear();
+
+        // Tick 3: controller detects generation bump, re-uploads model and re-pushes active host action.
+        maps.host_stats.get_mut(&host).unwrap().total_bytes = 40_000_000;
+        let _ = ctrl.tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(maps.model_upload_count, 2);
+        assert_eq!(maps.nodes, ctrl.engine.nodes);
+        assert!(maps.host_actions.contains_key(&host));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lan_subnet_parsing_handles_conf_and_uci_fallback() {
+        // Legacy lan_ip + lan_mask + lan_v6_prefix + gate_pkts in lan.conf
+        let from_conf = parse_lan_conf_str(
+            "gate_pkts=20\nlan_ip=192.168.10.1\nlan_mask=255.255.255.0\nlan_v6_prefix=2001:db8:abcd:1::/64\n",
+        );
+        assert_eq!(from_conf.lan_net, u32::from_ne_bytes([192, 168, 10, 0]));
+        assert_eq!(from_conf.lan_mask, u32::from_ne_bytes([255, 255, 255, 0]));
+        assert_eq!(from_conf.lan_v6_prefix_len, 64);
+        assert_eq!(from_conf.gate_pkts, Some(20));
+
+        // OpenWrt default CIDR format in lan.conf (including custom public LAN subnet + gate_pkts clamp)
+        let from_cidr_conf = parse_lan_conf_str("gate_pkts=99\nlan_ip=198.51.100.1/24\n");
+        assert_eq!(from_cidr_conf.lan_net, u32::from_ne_bytes([198, 51, 100, 0]));
+        assert_eq!(from_cidr_conf.lan_mask, u32::from_ne_bytes([255, 255, 255, 0]));
+        assert_eq!(from_cidr_conf.gate_pkts, Some(32));
+
+        // OpenWrt default config_generate UCI format: `list ipaddr '192.168.1.1/24'` + `option ip6assign '60'`
+        let from_default_uci = parse_uci_network_lan(
+            "config interface 'lan'\n\toption proto 'static'\n\tlist ipaddr '192.168.1.1/24'\n\toption ip6assign '60'\n",
+        );
+        assert_eq!(from_default_uci.lan_net, u32::from_ne_bytes([192, 168, 1, 0]));
+        assert_eq!(from_default_uci.lan_mask, u32::from_ne_bytes([255, 255, 255, 0]));
+        assert_eq!(from_default_uci.lan_v6_prefix_len, 0); // ip6assign alone must not guess a prefix
+
+        // Legacy UCI `option ipaddr` + `option netmask` + `option ip6prefix`
+        let from_uci = parse_uci_network_lan(
+            "config interface 'wan'\n\toption ipaddr '203.0.113.5'\n\n\
+             config interface 'lan'\n\toption ipaddr '10.42.0.1'\n\toption netmask '255.255.0.0'\n\toption ip6prefix 'fd00:1234::/48'\n",
+        );
+        assert_eq!(from_uci.lan_net, u32::from_ne_bytes([10, 42, 0, 0]));
+        assert_eq!(from_uci.lan_mask, u32::from_ne_bytes([255, 255, 0, 0]));
+        assert_eq!(from_uci.lan_v6_prefix_len, 48);
     }
 }

@@ -612,10 +612,10 @@ impl MboxHw {
         func_id: u32,
         len: u32,
     ) -> Result<(), MboxNotifyError> {
-        let _guard = hal
-            .try_lock(MBOX_NOTIFY_MUTEX_ID)
-            .ok_or(MboxNotifyError::MutexBusy)?;
-
+        // Single-producer Hart 0 path: do NOT take HW mutex 30 (Hart 0 shares
+        // AN7581 HW_MUTEX Port 0 with Hart 4 -> bus deadlock erratum).  Host
+        // acknowledgment is serialized by the MBQ_NOTIFY DONE/PrevUnacked check.
+        let _ = MBOX_NOTIFY_MUTEX_ID;
         let sts = hal.read32(regs::mbq_ctrl3(MBQ_NOTIFY)) & 0xFFFF;
         if sts != 0 && (sts & MboxCtrl3::DONE_BIT) == 0 {
             return Err(MboxNotifyError::PrevUnacked(sts));
@@ -663,10 +663,8 @@ impl MboxHw {
         timeout_ms: u32,
         max_spins_per_ms: u32,
     ) -> Result<u32, MboxNotifyError> {
-        let _guard = hal
-            .try_lock(MBOX_NOTIFY_MUTEX_ID)
-            .ok_or(MboxNotifyError::MutexBusy)?;
-
+        // Single-producer Hart 0 path: avoid HW mutex 30 (Port-0 alias with Hart 4).
+        let _ = MBOX_NOTIFY_MUTEX_ID;
         hal.write32(regs::mbq_ctrl0(MBQ_NOTIFY), core_id & 0xF);
         hal.write32(regs::mbq_ctrl1(MBQ_NOTIFY), len & 0xFFFF);
         hal.write32(
@@ -992,11 +990,11 @@ mod tests {
             Err(MboxNotifyError::PrevUnacked(q8_ctrl3))
         );
 
-        // Mutex busy rejection
+        // The notify path must not acquire HW mutex 30 (Port-0 alias erratum).
         let _held = hal.try_lock(MBOX_NOTIFY_MUTEX_ID).unwrap();
         assert_eq!(
             MboxHw::mbox_notify_try_mfunc(&hal, 0, 0),
-            Err(MboxNotifyError::MutexBusy)
+            Err(MboxNotifyError::PrevUnacked(q8_ctrl3))
         );
         drop(_held);
 

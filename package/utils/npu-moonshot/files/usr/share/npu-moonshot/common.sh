@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Shared POSIX shell helpers for the npu-moonshot OpenWrt package.
-# This file is sourced by the /usr/sbin helpers; it performs no I/O on its own.
+# This file is sourced by the /usr/share/npu-moonshot/legacy helpers; it performs no I/O on its own.
 # shellcheck shell=sh
 # shellcheck disable=SC2034
 

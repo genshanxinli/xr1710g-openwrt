@@ -573,6 +573,8 @@ mod tests {
         w3_v1.init(&hal);
         w3_v1.enqueue_event(&hal, W3_EVT_HART, 1, 0x11);
         assert_eq!(w3_v1.pending_q8(), 0, "ABI v1 must flush Q8 immediately");
+        // Host driver ACKs Q8 (sets DONE) before the next notification.
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 1u32 << 1);
 
         // --- Part 2: ABI v2 negotiated DP_Arena 10,000-step alloc/free/overlap chaos ---
         hal.write32(
@@ -654,6 +656,8 @@ mod tests {
         assert_eq!(w3_v2.pending_q8(), W3_Q8_COALESCE_COUNT - 1);
         w3_v2.enqueue_event(&hal, W3_EVT_HART, 1, 63);
         assert_eq!(w3_v2.pending_q8(), 0, "64th event must trigger Q8 batch flush");
+        // Simulate host Q8 ACK (DONE bit) so the next notification is not deferred.
+        hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), 1u32 << 1);
 
         // Exact 10ms boundary flush: 5ms stays buffered, +5ms (=10ms) flushes
         for i in 0..5u32 {

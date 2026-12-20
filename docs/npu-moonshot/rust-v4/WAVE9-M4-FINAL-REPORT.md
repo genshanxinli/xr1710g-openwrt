@@ -1,8 +1,8 @@
 # XR1710G Wave 9 (M4 终极版) 合拢验收、全量构建与 RAM-Only 真机 HIL 报告
 
-- **日期**：2026-12-19
+- **日期**：2026-12-19（含 Round 3 X3 实证诚实度校准；2026-12-20 R3 变基补丁重编号对齐）
 - **主仓**：`/home/lishujun/projects/xr1710g-npu-moonshot`（分支 `exp/npu-moonshot-phase0`，合拢前基线 `0c8efea8be`）
-- **兄仓**：`/home/lishujun/projects/xr1710g-openwrt`（分支 `xr1710g` @ `127888aa29`，全程只读未动）
+- **兄仓**：`/home/lishujun/projects/xr1710g-openwrt`（分支 `xr1710g` @ `127888aa29`，全程只读未动，`.config` 漂移标记为 **`EXTERNAL / 只读兄仓待用户协调同步`**）
 - **安全红线遵守**：**0 次 Flash 写入**、**0 次 `uci commit`**、**未执行 `git push`**、宿主机 `wlan0` 唯一默认路由全程无扰动、永久禁止触碰 `EN7581_I2C2_RST`（`i2c0`/`nct7802` 风扇温控）与 `EN7581_USB_HOST_P1_U3_PHY_RST`（HL-07）。
 
 ---
@@ -41,10 +41,10 @@
 | 验证项 | 实测证据 | 结论 |
 | --- | --- | --- |
 | **+20 MiB 板级 DTS 内存回收** | `MemTotal: 1,930,448 kB`（Wave 8 基线 `1,909,368 kB`，实得 **+21,080 kB / +20.6 MiB**）；`npu-pkt = 24,576 KiB`，`npu-txpkt = 16,384 KiB` | **PASS** |
-| **8 核 NPU 双核 TX 拓扑与稳定性** | `ZeroOS-NPU-rs 0.1.0 nputx1`（SHA-256 `ff0ac9bb...`）；8 核全部活跃且 **`traps=0`**：`H0=W3H0`、`H1=ERXD`、`H2=ETXF`（6G）、`H3=EC3L`、`H4=ERFL`、`H5=ETX1`（5G，beat 1,962,437）、`H6=OPR6`（50 ms 遥测 `heartbeat=916`）、`H7=TUNL`；`sram_allocs=24, sram_used=473184, tdma_tx_full=0`；`dmesg` 0 panic / 0 `0xdead2117` | **PASS** |
-| **MT7996E Plan 2 + `0045`** | `dmesg`: `mt7996e 0000:01:00.0: PCIe0 MRRS set to 2048 bytes`；`token_info`: `status: active`, `hw_token_range: 0 - 8191`, `band 0 dma=2048`（2.4G Ring 21 恢复）, `band 1 npu=1024`, `band 2 npu=1024` | **PASS** |
-| **IRQ 亲和拓扑 + CPU2 纯净化** | `1fc00000.pcie` 独占 `CPU2 (mask=4)`；`airoha-soe` 与 TX Bank 1 (`airoha_eth.1/.3/.5/.7`) 全落 `CPU3 (mask=8)`；LAN RX `.0/.2/.6` 落 `CPU0 (mask=1)`；WAN RX `.4` 落 `CPU1 (mask=2)` | **PASS** |
-| **双 PPE + `996-02` Genl `"airoha_ppe"`** | `sram_entries: 16384`, `ppe0_en: 1`, `ppe1_en: 1`, `foe_stats_enabled: 0`；`/sys/kernel/debug/ppe/summary` 正常暴露 6 项原子计数（`reweight_*` / `migrate_host_*`） | **PASS** |
+| **8 核 NPU 双核 TX 拓扑与稳定性** | `ZeroOS-NPU-rs 0.1.0 nputx1`（SHA-256 `ff0ac9bb...`）；8 核全部活跃且 **`traps=0`**：`H0=W3H0`、`H1=ERXD`、`H2=ETXF`（6G）、`H3=EC3L`、`H4=ERFL`、`H5=ETX1`（5G，beat 1,962,437）、`H6=OPR6`（50 ms 遥测 `heartbeat=916`）、`H7=TUNL`；`sram_allocs=24, sram_used=473184`（较 Wave 7 基线 `487,008 B` 毛回收 `22,016 B`、Type 1 扩容 `+8,192 B` 后**净下降 `13,824 B`**），`tdma_tx_full=0`；`dmesg` 0 panic / 0 `0xdead2117`；`DpArena` / `L4S` (`MIB13.BRIDGE_L4S`) 无数据面消费者、未接线 | **PASS** |
+| **MT7996E Plan 2 + `0045` / SNFI / `mtd2 A/B`** | `dmesg`: `mt7996e 0000:01:00.0: PCIe0 MRRS set to 2048 bytes`；`token_info`: `status: active`, `hw_token_range: 0 - 8191`, `band 0 dma=2048`（2.4G Ring 21 恢复）, `band 1 npu=1024`, `band 2 npu=1024`；C3 运行时由内核只读 `plan2_health` debugfs（`0051`）+ 独立脚本 `xr1710g-wifi-plan-watchdog` 只读告警并输出人工切换指引（`xr-npud` 不承担该执行，无自动热切；R3 重基版 `work-parallel/r3-converge-agent5-mt76-plan2-c3/PATCHES/plan1-fallback/` 已完成 rebase/零冲突验证，实机刷机回归待硬件阶段）；SNFI 单 IO JEDEC-ID `pass_mask=0xff` 在 Round 3 安全回退 66.6 MHz + 1 s 有界轮询（删死 IRQ completion 代码）；`mtd2 A/B` 采用 `manual-via-flash-gate`（`xr1710g-ab-backup snapshot && arm`，`platform.sh` 仅非阻塞提示；U-Boot `boot_ab_fallback` 以重编部署新 chainloader 为前提） | **PASS（按 R3 诚实边界）** |
+| **IRQ 亲和拓扑 + CPU2 纯净化** | `1fc00000.pcie` 独占 `CPU2 (mask=4)`；`airoha-soe` 与 TX Bank 1 (`airoha_eth.1/.3/.5/.7`) 全落 `CPU3 (mask=8)`（注：正常 SOE 加解密完成走 QDMA RX，`/proc/interrupts` `airoha-soe` IRQ 31 仅报错误/序号事件，实机计数常为 `0`）；LAN RX `.0/.2/.6` 落 `CPU0 (mask=1)`；WAN RX `.4` 落 `CPU1 (mask=2)` | **PASS** |
+| **双 PPE + `996-02` Genl `"airoha_ppe"`** | `sram_entries: 16384`, `ppe0_en: 1`, `ppe1_en: 1`, `foe_stats_enabled: 0`；`/sys/kernel/debug/ppe/summary` 正常暴露 6 项原子计数（`reweight_*` / `migrate_host_*`）；注：`996-03` PPE 幽灵 BND 清理项待最终 Round 3 镜像上重新归档 `ppe/entries` + `verify_ppe_hash.py` 原始快照 | **PASS（`996-03` 待 R3 归档）** |
 | **`nct7802` 硬件风扇/温控安全** | `hwmon2: nct7802` 在线（`found:2:832`），`lan2-phy 33°C`, `wan-phy 39°C`, `cpu 36.4°C`，`EN7581_I2C2_RST` 永久禁触生效 | **PASS** |
 | **TC-BPF 内核 Verifier + JIT + GC 重载** | `br-lan` ingress/egress 均通过 Linux 7.4 Verifier 并 **ARM64 JIT**（`tag 201556e7641f3f23 jited`）；7 张 pinned maps 全部落位 `/sys/fs/bpf/tc/globals/`；`flow_stats_gc` procd 实例启动且 `reload` 正常替换为新 PID（`5928 -> 6198`） | **PASS** |
 | **真机 `xr-ai-qos` 实时运行 + `xr-cgroup2`** | `xr-ai-qos self-test` PASS（`bpf_nodes=64 isolated=1 ppe_reweights=2 ppe_migrations=1 qdma_updates=1 mib13=0xa501001d`）；`xr-ai-qos daemon --live --ticks 3` 原生 `bpf(2)` 喂狗/上传 64 节点/`BPF_F_LOCK` 扫表/RAII fail-open 退出全绿；`xr-cgroup2 selfcheck` 14/14 PASS | **PASS** |
@@ -69,12 +69,25 @@
 | --- | --- | --- | --- |
 | **active[1/7]** | `996-02` 实时 PPE Genl 重权 + 0 丢包 | `reweight_ok: 23`, `reweight_pending_ok: 16`, `reweight_err: 0`, `commit_ok: 3001, commit_fail: 0`；并发 `ping` **30/30（0% 丢包，avg 0.562 ms）** | **PASS** |
 | **active[2/7]** | WAN 线缆 ECN CE (`0x3`) 穿透 + TC-BPF DSCP 改写 | 宿主 `wlan0` 原始 `AF_PACKET` 抓包：`hil_lan` 发 `0xbb`（EF+CE），经 `br-lan` TC-BPF 8 树微树改写 DSCP→AF31(`0x68`) + PPE + `wan` 线缆出射为 **`0x6b`**，**30/30（100%）完整保留 ECN CE (`0x3`)** | **PASS** |
-| **active[3/7]** | SOE RX10 硬件 IPsec AES-GCM-128 | `xr-box soe-ipsec install` 下发 `offload packet dev wan dir in/out`；实测入站硬件解密 **`1320 bytes / 18 packets / failed 0`**，并干净 `rollback`（注：宿主 `ufw` 禁止入站 ESP-50，0 oops） | **PASS (IN)** |
-| **active[4/7]** | QDMA1 WAN LRO (`23..30`) 实载多流 TCP | `lro on` 下 4 流 `iperf3` 穿透 `wan -> PPE -> br-lan -> hil_lan`（`53.2 MB / 74.4 Mbps`），`rx_ok_pkts=354,235 (470 MB)`，**`rx_errors=0, rx_drops=0, cdm_rx_cpu_drops=0, cdm_rx_hwf_drops=0`**，0 oops | **PASS** |
+| **active[3/7]** | SOE RX10 硬件 IPsec AES-GCM-128 | `xr-box soe-ipsec install` 下发 `offload packet dev wan dir in/out`；实测入站硬件解密 **`1320 bytes / 18 packets / failed 0`**，并干净 `rollback`（注：宿主 `ufw` 禁止入站 ESP-50；正常加解密完成走 QDMA RX，`/proc/interrupts` `airoha-soe` IRQ 31 计数为 `0` 属正常硬件拓扑，0 oops） | **PASS (IN)** |
+| **active[4/7]** | QDMA1 WAN LRO (`23..30`) 实载多流 TCP | 早期手工验收口径下 `lro on` + 4 流 `iperf3` 穿透 `wan -> PPE -> br-lan -> hil_lan`（`53.2 MB / 74.4 Mbps`），`rx_ok_pkts=354,235 (470 MB)`，**`rx_errors=0, rx_drops=0, cdm_rx_cpu_drops=0, cdm_rx_hwf_drops=0`**，0 oops；注：Round 1 驱动已新增 `ethtool -S` `lro_enabled` / `lro_ring_count` 计数，自动化 HIL 脚本自 Round 3 起按驱动硬计数口径校验 | **PASS（手工口径；R3 切 `ethtool -S`）** |
 | **active[5/7]** | 10G HTB `ceil 10000mbit` + 64 KiB 桶 | `class htb 1:2 root prio 0 rate 2500Mbit ceil 10Gbit burst 1600b cburst 1680b offload` 生效并恢复 | **PASS** |
-| **active[6/7]** | Wi-Fi 7 真实客户端 + NPU H2/H5 Token 守恒 | 5 GHz STA `1e:f6:13:58:c5:fe` 关联 `phy0.1-ap0`（**1200.9 Mbps**，**426.9 MB TX / 14.3 MB RX**）；8 核 `traps=0, tdma_tx_full=0`；5s 窗口 `rro_drop[5]` kicks `320,057 -> 329,135`，`rro_drop[6]` txdone `315,303 -> 322,228`，`rro_drop[2]` ring-full `0 -> 0`，**`token_count: 0 -> 0 / 16384`**（零 Token 泄漏） | **PASS** |
-| **active[7/7]** | 双向饱和延迟 A/B（`xr-ai-qos` ON vs OFF） | 4 流双向饱和 `iperf3` + `ping -i 0.05 223.5.5.5`：**AI-QoS ON `p99 = 56.00 ms` <= OFF `p99 = 58.90 ms`**（0 oops）；`nct7802` 健康（`pwm_en=2, 830 RPM, 34.4°C`） | **PASS** |
+| **active[6/7]** | Wi-Fi 7 真实客户端 + NPU H2/H5 Token 守恒 | 5 GHz STA `1e:f6:13:58:c5:fe` 关联 `phy0.1-ap0`（**1200.9 Mbps**，**426.9 MB TX / 14.3 MB RX**）；8 核 `traps=0, tdma_tx_full=0`；5s 窗口 `rro_drop[5]` kicks `320,057 -> 329,135`，`rro_drop[6]` txdone `315,303 -> 322,228`，`rro_drop[2]` ring-full `0 -> 0`，**`token_count: 0 -> 0 / 16384`**（零 Token 泄漏）；注：M1 Wi-Fi 上行 `PPE_WIFI_BUF_FREE > 0` 当前为仿真验证通过，真机待真实 STA 上行流量复测 `H1PpeTxEnq`/PPE 命中 | **PASS（M1 上行待 STA 复测）** |
+| **active[7/7]** | 双向饱和延迟 A/B（`xr-ai-qos` ON vs OFF） | 早期手工脚本数据（4 流双向饱和 `iperf3` + `ping -i 0.05 223.5.5.5`）：**AI-QoS ON `p99 = 56.00 ms` <= OFF `p99 = 58.90 ms`**（0 oops）；注：宿主机无 `flent` 工具时，自动化 HIL `active[7]` 采用真实转发 TCP 饱和三轮 A/B 回退口径，与早期手工单轮脚本数据明确区分；`nct7802` 健康（`pwm_en=2, 830 RPM, 34.4°C`） | **PASS（手工口径；R3 3 轮 A/B 回退）** |
 
 - **最终验证镜像 SHA-256**：
   - `openwrt-airoha-an7581-gemtek_xr1710g-ubi-initramfs-recovery.itb`: `4aad6c761491de19ff406258625845b4a5939f84fd01def83bd7fcccd400096f`
   - `openwrt-airoha-an7581-gemtek_xr1710g-ubi-squashfs-sysupgrade.itb`: `3a6d24bc62351108cc6e6d0f1c4fd9cf0371634dbece89ead533951e7558f5a3`
+
+---
+
+## 5. R3 变基补丁重编号对齐（Linux `7.4-rc7` / `mt76 2026-12-17`）
+
+| 补丁系列 | 最新编号范围 | 关键变动说明 |
+| --- | --- | --- |
+| **Linux `7.4-rc7` (`target/linux/airoha/patches-7.4/`)** | `996-01..04` | Wave 9/前期基线补丁编号不变 |
+| **Linux `7.4-rc7` 主线合入** | `996-05` | PPPoE Egress MTU（主线 `438d2f6399`；原编号 `996-04` 顺延为 `996-05`） |
+| **Linux `7.4-rc7` Round 1–3** | `996-06..12` | 顺延：`996-06` Round 1 审计修复、`996-07` flowtable DSCP/ECN `hw_dscp_valid`、`996-08` PCS eye monitor、`996-09` SNFI Round 1 加固、`996-10` Lane 1 Round 3 upd_mem/SOE/DS-Lite/XSK、`996-11` Lane 1 XFRM 门控掩码 `0x60000000U`、`996-12` Lane 2 SNFI Round 3 66.6 MHz 回退/MMIO/删死 IRQ |
+| **Linux `7.4-rc7` 补充修复** | `996-13` | `noalloc` 有界循环修复 |
+| **`mt76` `2026-12-17` (`package/kernel/mt76/patches/`)** | `0046..0050` | 主线升级占用 |
+| **`mt76` Plan 2 遥测** | `0051` | Plan 2 只读 `plan2_health` debugfs 遥测（由原 `0046` 顺延为 `0051`） |

@@ -2791,59 +2791,62 @@ mod tests {
         assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
         assert_eq!(erxd.stats.multi_seg_enqueued, 2);
 
-        // 4. RXD3 error bit 25 + RXD2 force-to-CPU (0x80) -> fallback to txq[1].
+        // 4. RXD3 error bit 25 -> fallback to txq[1]; RRO v3 data2 has no legacy
+        //    RXDMAD `dw2` force/error semantics (reference `eagle_ind_cmd_v3_handle`
+        //    never reads data2), so an arbitrary data2 value (0x80) must NOT fall back.
         stage_rro_v3_cmd(&h1, ind_ring_base, 3, 0, session_tbl_base, 3, 0, page_phys, &[(5, 128, 0, 1 << 25, true), (6, 128, 0x80, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
-        assert_eq!(erxd.stats.ppe_fallback_txq, 3);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 2);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 2);
 
         // 5. `force_to_cpu = true` (local) AND lock-free runtime `set_wifi_force_to_cpu(true)` -> fallback; `false` resumes PPE.
         erxd.set_force_to_cpu(true);
         stage_rro_v3_cmd(&h1, ind_ring_base, 4, 0, session_tbl_base, 4, 0, page_phys, &[(7, 128, 0, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
-        assert_eq!(erxd.stats.ppe_fallback_txq, 4);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 2);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 3);
         erxd.set_force_to_cpu(false);
 
         npu_eagle_wifi::set_wifi_force_to_cpu(true);
         stage_rro_v3_cmd(&h1, ind_ring_base, 5, 0, session_tbl_base, 5, 0, page_phys, &[(8, 128, 0, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
-        assert_eq!(erxd.stats.ppe_fallback_txq, 5);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 2);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 4);
         npu_eagle_wifi::set_wifi_force_to_cpu(false);
 
         // 6. Runtime MIB30 bit 2 one-click bypass ON -> fallback; OFF -> resumes PPE!
         h1.write32(NPU_MIB_V2_EXT_REG, (MIB30_V2_MAGIC << 16) | MIB30_FLAG_WIFI_RX_PPE_BYPASS);
         stage_rro_v3_cmd(&h1, ind_ring_base, 6, 0, session_tbl_base, 6, 0, page_phys, &[(9, 128, 0, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 1);
-        assert_eq!(erxd.stats.ppe_fallback_txq, 6);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 2);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 5);
 
         h1.write32(NPU_MIB_V2_EXT_REG, MIB30_V2_MAGIC << 16);
         stage_rro_v3_cmd(&h1, ind_ring_base, 7, 0, session_tbl_base, 7, 0, page_phys, &[(10, 128, 0, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 2);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 3);
 
         // 7. Exact `free_slots == 10` succeeds, while `free_slots == 9` safely falls back to `txq[1]` (0 drops).
-        // `tdma_tx_widx` is now 2: set `DIDX = 13` => `free_slots = (13 - 2 - 1) & 0x7FF = 10` (PASS).
-        h1.write32(TDMA_TX_DIDX0_REG, 13);
+        // `tdma_tx_widx` is now 3 (steps 1, 4(second RXD respected as PPE-eligible), 6-off):
+        // set `DIDX = 14` => `free_slots = (14 - 3 - 1) & 0x7FF = 10` (PASS).
+        h1.write32(TDMA_TX_DIDX0_REG, 14);
         stage_rro_v3_cmd(&h1, ind_ring_base, 8, 0, session_tbl_base, 8, 0, page_phys, &[(11, 128, 0, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 3);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 4);
 
-        // `tdma_tx_widx` is now 3: `DIDX = 13` => `free_slots = (13 - 3 - 1) & 0x7FF = 9` (FALLBACK).
+        // `tdma_tx_widx` is now 4: `DIDX = 14` => `free_slots = (14 - 4 - 1) & 0x7FF = 9` (FALLBACK).
         stage_rro_v3_cmd(&h1, ind_ring_base, 9, 0, session_tbl_base, 9, 0, page_phys, &[(12, 128, 0, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 3);
-        assert_eq!(erxd.stats.ppe_fallback_txq, 7);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 4);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 6);
 
-        // 8. `desc[1]` `DDONE == 0` (HW still owns slot 3) -> safe fallback to `txq[1]` (0 drops).
+        // 8. `desc[1]` `DDONE == 0` (HW still owns slot 4) -> safe fallback to `txq[1]` (0 drops).
         h1.write32(TDMA_TX_DIDX0_REG, 0);
-        h1.write32(tdma_tx_ring_base + (3 << 5) + 4, 0); // DDONE = 0
+        h1.write32(tdma_tx_ring_base + (4 << 5) + 4, 0); // DDONE = 0
         stage_rro_v3_cmd(&h1, ind_ring_base, 10, 0, session_tbl_base, 10, 0, page_phys, &[(13, 128, 0, 0, true)], true, 0);
         assert_eq!(erxd.poll_batch_rro_v3(&h1, &erxd_cfg, &addr_elem_bases, &pg_pool, &rx_pool, 1), 1);
-        assert_eq!(erxd.stats.ppe_tx_enqueued, 3);
-        assert_eq!(erxd.stats.ppe_fallback_txq, 8);
+        assert_eq!(erxd.stats.ppe_tx_enqueued, 4);
+        assert_eq!(erxd.stats.ppe_fallback_txq, 7);
         assert_eq!(erxd.stats.txq_full_drops, 0);
     }
 }

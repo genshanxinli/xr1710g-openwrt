@@ -1,31 +1,145 @@
 #!/bin/sh /etc/rc.common
 # shellcheck disable=SC2034
 # Confirm successful boot and atomically clear U-Boot BOOTCOUNT state inside mtd2 (ubi)
-# only after basic network (br-lan) and NPU health checks pass.
+# only after basic network (br-lan) and NPU health checks pass (strictly fail-closed).
 
 START=99
 SYS_NET="${XR_BOOTCOUNT_SYS_NET:-/sys/class/net}"
 NPU_DEBUGFS="${XR_BOOTCOUNT_NPU_DEBUGFS:-/sys/kernel/debug/airoha_npu}"
+HEALTH_RETRIES="${XR_BOOTCOUNT_RETRIES:-3}"
+HEALTH_RETRY_DELAY="${XR_BOOTCOUNT_RETRY_DELAY:-2}"
 
-health_check_ok() {
-	local node
+health_check_once() {
+	local selfheal_node ndbg_node selfheal_out ndbg_out
 
 	if [ ! -d "$SYS_NET/br-lan" ]; then
 		logger -t xr1710g-bootcount \
 			"boot NOT confirmed: br-lan missing under $SYS_NET; preserving bootcount for A/B rollback"
+		return 2
+	fi
+
+	selfheal_node="$NPU_DEBUGFS/selfheal"
+	ndbg_node="$NPU_DEBUGFS/ndbg"
+
+	# Fail-closed: both debugfs nodes must exist, be readable, succeed on read
+	# (non-EBUSY), and produce non-whitespace output.
+	# Return 2 for transient/retriable read errors, 1 for deterministic NPU faults.
+	if [ ! -r "$selfheal_node" ]; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: $selfheal_node missing or unreadable; preserving bootcount for A/B rollback"
+		return 2
+	fi
+	if ! selfheal_out="$(cat "$selfheal_node" 2>/dev/null)"; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: failed to read $selfheal_node (EBUSY/IO); preserving bootcount for A/B rollback"
+		return 2
+	fi
+	case "$selfheal_out" in
+	*[![:space:]]*) ;;
+	*)
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: $selfheal_node output empty/whitespace; preserving bootcount for A/B rollback"
+		return 2
+		;;
+	esac
+
+	if [ ! -r "$ndbg_node" ]; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: $ndbg_node missing or unreadable; preserving bootcount for A/B rollback"
+		return 2
+	fi
+	if ! ndbg_out="$(cat "$ndbg_node" 2>/dev/null)"; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: failed to read $ndbg_node (EBUSY/IO); preserving bootcount for A/B rollback"
+		return 2
+	fi
+	case "$ndbg_out" in
+	*[![:space:]]*) ;;
+	*)
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: $ndbg_node output empty/whitespace; preserving bootcount for A/B rollback"
+		return 2
+		;;
+	esac
+
+	# Positive health assertions on selfheal: W3 window must be present with a valid
+	# magic header and hart0 reported in state 0/1.
+	if printf '%s\n' "$selfheal_out" | grep -Eq 'w3: not present'; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU W3 selfheal window not present"
+		return 1
+	fi
+	if ! printf '%s\n' "$selfheal_out" | grep -Eq 'w3: magic='; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU W3 selfheal header missing valid magic"
+		return 1
+	fi
+	if ! printf '%s\n' "$selfheal_out" | grep -Eq 'hart0: state=[01]([^0-9]|$)'; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU selfheal missing healthy hart0 state"
 		return 1
 	fi
 
-	for node in "$NPU_DEBUGFS/selfheal" "$NPU_DEBUGFS/ndbg"; do
-		[ -r "$node" ] || continue
-		if grep -Eiq '(fatal|npu[_ ]panic|traps=[1-9])' "$node" 2>/dev/null; then
-			logger -t xr1710g-bootcount \
-				"boot NOT confirmed: fatal NPU state reported in $node; preserving bootcount for A/B rollback"
-			return 1
-		fi
-	done
+	# Positive and negative checks on ndbg (rejects not-present and invalid layout/size).
+	if printf '%s\n' "$ndbg_out" | grep -Eq 'ndbg: not present'; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU ndbg window not present"
+		return 1
+	fi
+	if ! printf '%s\n' "$ndbg_out" | grep -Eq '^magic: NDBG '; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU ndbg missing valid NDBG header (invalid layout/size)"
+		return 1
+	fi
+	if printf '%s\n' "$selfheal_out" | grep -Eq 'overrun=[1-9][0-9]*'; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU W3 overrun reported; preserving bootcount"
+		return 1
+	fi
+	if printf '%s\n%s\n' "$selfheal_out" "$ndbg_out" | grep -Eiq '(fatal|npu[_ ]panic|traps=[1-9])'; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: fatal NPU state or traps reported; preserving bootcount for A/B rollback"
+		return 1
+	fi
+	if printf '%s\n' "$ndbg_out" | grep -Eq 'trap snapshot unstable'; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU trap snapshot unstable; preserving bootcount"
+		return 1
+	fi
+	if printf '%s\n' "$selfheal_out" | grep -Eq 'hart[0-7]: state=([2-9]|[1-9][0-9]+)([^0-9]|$)'; then
+		logger -t xr1710g-bootcount \
+			"boot NOT confirmed: NPU hart in suspect/stall state; preserving bootcount"
+		return 1
+	fi
 
 	return 0
+}
+
+# Bounded short-window retry for transient read/mount lag (rc=2); deterministic
+# parsed NPU faults (rc=1) fail-closed immediately without extra sleep or log spam.
+health_check_ok() {
+	local attempt=1 retries="$HEALTH_RETRIES" delay="$HEALTH_RETRY_DELAY" rc=0
+
+	case "$retries" in ''|*[!0-9]*) retries=3 ;; esac
+	[ "$retries" -ge 1 ] || retries=1
+	case "$delay" in ''|*[!0-9]*) delay=2 ;; esac
+
+	while [ "$attempt" -le "$retries" ]; do
+		rc=0
+		health_check_once || rc=$?
+		if [ "$rc" -eq 0 ]; then
+			return 0
+		fi
+		if [ "$rc" -eq 1 ]; then
+			return 1
+		fi
+		if [ "$attempt" -lt "$retries" ]; then
+			sleep "$delay"
+		fi
+		attempt=$((attempt + 1))
+	done
+
+	return 1
 }
 
 boot_confirm() {
@@ -43,6 +157,11 @@ boot_confirm() {
 		printf 'bootcount 0\nupgrade_available 0\n' | fw_setenv -s - 2>/dev/null || return 0
 		logger -t xr1710g-bootcount \
 			"boot confirmed atomically on slot=$slot (cleared bootcount=$cnt upgrade_available=$upg)"
+	fi
+
+	if [ "$slot" = "fit_backup" ]; then
+		logger -t xr1710g-bootcount -p daemon.warn \
+			"WARNING: system booted on fallback slot=fit_backup; verify/restore 'fit' before next upgrade and run 'xr1710g-ab-backup reset-slot fit' (or 'arm')"
 	fi
 }
 

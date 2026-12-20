@@ -4,31 +4,37 @@
 //! - Maps 6 traffic classes strictly to `TC_SCH_WRR4` queues (proxies NEVER enter SP Q4..Q7).
 //! - Compiles external `/etc/xr-npud/ai-qos-tree.conf` or calibrated built-in 8-tree forest
 //!   into 64 `XrTreeNode` entries for `xr_model_nodes` with bounds + acyclicity checks.
-//! - Maintains a bounded 4,096-entry flow table with asymmetric hysteresis:
+//! - Maintains a bounded 4,096-entry flow table with asymmetric hysteresis for
+//!   userspace offline/RingBuf replay (`MicroMlEngine::classify_event`; kernel
+//!   TC-BPF classifies inline at `gate_pkts` without cross-event hysteresis):
 //!   - Promotion into SP (`Q6/Q7`): `confidence >= 800‰` + 2 consecutive confirmations +
-//!     rate/byte ceiling + hard QUIC full-frame guardrail.
+//!     Control 32 KiB cap + hard QUIC full-frame / pps guardrails (1:1 with `xr1710g_microtree.h`).
 //!   - Demotion into `BulkElephant (Q0)`: 0-delay immediate demotion.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use crate::bpf_maps::{
-    AF_INET, XR_FLOW_EVENT_MAGIC, XR_FLOW_EVENT_VERSION, XR_FLOW_EVT_EARLY_8,
+    AF_INET, AF_INET6, XR_FLOW_EVENT_MAGIC, XR_FLOW_EVENT_VERSION, XR_FLOW_EVT_EARLY_8,
     XR_FLOW_EVT_ELEPHANT, XR_MODEL_NODE_COUNT, XR_NODES_PER_TREE, XR_TREE_COUNT, XrFlowEvent,
     XrHostKey, XrTreeNode,
 };
-use crate::common::ipv4_to_u32;
 
 pub const DEFAULT_TREE_CONF_PATH: &str = "/etc/xr-npud/ai-qos-tree.conf";
 pub const MAX_TRACKED_FLOWS: usize = 4096;
+/// Shared ABI feature count (indices 0..13) used by external `ai-qos-tree.conf`
+/// and `predict_forest()`. Kernel `xr1710g_flow_event.h` defines 16 features
+/// (`XR_AIQOS_NUM_FEATURES = 16`) where indices 14 (`FIRST_PKT_LEN`) and 15
+/// (`LEN_BIMODAL_PM`) are kernel-internal only; `validate_forest()` rejects
+/// `feat_idx >= 14` so external tree configs remain portable across C and Rust.
 pub const NUM_FEATURES: usize = 14;
 pub const SP_PROMOTE_CONFIDENCE_PM: u16 = 800;
 pub const SP_CONFIRM_STREAK: u8 = 2;
 
-// Rate / byte caps guarding Strict Priority queues (Q7 / Q6).
-const GAMING_VOIP_MAX_BPS: u64 = 256 * 1024; // 256 KB/s (~2 Mbps)
-const CONTROL_MAX_BYTES: u64 = 64 * 1024; // 64 KiB
+// Byte cap guarding InteractiveControl (Q6 SP); matches xr1710g_microtree.h (32768 B).
+const CONTROL_MAX_BYTES: u64 = 32 * 1024; // 32 KiB
 
 /// Exact 6-class WRR4 mapping from Wave 9 §0.2 Contract C.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -172,7 +178,14 @@ pub fn extract_features(ev: &XrFlowEvent) -> FlowFeatures {
         let iat_mean_ns = ev.iat_sum_ns / (sp - 1);
         let iat_min_norm = if ev.iat_min_ns == u64::MAX { 0 } else { ev.iat_min_ns };
         let iat_span = ev.iat_max_ns.saturating_sub(iat_min_norm);
-        (iat_mean_ns / 1000, iat_span.saturating_mul(1000) / iat_mean_ns.max(1))
+        // Preserve sub-microsecond positive IAT as 1 us so high-rate (>1,000 pps)
+        // guardrails match C `iat_sum_ns > 0 && iat_sum_ns < 1_000_000 * (spkts - 1)`.
+        let mean_us = if ev.iat_sum_ns > 0 {
+            (iat_mean_ns / 1000).max(1)
+        } else {
+            0
+        };
+        (mean_us, iat_span.saturating_mul(1000) / iat_mean_ns.max(1))
     } else {
         (0, 0)
     };
@@ -471,12 +484,61 @@ pub fn predict_forest(
     nodes: &[XrTreeNode; XR_MODEL_NODE_COUNT],
     feat: &FlowFeatures,
 ) -> RawPrediction {
-    // Fast deterministic rules for well-known control protocols (DNS 53, NTP 123).
-    if (feat.dport_host == 53 || feat.sport_host == 53 || feat.dport_host == 123 || feat.sport_host == 123)
-        && feat.total_bytes <= CONTROL_MAX_BYTES
+    // Fast deterministic rules aligned 1:1 with kernel `xr_check_deterministic_rule()`
+    // + `xr_recheck_sp_guardrail()` in `xr1710g_microtree.h`:
+    //   - DNS (53) / NTP (123) / CS6 (48): demote to InteractiveProxy if len_max > 1024
+    //     or total_bytes > CONTROL_MAX_BYTES (32 KiB), else InteractiveControl.
+    //   - EF (46):
+    //       1) UDP (proto==17) with (large_mtu_pm >= 400 || len_max > 512):
+    //          pkt_sym >= 500 -> InteractiveProxy, else StreamingVideo.
+    //       2) Otherwise demote to InteractiveProxy if len_max > 400, len_mean > 400,
+    //          or sampled packet rate > 1,000 pps (0 < iat_mean_us < 1000).
+    //       3) Else RealtimeGamingVoip.
+    let len_max = feat.v[FEAT_LEN_MAX];
+    if feat.dport_host == 53
+        || feat.sport_host == 53
+        || feat.dport_host == 123
+        || feat.sport_host == 123
+        || feat.dscp == 48
     {
+        if len_max > 1024 || feat.total_bytes > CONTROL_MAX_BYTES {
+            return RawPrediction {
+                class: TrafficClass::InteractiveProxy,
+                confidence_pm: 960,
+                guardrail_applied: true,
+            };
+        }
         return RawPrediction {
             class: TrafficClass::InteractiveControl,
+            confidence_pm: 960,
+            guardrail_applied: false,
+        };
+    }
+    if feat.dscp == 46 {
+        let large_mtu_pm = feat.v[FEAT_HIST_LARGE_PM] + feat.v[FEAT_HIST_MTU_PM];
+        if feat.v[FEAT_PROTO] == 17 && (large_mtu_pm >= 400 || len_max > 512) {
+            return RawPrediction {
+                class: if feat.v[FEAT_PKT_SYM_PM] >= 500 {
+                    TrafficClass::InteractiveProxy
+                } else {
+                    TrafficClass::StreamingVideo
+                },
+                confidence_pm: 960,
+                guardrail_applied: true,
+            };
+        }
+        if len_max > 400
+            || feat.v[FEAT_LEN_MEAN] > 400
+            || (feat.v[FEAT_IAT_MEAN_US] > 0 && feat.v[FEAT_IAT_MEAN_US] < 1000)
+        {
+            return RawPrediction {
+                class: TrafficClass::InteractiveProxy,
+                confidence_pm: 960,
+                guardrail_applied: true,
+            };
+        }
+        return RawPrediction {
+            class: TrafficClass::RealtimeGamingVoip,
             confidence_pm: 960,
             guardrail_applied: false,
         };
@@ -525,38 +587,34 @@ pub fn predict_forest(
     };
     let mut guardrail_applied = false;
 
-    // Hard Guardrail 1 (Contract C): QUIC / UDP large-frame anti-misclassification!
-    // UDP && (hist_mtu_pm + hist_large_pm >= 400) MUST NEVER enter RealtimeGamingVoip (Q7 SP).
-    let udp_large_mtu = feat.v[FEAT_PROTO] == 17
-        && (feat.v[FEAT_HIST_MTU_PM] + feat.v[FEAT_HIST_LARGE_PM] >= 400);
-    if udp_large_mtu && class == TrafficClass::RealtimeGamingVoip {
-        guardrail_applied = true;
-        if feat.v[FEAT_BYTE_ASYM_PM] >= 750 && feat.v[FEAT_HIST_MTU_PM] >= 650 {
-            class = TrafficClass::BulkElephant;
-        } else if feat.v[FEAT_PKT_SYM_PM] >= 450 {
+    // Hard Guardrails aligned 1:1 with kernel `xr_apply_guardrails()` in
+    // `xr1710g_microtree.h` so C TC-BPF and Rust Micro-ML produce identical
+    // post-guardrail classes for every feature vector:
+    //   1. QUIC anti-false-positive: UDP && (hist_large_pm + hist_mtu_pm >= 400)
+    //      is FORBIDDEN from RealtimeGamingVoip (Q7 SP) -> demote to Proxy if
+    //      pkt_sym_pm >= 500, else Video (never mis-demote QUIC to Bulk).
+    //   2. High-rate / large-frame Realtime protection: len_mean > 400 or
+    //      sampled packet rate > 1,000 pps (0 < iat_mean_us < 1000) -> Proxy.
+    //   3. High-byte Control protection: total_bytes > 32768 -> Proxy.
+    if class == TrafficClass::RealtimeGamingVoip {
+        let large_mtu_pm = feat.v[FEAT_HIST_LARGE_PM] + feat.v[FEAT_HIST_MTU_PM];
+        if feat.v[FEAT_PROTO] == 17 && large_mtu_pm >= 400 {
+            guardrail_applied = true;
+            class = if feat.v[FEAT_PKT_SYM_PM] >= 500 {
+                TrafficClass::InteractiveProxy
+            } else {
+                TrafficClass::StreamingVideo
+            };
+            confidence_pm = confidence_pm.max(820);
+        } else if feat.v[FEAT_LEN_MEAN] > 400
+            || (feat.v[FEAT_IAT_MEAN_US] > 0 && feat.v[FEAT_IAT_MEAN_US] < 1000)
+        {
+            guardrail_applied = true;
             class = TrafficClass::InteractiveProxy;
-        } else {
-            class = TrafficClass::StreamingVideo;
         }
-        confidence_pm = confidence_pm.max(820);
-    }
-
-    // Hard Guardrail 2: Rate/byte ceiling on Strict Priority classes (Q7/Q6).
-    if class == TrafficClass::RealtimeGamingVoip && feat.rate_bps > GAMING_VOIP_MAX_BPS {
-        guardrail_applied = true;
-        class = TrafficClass::InteractiveProxy;
     } else if class == TrafficClass::InteractiveControl && feat.total_bytes > CONTROL_MAX_BYTES {
         guardrail_applied = true;
         class = TrafficClass::InteractiveProxy;
-    }
-
-    // Hard Guardrail 3: Sustained heavy elephant (large bytes + MTU-dominated + asymmetric) -> BulkElephant.
-    if feat.total_bytes >= 1_048_576
-        && feat.v[FEAT_HIST_MTU_PM] >= 700
-        && feat.v[FEAT_BYTE_ASYM_PM] >= 700
-    {
-        class = TrafficClass::BulkElephant;
-        confidence_pm = confidence_pm.max(920);
     }
 
     RawPrediction {
@@ -756,14 +814,54 @@ pub fn parse_ndjson_event(line: &str) -> Result<XrFlowEvent, String> {
         let end = after.find('"')?;
         Some(after[..end].to_string())
     };
-    let parse_ip = |k: &str| -> [u32; 4] {
-        if let Some(s) = get_str(k) {
-            if let Ok(v) = ipv4_to_u32(&s) {
-                return XrHostKey::from_ipv4_octets(v.to_be_bytes()).ip;
+    let saddr_str = get_str("saddr");
+    let daddr_str = get_str("daddr");
+    let raw_family_u64 = get_u64("family");
+    if raw_family_u64 > u8::MAX as u64 {
+        return Err(format!("ndjson family out of range: {raw_family_u64}"));
+    }
+    let raw_family = raw_family_u64 as u8;
+    let inferred_v6 = saddr_str.as_deref().is_some_and(|s| s.contains(':'))
+        || daddr_str.as_deref().is_some_and(|s| s.contains(':'));
+    let family = match raw_family {
+        0 => {
+            if inferred_v6 {
+                AF_INET6
+            } else {
+                AF_INET
             }
         }
-        [0; 4]
+        4 | AF_INET => AF_INET,
+        6 | AF_INET6 => AF_INET6,
+        other => return Err(format!("ndjson unsupported family {other}")),
     };
+    let parse_addr_words = |opt_s: Option<&str>, field: &str| -> Result<[u32; 4], String> {
+        let Some(s) = opt_s else {
+            return Ok([0; 4]);
+        };
+        if s.is_empty() {
+            return Ok([0; 4]);
+        }
+        if family == AF_INET6 {
+            let ip: Ipv6Addr = s
+                .parse()
+                .map_err(|_| format!("ndjson invalid IPv6 {field}: {s}"))?;
+            let oct = ip.octets();
+            Ok([
+                u32::from_ne_bytes([oct[0], oct[1], oct[2], oct[3]]),
+                u32::from_ne_bytes([oct[4], oct[5], oct[6], oct[7]]),
+                u32::from_ne_bytes([oct[8], oct[9], oct[10], oct[11]]),
+                u32::from_ne_bytes([oct[12], oct[13], oct[14], oct[15]]),
+            ])
+        } else {
+            let ip: Ipv4Addr = s
+                .parse()
+                .map_err(|_| format!("ndjson invalid IPv4 {field}: {s}"))?;
+            Ok(XrHostKey::from_ipv4_octets(ip.octets()).ip)
+        }
+    };
+    let saddr = parse_addr_words(saddr_str.as_deref(), "saddr")?;
+    let daddr = parse_addr_words(daddr_str.as_deref(), "daddr")?;
     let len_obj = find_obj("len");
     let iat_obj = find_obj("iat_ns");
     let dir_obj = find_obj("dir");
@@ -808,17 +906,84 @@ pub fn parse_ndjson_event(line: &str) -> Result<XrFlowEvent, String> {
     let rev_packets = get_nested_or_flat(dir_obj, "rev_packets", "rev_packets") as u32;
     let fwd_bytes = get_nested_or_flat(dir_obj, "fwd_bytes", "fwd_bytes");
     let rev_bytes = get_nested_or_flat(dir_obj, "rev_bytes", "rev_bytes");
-    let dscp = get_nested_or_flat(l2_obj, "dscp", "dscp") as u8;
-    let sport_h = get_u64("sport") as u16;
-    let dport_h = get_u64("dport") as u16;
-    let proto = match get_str("proto").as_deref() {
-        Some("tcp") | Some("TCP") => 6,
-        Some("udp") | Some("UDP") => 17,
-        _ => get_u64("proto") as u8,
-    };
-    if proto == 0 {
-        return Err("ndjson line missing proto".to_string());
+    let dscp_raw = get_nested_or_flat(l2_obj, "dscp", "dscp");
+    if dscp_raw > 63 {
+        return Err(format!("ndjson dscp out of range: {dscp_raw}"));
     }
+    let dscp = dscp_raw as u8;
+    let parse_vlan_tci = || -> Result<[u16; 2], String> {
+        let src = l2_obj.unwrap_or(line);
+        if let Some(p) = src.find("\"vlan_tci\"") {
+            let after = src[p + "\"vlan_tci\"".len()..].trim_start();
+            if let Some(after_colon) = after.strip_prefix(':') {
+                let after_ws = after_colon.trim_start();
+                if let Some(arr) = after_ws.strip_prefix('[') {
+                    let end = arr
+                        .find(']')
+                        .ok_or_else(|| "ndjson malformed vlan_tci array".to_string())?;
+                    let mut out = [0u16; 2];
+                    for (i, part) in arr[..end].split(',').take(2).enumerate() {
+                        let v: u64 = part
+                            .trim()
+                            .parse()
+                            .map_err(|_| "ndjson invalid vlan_tci element".to_string())?;
+                        if v > u16::MAX as u64 {
+                            return Err(format!("ndjson vlan_tci[{i}] out of u16 range: {v}"));
+                        }
+                        out[i] = v as u16;
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        let outer = get_nested_or_flat(l2_obj, "vlan_tci", "vlan_tci");
+        let inner = get_nested_or_flat(l2_obj, "inner_vlan_tci", "inner_vlan_tci");
+        if outer > u16::MAX as u64 || inner > u16::MAX as u64 {
+            return Err("ndjson l2 vlan_tci out of u16 range".to_string());
+        }
+        Ok([outer as u16, inner as u16])
+    };
+    let vlan_tci = parse_vlan_tci()?;
+    let pppoe_sid_raw = get_nested_or_flat(l2_obj, "pppoe_sid", "pppoe_sid");
+    if pppoe_sid_raw > u16::MAX as u64 {
+        return Err(format!("ndjson l2 pppoe_sid out of u16 range: {pppoe_sid_raw}"));
+    }
+    let vlan_count_raw = get_nested_or_flat(l2_obj, "vlan_count", "vlan_count");
+    if vlan_count_raw > 2 {
+        return Err(format!("ndjson l2 vlan_count out of range: {vlan_count_raw}"));
+    }
+    let vlan_count = if vlan_count_raw > 0 {
+        vlan_count_raw as u8
+    } else if vlan_tci[1] != 0 {
+        2
+    } else if vlan_tci[0] != 0 {
+        1
+    } else {
+        0
+    };
+    let pppoe_sid = pppoe_sid_raw as u16;
+
+    let sport_raw = get_u64("sport");
+    let dport_raw = get_u64("dport");
+    if sport_raw > u16::MAX as u64 || dport_raw > u16::MAX as u64 {
+        return Err(format!("ndjson port out of u16 range: sport={sport_raw} dport={dport_raw}"));
+    }
+    let sport_h = sport_raw as u16;
+    let dport_h = dport_raw as u16;
+    let proto = match get_str("proto").as_deref() {
+        Some("tcp") | Some("TCP") => 6u8,
+        Some("udp") | Some("UDP") => 17u8,
+        Some("icmp") | Some("ICMP") => 1u8,
+        Some("icmpv6") | Some("ICMPV6") => 58u8,
+        Some(other) => return Err(format!("ndjson unsupported proto string: {other}")),
+        None => {
+            let p_raw = get_u64("proto");
+            if p_raw == 0 || p_raw > u8::MAX as u64 {
+                return Err(format!("ndjson invalid proto: {p_raw}"));
+            }
+            p_raw as u8
+        }
+    };
 
     let et_raw = get_u64("event_type") as u16;
     let event_type = if et_raw > 0 { et_raw } else { XR_FLOW_EVT_EARLY_8 };
@@ -842,11 +1007,14 @@ pub fn parse_ndjson_event(line: &str) -> Result<XrFlowEvent, String> {
         rev_packets,
         fwd_bytes,
         rev_bytes,
-        saddr: parse_ip("saddr"),
-        daddr: parse_ip("daddr"),
+        saddr,
+        daddr,
         sport: u16::from_ne_bytes(sport_h.to_be_bytes()),
         dport: u16::from_ne_bytes(dport_h.to_be_bytes()),
-        family: AF_INET,
+        vlan_tci,
+        pppoe_sid,
+        vlan_count,
+        family,
         proto,
         len_hist: parse_hist(),
         dscp,
@@ -1068,5 +1236,289 @@ leaf 0 5 4 0 500
         let feat = extract_features(&ev);
         let pred = predict_forest(&builtin_calibrated_forest(), &feat);
         assert_eq!(pred.class, TrafficClass::InteractiveControl);
+    }
+
+    #[test]
+    fn ndjson_replay_parser_supports_ipv6_and_rejects_bad_addr() {
+        let v6_line = r#"{"v":2,"type":"early_16","event_type":3,"family":6,"proto":17,"saddr":"2001:db8::1","sport":5000,"daddr":"2001:db8::2","dport":51820,"packets":16,"bytes":2240,"sample_packets":16,"len":{"min":100,"max":180,"sum":2240,"sq_sum":313600,"hist":[4,12,0,0]},"iat_ns":{"min":15000000,"max":17000000,"sum":240000000},"dir":{"fwd_packets":8,"rev_packets":8,"fwd_bytes":1120,"rev_bytes":1120}}"#;
+        let ev = parse_ndjson_event(v6_line).unwrap();
+        assert_eq!(ev.family, AF_INET6);
+        assert_eq!(ev.proto, 17);
+        assert_eq!(ev.saddr[0], u32::from_ne_bytes([0x20, 0x01, 0x0d, 0xb8]));
+        assert_eq!(ev.saddr[3], u32::from_ne_bytes([0, 0, 0, 1]));
+        assert_eq!(ev.daddr[3], u32::from_ne_bytes([0, 0, 0, 2]));
+
+        // Auto-detect IPv6 when family is omitted
+        let v6_inferred = r#"{"proto":"udp","saddr":"fd00::10","daddr":"2606:4700:4700::1111","sport":53000,"dport":53,"packets":8,"bytes":720}"#;
+        let ev2 = parse_ndjson_event(v6_inferred).unwrap();
+        assert_eq!(ev2.family, AF_INET6);
+
+        // Family/address mismatch must fail cleanly
+        let bad_mismatch = r#"{"family":4,"proto":17,"saddr":"2001:db8::1","daddr":"1.1.1.1","packets":8,"bytes":720}"#;
+        assert!(parse_ndjson_event(bad_mismatch).is_err());
+
+        // Malformed IPv6 must fail cleanly
+        let bad_v6 = r#"{"family":6,"proto":17,"saddr":"2001:db8:::bad","daddr":"2001:db8::2","packets":8,"bytes":720}"#;
+        assert!(parse_ndjson_event(bad_v6).is_err());
+    }
+
+    #[test]
+    fn cross_language_guardrail_vectors_match_c_microtree() {
+        // F12 shared differential vectors mirrored 1:1 in test_flowsense.c
+        let mut force_rt = [XrTreeNode::default(); XR_MODEL_NODE_COUNT];
+        force_rt[0] = XrTreeNode {
+            is_leaf: 1,
+            leaf_class: TrafficClass::RealtimeGamingVoip as u8,
+            leaf_dscp: TrafficClass::RealtimeGamingVoip.dscp(),
+            confidence_pm: 1000,
+            ..Default::default()
+        };
+        let mut force_ctrl = [XrTreeNode::default(); XR_MODEL_NODE_COUNT];
+        force_ctrl[0] = XrTreeNode {
+            is_leaf: 1,
+            leaf_class: TrafficClass::InteractiveControl as u8,
+            leaf_dscp: TrafficClass::InteractiveControl.dscp(),
+            confidence_pm: 1000,
+            ..Default::default()
+        };
+
+        // V1: Legit small symmetric steady UDP VoIP -> stays RealtimeGamingVoip (0, 46)
+        let mut f = FlowFeatures { total_bytes: 64_000, ..Default::default() };
+        f.v[FEAT_PROTO] = 17;
+        f.v[FEAT_LEN_MEAN] = 120;
+        f.v[FEAT_HIST_SMALL_PM] = 900;
+        f.v[FEAT_IAT_MEAN_US] = 20_000;
+        f.v[FEAT_PKT_SYM_PM] = 900;
+        let p1 = predict_forest(&force_rt, &f);
+        assert_eq!(p1.class, TrafficClass::RealtimeGamingVoip);
+        assert_eq!(p1.class.dscp(), 46);
+
+        // V2: QUIC asymmetric large-MTU UDP -> StreamingVideo (3, 18), NEVER Bulk
+        let mut f = FlowFeatures { total_bytes: 2_000_000, ..Default::default() };
+        f.v[FEAT_PROTO] = 17;
+        f.v[FEAT_LEN_MEAN] = 1250;
+        f.v[FEAT_HIST_LARGE_PM] = 125;
+        f.v[FEAT_HIST_MTU_PM] = 750;
+        f.v[FEAT_IAT_MEAN_US] = 2000;
+        f.v[FEAT_PKT_SYM_PM] = 200;
+        f.v[FEAT_BYTE_ASYM_PM] = 900;
+        let p2 = predict_forest(&force_rt, &f);
+        assert_eq!(p2.class, TrafficClass::StreamingVideo);
+        assert_eq!(p2.class.dscp(), 18);
+
+        // V3: QUIC symmetric large-MTU UDP (pkt_sym=500) -> InteractiveProxy (2, 26)
+        f.v[FEAT_PKT_SYM_PM] = 500;
+        f.total_bytes = 100_000;
+        assert_eq!(predict_forest(&force_rt, &f).class, TrafficClass::InteractiveProxy);
+
+        // V4: QUIC boundary pkt_sym=499 -> StreamingVideo (3, 18)
+        f.v[FEAT_PKT_SYM_PM] = 499;
+        assert_eq!(predict_forest(&force_rt, &f).class, TrafficClass::StreamingVideo);
+
+        // V5: Realtime with len_mean=401 -> InteractiveProxy (2, 26)
+        let mut f = FlowFeatures { total_bytes: 6400, ..Default::default() };
+        f.v[FEAT_PROTO] = 17;
+        f.v[FEAT_LEN_MEAN] = 401;
+        f.v[FEAT_IAT_MEAN_US] = 20_000;
+        f.v[FEAT_PKT_SYM_PM] = 900;
+        assert_eq!(predict_forest(&force_rt, &f).class, TrafficClass::InteractiveProxy);
+
+        // V6: Realtime with iat_mean_us=999 (< 1000) -> InteractiveProxy (2, 26)
+        f.v[FEAT_LEN_MEAN] = 120;
+        f.v[FEAT_IAT_MEAN_US] = 999;
+        assert_eq!(predict_forest(&force_rt, &f).class, TrafficClass::InteractiveProxy);
+
+        // V7: Control with bytes=32768 stays Control; bytes=32769 demotes to Proxy
+        let mut f = FlowFeatures { total_bytes: 32_768, ..Default::default() };
+        f.v[FEAT_PROTO] = 6;
+        f.v[FEAT_LEN_MEAN] = 120;
+        assert_eq!(predict_forest(&force_ctrl, &f).class, TrafficClass::InteractiveControl);
+        f.total_bytes = 32_769;
+        assert_eq!(predict_forest(&force_ctrl, &f).class, TrafficClass::InteractiveProxy);
+
+        // V8..V14: M5 deterministic rule parity with C xr_check_deterministic_rule()
+        let nodes = builtin_calibrated_forest();
+        // V8: DNS small -> InteractiveControl (1, 34)
+        let mut f = FlowFeatures { dport_host: 53, total_bytes: 120, ..Default::default() };
+        f.v[FEAT_PROTO] = 17;
+        f.v[FEAT_LEN_MAX] = 120;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveControl);
+        // V9: DNS jumbo len_max=1400 > 1024 -> InteractiveProxy (2, 26)
+        f.v[FEAT_LEN_MAX] = 1400;
+        f.total_bytes = 1400;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveProxy);
+        // V10: NTP small -> InteractiveControl; bytes > 32768 -> InteractiveProxy
+        let mut f = FlowFeatures { sport_host: 123, total_bytes: 90, ..Default::default() };
+        f.v[FEAT_PROTO] = 17;
+        f.v[FEAT_LEN_MAX] = 90;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveControl);
+        f.total_bytes = 40_000;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveProxy);
+        // V11/V12: CS6 (dscp=48) small -> InteractiveControl; len_max=1200 -> InteractiveProxy
+        let mut f = FlowFeatures { dscp: 48, dport_host: 22, total_bytes: 96, ..Default::default() };
+        f.v[FEAT_PROTO] = 6;
+        f.v[FEAT_LEN_MAX] = 96;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveControl);
+        f.v[FEAT_LEN_MAX] = 1200;
+        f.total_bytes = 1200;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveProxy);
+        // V13..V20: EF (dscp=46) full matrix mirrored 1:1 with C `xr_eval_flow_pipeline()`
+        // V13: EF small UDP (<=400B) -> RealtimeGamingVoip (0, 46)
+        let mut f = FlowFeatures { dscp: 46, dport_host: 27015, total_bytes: 1920, ..Default::default() };
+        f.v[FEAT_PROTO] = 17;
+        f.v[FEAT_LEN_MAX] = 120;
+        f.v[FEAT_LEN_MEAN] = 120;
+        f.v[FEAT_PKT_SYM_PM] = 1000;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::RealtimeGamingVoip);
+        // V14: EF UDP first-pkt 120B then 1400B, asymmetric (2:14 => pkt_sym=142) -> StreamingVideo (3, 18)
+        f.v[FEAT_LEN_MAX] = 1400;
+        f.v[FEAT_PKT_SYM_PM] = 142;
+        f.total_bytes = 3000;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::StreamingVideo);
+        // V15: EF UDP first-pkt 120B then 1400B, symmetric (8:8 => pkt_sym=1000) -> InteractiveProxy (2, 26)
+        f.v[FEAT_PKT_SYM_PM] = 1000;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveProxy);
+        // V16: EF UDP first-pkt large 600B, asymmetric (2:14) -> StreamingVideo (3, 18)
+        f.v[FEAT_LEN_MAX] = 600;
+        f.v[FEAT_LEN_MEAN] = 600;
+        f.v[FEAT_HIST_LARGE_PM] = 500;
+        f.v[FEAT_HIST_MTU_PM] = 500;
+        f.v[FEAT_PKT_SYM_PM] = 142;
+        f.total_bytes = 9600;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::StreamingVideo);
+        // V17: EF UDP first-pkt large 1400B, symmetric (8:8) -> InteractiveProxy (2, 26)
+        f.v[FEAT_LEN_MAX] = 1400;
+        f.v[FEAT_LEN_MEAN] = 1400;
+        f.v[FEAT_PKT_SYM_PM] = 1000;
+        f.total_bytes = 22_400;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveProxy);
+        // V18: EF UDP first-pkt 450B then 600B, asymmetric (2:14) -> StreamingVideo (3, 18)
+        f.v[FEAT_LEN_MAX] = 600;
+        f.v[FEAT_LEN_MEAN] = 500;
+        f.v[FEAT_HIST_LARGE_PM] = 0;
+        f.v[FEAT_HIST_MTU_PM] = 0;
+        f.v[FEAT_PKT_SYM_PM] = 142;
+        f.total_bytes = 8000;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::StreamingVideo);
+        // V19: EF UDP mid-size 450B (401..512), asymmetric (2:14) -> InteractiveProxy (2, 26)
+        f.v[FEAT_LEN_MAX] = 450;
+        f.v[FEAT_LEN_MEAN] = 450;
+        f.total_bytes = 7200;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveProxy);
+        // V20: EF TCP (proto=6) large 600B, asymmetric (2:14) -> InteractiveProxy (2, 26)
+        f.v[FEAT_PROTO] = 6;
+        f.v[FEAT_LEN_MAX] = 600;
+        f.v[FEAT_LEN_MEAN] = 600;
+        f.v[FEAT_HIST_LARGE_PM] = 500;
+        f.v[FEAT_HIST_MTU_PM] = 500;
+        f.total_bytes = 9600;
+        assert_eq!(predict_forest(&nodes, &f).class, TrafficClass::InteractiveProxy);
+
+        // V23: DNS (dport=53) + EF (dscp=46) jumbo 1400B asymmetric UDP -> InteractiveProxy (2, 26)
+        let mut f_dns_ef = FlowFeatures { dscp: 46, dport_host: 53, total_bytes: 22_400, ..Default::default() };
+        f_dns_ef.v[FEAT_PROTO] = 17;
+        f_dns_ef.v[FEAT_LEN_MAX] = 1400;
+        f_dns_ef.v[FEAT_LEN_MEAN] = 1400;
+        f_dns_ef.v[FEAT_HIST_LARGE_PM] = 500;
+        f_dns_ef.v[FEAT_HIST_MTU_PM] = 500;
+        f_dns_ef.v[FEAT_PKT_SYM_PM] = 142;
+        assert_eq!(predict_forest(&nodes, &f_dns_ef).class, TrafficClass::InteractiveProxy);
+
+        // V24: NTP (sport=123) + EF (dscp=46) jumbo 1025B asymmetric UDP -> InteractiveProxy (2, 26)
+        let mut f_ntp_ef = FlowFeatures { dscp: 46, sport_host: 123, dport_host: 50000, total_bytes: 16_400, ..Default::default() };
+        f_ntp_ef.v[FEAT_PROTO] = 17;
+        f_ntp_ef.v[FEAT_LEN_MAX] = 1025;
+        f_ntp_ef.v[FEAT_LEN_MEAN] = 1025;
+        f_ntp_ef.v[FEAT_HIST_LARGE_PM] = 500;
+        f_ntp_ef.v[FEAT_HIST_MTU_PM] = 500;
+        f_ntp_ef.v[FEAT_PKT_SYM_PM] = 142;
+        assert_eq!(predict_forest(&nodes, &f_ntp_ef).class, TrafficClass::InteractiveProxy);
+
+        // V25/V26: Sub-microsecond IAT (500ns, 999ns, 1us) EF UDP via extract_features -> Proxy; 1000us -> Realtime
+        for &(per_pkt_ns, exp_iat_us, exp_cls) in &[
+            (500u64, 1i32, TrafficClass::InteractiveProxy),
+            (999u64, 1i32, TrafficClass::InteractiveProxy),
+            (1_000u64, 1i32, TrafficClass::InteractiveProxy),
+            (1_000_000u64, 1000i32, TrafficClass::RealtimeGamingVoip),
+        ] {
+            let ev = XrFlowEvent {
+                magic: XR_FLOW_EVENT_MAGIC,
+                version: XR_FLOW_EVENT_VERSION,
+                event_type: XR_FLOW_EVT_EARLY_8,
+                family: AF_INET,
+                proto: 17,
+                sport: 40000u16.to_be(),
+                dport: 27015u16.to_be(),
+                dscp: 46,
+                packets: 16,
+                sample_packets: 16,
+                bytes: 1920,
+                len_sum: 16 * 120,
+                len_sq_sum: 16 * 120 * 120,
+                len_min: 120,
+                len_max: 120,
+                len_hist: [16, 0, 0, 0],
+                iat_sum_ns: 15 * per_pkt_ns,
+                iat_min_ns: per_pkt_ns,
+                iat_max_ns: per_pkt_ns,
+                fwd_packets: 8,
+                rev_packets: 8,
+                fwd_bytes: 960,
+                rev_bytes: 960,
+                ..Default::default()
+            };
+            let sub_f = extract_features(&ev);
+            assert_eq!(sub_f.v[FEAT_IAT_MEAN_US], exp_iat_us);
+            assert_eq!(predict_forest(&nodes, &sub_f).class, exp_cls);
+        }
+
+        // V21/V22: Full 6-class coverage (DefaultMixed=4 and BulkElephant=5) via shared forest
+        let mut force_def = [XrTreeNode::default(); XR_MODEL_NODE_COUNT];
+        force_def[0] = XrTreeNode {
+            is_leaf: 1,
+            leaf_class: TrafficClass::DefaultMixed as u8,
+            leaf_dscp: TrafficClass::DefaultMixed.dscp(),
+            confidence_pm: 700,
+            ..Default::default()
+        };
+        let mut f_def = FlowFeatures { total_bytes: 4000, ..Default::default() };
+        f_def.v[FEAT_PROTO] = 6;
+        f_def.v[FEAT_LEN_MEAN] = 500;
+        assert_eq!(predict_forest(&force_def, &f_def).class, TrafficClass::DefaultMixed);
+        assert_eq!(predict_forest(&force_def, &f_def).class.dscp(), 0);
+
+        let mut force_bulk = [XrTreeNode::default(); XR_MODEL_NODE_COUNT];
+        force_bulk[0] = XrTreeNode {
+            is_leaf: 1,
+            leaf_class: TrafficClass::BulkElephant as u8,
+            leaf_dscp: TrafficClass::BulkElephant.dscp(),
+            confidence_pm: 920,
+            ..Default::default()
+        };
+        let mut f_bulk = FlowFeatures { total_bytes: 1_500_000, ..Default::default() };
+        f_bulk.v[FEAT_PROTO] = 6;
+        f_bulk.v[FEAT_LEN_MEAN] = 1450;
+        f_bulk.v[FEAT_HIST_MTU_PM] = 900;
+        f_bulk.v[FEAT_BYTE_ASYM_PM] = 950;
+        assert_eq!(predict_forest(&force_bulk, &f_bulk).class, TrafficClass::BulkElephant);
+        assert_eq!(predict_forest(&force_bulk, &f_bulk).class.dscp(), 8);
+    }
+
+    #[test]
+    fn ndjson_replay_parser_validates_ranges_and_l2_fields() {
+        let with_l2 = r#"{"v":2,"type":"early_16","event_type":3,"family":4,"proto":17,"saddr":"192.168.1.25","sport":50000,"daddr":"1.1.1.1","dport":53,"packets":8,"bytes":720,"l2":{"vlan_count":2,"vlan_tci":[100,200],"pppoe_sid":4660,"dscp":34,"flags":3}}"#;
+        let ev = parse_ndjson_event(with_l2).unwrap();
+        assert_eq!(ev.vlan_count, 2);
+        assert_eq!(ev.vlan_tci, [100, 200]);
+        assert_eq!(ev.pppoe_sid, 4660);
+        assert_eq!(ev.dscp, 34);
+
+        // Out-of-range values must fail cleanly rather than silently truncating
+        assert!(parse_ndjson_event(r#"{"proto":17,"saddr":"192.168.1.2","daddr":"1.1.1.1","sport":70000,"dport":53,"packets":8,"bytes":720}"#).is_err());
+        assert!(parse_ndjson_event(r#"{"proto":17,"saddr":"192.168.1.2","daddr":"1.1.1.1","sport":5000,"dport":70000,"packets":8,"bytes":720}"#).is_err());
+        assert!(parse_ndjson_event(r#"{"proto":17,"saddr":"192.168.1.2","daddr":"1.1.1.1","dscp":64,"packets":8,"bytes":720}"#).is_err());
+        assert!(parse_ndjson_event(r#"{"proto":"bogus","saddr":"192.168.1.2","daddr":"1.1.1.1","packets":8,"bytes":720}"#).is_err());
+        assert!(parse_ndjson_event(r#"{"family":999,"proto":17,"saddr":"192.168.1.2","daddr":"1.1.1.1","packets":8,"bytes":720}"#).is_err());
+        assert!(parse_ndjson_event(r#"{"proto":17,"saddr":"192.168.1.2","daddr":"1.1.1.1","l2":{"pppoe_sid":70000},"packets":8,"bytes":720}"#).is_err());
     }
 }

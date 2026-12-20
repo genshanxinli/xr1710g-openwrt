@@ -118,7 +118,9 @@ impl WifiInitContext {
                 None => Err(MboxError::BadHifAddr(arg0)),
             },
             WlanSetCmd::WaitDriverModel => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.driver_model = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitDelSta => self.handle_del_sta(hal, arg0),
@@ -144,15 +146,21 @@ impl WifiInitContext {
                 Ok(1)
             }
             WlanSetCmd::WaitIsTestNoba => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.test_noba = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitFlushoneTimeout => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.flushone_timeout = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitFlushallTimeout => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.flushall_timeout = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitIsForceToCpu => {
@@ -176,7 +184,9 @@ impl WifiInitContext {
                 Ok(1)
             }
             WlanSetCmd::WaitErrorRetryTimes => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.error_retry_times = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitBarInfo => match self.ba_table.apply_bar_info(ifindex, arg0) {
@@ -184,11 +194,15 @@ impl WifiInitContext {
                 None => Err(MboxError::BadHifAddr(arg0)),
             },
             WlanSetCmd::WaitFastFlag => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.fast_flag = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitNpuBand0Oncpu => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.band0_on_cpu = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitTxRingPcieAddr => {
@@ -226,7 +240,9 @@ impl WifiInitContext {
                 self.handle_inode_txrx_reg(hal, ifindex, arg0, arg1, fence_rw)
             }
             WlanSetCmd::WaitInodeDebugFlag => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.inode_debug_flag = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitInodeHwCfgInfo => {
@@ -248,7 +264,9 @@ impl WifiInitContext {
                 Ok(1)
             }
             WlanSetCmd::WaitInodePcieSwap => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.pcie_swap = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitRatelimitCtrl => {
@@ -263,7 +281,9 @@ impl WifiInitContext {
                 Ok(1)
             }
             WlanSetCmd::WaitHwnatInit => {
+                // Handshake-compatibility no-op: recorded for diagnostics, no datapath consumer.
                 self.hwnat_init = arg0;
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitArhtChipInfo => {
@@ -300,10 +320,12 @@ impl WifiInitContext {
                 Ok(1)
             }
             WlanSetCmd::WaitTxBufCheckAddr => {
+                // Handshake-compatibility no-op after DMA range validation (no datapath consumer).
                 if !eagle_dma_addr_in_range(arg0) {
                     return Err(MboxError::BadHifAddr(arg0));
                 }
                 self.tx_buf_check_addr = to_uncached(arg0);
+                self.ignored_compat_set_cmds = self.ignored_compat_set_cmds.wrapping_add(1);
                 Ok(1)
             }
             WlanSetCmd::WaitTokenIdSize => {
@@ -1235,5 +1257,22 @@ mod tests {
             }
             next_bid += 4;
         }
+    }
+
+    #[test]
+    fn ignored_compat_set_cmds_is_observable_via_wait_npu_info() {
+        let hal = CountingCacheHal::new();
+        let mut ctx = WifiInitContext::new();
+        let mut set_words = [0u32; 4];
+        let _ = ctx.handle_set(&hal, 0, WlanSetCmd::WaitDriverModel, &mut set_words);
+        let _ = ctx.handle_set(&hal, 0, WlanSetCmd::WaitFastFlag, &mut set_words);
+        assert_eq!(ctx.ignored_compat_set_cmds, 2);
+
+        let mut get_words = [0u32; 4];
+        let ret = ctx
+            .handle_get(&hal, 4, npu_abi_spec::wifi::WlanGetCmd::WaitNpuInfo, &mut get_words)
+            .unwrap();
+        assert_eq!(ret, 1);
+        assert_eq!(get_words[2], 2);
     }
 }

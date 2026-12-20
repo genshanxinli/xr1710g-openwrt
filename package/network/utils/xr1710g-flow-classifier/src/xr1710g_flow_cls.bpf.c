@@ -11,7 +11,9 @@
  *  - Collects window features over packets 1..gate_pkts-1, runs an 8-tree
  *    depth<=3 fixed-point micro-tree (hot-updatable via xr_model_nodes,
  *    with safe built-in WRR4 default rules and QUIC anti-false-positive
- *    guardrails) at packet gate_pkts (or immediately on DNS/NTP/EF/CS6);
+ *    guardrails) at packet gate_pkts; deterministic DNS/NTP/EF/CS6 flows
+ *    record their class early while still respecting gate_pkts before
+ *    releasing XR_AI_QOS_READY_MARK so EARLY_16 sampling is never truncated;
  *  - Rewrites IPv4 TOS / IPv6 TC upper 6-bit DSCP in place while strictly
  *    preserving the lower 2-bit ECN field;
  *  - Applies per-host isolation from xr_host_chan_map (DSCP cap / demote /
@@ -95,7 +97,14 @@ struct xr_flow_key {
 	__be32 daddr[4];
 	__be16 sport;
 	__be16 dport;
+	__u16 vlan_tci;
+	__u16 inner_vlan_tci;
+	__u16 pppoe_sid;
+	__u16 l2_pad;
 };
+
+_Static_assert(sizeof(struct xr_flow_key) == XR_FLOW_KEY_SIZE,
+	       "xr_flow_key must be 48 bytes");
 
 struct xr_l2_info {
 	__u16 vlan_tci[2];
@@ -165,10 +174,13 @@ struct xr_pkt_ctx {
 	struct xr_host_key hkey;
 	struct xr_l2_info l2;
 	__u64 now;
+	__u64 total_packets;
 	__u8 dir;
 	__u8 classified;
 	__u8 just_classified;
 	__u8 is_new_flow;
+	__u8 host_valid;
+	__u8 pad[3];
 	struct xr_cls_result cls;
 };
 
@@ -192,7 +204,7 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xr_flow_events SEC(".maps");
 
-/* Pinned map 1: AI QoS runtime config & watchdog heartbeat (32 B) */
+/* Pinned map 1: AI QoS runtime config & watchdog heartbeat (48 B) */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
@@ -318,6 +330,10 @@ static __attribute__((__noinline__, minsize)) void xr_emit_event(const struct xr
 	evt->pad16 = 0;
 	evt->sample_packets = snap->fin.sample_packets;
 	evt->pad32 = 0;
+	evt->tail[0] = 0;
+	evt->tail[1] = 0;
+	evt->tail[2] = 0;
+	evt->tail[3] = 0;
 
 	bpf_ringbuf_submit(evt, 0);
 	if (m)
@@ -446,19 +462,28 @@ static __always_inline int xr_rewrite_dscp(struct __sk_buff *skb,
 	return 0;
 }
 
-static __always_inline void xr_build_lan_host_key(struct __sk_buff *skb,
-						  const struct xr_flow_key *orig_key,
-						  struct xr_host_key *hkey)
+static __always_inline int xr_build_lan_host_key(const struct xr_aiqos_cfg *cfg,
+						 const struct xr_flow_key *orig_key,
+						 struct xr_host_key *hkey)
 {
-	const __be32 *src = (skb->ingress_ifindex != skb->ifindex) ?
-			    orig_key->daddr : orig_key->saddr;
+	/*
+	 * Contract C / 992-60: xr_host_key.family uses AF_INET=2 / AF_INET6=10.
+	 * Never fall back to bare `ingress_ifindex != ifindex`; use explicit
+	 * LAN subnet / RFC1918 / ULA matching + well-known server port hints,
+	 * returning 0 when neither side can be safely attributed as LAN.
+	 */
+	if (!xr_select_lan_host_ip(cfg, orig_key->family,
+				   orig_key->saddr, orig_key->daddr,
+				   bpf_ntohs(orig_key->sport),
+				   bpf_ntohs(orig_key->dport),
+				   hkey->ip))
+		return 0;
 
-	/* Contract C / 992-60: xr_host_key.family uses AF_INET=2 / AF_INET6=10 */
 	hkey->family = orig_key->family == 4U ? XR_AF_INET : XR_AF_INET6;
 	hkey->pad[0] = 0;
 	hkey->pad[1] = 0;
 	hkey->pad[2] = 0;
-	__builtin_memcpy(hkey->ip, src, sizeof(hkey->ip));
+	return 1;
 }
 
 static __attribute__((__noinline__, minsize)) void xr_update_host_stats(const struct xr_pkt_ctx *pctx,
@@ -539,27 +564,34 @@ static __attribute__((__noinline__, minsize)) void xr_apply_post_cls(struct __sk
 {
 	struct xr_host_action *act = NULL;
 	__u32 flags = cfg ? cfg->flags : 0U;
+	int dry_run = (flags & XR_AIQOS_FLAG_DRY_RUN) != 0U;
+	__u32 gate_pkts = (cfg && cfg->gate_pkts >= 2U && cfg->gate_pkts <= 32U) ?
+			  cfg->gate_pkts : XR_AIQOS_DEFAULT_GATE_PKTS;
+	int gate_active;
 
-	if (!flags) {
+	if (!(flags & XR_AIQOS_ACTIVE_FLAGS_MASK)) {
 		skb->mark |= XR_AI_QOS_READY_MARK;
 		return;
 	}
 
+	gate_active = xr_gate_is_active(cfg, pctx->now);
+
 	/* Watchdog fail-open: stop DSCP/priority mutation and immediately pass gate */
-	if ((flags & XR_AIQOS_FLAG_ENABLE_GATE) &&
-	    !xr_gate_is_active(cfg, pctx->now)) {
+	if ((flags & XR_AIQOS_FLAG_ENABLE_GATE) && !gate_active) {
 		skb->mark |= XR_AI_QOS_READY_MARK;
 		if (m)
 			m->failopen_bypass++;
 		return;
 	}
 
-	xr_update_host_stats(pctx, skb->len);
+	if (pctx->host_valid)
+		xr_update_host_stats(pctx, skb->len);
 
-	if (flags & (XR_AIQOS_FLAG_ENABLE_DSCP | XR_AIQOS_FLAG_ENABLE_HOST_CHAN))
+	if (!dry_run && pctx->host_valid &&
+	    (flags & (XR_AIQOS_FLAG_ENABLE_DSCP | XR_AIQOS_FLAG_ENABLE_HOST_CHAN)))
 		act = bpf_map_lookup_elem(&xr_host_chan_map, &pctx->hkey);
 
-	if (pctx->classified) {
+	if (!dry_run && pctx->classified) {
 		if (act)
 			xr_apply_host_action(act, &pctx->cls);
 
@@ -572,14 +604,15 @@ static __attribute__((__noinline__, minsize)) void xr_apply_post_cls(struct __sk
 		}
 	}
 
-	if ((flags & XR_AIQOS_FLAG_ENABLE_HOST_CHAN) && act &&
+	if (!dry_run && (flags & XR_AIQOS_FLAG_ENABLE_HOST_CHAN) && act &&
 	    act->wan_chan > 0U && act->wan_chan < 32U) {
 		__u32 maj = (cfg && cfg->htb_major) ?
 			    cfg->htb_major : XR_AIQOS_DEFAULT_HTB_MAJOR;
 		skb->priority = (maj << 16) | act->wan_chan;
 	}
 
-	if (!(flags & XR_AIQOS_FLAG_ENABLE_GATE) || pctx->classified)
+	if (xr_should_set_ready_mark(flags, gate_active, pctx->classified,
+				     pctx->total_packets, gate_pkts))
 		skb->mark |= XR_AI_QOS_READY_MARK;
 	else if (m)
 		m->gated_held++;
@@ -660,12 +693,21 @@ static __attribute__((__noinline__, minsize)) int xr_account_existing(struct __s
 			}
 		}
 
-		if (cfg && cfg->flags && !stat->classified &&
-		    total_packets >= gate_pkts) {
+		if (cfg && (cfg->flags & XR_AIQOS_ACTIVE_FLAGS_MASK) &&
+		    !stat->classified && total_packets >= gate_pkts) {
 			need_classify = 1;
-		} else if (cfg && cfg->flags && stat->classified &&
-			   stat->cls_id <= XR_AIQOS_CLS_CONTROL) {
-			/* M1: demote-only SP guardrail re-check inside spinlock (0 helpers) */
+		} else if (cfg && (cfg->flags & XR_AIQOS_ACTIVE_FLAGS_MASK) &&
+			   stat->classified &&
+			   (stat->cls_id <= XR_AIQOS_CLS_CONTROL ||
+			    (pctx->l2.dscp == 46U &&
+			     !xr_is_ctrl_rule(bpf_ntohs(pctx->key.sport),
+					      bpf_ntohs(pctx->key.dport),
+					      pctx->l2.dscp) &&
+			     stat->cls_id == XR_AIQOS_CLS_PROXY))) {
+			__u32 eff_len_max = (__u32)len > stat->len_max ?
+					    (__u32)len : stat->len_max;
+
+			/* M1: demote-only SP/EF guardrail re-check inside spinlock (0 helpers) */
 			xr_recheck_sp_guardrail(pctx->key.proto, stat->len_sum,
 						stat->sample_packets,
 						stat->iat_sum_ns,
@@ -673,11 +715,12 @@ static __attribute__((__noinline__, minsize)) int xr_account_existing(struct __s
 						stat->fwd_packets,
 						stat->rev_packets,
 						stat->bytes,
-						(__u32)len,
+						eff_len_max,
 						&stat->cls_id,
 						&stat->cls_dscp);
 		}
 
+		pctx->total_packets = total_packets;
 		pctx->classified = stat->classified;
 		pctx->cls.class_id = stat->cls_id;
 		pctx->cls.dscp = stat->cls_dscp;
@@ -709,7 +752,7 @@ static __attribute__((__noinline__, minsize)) int xr_account_existing(struct __s
 			m->classified++;
 	}
 
-	if (is_elephant) {
+	if (is_elephant && cfg && (cfg->flags & XR_AIQOS_FLAG_ELEPHANT_MARK)) {
 		skb->mark |= XR_FLOW_MARK;
 #ifdef XR_FLOW_SET_PRIORITY
 		skb->priority = (XR_FLOW_DSCP & 0x3f) << 2;
@@ -752,6 +795,13 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 	proto = eth->h_proto;
 	ptr = eth + 1;
 
+	/* Hardware-offloaded outer VLAN tag stripped from payload into skb metadata */
+	if (skb->vlan_present) {
+		l2->vlan_tci[0] = (__u16)skb->vlan_tci;
+		l2->vlan_count = 1;
+		l2->flags |= XR_FLOW_FLAG_VLAN;
+	}
+
 #pragma clang loop unroll(disable)
 	for (i = 0; i < XR_FLOW_MAX_VLAN; i++) {
 		struct xr_vlan_hdr *vh;
@@ -762,11 +812,13 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 		vh = ptr;
 		if ((void *)(vh + 1) > data_end)
 			return 0;
-		if (i == 0)
+		if (l2->vlan_count == 0) {
 			l2->vlan_tci[0] = bpf_ntohs(vh->h_vlan_TCI);
-		else
+			l2->vlan_count = 1;
+		} else if (l2->vlan_count == 1) {
 			l2->vlan_tci[1] = bpf_ntohs(vh->h_vlan_TCI);
-		l2->vlan_count++;
+			l2->vlan_count = 2;
+		}
 		proto = vh->h_vlan_encapsulated_proto;
 		ptr = vh + 1;
 		l3_off += sizeof(*vh);
@@ -889,6 +941,11 @@ static __always_inline int xr_parse_packet(struct __sk_buff *skb,
 		key->sport = ports[0];
 		key->dport = ports[1];
 	}
+	/* Isolate flows across VLANs (12-bit VID only so PCP asymmetry never splits a flow)
+	 * and PPPoE sessions. */
+	xr_pack_l2_flow_key(l2->vlan_count, l2->vlan_tci, l2->pppoe_sid,
+			    &key->vlan_tci, &key->inner_vlan_tci,
+			    &key->pppoe_sid, &key->l2_pad);
 	return 1;
 }
 
@@ -912,7 +969,7 @@ int xr1710g_flow_cls(struct __sk_buff *skb)
 	cfg = bpf_map_lookup_elem(&xr_aiqos_cfg, &zero);
 
 	/* Extract LAN-side host IP before canonicalising key in place */
-	xr_build_lan_host_key(skb, &pctx.key, &pctx.hkey);
+	pctx.host_valid = (__u8)xr_build_lan_host_key(cfg, &pctx.key, &pctx.hkey);
 
 	if (xr_key_cmp_rev(&pctx.key) <= 0) {
 		pctx.dir = XR_FLOW_DIR_FWD;
@@ -937,10 +994,11 @@ int xr1710g_flow_cls(struct __sk_buff *skb)
 	stat = bpf_map_lookup_elem(&xr_flow_stats, &pctx.key);
 	if (!stat) {
 		pctx.is_new_flow = 1;
+		pctx.total_packets = 1;
 		pctx.cls.class_id = XR_AIQOS_CLS_DEFAULT;
 		pctx.cls.dscp = XR_AIQOS_DSCP_DEFAULT;
 
-		if (cfg && cfg->flags) {
+		if (cfg && (cfg->flags & XR_AIQOS_ACTIVE_FLAGS_MASK)) {
 			if (xr_check_deterministic_rule(
 				    pctx.key.proto,
 				    bpf_ntohs(pctx.key.sport),

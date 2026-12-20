@@ -1,0 +1,189 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: ppe: avoid infinite loop in noalloc flow invalidation
+Origin: local, xr1710g round3
+
+Commit 996-06 changed airoha_ppe_invalidate_flow_table_noalloc() to
+continue after airoha_ppe_flow_offload_remove() returns an error so that
+later flows are not left stale.  Because the loop called
+rhashtable_walk_enter() from slot 0 on every iteration and a failed
+removal leaves the entry in eth->flow_table, any error (-ENODEV,
+-ETIMEDOUT or -EINVAL) caused a deterministic infinite loop burning
+100% CPU while spamming dev_warn_ratelimited() and blocking port
+invalidation under flow_offload_mutex.
+
+Replace the O(N^2) re-enter loop with a single persistent rhashtable
+walk using one-element lookahead via the public rhashtable_walk_*()
+APIs:
+- Prefetching the following entry before rhashtable_walk_stop() keeps
+  the iterator anchored on a live element whether removing the current
+  entry succeeds (avoiding the sibling-skip bug from unadjusted
+  iter->skip) or fails (advancing cleanly past the failed entry without
+  retrial or allocation).
+- Bound -EAGAIN rehash restarts (fls(max_entries) + 2 total, and at most
+  one restart when a pass made no removals after a failure) so
+  automatic_shrinking rewinds cannot re-spin on unremovable entries.
+- Include the error code and a ratelimited summary when failures occur.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -3551,39 +3551,111 @@
+ }
+ 
+ static void airoha_ppe_invalidate_flow_table_noalloc(struct airoha_eth *eth,
+-						       u8 gdm_id)
+-{
+-	struct airoha_flow_table_entry *e;
++						       u8 gdm_id,
++						       unsigned int max_entries)
++{
++	unsigned int max_restarts = max_entries ? fls(max_entries) + 2 : 1;
++	unsigned int removed = 0, failed = 0, pass_removed = 0;
++	unsigned int restarts = 0, fail_restarts = 0;
++	struct airoha_flow_table_entry *cur, *next = NULL;
++	bool stop_walk = false, walking = true;
+ 	struct rhashtable_iter iter;
+ 
+-	for (;;) {
+-		bool found = false;
+-
+-		rhashtable_walk_enter(&eth->flow_table, &iter);
+-		rhashtable_walk_start(&iter);
+-		while ((e = rhashtable_walk_next(&iter)) != NULL) {
+-			if (IS_ERR(e))
++	/* flow_offload_mutex prevents concurrent inserts and removals, so the
++	 * table can only shrink via automatic_shrinking while we delete flows.
++	 * Prefetch the next entry before rhashtable_walk_stop() so the cursor
++	 * stays anchored on a live element via public rhashtable APIs whether
++	 * removing @cur succeeds or fails.  Bound rehash restarts so a
++	 * persistent removal error can never spin on -EAGAIN rewinds.
++	 */
++	rhashtable_walk_enter(&eth->flow_table, &iter);
++	if (rhashtable_walk_start_check(&iter) == -EAGAIN)
++		restarts++;
++
++	while (!stop_walk) {
++		int err;
++
++		if (next) {
++			cur = next;
++			next = NULL;
++		} else {
++			cur = rhashtable_walk_next(&iter);
++			if (!cur)
++				break;
++			if (IS_ERR(cur)) {
++				if (++restarts >= max_restarts ||
++				    (failed && !pass_removed &&
++				     ++fail_restarts > 1)) {
++					stop_walk = true;
++					break;
++				}
++				pass_removed = 0;
+ 				continue;
+-			if (e->egress_gdm_id == gdm_id) {
+-				found = true;
++			}
++		}
++
++		if (cur->egress_gdm_id != gdm_id)
++			continue;
++
++		/* Anchor the iterator on the following element before dropping
++		 * the RCU read lock and potentially freeing @cur.
++		 */
++		next = rhashtable_walk_next(&iter);
++		if (IS_ERR(next)) {
++			/* -EAGAIN rewound the iterator to future_tbl; drop the
++			 * prefetch and let the restarted pass resume after
++			 * processing @cur.
++			 */
++			next = NULL;
++			if (++restarts >= max_restarts ||
++			    (failed && !pass_removed && ++fail_restarts > 1))
++				stop_walk = true;
++			pass_removed = 0;
++		}
++
++		walking = false;
++		rhashtable_walk_stop(&iter);
++
++		err = airoha_ppe_flow_offload_remove(eth, cur);
++		if (err) {
++			failed++;
++			dev_warn_ratelimited(eth->dev,
++					     "PPE invalidate: failed to remove flow on gdm%u: %d\n",
++					     gdm_id, err);
++		} else {
++			removed++;
++			pass_removed++;
++		}
++
++		cond_resched();
++
++		if (stop_walk)
++			break;
++
++		walking = true;
++		if (rhashtable_walk_start_check(&iter) == -EAGAIN) {
++			/* Rewind invalidates the prefetched element's position;
++			 * it will be revisited cleanly if still present.
++			 */
++			next = NULL;
++			if (++restarts >= max_restarts ||
++			    (failed && !pass_removed && ++fail_restarts > 1)) {
++				stop_walk = true;
+ 				break;
+ 			}
+-		}
++			pass_removed = 0;
++		}
++	}
++
++	if (walking)
+ 		rhashtable_walk_stop(&iter);
+-		rhashtable_walk_exit(&iter);
+-		if (!found)
+-			return;
+-
+-		if (airoha_ppe_flow_offload_remove(eth, e)) {
+-			dev_warn_ratelimited(eth->dev,
+-					     "PPE invalidate: failed to remove flow on gdm%u\n",
+-					     gdm_id);
+-			/* Keep scanning: do not leave later flows stale. */
+-			cond_resched();
+-			continue;
+-		}
+-		cond_resched();
+-	}
++	rhashtable_walk_exit(&iter);
++
++	if (failed)
++		dev_warn_ratelimited(eth->dev,
++				     "PPE invalidate: gdm%u removed %u flows, %u failed%s\n",
++				     gdm_id, removed, failed,
++				     stop_walk ? " (stopped early)" : "");
+ }
+ 
+ void airoha_ppe_invalidate_port_flows(struct airoha_eth *eth, u8 gdm_id)
+@@ -3607,13 +3679,13 @@
+ 
+ 	victims = kcalloc(max_entries, sizeof(*victims), GFP_KERNEL);
+ 	if (!victims) {
+-		/* No scratch array available: repeatedly find one matching
+-		 * software entry, stop the walk, then remove hardware/L2
+-		 * state, the software table entry and free it. This keeps
+-		 * eth->flow_table, ppe->l2_flows and the hardware FOE
+-		 * consistent without any allocation.
++		/* No scratch array available: use a single bounded walk with
++		 * one-element lookahead so hardware/L2 state, the software
++		 * table entry and memory stay consistent without allocation
++		 * or re-entering failed entries.
+ 		 */
+-		airoha_ppe_invalidate_flow_table_noalloc(eth, gdm_id);
++		airoha_ppe_invalidate_flow_table_noalloc(eth, gdm_id,
++							 max_entries);
+ 		goto unlock;
+ 	}
+ 

@@ -110,6 +110,10 @@ impl DpArenaRegion {
 /// Fixed-capacity bump-and-track reservation manager for `DP_Arena`.
 pub struct DpArena {
     pub v2_enabled: bool,
+    /// Explicit wiring guard: `false` in firmware until a real datapath consumer calls `reserve()`.
+    /// When `false`, `poll_mib30()` still parses `MIB30_FLAG_Q8_COALESCE_EN` while keeping
+    /// `v2_enabled == false` (fail-closed) so firmware never advertises an unwired `DP_Arena`.
+    pub consumer_wired: bool,
     pub q8_coalesce_negotiated: bool,
     pub mib30_rejects: u32,
     cursor: u32,
@@ -121,6 +125,21 @@ impl DpArena {
     pub const fn new(v2_enabled: bool) -> Self {
         Self {
             v2_enabled,
+            consumer_wired: true,
+            q8_coalesce_negotiated: false,
+            mib30_rejects: 0,
+            cursor: DP_ARENA_BASE,
+            regions: [DpArenaRegion::EMPTY; DP_ARENA_MAX_REGIONS],
+            active_count: 0,
+        }
+    }
+
+    /// Construct a fail-closed `DpArena` for firmware builds that have no production `reserve()`
+    /// consumer yet: `v2_enabled` remains `false` even if host sets `MIB30_FLAG_DP_ARENA_EN`.
+    pub const fn new_fail_closed() -> Self {
+        Self {
+            v2_enabled: false,
+            consumer_wired: false,
             q8_coalesce_negotiated: false,
             mib30_rejects: 0,
             cursor: DP_ARENA_BASE,
@@ -154,7 +173,7 @@ impl DpArena {
         }
         match mib30_parse_flags(val) {
             Some(flags) => {
-                let en = (flags & MIB30_FLAG_DP_ARENA_EN) != 0;
+                let en = self.consumer_wired && (flags & MIB30_FLAG_DP_ARENA_EN) != 0;
                 if !en && (self.v2_enabled || self.active_count > 0) {
                     self.revoke_v2();
                 } else {

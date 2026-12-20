@@ -33,8 +33,9 @@ _start:
     la      gp, __global_pointer$
     .option pop
 
-    /* Mask machine interrupts during early bring-up */
+    /* Mask all machine interrupts during early bring-up (pure-polling harts stay MIE=0, mie=0) */
     csrrci  t0, mstatus, 8
+    csrw    mie, zero
 
     /* Reject invalid hart IDs (>= 8) instead of aliasing to Hart 0 */
     csrr    t0, mhartid

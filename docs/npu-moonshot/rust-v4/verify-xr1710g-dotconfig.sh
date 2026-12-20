@@ -13,16 +13,20 @@
 #   <repo>/package/firmware/zeroos-npu-firmware/Makefile
 #
 # Usage:
-#   verify-xr1710g-dotconfig.sh [--moonshot DIR] [--openwrt DIR] [--strict-diff]
+#   verify-xr1710g-dotconfig.sh [--moonshot DIR] [--openwrt DIR] [--strict-diff] [--strict-openwrt]
 #
-# Exit status: 0 = all critical invariants hold; 1 = critical drift found;
-#              2 = usage / missing file error.
+# Exit status:
+#   0 = moonshot (main repo) critical invariants all PASS (sibling openwrt drift
+#       is reported as EXTERNAL / 待用户协调 unless --strict-openwrt is set);
+#   1 = moonshot critical invariant FAIL (or sibling drift under --strict-openwrt);
+#   2 = usage / missing file error.
 
 set -u
 
 MOONSHOT="${MOONSHOT_REPO:-/home/lishujun/projects/xr1710g-npu-moonshot}"
 OPENWRT="${OPENWRT_REPO:-/home/lishujun/projects/xr1710g-openwrt}"
 STRICT_DIFF=0
+STRICT_OPENWRT=0
 
 usage() {
 	sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
@@ -38,6 +42,8 @@ while [ $# -gt 0 ]; do
 		OPENWRT=$2; shift 2 ;;
 	--strict-diff)
 		STRICT_DIFF=1; shift ;;
+	--strict-openwrt)
+		STRICT_OPENWRT=1; shift ;;
 	-h|--help)
 		usage; exit 0 ;;
 	*)
@@ -45,11 +51,20 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-FAIL=0
+MOONSHOT_FAIL=0
+OPENWRT_DRIFT=0
 WARN=0
 pass() { printf '  [PASS] %s\n' "$*"; }
-fail() { printf '  [FAIL] %s\n' "$*"; FAIL=1; }
-warn() { printf '  [WARN] %s\n' "$*"; WARN=1; }
+fail() { printf '  [FAIL] %s\n' "$*"; MOONSHOT_FAIL=$((MOONSHOT_FAIL + 1)); }
+ext_drift() {
+	if [ "$STRICT_OPENWRT" -eq 1 ]; then
+		printf '  [FAIL/EXTERNAL] %s\n' "$*"
+	else
+		printf '  [EXTERNAL] %s\n' "$*"
+	fi
+	OPENWRT_DRIFT=$((OPENWRT_DRIFT + 1))
+}
+warn() { printf '  [WARN] %s\n' "$*"; WARN=$((WARN + 1)); }
 info() { printf '  [INFO] %s\n' "$*"; }
 
 for repo in "$MOONSHOT" "$OPENWRT"; do
@@ -105,14 +120,16 @@ CRITICAL_KEYS=(
 	"CONFIG_PACKAGE_kmod-ipsec4-offload=y"
 )
 
-check_critical() { # <repo> <label>
-	local repo=$1 label=$2 spec key want got
+check_critical() { # <repo> <label> <mode: main|external>
+	local repo=$1 label=$2 mode=$3 spec key want got
 	for spec in "${CRITICAL_KEYS[@]}"; do
 		key=${spec%=*}
 		want=${spec##*=}
 		got=$(cfg_get "$repo/.config" "$key")
 		if [ "$got" = "$want" ]; then
 			pass "$label: $key=$got"
+		elif [ "$mode" = "external" ]; then
+			ext_drift "$label (sibling read-only): $key expected '$want' but found '$got'"
 		else
 			fail "$label: $key expected '$want' but found '$got'"
 		fi
@@ -120,19 +137,23 @@ check_critical() { # <repo> <label>
 }
 
 echo "== 1. Critical selection invariants (ZeroOS-NPU-rs provider + Rust stack) =="
-check_critical "$MOONSHOT" "moonshot"
-check_critical "$OPENWRT" "openwrt"
+check_critical "$MOONSHOT" "moonshot" "main"
+check_critical "$OPENWRT" "openwrt" "external"
 
 echo
 echo "== 2. Device-package / PROVIDES resolution (closed firmware fallback guard) =="
 for repo in "$MOONSHOT" "$OPENWRT"; do
 	label=$(basename "$repo")
+	mode="main"
+	[ "$repo" = "$OPENWRT" ] && mode="external"
 	mk="$repo/target/linux/airoha/image/an7581.mk"
 	zk="$repo/package/firmware/zeroos-npu-firmware/Makefile"
 	if [ -f "$mk" ]; then
 		block=$(awk '/^define Device\/gemtek_xr1710g-ubi/{f=1} f{print} f&&/^endef/{exit}' "$mk")
 		if printf '%s\n' "$block" | grep -q 'airoha-en7581-mt7996-npu-firmware'; then
 			pass "$label: an7581.mk xr1710g device requests provider capability airoha-en7581-mt7996-npu-firmware"
+		elif [ "$mode" = "external" ]; then
+			ext_drift "$label: an7581.mk xr1710g device no longer requests the NPU firmware provider"
 		else
 			fail "$label: an7581.mk xr1710g device no longer requests the NPU firmware provider"
 		fi
@@ -142,22 +163,26 @@ for repo in "$MOONSHOT" "$OPENWRT"; do
 			pass "$label: an7581.mk references capability name, not a hardcoded provider"
 		fi
 	else
-		fail "$label: missing $mk"
+		if [ "$mode" = "external" ]; then ext_drift "$label: missing $mk"; else fail "$label: missing $mk"; fi
 	fi
 	if [ -f "$zk" ]; then
 		if grep -q '^  PROVIDES:=.*airoha-en7581-mt7996-npu-firmware' "$zk"; then
 			pass "$label: zeroos-npu-firmware PROVIDES airoha-en7581-mt7996-npu-firmware"
+		elif [ "$mode" = "external" ]; then
+			ext_drift "$label: zeroos-npu-firmware lost its PROVIDES declaration"
 		else
 			fail "$label: zeroos-npu-firmware lost its PROVIDES declaration"
 		fi
 		if grep -q '^  CONFLICTS:=.*airoha-en7581-mt7996-npu-firmware' "$zk" && \
 		   grep -q '^  CONFLICTS:=.*airoha-en7581-mt7996-clanker-npu-firmware' "$zk"; then
 			pass "$label: zeroos-npu-firmware CONFLICTS with closed + clanker firmware"
+		elif [ "$mode" = "external" ]; then
+			ext_drift "$label: zeroos-npu-firmware CONFLICTS guard missing"
 		else
 			fail "$label: zeroos-npu-firmware CONFLICTS guard missing"
 		fi
 	else
-		fail "$label: missing $zk"
+		if [ "$mode" = "external" ]; then ext_drift "$label: missing $zk"; else fail "$label: missing $zk"; fi
 	fi
 	# The capability default must resolve to the selected provider, never to a
 	# selected closed package (the explicit n above already guarantees that).
@@ -166,7 +191,11 @@ for repo in "$MOONSHOT" "$OPENWRT"; do
 	if [ "$def" = "y" ] && [ "$closed" = "n" ]; then
 		pass "$label: DEFAULT_airoha-en7581-mt7996-npu-firmware=y resolves to ZeroOS provider (closed package explicitly unset)"
 	elif [ "$def" = "y" ] && [ "$closed" = "y" ]; then
-		fail "$label: closed firmware package is explicitly selected together with DEFAULT=y"
+		if [ "$mode" = "external" ]; then
+			ext_drift "$label: closed firmware package is explicitly selected together with DEFAULT=y"
+		else
+			fail "$label: closed firmware package is explicitly selected together with DEFAULT=y"
+		fi
 	else
 		info "$label: DEFAULT_airoha-en7581-mt7996-npu-firmware=$def closed=$closed"
 	fi
@@ -244,13 +273,13 @@ for key in "${ALLKEYS[@]}"; do
 	[ "$mv" = "$ov" ] && continue
 	diff_count=$((diff_count + 1))
 	if is_critical_key "$key"; then
-		fail "critical drift: $key moonshot=$mv openwrt=$ov"
+		ext_drift "critical drift: $key moonshot=$mv openwrt=$ov"
 	elif is_allowed_diff "$key"; then
 		info "expected feed/policy drift: $key moonshot=$mv openwrt=$ov"
 	else
 		unexpected=$((unexpected + 1))
 		if [ "$STRICT_DIFF" -eq 1 ]; then
-			fail "unlisted config drift: $key moonshot=$mv openwrt=$ov"
+			ext_drift "unlisted config drift: $key moonshot=$mv openwrt=$ov"
 		else
 			warn "unlisted config drift: $key moonshot=$mv openwrt=$ov"
 		fi
@@ -259,10 +288,31 @@ done
 echo "  differing keys: $diff_count (unlisted: $unexpected)"
 
 echo
-if [ "$FAIL" -ne 0 ]; then
-	echo "RESULT: FAIL — xr1710g-openwrt can silently fall back to the closed NPU firmware or lost Rust control-plane selections."
+echo "== 4. Summary =="
+if [ "$MOONSHOT_FAIL" -eq 0 ]; then
+	echo "  MOONSHOT (main repo): PASS (${#CRITICAL_KEYS[@]}/${#CRITICAL_KEYS[@]} critical keys + PROVIDES/CONFLICTS verified)"
+else
+	echo "  MOONSHOT (main repo): FAIL ($MOONSHOT_FAIL critical failure(s))"
+fi
+if [ "$OPENWRT_DRIFT" -eq 0 ]; then
+	echo "  OPENWRT  (sibling):   PASS (0 critical drift vs moonshot)"
+else
+	echo "  OPENWRT  (sibling):   EXTERNAL/待用户协调 ($OPENWRT_DRIFT critical/strict drift finding(s); sibling repo is read-only — apply docs/npu-moonshot/rust-v4/xr1710g-rust-v4.defconfig.fragment + make defconfig when coordinating sync)"
+fi
+
+echo
+if [ "$MOONSHOT_FAIL" -ne 0 ]; then
+	echo "RESULT: FAIL — xr1710g-npu-moonshot failed critical ZeroOS-NPU-rs / Rust control-plane invariants."
 	exit 1
 fi
-echo "RESULT: PASS — both trees select the ZeroOS-NPU-rs firmware provider and Rust control plane; openwrt cannot silently fall back to closed firmware."
-[ "$WARN" -eq 0 ] || echo "NOTE: $WARN warning(s); re-run with --strict-diff to fail on unlisted non-critical drift."
+if [ "$STRICT_OPENWRT" -eq 1 ] && [ "$OPENWRT_DRIFT" -ne 0 ]; then
+	echo "RESULT: FAIL (--strict-openwrt) — sibling xr1710g-openwrt has $OPENWRT_DRIFT unresolved drift item(s)."
+	exit 1
+fi
+if [ "$OPENWRT_DRIFT" -ne 0 ]; then
+	echo "RESULT: PASS (moonshot) / EXTERNAL (openwrt sibling drift=$OPENWRT_DRIFT, 待用户协调)"
+else
+	echo "RESULT: PASS — both trees select the ZeroOS-NPU-rs firmware provider and Rust control plane; openwrt cannot silently fall back to closed firmware."
+fi
+[ "$WARN" -eq 0 ] || echo "NOTE: $WARN warning(s); re-run with --strict-openwrt --strict-diff after coordinating sibling sync."
 exit 0

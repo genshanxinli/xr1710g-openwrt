@@ -37,7 +37,7 @@ enable_udp_gro() {
 }
 
 tune_dev_fq_codel() {
-	local dev="$1" out parents parent replaced=0
+	local dev="$1" out parents parent replaced=0 already=0 verified=0
 
 	[ -n "$dev" ] || return 0
 	[ -d "$SYS_NET/$dev" ] || return 0
@@ -59,13 +59,20 @@ tune_dev_fq_codel() {
 	# Real tc output looks like:
 	#   qdisc mq 8001: root
 	#   qdisc fq 0: parent 8001:1 limit 10000p
-	# Accept parent :N, 0:N, or X:N.
+	#   qdisc fq_codel 0: parent 8001:1 limit 10240p ...
+	# F27: explicitly distinguish already-fq_codel child queues (verified count)
+	# from legacy fq/pfifo_fast child queues replaced to fq_codel.
+	already="$(printf '%s\n' "$out" | awk '
+		$1 == "qdisc" && $2 == "fq_codel" {
+			for (i = 1; i < NF; i++)
+				if ($i == "parent") { c++; break }
+		}
+		END { print c + 0 }')"
 	parents="$(printf '%s\n' "$out" | awk '
-		$1 == "qdisc" && $2 == "fq" {
+		$1 == "qdisc" && ($2 == "fq" || $2 == "pfifo_fast") {
 			for (i = 1; i < NF; i++)
 				if ($i == "parent") { print $(i + 1); break }
 		}')"
-	[ -n "$parents" ] || return 0
 	for parent in $parents; do
 		[ -n "$parent" ] || continue
 		case "$parent" in
@@ -76,8 +83,9 @@ tune_dev_fq_codel() {
 			replaced=$((replaced + 1))
 		fi
 	done
-	if [ "$replaced" -gt 0 ]; then
-		log_info "tuned $dev mq child queues from fq to fq_codel ($replaced replaced)"
+	verified=$((already + replaced))
+	if [ "$replaced" -gt 0 ] || [ "$already" -gt 0 ]; then
+		log_info "tuned $dev mq child queues: fq_codel verified=$verified (already=$already replaced=$replaced)"
 	fi
 	return 0
 }

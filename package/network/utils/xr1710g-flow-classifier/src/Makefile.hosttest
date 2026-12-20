@@ -8,6 +8,9 @@ all: test_flowsense
 test_flowsense: test_flowsense.c xr1710g_flowsense_output.c
 	$(CC) $(CFLAGS) -I. -o $@ test_flowsense.c xr1710g_flowsense_output.c
 
+test: test_flowsense
+	./test_flowsense
+
 clean:
 	rm -f test_flowsense
-.PHONY: all clean
+.PHONY: all test clean

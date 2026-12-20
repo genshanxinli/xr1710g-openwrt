@@ -16,15 +16,17 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
-    use npu_hal_iface::{regs, CacheOps, CycleCounter, DmaRingOps, HartInfo, MmioOps};
+    use npu_hal_iface::{
+        regs, CacheOps, CycleCounter, HartInfo, HwMutexGuard, HwMutexOps, MmioOps,
+    };
+    use npu_runtime::poll_hart7_consolidated_tick;
     use npu_tunnel_acl::fasttab::{
         cmd_uncached_addr, FastTabOp, FastTable, FT_CMD_MAGIC, FT_CMD_WIN_BASE, FT_DOM_ACL_SRC,
         FT_VERSION,
     };
     use npu_tunnel_acl::tr471::{Tr471Cmd, Tr471Config, Tr471Engine, Tr471Err, Tr471State};
     use npu_tunnel_acl::tunnel::{
-        FragKey, FragResult, TunnelEngine, FRAG_MAX_SLOTS, TUN_CLANKER_FEAT_ALL, TUN_MIB_CMD_MAGIC,
-        TUN_MIB_VERSION,
+        FragKey, FragResult, TunnelEngine, FRAG_MAX_SLOTS, TUN_MIB_CMD_MAGIC, TUN_MIB_VERSION,
     };
 
     struct Hart7SimHal {
@@ -90,12 +92,20 @@ mod tests {
             self.hart_id.get()
         }
     }
-    impl DmaRingOps for Hart7SimHal {
-        fn ring_read_word(&self, addr: u32) -> u32 {
-            self.read32(addr)
+    struct NeverMutexGuard;
+    impl HwMutexGuard for NeverMutexGuard {
+        fn mutex_id(&self) -> u8 {
+            0
         }
-        fn ring_write_word(&self, addr: u32, val: u32) {
-            self.write32(addr, val);
+    }
+    /// Hard runtime poison: Hart 7 (`7 % 4 == 3`) MUST NEVER touch any HW_MUTEX.
+    impl HwMutexOps for Hart7SimHal {
+        type Guard<'a> = NeverMutexGuard where Self: 'a;
+        fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
+            panic!("Hart 7 must never touch HW_MUTEX (try_lock id={id})");
+        }
+        fn lock(&self, id: u8) -> Self::Guard<'_> {
+            panic!("Hart 7 must never touch HW_MUTEX (lock id={id})");
         }
     }
 
@@ -117,6 +127,10 @@ mod tests {
         let mut tr_cfg = Tr471Config::DEFAULT_RFC2544;
         tr_cfg.count = 128;
         tr_cfg.burst = 4;
+        // Provide non-zero bridge egress credit for real `poll_bridge_egress` hardware path.
+        for ch in 0..8u32 {
+            hal.write32(regs::BRIDGE_CH_CREDIT_BASE + ch * 4, 0x0400);
+        }
         assert!(tr471.handle_command(&hal, 1, Tr471Cmd::Start, Some(tr_cfg)) == Tr471Err::None);
         assert!(tr471.state == Tr471State::Running);
 
@@ -194,20 +208,27 @@ mod tests {
             // Advance 1 ms (800,000 cycles) -> exceeds 500-tick frag timeout on subsequent iterations
             hal.advance_ms(1);
 
-            // Consolidated Hart 7 loop body (no HW_MUTEX, no Wi-Fi TX)
-            if tunnel_h7.poll_mib_cmd_clanker_v1(&hal, 7, TUN_CLANKER_FEAT_ALL) {
+            // Invoke the EXACT shared Hart 7 consolidated tick body used by `run_hart7_tr471`.
+            let res = poll_hart7_consolidated_tick(
+                &mut tunnel_h5,
+                &mut fasttab,
+                &mut tunnel_h7,
+                &mut tr471,
+                &hal,
+            );
+            if res.tun7_acked {
                 tun7_acks += 1;
             }
-            if tunnel_h5.poll_mib_cmd_clanker_v1(&hal, 5, TUN_CLANKER_FEAT_ALL) {
+            if res.tun5_acked {
                 tun5_acks += 1;
             }
-            if let Some(Ok(FastTabOp::Insert)) = fasttab.poll_mib(&hal, &hal) {
+            if res.ft_processed {
                 ft_ok += 1;
             }
-            tr_tx_total += tr471.poll(&hal);
+            tr_tx_total += res.tr471_tx;
             let _ = tr471.rx_hook(&hal, true, tr_cfg.test_id, tick, tr_cfg.frame_len);
-            frag5_reclaimed += tunnel_h5.frag.sweep_timeouts(hal.mcycle());
-            frag7_reclaimed += tunnel_h7.frag.sweep_timeouts(hal.mcycle());
+            frag5_reclaimed += res.frag5_reclaimed;
+            frag7_reclaimed += res.frag7_reclaimed;
         }
 
         // Verify every single consolidated subsystem made full forward progress with 0 starvation.

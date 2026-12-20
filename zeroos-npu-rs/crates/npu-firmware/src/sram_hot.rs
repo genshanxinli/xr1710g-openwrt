@@ -82,6 +82,29 @@ const _: () = {
     assert!((offset_of!(HotDatapathSram, shared) & 63) == 0);
 };
 
+/// Link-time `.rodata` descriptor of `HotDatapathSram` layout for ELF-level CI verification.
+///
+/// Format (`[u32; 14]`, little-endian):
+/// `[total_size, align, h1_off, h1_sz, h2_off, h2_sz, h3_off, h3_sz, h4_off, h4_sz, h5_off, h5_sz, shared_off, shared_sz]`.
+#[used]
+#[no_mangle]
+pub static SRAM_HOT_LAYOUT_META: [u32; 14] = [
+    size_of::<HotDatapathSram>() as u32,
+    align_of::<HotDatapathSram>() as u32,
+    offset_of!(HotDatapathSram, h1) as u32,
+    size_of::<Hart1Hot>() as u32,
+    offset_of!(HotDatapathSram, h2) as u32,
+    size_of::<Hart2Hot>() as u32,
+    offset_of!(HotDatapathSram, h3) as u32,
+    size_of::<Hart3Hot>() as u32,
+    offset_of!(HotDatapathSram, h4) as u32,
+    size_of::<Hart4Hot>() as u32,
+    offset_of!(HotDatapathSram, h5) as u32,
+    size_of::<Hart5Hot>() as u32,
+    offset_of!(HotDatapathSram, shared) as u32,
+    size_of::<SharedHotRo>() as u32,
+];
+
 struct SramHotCell(UnsafeCell<MaybeUninit<HotDatapathSram>>);
 
 // SAFETY: Per-hart partitions (`h1`, `h2`, `h3`, `h4`, `h5`) are strictly disjoint and

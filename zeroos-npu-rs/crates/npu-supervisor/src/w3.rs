@@ -721,10 +721,14 @@ impl W3Supervisor {
         if count == 0 {
             return 0;
         }
-        let Some(guard) = hal.try_lock(MBOX_NOTIFY_MUTEX_ID) else {
-            self.q8_mutex_busy = self.q8_mutex_busy.wrapping_add(1);
-            return 0;
-        };
+        // AN7581 HW_MUTEX client ports are only 2 bits (`hart & 3`); Hart 0 and
+        // Hart 4 share Port 0 and concurrent acquisition can latch the bus
+        // (RELEASE-BENCH-CERT-REPORT erratum).  Q8 notifications are produced
+        // exclusively by Hart 0 (W3 supervisor + Hart-0 mailbox ISR), so
+        // mutual exclusion with other firmware harts reduces to the
+        // `PrevUnacked` DONE handshake in MBQ_NOTIFY_CTRL3, which is checked
+        // below; do NOT acquire HW mutex 30 here.
+        let _ = MBOX_NOTIFY_MUTEX_ID;
         let slot = if self.q8_ring_slot < W3_NOTIFY_RING_SLOTS {
             self.q8_ring_slot
         } else {
@@ -776,6 +780,12 @@ impl W3Supervisor {
         let ctrl1 = ((slot & 0xFFFF) << 16) | (W3_NOTIFY_REC_LEN & 0xFFFF);
         let ctrl3 = ((regs::MFUNC_NOTIFY & 0xF) << 11) | (1u32 << 10);
 
+        let sts = hal.read32(regs::mbq_ctrl3(regs::MBQ_NOTIFY)) & 0xFFFF;
+        if sts != 0 && (sts & (1u32 << 1)) == 0 {
+            // Previous Q8 record still unacknowledged by the host: defer.
+            self.q8_mutex_busy = self.q8_mutex_busy.wrapping_add(1);
+            return 0;
+        }
         hal.write32(regs::mbq_ctrl0(regs::MBQ_NOTIFY), ctrl0);
         hal.write32(regs::mbq_ctrl1(regs::MBQ_NOTIFY), ctrl1);
         hal.write32(regs::mbq_ctrl3(regs::MBQ_NOTIFY), ctrl3);
@@ -783,7 +793,6 @@ impl W3Supervisor {
         let next_db = hal.read32(regs::mbq_ctrl2(regs::MBQ_NOTIFY)).wrapping_add(1);
         hal.write32(regs::mbq_ctrl2(regs::MBQ_NOTIFY), next_db);
         hal.fence_rw();
-        drop(guard);
 
         self.q8_ring_slot = if slot + 1 >= W3_NOTIFY_RING_SLOTS {
             0
