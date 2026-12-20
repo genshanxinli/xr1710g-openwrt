@@ -1515,5 +1515,121 @@ class TestWave9SizeTableFootnote(unittest.TestCase):
         self.assertIn("Span <= 8,192 B", out)
 
 
+class TestLinuxKernelDirAndC11FailureCollection(unittest.TestCase):
+    def _touch_header(self, kdir: Path) -> Path:
+        hdr = kdir / "include" / "linux" / "soc" / "airoha" / "airoha_offload.h"
+        hdr.parent.mkdir(parents=True, exist_ok=True)
+        hdr.write_text("/* stub */\n", encoding="utf-8")
+        return hdr
+
+    def test_resolve_linux_kernel_dir_selects_latest_version_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "build_dir" / "target-aarch64_cortex-a53_musl" / "linux-airoha_an7581"
+            d_rc4 = target / "linux-7.4-rc4"
+            d_rc7 = target / "linux-7.4-rc7"
+            d_rc10 = target / "linux-7.4-rc10"
+            self._touch_header(d_rc4)
+            self._touch_header(d_rc7)
+            self._touch_header(d_rc10)
+            # Non-directory artifact matching linux-* glob must be ignored.
+            (target / "linux-7.4-rc99.init-cpio-list").write_text("", encoding="utf-8")
+            # Directory without airoha_offload.h must be ignored.
+            (target / "linux-7.5").mkdir(parents=True, exist_ok=True)
+
+            self.assertEqual(gates.resolve_linux_kernel_dir(root, env={}), d_rc10)
+
+            # Final release must sort above rc candidates.
+            d_final = target / "linux-7.4"
+            self._touch_header(d_final)
+            self.assertEqual(gates.resolve_linux_kernel_dir(root, env={}), d_final)
+
+            # Newer patch release must sort above final release.
+            d_patch = target / "linux-7.4.1"
+            self._touch_header(d_patch)
+            self.assertEqual(gates.resolve_linux_kernel_dir(root, env={}), d_patch)
+
+    def test_resolve_linux_kernel_dir_env_overrides_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            k_build = root / "custom-build"
+            k_airoha = root / "custom-airoha"
+            self._touch_header(k_build)
+            self._touch_header(k_airoha)
+
+            self.assertEqual(
+                gates.resolve_linux_kernel_dir(
+                    root,
+                    env={"KERNEL_BUILD_DIR": str(k_build), "AIROHA_KERNEL_DIR": str(k_airoha)},
+                ),
+                k_build.resolve(),
+            )
+            self.assertEqual(
+                gates.resolve_linux_kernel_dir(root, env={"AIROHA_KERNEL_DIR": str(k_airoha)}),
+                k_airoha.resolve(),
+            )
+
+            with self.assertRaises(FileNotFoundError) as ctx:
+                gates.resolve_linux_kernel_dir(root, env={"KERNEL_BUILD_DIR": str(root / "missing")})
+            self.assertIn("KERNEL_BUILD_DIR", str(ctx.exception))
+
+            with self.assertRaises(FileNotFoundError) as ctx2:
+                gates.resolve_linux_kernel_dir(root, env={})
+            self.assertIn("KERNEL_BUILD_DIR", str(ctx2.exception))
+
+    def test_main_collects_c11_error_without_masking_earlier_failures(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["check_npu_gates.py", "--skip-m5-abi"]),
+            mock.patch.object(gates, "check_variant", side_effect=[(None, ["variant-fail-1"], []), (None, ["variant-fail-0"], [])]),
+            mock.patch.object(gates, "check_tcb_and_safety", return_value=["tcb-fail"]),
+            mock.patch.object(gates, "run_c11_abi_crosscheck", return_value=["[GATE C11] missing kernel headers"]),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = gates.main()
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("variant-fail-1", out)
+        self.assertIn("variant-fail-0", out)
+        self.assertIn("tcb-fail", out)
+        self.assertIn("[GATE C11] missing kernel headers", out)
+
+    def test_run_c11_abi_crosscheck_returns_failure_when_kernel_dir_missing(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "zeroos-npu-rs"
+            gen_h = ws / "generated" / "airoha_npu_abi_gen.h"
+            cc_c = ws / "ci" / "verify_c11_abi_crosscheck.c"
+            gen_h.parent.mkdir(parents=True, exist_ok=True)
+            cc_c.parent.mkdir(parents=True, exist_ok=True)
+            gen_h.write_text("/* gen */\n", encoding="utf-8")
+            cc_c.write_text("int ok;\n", encoding="utf-8")
+            fake_gcc = root / "gcc"
+            fake_gcc.write_text("", encoding="utf-8")
+
+            def fake_run(cmd: list[str]) -> str:
+                if "abi-codegen" in cmd:
+                    Path(cmd[-1]).write_text("/* gen */\n", encoding="utf-8")
+                return ""
+
+            with mock.patch.object(gates, "run", side_effect=fake_run):
+                errs = gates.run_c11_abi_crosscheck(
+                    repo_root=root,
+                    upstream_ws=ws,
+                    aarch64_gcc=fake_gcc,
+                    skip_m5_abi=True,
+                    env={},
+                )
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[GATE C11]", errs[0])
+            self.assertIn("airoha_offload.h", errs[0])
+
+
 if __name__ == "__main__":
     unittest.main()

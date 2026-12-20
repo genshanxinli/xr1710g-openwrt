@@ -2351,6 +2351,146 @@ def print_size_table(r1: ModeReport, r0: ModeReport) -> None:
     print(f"  nputx0 en7581_MT7996_npu_data.bin : {r0.data_sha256}")
 
 
+_LINUX_DIR_VERSION_RE = re.compile(
+    r"^linux-(\d+)\.(\d+)(?:\.(\d+))?(?:-(rc|pre|alpha|beta)(\d+))?"
+)
+_AIROHA_OFFLOAD_HEADER = pathlib.Path("include/linux/soc/airoha/airoha_offload.h")
+
+
+def _linux_dir_version_key(path: pathlib.Path) -> tuple[int, int, int, int, int, str]:
+    """Deterministic sort key for linux-<ver> directories.
+
+    Orders final releases above pre-releases of the same minor version
+    (e.g. linux-7.4 > linux-7.4-rc7 > linux-7.4-rc4).
+    """
+    m = _LINUX_DIR_VERSION_RE.match(path.name)
+    if not m:
+        return (-1, -1, -1, -1, -1, path.name)
+    major = int(m.group(1))
+    minor = int(m.group(2))
+    patch = int(m.group(3) or 0)
+    stage = m.group(4)
+    stage_num = int(m.group(5) or 0)
+    stage_ranks = {"alpha": -3, "beta": -2, "pre": -1, "rc": 0, None: 1}
+    return (major, minor, patch, stage_ranks[stage], stage_num, path.name)
+
+
+def resolve_linux_kernel_dir(
+    repo_root: pathlib.Path,
+    env: dict[str, str] | None = None,
+) -> pathlib.Path:
+    """Resolve the Linux kernel build directory containing airoha_offload.h.
+
+    Priority:
+      1. KERNEL_BUILD_DIR environment variable
+      2. AIROHA_KERNEL_DIR environment variable
+      3. Deterministic highest-version match under
+         repo_root/build_dir/target-*/linux-airoha_an7581/linux-*
+    """
+    lookup_env = os.environ if env is None else env
+    for var in ("KERNEL_BUILD_DIR", "AIROHA_KERNEL_DIR"):
+        raw = lookup_env.get(var, "").strip()
+        if raw:
+            cand = pathlib.Path(raw).expanduser().resolve()
+            hdr = cand / _AIROHA_OFFLOAD_HEADER
+            if not cand.is_dir() or not hdr.is_file():
+                raise FileNotFoundError(
+                    f"{var}={raw!r} does not contain {_AIROHA_OFFLOAD_HEADER} "
+                    f"(resolved: {cand})"
+                )
+            return cand
+
+    build_dir = repo_root / "build_dir"
+    candidates = [
+        p
+        for p in build_dir.glob("target-*/linux-airoha_an7581/linux-*")
+        if p.is_dir() and (p / _AIROHA_OFFLOAD_HEADER).is_file()
+    ]
+    if not candidates:
+        raise FileNotFoundError(
+            f"No Linux kernel directory with {_AIROHA_OFFLOAD_HEADER} found under "
+            f"{build_dir}/target-*/linux-airoha_an7581/linux-* "
+            f"(REPO_ROOT={repo_root}). Set KERNEL_BUILD_DIR or AIROHA_KERNEL_DIR."
+        )
+    candidates.sort(key=_linux_dir_version_key)
+    return candidates[-1]
+
+
+def run_c11_abi_crosscheck(
+    *,
+    repo_root: pathlib.Path | None = None,
+    upstream_ws: pathlib.Path | None = None,
+    aarch64_gcc: pathlib.Path | None = None,
+    skip_m5_abi: bool = False,
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """Run C11 ABI codegen freshness, ClankerNPU/Linux header, and optional M5 checks.
+
+    Returns a list of gate failure strings instead of aborting early so callers
+    always preserve failures collected from earlier checks.
+    """
+    rr = REPO_ROOT if repo_root is None else repo_root
+    ws = UPSTREAM_WS if upstream_ws is None else upstream_ws
+    gcc = AARCH64_GCC if aarch64_gcc is None else aarch64_gcc
+    errs: list[str] = []
+
+    gen_h = ws / "generated" / "airoha_npu_abi_gen.h"
+    crosscheck_c = ws / "ci" / "verify_c11_abi_crosscheck.c"
+    if not gen_h.exists() or not crosscheck_c.exists():
+        errs.append("Missing generated/airoha_npu_abi_gen.h or ci/verify_c11_abi_crosscheck.c")
+        return errs
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="npu_abi_codegen_") as td_str:
+            fresh_h = pathlib.Path(td_str) / "airoha_npu_abi_gen_fresh.h"
+            run(["cargo", "run", "--manifest-path", str(ws / "Cargo.toml"), "-q", "-p", "abi-codegen", "-j2", "--", str(fresh_h)])
+            fresh_h_bytes = fresh_h.read_bytes()
+    except (RuntimeError, OSError) as exc:
+        errs.append(f"[GATE C11] abi-codegen failed: {exc}")
+        return errs
+
+    if fresh_h_bytes != gen_h.read_bytes():
+        errs.append(f"Stale generated header: {gen_h}")
+        return errs
+    if not gcc.exists():
+        errs.append(f"Missing aarch64 cross-compiler: {gcc} (REPO_ROOT={rr})")
+        return errs
+
+    try:
+        linux_dir = resolve_linux_kernel_dir(rr, env=env)
+    except (FileNotFoundError, OSError) as exc:
+        errs.append(f"[GATE C11] {exc}")
+        return errs
+
+    print(f"[GATE C11] Using Linux kernel headers: {linux_dir}")
+    try:
+        run([str(gcc), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", str(gen_h)])
+        run([
+            str(gcc), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+            f"-I{rr / '.npu-moonshot-tmp/ClankerNPU'}",
+            f"-I{ws / 'ci/kcompat'}",
+            f"-I{linux_dir / 'include'}",
+            str(crosscheck_c),
+        ])
+    except (RuntimeError, OSError) as exc:
+        errs.append(f"[GATE C11] C11 cross-check failed: {exc}")
+        return errs
+
+    print("[GATE C11] abi-codegen freshness + C11 ClankerNPU + live Linux airoha_offload.h cross-check PASS")
+    if not skip_m5_abi:
+        m5_script = ws / "ci" / "m5-abi-check" / "run_m5_abi_check.sh"
+        if not m5_script.exists():
+            errs.append(f"Missing M5 ABI check script: {m5_script}")
+        else:
+            try:
+                run(["sh", str(m5_script)])
+            except (RuntimeError, OSError) as exc:
+                errs.append(f"[GATE C11-M5] mt7996_npu_abi_check.c failed: {exc}")
+            else:
+                print("[GATE C11-M5] mt7996_npu_abi_check.c (_Static_assert vs live mt76/Linux headers) PASS")
+    return errs
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="XR1710G Wave 3 CI Gate Fortress")
     parser.add_argument(
@@ -2446,36 +2586,7 @@ def main() -> int:
 
     failures.extend(check_tcb_and_safety())
 
-    gen_h = UPSTREAM_WS / "generated" / "airoha_npu_abi_gen.h"
-    crosscheck_c = UPSTREAM_WS / "ci" / "verify_c11_abi_crosscheck.c"
-    if not gen_h.exists() or not crosscheck_c.exists():
-        failures.append("Missing generated/airoha_npu_abi_gen.h or ci/verify_c11_abi_crosscheck.c")
-    else:
-        with tempfile.TemporaryDirectory(prefix="npu_abi_codegen_") as td_str:
-            fresh_h = pathlib.Path(td_str) / "airoha_npu_abi_gen_fresh.h"
-            run(["cargo", "run", "--manifest-path", str(UPSTREAM_WS / "Cargo.toml"), "-q", "-p", "abi-codegen", "-j2", "--", str(fresh_h)])
-            fresh_h_bytes = fresh_h.read_bytes()
-        if fresh_h_bytes != gen_h.read_bytes():
-            failures.append(f"Stale generated header: {gen_h}")
-        elif not AARCH64_GCC.exists():
-            failures.append(f"Missing aarch64 cross-compiler: {AARCH64_GCC} (REPO_ROOT={REPO_ROOT})")
-        else:
-            run([str(AARCH64_GCC), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", str(gen_h)])
-            run([
-                str(AARCH64_GCC), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
-                f"-I{REPO_ROOT / '.npu-moonshot-tmp/ClankerNPU'}",
-                f"-I{UPSTREAM_WS / 'ci/kcompat'}",
-                f"-I{REPO_ROOT / 'build_dir/target-aarch64_cortex-a53_musl/linux-airoha_an7581/linux-7.4-rc4/include'}",
-                str(crosscheck_c),
-            ])
-            print("[GATE C11] abi-codegen freshness + C11 ClankerNPU + live Linux airoha_offload.h cross-check PASS")
-            if not args.skip_m5_abi:
-                m5_script = UPSTREAM_WS / "ci" / "m5-abi-check" / "run_m5_abi_check.sh"
-                if m5_script.exists():
-                    run(["sh", str(m5_script)])
-                    print("[GATE C11-M5] mt7996_npu_abi_check.c (_Static_assert vs live mt76/Linux headers) PASS")
-                else:
-                    failures.append(f"Missing M5 ABI check script: {m5_script}")
+    failures.extend(run_c11_abi_crosscheck(skip_m5_abi=args.skip_m5_abi))
 
     if warnings:
         print("\n[WARN] Wave 3 optimization targets not yet met:")

@@ -30,7 +30,53 @@ CC="$TOOLCHAIN/bin/aarch64-openwrt-linux-musl-gcc"
 GCC_INC="$TOOLCHAIN/lib/gcc/aarch64-openwrt-linux-musl/15.3.0/include"
 
 TARGET_DIR="$REPO_ROOT/build_dir/target-aarch64_cortex-a53_musl/linux-airoha_an7581"
-LINUX_DIR="$TARGET_DIR/linux-7.4-rc4"
+OFFLOAD_HDR_REL="include/linux/soc/airoha/airoha_offload.h"
+LINUX_DIR=""
+if [ -n "${KERNEL_BUILD_DIR:-}" ]; then
+    LINUX_DIR="$KERNEL_BUILD_DIR"
+elif [ -n "${AIROHA_KERNEL_DIR:-}" ]; then
+    LINUX_DIR="$AIROHA_KERNEL_DIR"
+else
+    LINUX_DIR="$(python3 - "$REPO_ROOT" "$OFFLOAD_HDR_REL" <<'PY'
+import pathlib, re, sys
+
+repo_root = pathlib.Path(sys.argv[1])
+hdr_rel = pathlib.Path(sys.argv[2])
+ver_re = re.compile(r"^linux-(\d+)\.(\d+)(?:\.(\d+))?(?:-(rc|pre|alpha|beta)(\d+))?")
+stage_ranks = {"alpha": -3, "beta": -2, "pre": -1, "rc": 0, None: 1}
+
+def key(p: pathlib.Path):
+    m = ver_re.match(p.name)
+    if not m:
+        return (-1, -1, -1, -1, -1, p.name)
+    return (
+        int(m.group(1)),
+        int(m.group(2)),
+        int(m.group(3) or 0),
+        stage_ranks[m.group(4)],
+        int(m.group(5) or 0),
+        p.name,
+    )
+
+cands = [
+    p for p in (repo_root / "build_dir").glob("target-*/linux-airoha_an7581/linux-*")
+    if p.is_dir() and (p / hdr_rel).is_file()
+]
+if cands:
+    cands.sort(key=key)
+    print(cands[-1])
+PY
+)"
+fi
+if [ -z "$LINUX_DIR" ] || [ ! -d "$LINUX_DIR" ] || [ ! -f "$LINUX_DIR/$OFFLOAD_HDR_REL" ]; then
+    echo "ERROR: No Linux kernel directory containing $OFFLOAD_HDR_REL found (checked KERNEL_BUILD_DIR, AIROHA_KERNEL_DIR, and $REPO_ROOT/build_dir/target-*/linux-airoha_an7581/linux-*). Set KERNEL_BUILD_DIR or AIROHA_KERNEL_DIR." >&2
+    exit 1
+fi
+LINUX_PARENT="$(dirname "$LINUX_DIR")"
+if [ -d "$LINUX_PARENT" ] && ls -d "$LINUX_PARENT"/mt76-* >/dev/null 2>&1; then
+    TARGET_DIR="$LINUX_PARENT"
+fi
+echo "[INFO] Using LINUX_DIR=$LINUX_DIR"
 MT76_DIR=""
 for cand in "$TARGET_DIR"/mt76-*; do
     if [ -d "$cand/mt7996" ]; then

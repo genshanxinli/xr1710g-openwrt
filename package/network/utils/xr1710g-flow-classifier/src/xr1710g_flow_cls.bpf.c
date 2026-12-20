@@ -341,57 +341,80 @@ static __attribute__((__noinline__, minsize)) void xr_emit_event(const struct xr
 }
 
 /*
- * Evaluate 8 depth<=3 trees from xr_model_nodes map (bounded loop, zero
- * float, verifier-friendly).  Returns 1 if model is loaded and produced a
- * vote; 0 if xr_model_nodes is all-zero (caller falls back to default rules).
+ * Evaluate 8 depth<=3 trees from xr_model_nodes map via bpf_loop() so the
+ * Linux 7.4 verifier checks one tree callback instead of exploding across an
+ * 8 x 4 nested loop stack (prevents -E2BIG / 1,000,000 insn overrun).
+ * Zero float, zero kernel BTF requirement (BPF_FUNC_loop=181 is compiled in
+ * with CONFIG_BPF_SYSCALL=y), and inlined by verifier bpf_optimize_bpf_loop().
+ * Returns 1 if model is loaded and produced a vote; 0 if xr_model_nodes is
+ * all-zero (caller falls back to default rules).
  */
-static __always_inline int xr_eval_model_map(const __s32 feat[XR_AIQOS_NUM_FEATURES],
+struct xr_tree_eval_ctx {
+	__s32 feat[XR_AIQOS_NUM_FEATURES];
+	__u32 votes[XR_AIQOS_NUM_CLASSES];
+};
+
+static long xr_eval_one_tree_cb(__u32 t, void *ctx)
+{
+	struct xr_tree_eval_ctx *ectx = ctx;
+	__u32 base = (t & (XR_AIQOS_NUM_TREES - 1U)) * XR_AIQOS_NODES_PER_TREE;
+	__u32 cur = 0;
+	__u32 d;
+
+#pragma clang loop unroll(disable)
+	for (d = 0; d < 4; d++) {
+		__u32 idx = base + (cur & 7U);
+		struct xr_tree_node *n =
+			bpf_map_lookup_elem(&xr_model_nodes, &idx);
+		__u8 fidx;
+
+		if (!n)
+			return 0;
+		if (!n->is_leaf && !n->left_idx && !n->right_idx)
+			return 0;
+
+		if (n->is_leaf || d == 3) {
+			__u8 c = n->leaf_class;
+			__u32 w = n->confidence_pm ? n->confidence_pm : 1U;
+
+			if (c >= XR_AIQOS_NUM_CLASSES)
+				c = XR_AIQOS_CLS_DEFAULT;
+			/* Constant-offset vote writes avoid variable-offset
+			 * stack/context taint tracking in the BPF verifier. */
+			switch (c) {
+			case 0: ectx->votes[0] += w; break;
+			case 1: ectx->votes[1] += w; break;
+			case 2: ectx->votes[2] += w; break;
+			case 3: ectx->votes[3] += w; break;
+			case 4: ectx->votes[4] += w; break;
+			default: ectx->votes[5] += w; break;
+			}
+			return 0;
+		}
+
+		fidx = n->feat_idx;
+		if (fidx >= XR_AIQOS_NUM_FEATURES)
+			fidx = 0;
+		if (ectx->feat[fidx & (XR_AIQOS_NUM_FEATURES - 1U)] <= n->threshold)
+			cur = n->left_idx;
+		else
+			cur = n->right_idx;
+	}
+	return 0;
+}
+
+static __always_inline int xr_eval_model_map(struct xr_tree_eval_ctx *ectx,
 					     struct xr_cls_result *res)
 {
-	__u32 votes[XR_AIQOS_NUM_CLASSES] = { 0, 0, 0, 0, 0, 0 };
-	__u32 t, d, best_cls = XR_AIQOS_CLS_DEFAULT, best_score = 0;
+	__u32 t, best_cls = XR_AIQOS_CLS_DEFAULT, best_score = 0;
 
-#pragma clang loop unroll(disable)
-	for (t = 0; t < XR_AIQOS_NUM_TREES; t++) {
-		__u32 cur = 0;
-
-#pragma clang loop unroll(disable)
-		for (d = 0; d < 4; d++) {
-			__u32 idx = t * XR_AIQOS_NODES_PER_TREE + (cur & 7U);
-			struct xr_tree_node *n =
-				bpf_map_lookup_elem(&xr_model_nodes, &idx);
-			__u8 fidx;
-
-			if (!n)
-				break;
-			if (!n->is_leaf && !n->left_idx && !n->right_idx)
-				break;
-
-			if (n->is_leaf || d == 3) {
-				__u8 c = n->leaf_class;
-				__u32 w = n->confidence_pm ? n->confidence_pm : 1U;
-
-				if (c >= XR_AIQOS_NUM_CLASSES)
-					c = XR_AIQOS_CLS_DEFAULT;
-				votes[c] += w;
-				break;
-			}
-
-			fidx = n->feat_idx;
-			if (fidx >= XR_AIQOS_NUM_FEATURES)
-				fidx = 0;
-			if (feat[fidx] <= n->threshold)
-				cur = n->left_idx;
-			else
-				cur = n->right_idx;
-		}
-	}
+	bpf_loop(XR_AIQOS_NUM_TREES, xr_eval_one_tree_cb, ectx, 0);
 
 	/* Tie-breaking aligned with Agent 5 micro_ml.rs: lowest class index wins */
 #pragma clang loop unroll(disable)
 	for (t = 0; t < XR_AIQOS_NUM_CLASSES; t++) {
-		if (votes[t] > best_score) {
-			best_score = votes[t];
+		if (ectx->votes[t] > best_score) {
+			best_score = ectx->votes[t];
 			best_cls = t;
 		}
 	}
@@ -407,15 +430,15 @@ static __attribute__((__noinline__, minsize)) void xr_classify_snapshot(const st
 					    const struct xr_stat_snap *snap,
 					    struct xr_cls_result *res)
 {
-	__s32 feat[XR_AIQOS_NUM_FEATURES];
+	struct xr_tree_eval_ctx ectx = {};
 
-	xr_extract_features(&snap->fin, feat);
+	xr_extract_features(&snap->fin, ectx.feat);
 
-	if (!xr_eval_model_map(feat, res)) {
-		xr_default_rule_classify_raw(feat, bpf_ntohs(key->sport),
+	if (!xr_eval_model_map(&ectx, res)) {
+		xr_default_rule_classify_raw(ectx.feat, bpf_ntohs(key->sport),
 					     bpf_ntohs(key->dport), res);
 	}
-	xr_apply_guardrails(feat, snap->fin.bytes, res);
+	xr_apply_guardrails(ectx.feat, snap->fin.bytes, res);
 }
 
 static __always_inline int xr_rewrite_dscp(struct __sk_buff *skb,
@@ -462,7 +485,7 @@ static __always_inline int xr_rewrite_dscp(struct __sk_buff *skb,
 	return 0;
 }
 
-static __always_inline int xr_build_lan_host_key(const struct xr_aiqos_cfg *cfg,
+static __attribute__((__noinline__, minsize)) int xr_build_lan_host_key(const struct xr_aiqos_cfg *cfg,
 						 const struct xr_flow_key *orig_key,
 						 struct xr_host_key *hkey)
 {

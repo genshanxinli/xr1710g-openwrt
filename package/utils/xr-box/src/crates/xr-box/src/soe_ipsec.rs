@@ -5,7 +5,7 @@
 //! never writes router Flash (state kept in RAM `/var/run/npu-moonshot/soe-ipsec.state`).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::common::{ipv4_to_u32, parse_u32, read_hex_key_file, sysroot_path, valid_ifname};
@@ -71,6 +71,26 @@ fn ppe_ipsec_icv_bits() -> String {
     PPE_IPSEC_ICV_BITS.to_string()
 }
 
+const DEFAULT_STATE_FILE: &str = "/var/run/npu-moonshot/soe-ipsec.state";
+const LEGACY_STATE_FILE: &str = "/var/run/npu-moonshot-soe-ipsec.state";
+
+fn resolve_status_state_path(
+    sysroot: &str,
+    state_file: &str,
+    custom_state_file: bool,
+) -> PathBuf {
+    let st_path = sysroot_path(sysroot, state_file);
+    if st_path.exists() || custom_state_file {
+        return st_path;
+    }
+    let legacy = sysroot_path(sysroot, LEGACY_STATE_FILE);
+    if legacy.exists() {
+        legacy
+    } else {
+        st_path
+    }
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut sysroot = std::env::var("NPU_SYSROOT").unwrap_or_default();
     let mut dev = "wan".to_string();
@@ -79,7 +99,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut spi_out: u32 = 0;
     let mut spi_in: u32 = 0;
     let mut key_file = String::new();
-    let mut state_file = "/var/run/npu-moonshot/soe-ipsec.state".to_string();
+    let mut state_file = DEFAULT_STATE_FILE.to_string();
+    let mut custom_state_file = false;
     let mut dry_run = false;
 
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("status");
@@ -117,6 +138,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--state-file" => {
                 i += 1;
                 state_file = args.get(i).ok_or("--state-file requires path")?.clone();
+                custom_state_file = true;
             }
             "--dry-run" => dry_run = true,
             "-h" | "--help" => {
@@ -287,9 +309,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "status" => {
-            let st_path = sysroot_path(&sysroot, &state_file);
-            let legacy = sysroot_path(&sysroot, "/var/run/npu-moonshot-soe-ipsec.state");
-            let path = if st_path.exists() { st_path } else { legacy };
+            let path = resolve_status_state_path(&sysroot, &state_file, custom_state_file);
             match fs::read_to_string(&path) {
                 Ok(s) => {
                     println!("state_file={}", path.display());
@@ -349,5 +369,41 @@ mod tests {
             assert!(cfg.validate().is_ok(), "{bytes}-byte key must validate");
             assert_eq!(ppe_ipsec_icv_bits(), "128");
         }
+    }
+
+    fn make_temp_sysroot(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xr_box_soe_ipsec_{label}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("var/run/npu-moonshot")).expect("create temp sysroot");
+        dir
+    }
+
+    #[test]
+    fn status_state_path_resolution_all_four_cases() {
+        let root = make_temp_sysroot("status_paths");
+        let root_s = root.to_str().expect("utf8 temp path");
+        let primary = sysroot_path(root_s, DEFAULT_STATE_FILE);
+        let legacy = sysroot_path(root_s, LEGACY_STATE_FILE);
+        let custom_rel = "/var/run/custom-soe.state";
+        let custom = sysroot_path(root_s, custom_rel);
+
+        // 1. Neither primary nor legacy exists (default): reports primary, not legacy.
+        assert_eq!(resolve_status_state_path(root_s, DEFAULT_STATE_FILE, false), primary);
+
+        // 2. Only legacy exists (default): falls back to legacy for back-compat.
+        fs::write(&legacy, "LOCAL=192.0.2.1\n").expect("write legacy");
+        assert_eq!(resolve_status_state_path(root_s, DEFAULT_STATE_FILE, false), legacy);
+
+        // 3. Explicit --state-file absent (even when legacy exists): reports explicit path.
+        assert_eq!(resolve_status_state_path(root_s, custom_rel, true), custom);
+
+        // 4. Primary exists (even when legacy exists): prefers primary.
+        fs::write(&primary, "LOCAL=192.0.2.2\n").expect("write primary");
+        assert_eq!(resolve_status_state_path(root_s, DEFAULT_STATE_FILE, false), primary);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

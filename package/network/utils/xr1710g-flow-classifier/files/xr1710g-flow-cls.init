@@ -35,6 +35,15 @@ detach_one() {
 	tc filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
 }
 
+has_any_pin() {
+	local map
+
+	for map in $PINNED_MAPS; do
+		[ -e "$BPF_PIN_DIR/$map" ] && return 0
+	done
+	return 1
+}
+
 cleanup_pins() {
 	local map pin
 
@@ -129,7 +138,7 @@ find_classifier_section() {
 }
 
 start_service() {
-	local enabled
+	local enabled had_pins
 
 	CLS_SEC=""
 	config_load xr1710g-flow-cls
@@ -165,6 +174,9 @@ start_service() {
 	# live map inodes across a restart/reload.
 	detach_state
 
+	had_pins=0
+	has_any_pin && had_pins=1
+
 	XR_RC=0
 	XR_ATTACHED=0
 	: > "$STATE_TMP"
@@ -174,7 +186,11 @@ start_service() {
 	if [ "$XR_ATTACHED" -eq 0 ]; then
 		logger -t xr1710g-flow-cls "error: 0 netdevs attached; check configured device list in /etc/config/xr1710g-flow-cls"
 		rm -f "$STATE_FILE"
-		cleanup_pins
+		if [ "$had_pins" -eq 0 ]; then
+			cleanup_pins
+		else
+			logger -t xr1710g-flow-cls "preserving existing pinned maps after attach failure"
+		fi
 		return 1
 	fi
 

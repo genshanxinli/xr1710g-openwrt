@@ -77,6 +77,7 @@ TEMP_FLOW_PIDS=""
 TEMP_LOCAL_DIR=""
 AIQOS_STOPPED=0
 ECN_BIDIR_NFT_ACTIVE=0
+ECN_BIDIR_ECHO_PID=""
 
 # Host-side LAN probe namespace (so probe flows really transit the DUT's
 # forwarding/PPE path instead of terminating on the host's own gateway).
@@ -84,6 +85,7 @@ PROBE_NS="${XR_HIL_PROBE_NS:-xr1710g_hil_probe}"
 PROBE_LAN_IF="${XR_HIL_PROBE_LAN_IF:-enp44s0}"
 PROBE_NS_ACTIVE=0
 PROBE_MV=""
+PROBE_LINK_KIND=""
 PROBE_CLIENT_IP=""
 PROBE_RWAN=""
 PROBE_IPERF_PID=""
@@ -166,6 +168,10 @@ is_ipv4() {
 	printf '%s' "${1:-}" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 }
 
+esc_re() {
+	printf '%s' "${1:-}" | sed 's/\./\\./g'
+}
+
 # IPv4 default gateway of the router WAN (used to generate genuinely WAN-bound probes).
 wan_gateway() {
 	rsh_exec 'ip -4 route show default dev wan 2>/dev/null | awk "{for(i=1;i<=NF;i++) if(\$i==\"via\"){print \$(i+1); exit}}"' 2>/dev/null || true
@@ -191,20 +197,29 @@ probe_ns_setup() {
 	[ "$PROBE_CLIENT_IP" != "$gw_ip" ] || return 1
 	[ -d "/sys/class/net/$PROBE_LAN_IF" ] || return 1
 	sudo -n ip netns del "$PROBE_NS" 2>/dev/null || true
-	PROBE_MV="xrhilmv$$"
+	PROBE_MV="xrhil$$"
 	sudo -n ip link del "$PROBE_MV" 2>/dev/null || true
 	sudo -n ip netns add "$PROBE_NS" 2>/dev/null || return 1
 	# Mark active immediately so any later failure still tears the netns down.
 	PROBE_NS_ACTIVE=1
-	sudo -n ip link add "$PROBE_MV" link "$PROBE_LAN_IF" type macvlan mode bridge 2>/dev/null || {
-		probe_ns_teardown
-		return 1
-	}
+	# Prefer ipvlan mode l2: shares the parent NIC's native MAC so no promiscuous
+	# mode is needed (avoids yt6801 RX filter drops and extra power/CPU overhead).
+	if sudo -n ip link add "$PROBE_MV" link "$PROBE_LAN_IF" type ipvlan mode l2 2>/dev/null; then
+		PROBE_LINK_KIND="ipvlan"
+	else
+		info "probe_ns_setup: ipvlan mode l2 unavailable on $PROBE_LAN_IF; falling back to macvlan mode bridge (NICs without macvlan RX filter programming may drop frames)"
+		sudo -n ip link add "$PROBE_MV" link "$PROBE_LAN_IF" type macvlan mode bridge 2>/dev/null || {
+			probe_ns_teardown
+			return 1
+		}
+		PROBE_LINK_KIND="macvlan"
+	fi
 	sudo -n ip link set "$PROBE_MV" netns "$PROBE_NS" 2>/dev/null || { probe_ns_teardown; return 1; }
 	sudo -n ip netns exec "$PROBE_NS" ip link set lo up 2>/dev/null || true
 	sudo -n ip netns exec "$PROBE_NS" ip link set "$PROBE_MV" up 2>/dev/null || true
 	sudo -n ip netns exec "$PROBE_NS" ip addr add "$PROBE_CLIENT_IP/24" dev "$PROBE_MV" 2>/dev/null || { probe_ns_teardown; return 1; }
 	sudo -n ip netns exec "$PROBE_NS" ip route add default via "$gw_ip" dev "$PROBE_MV" 2>/dev/null || { probe_ns_teardown; return 1; }
+	info "probe_ns_setup: ready ($PROBE_NS via $PROBE_LINK_KIND, ${PROBE_CLIENT_IP}/24 on $PROBE_LAN_IF)"
 	return 0
 }
 
@@ -212,6 +227,23 @@ probe_ns_teardown() {
 	[ "$PROBE_NS_ACTIVE" -eq 1 ] || return 0
 	sudo -n ip netns del "$PROBE_NS" 2>/dev/null || true
 	PROBE_NS_ACTIVE=0
+	PROBE_LINK_KIND=""
+}
+
+# Cleanup helper for temporary --ecn-bidir UDP echo server and DUT nft rules.
+ecn_bidir_cleanup() {
+	if [ -n "${ECN_BIDIR_ECHO_PID:-}" ]; then
+		sudo -n kill "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
+		wait "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
+		ECN_BIDIR_ECHO_PID=""
+	fi
+	if [ "$PROBE_NS_ACTIVE" -eq 1 ] && [ -n "${PROBE_CLIENT_IP:-}" ]; then
+		sudo -n pkill -f "xr1710g-ecn-echo ${PROBE_CLIENT_IP}:9998" 2>/dev/null || true
+	fi
+	if [ "$ECN_BIDIR_NFT_ACTIVE" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+		rsh_exec 'nft delete table ip xr_hil_ecn_nat 2>/dev/null || true; for h in $(nft -a list chain inet fw4 forward 2>/dev/null | awk "/xr_hil_ecn_bidir/ && \$(NF-1)==\"handle\" && \$NF ~ /^[0-9]+\$/ {print \$NF}"); do nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true; done' >/dev/null 2>&1 || true
+		ECN_BIDIR_NFT_ACTIVE=0
+	fi
 }
 
 # Host-side UDP burst (requires python3). Optional TOS value is set as-is so ECN CE
@@ -544,9 +576,7 @@ cleanup() {
 	if [ "$TEMP_QDISC_APPLIED" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
 		rsh_exec 'tc qdisc replace dev wan root handle 8001: mq 2>/dev/null || true; /etc/init.d/xr-net-tuning reload 2>/dev/null || true' >/dev/null 2>&1 || true
 	fi
-	if [ "$ECN_BIDIR_NFT_ACTIVE" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
-		rsh_exec 'nft delete table ip xr_hil_ecn_nat 2>/dev/null || true; for h in $(nft -a list chain inet fw4 forward 2>/dev/null | awk "/xr_hil_ecn_bidir/{print \$NF}"); do nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true; done' >/dev/null 2>&1 || true
-	fi
+	ecn_bidir_cleanup 2>/dev/null || true
 	if [ -n "$TEMP_LOCAL_DIR" ]; then
 		rm -rf "$TEMP_LOCAL_DIR" 2>/dev/null || true
 	fi
@@ -642,8 +672,12 @@ run_tier_active() {
 	echo "== Tier: ACTIVE (5 min Loaded Acceptance & Silicon Pre-Validation) =="
 	if [ "$DRY_RUN" -eq 1 ]; then
 		pass "active[1/7]: 992-60 live PPE flow reweight_ok >= 1 with zero flow tear (mock)"
-		pass "active[2/7]: IB2_DSCP wire ECN CE(11) preservation probe (mock)"
-		pass "active[3/7]: SOE RX10 real IPsec encrypt/decrypt self-check (mock)"
+		if [ "$ECN_BIDIR" -eq 1 ]; then
+			pass "active[2/7]: IB2_DSCP wire ECN CE(11) true bidir UDP echo + dual-direction PPE BND probe (ipvlan mode l2, mock)"
+		else
+			pass "active[2/7]: IB2_DSCP wire ECN CE(11) preservation probe (ipvlan mode l2, mock)"
+		fi
+		pass "active[3/7]: SOE RX10 real IPsec encrypt/decrypt self-check + RCU grace esp-hw-offload restore (mock)"
 		pass "active[4/7]: QDMA1 WAN LRO 8-ring (rings 23..30, no ring 31 blackhole) check (mock)"
 		pass "active[5/7]: 10G HTB ceil borrowing & 64 KiB token bucket verification (mock)"
 		if [ "$REQUIRE_STA" -eq 1 ]; then
@@ -760,57 +794,167 @@ open(out, "w").write("total=%d ce_ok=%d sample=%s\n" % (len(tos_list), sum(1 for
 				elif [ "$bad_ecn" -gt 0 ]; then
 					fail "active[2/7]: ECN CE bits stripped on $bad_ecn/$tos_count forwarded WAN packets (PPE IB2_DSCP rewrite regression): $(cat "$cap")"
 				elif [ "$ECN_BIDIR" -eq 1 ]; then
-					# Optional reverse-direction (WAN->LAN) ECN CE preservation check
-					# for Round 3 996-07 hw_dscp_valid decoupling: install temporary DNAT
-					# + forward accept on DUT so host->DUT_WAN traffic genuinely transits
-					# DUT WAN->DNAT->ip_forward/PPE->br-lan->PROBE_MV (never fake local echo).
-					local rev_cap rev_total rev_ce rev_bad rev_pid rev_rwan send_py
+					# True bidirectional ECN CE preservation check for 996-07
+					# hw_dscp_valid: install temporary RAM-only DNAT + forward
+					# accept on DUT, run a lightweight UDP echo server inside
+					# PROBE_NS (IP_TOS=0xbb), and send/recv on host wlan0
+					# (IP_TOS=0x6b) so conntrack reaches ESTABLISHED and PPE
+					# creates hardware BND entries in BOTH directions.
+					local rev_cap rep_cap echo_stats cli_stats ppe_entries
+					local rev_total rev_ce rev_bad rep_total rep_ce rep_bad
+					local rev_pid rep_pid rev_rwan echo_py bidir_send_py
+					local cli_sent cli_recvd cli_sport echo_replied
+					local ppe_w2l_bnd ppe_l2w_bnd ppe_unb_hits
 					rev_cap="$TEMP_LOCAL_DIR/ecn-rev-capture.txt"
-					rev_rwan="$(rsh_exec "ip -4 -o addr show dev wan 2>/dev/null | awk '{split(\$4,a,\"/\"); print a[1]; exit}'" 2>/dev/null || true)"
+					rep_cap="$TEMP_LOCAL_DIR/ecn-reply-capture.txt"
+					echo_stats="$TEMP_LOCAL_DIR/ecn-echo-stats.txt"
+					cli_stats="$TEMP_LOCAL_DIR/ecn-client-stats.txt"
+					rev_rwan="$(rsh_exec "ip -4 -o addr show dev wan 2>/dev/null | awk '{split(\$4,a,\"/\"); print a[1]; exit}'" 2>/dev/null | tr -d '[:space:]' || true)"
 					if ! is_ipv4 "${rev_rwan:-}"; then
-						incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but DUT wan has no IPv4 address for reverse WAN->LAN DNAT (--ecn-bidir)"
+						incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but DUT wan has no IPv4 address for bidirectional WAN<->LAN echo (--ecn-bidir)"
 					else
 						ECN_BIDIR_NFT_ACTIVE=1
 						if ! rsh_exec "nft delete table ip xr_hil_ecn_nat 2>/dev/null || true; nft add table ip xr_hil_ecn_nat && nft 'add chain ip xr_hil_ecn_nat prerouting { type nat hook prerouting priority dstnat; policy accept; }' && nft add rule ip xr_hil_ecn_nat prerouting iifname wan udp dport 9998 dnat to ${PROBE_CLIENT_IP}:9998 && nft insert rule inet fw4 forward iifname wan ip daddr ${PROBE_CLIENT_IP} udp dport 9998 accept comment '\"xr_hil_ecn_bidir\"'" >/dev/null 2>&1; then
-							rsh_exec 'nft delete table ip xr_hil_ecn_nat 2>/dev/null || true; for h in $(nft -a list chain inet fw4 forward 2>/dev/null | awk "/xr_hil_ecn_bidir/{print \$NF}"); do nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true; done' >/dev/null 2>&1 || true
-							ECN_BIDIR_NFT_ACTIVE=0
+							ecn_bidir_cleanup
 							incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but failed to install temporary WAN->LAN DNAT rule on DUT (--ecn-bidir)"
 						else
-							send_py='
-import socket, sys, time
-src_ip, dst_ip, port, dur = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+							echo_py='
+import signal, socket, sys, time
+tag, bind_ip, port, tos_s, dur, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], float(sys.argv[5]), sys.argv[6]
+stop = False
+def _stop(_sig, _frm):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x03)
-s.bind((src_ip, 0))
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, int(tos_s, 0))
+s.bind((bind_ip, port))
+s.settimeout(0.25)
 t0 = time.time()
-payload = b"xr1710g-ecn-bidir-probe"
-while time.time() - t0 < dur:
+replied = 0
+try:
+    while not stop and time.time() - t0 < dur:
+        try:
+            data, addr = s.recvfrom(2048)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            s.sendto(data, addr)
+            replied += 1
+        except OSError:
+            pass
+finally:
     try:
-        s.sendto(payload, (dst_ip, port))
+        with open(out, "w") as fh:
+            fh.write(f"replied={replied}\n")
     except OSError:
         pass
-    time.sleep(0.05)
+    try:
+        s.close()
+    except OSError:
+        pass
 '
+							bidir_send_py='
+import socket, sys, time
+src_ip, pref_sport, dst_ip, dst_port, tos_s, dur, out = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5], float(sys.argv[6]), sys.argv[7]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, int(tos_s, 0))
+try:
+    s.bind((src_ip, pref_sport))
+except OSError:
+    s.bind((src_ip, 0))
+sport = s.getsockname()[1]
+s.setblocking(False)
+t0 = time.time()
+payload = b"xr1710g-ecn-bidir-probe"
+sent = 0
+recvd = 0
+while time.time() - t0 < dur:
+    try:
+        s.sendto(payload, (dst_ip, dst_port))
+        sent += 1
+    except OSError:
+        pass
+    while True:
+        try:
+            s.recvfrom(2048)
+            recvd += 1
+        except (BlockingIOError, InterruptedError):
+            break
+        except OSError:
+            break
+    time.sleep(0.007)
+t_drain = time.time() + 0.3
+while time.time() < t_drain:
+    try:
+        s.recvfrom(2048)
+        recvd += 1
+    except (BlockingIOError, InterruptedError):
+        time.sleep(0.01)
+    except OSError:
+        break
+open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
+'
+							sudo -n ip netns exec "$PROBE_NS" python3 -c "$echo_py" "xr1710g-ecn-echo ${PROBE_CLIENT_IP}:9998" "$PROBE_CLIENT_IP" 9998 0xbb 6 "$echo_stats" &
+							ECN_BIDIR_ECHO_PID=$!
+							TEMP_FLOW_PIDS="$TEMP_FLOW_PIDS $ECN_BIDIR_ECHO_PID"
 							sudo -n ip netns exec "$PROBE_NS" python3 -c "$cap_py" "$PROBE_MV" "$PROBE_CLIENT_IP" 9998 "$rev_cap" 5 &
 							rev_pid=$!
 							TEMP_FLOW_PIDS="$TEMP_FLOW_PIDS $rev_pid"
+							sudo -n python3 -c "$cap_py" "$HOST_DEFAULT_DEV" "$host_wan_ip" -9998 "$rep_cap" 5 &
+							rep_pid=$!
+							TEMP_FLOW_PIDS="$TEMP_FLOW_PIDS $rep_pid"
 							sleep 0.4
-							python3 -c "$send_py" "$host_wan_ip" "$rev_rwan" 9998 3
+							python3 -c "$bidir_send_py" "$host_wan_ip" 44444 "$rev_rwan" 9998 0x6b 3 "$cli_stats"
+							# Snapshot PPE hardware table while both directions are still bound.
+							ppe_entries="$(rsh_exec 'cat /sys/kernel/debug/ppe/entries 2>/dev/null || true' 2>/dev/null || true)"
 							wait "$rev_pid" 2>/dev/null || true
-							rsh_exec 'nft delete table ip xr_hil_ecn_nat 2>/dev/null || true; for h in $(nft -a list chain inet fw4 forward 2>/dev/null | awk "/xr_hil_ecn_bidir/{print \$NF}"); do nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true; done' >/dev/null 2>&1 || true
-							ECN_BIDIR_NFT_ACTIVE=0
-							if [ ! -s "$rev_cap" ]; then
-								incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but reverse WAN->LAN DNAT capture empty (--ecn-bidir)"
+							wait "$rep_pid" 2>/dev/null || true
+							ecn_bidir_cleanup
+							cli_sent="$([ -s "$cli_stats" ] && sed -n 's/.*sent=\([0-9]*\).*/\1/p' "$cli_stats" 2>/dev/null | head -1 || true)"
+							cli_recvd="$([ -s "$cli_stats" ] && sed -n 's/.*recvd=\([0-9]*\).*/\1/p' "$cli_stats" 2>/dev/null | head -1 || true)"
+							cli_sport="$([ -s "$cli_stats" ] && sed -n 's/.*sport=\([0-9]*\).*/\1/p' "$cli_stats" 2>/dev/null | head -1 || true)"
+							echo_replied="$([ -s "$echo_stats" ] && sed -n 's/.*replied=\([0-9]*\).*/\1/p' "$echo_stats" 2>/dev/null | head -1 || true)"
+							if [ ! -s "$rev_cap" ] || [ ! -s "$rep_cap" ]; then
+								incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but bidirectional capture empty (rev_file=$([ -s "$rev_cap" ] && echo ok || echo empty), rep_file=$([ -s "$rep_cap" ] && echo ok || echo empty), echo_replied=${echo_replied:-0}, cli_recvd=${cli_recvd:-0}; --ecn-bidir)"
 							else
 								rev_total="$(sed -n 's/.*total=\([0-9]*\).*/\1/p' "$rev_cap" | head -1)"
 								rev_ce="$(sed -n 's/.*ce_ok=\([0-9]*\).*/\1/p' "$rev_cap" | head -1)"
 								rev_bad=$(( ${rev_total:-0} - ${rev_ce:-0} ))
+								rep_total="$(sed -n 's/.*total=\([0-9]*\).*/\1/p' "$rep_cap" | head -1)"
+								rep_ce="$(sed -n 's/.*ce_ok=\([0-9]*\).*/\1/p' "$rep_cap" | head -1)"
+								rep_bad=$(( ${rep_total:-0} - ${rep_ce:-0} ))
+								ppe_w2l_bnd=0
+								ppe_l2w_bnd=0
+								ppe_unb_hits=0
+								if [ -n "$ppe_entries" ] && [ -n "${cli_sport:-}" ]; then
+									local re_host_ip re_rwan_ip re_probe_ip
+									re_host_ip="$(esc_re "$host_wan_ip")"
+									re_rwan_ip="$(esc_re "$rev_rwan")"
+									re_probe_ip="$(esc_re "$PROBE_CLIENT_IP")"
+									ppe_w2l_bnd="$(printf '%s\n' "$ppe_entries" | grep -cE " BND .* (orig=${re_host_ip}:${cli_sport}->${re_rwan_ip}:9998|new=${re_host_ip}:${cli_sport}->${re_probe_ip}:9998)" 2>/dev/null || true)"
+									ppe_l2w_bnd="$(printf '%s\n' "$ppe_entries" | grep -cE " BND .* (orig=${re_probe_ip}:9998->${re_host_ip}:${cli_sport}|new=${re_rwan_ip}:9998->${re_host_ip}:${cli_sport})" 2>/dev/null || true)"
+									ppe_unb_hits="$(printf '%s\n' "$ppe_entries" | grep -cE " UNB .*(orig=|new=|->)(${re_host_ip}:${cli_sport}|${re_probe_ip}:9998|${re_rwan_ip}:9998)" 2>/dev/null || true)"
+								fi
 								if [ "${rev_total:-0}" -lt 5 ]; then
-									incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but reverse WAN->LAN DNAT sample too small (total=${rev_total:-0})"
+									incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but reverse WAN->LAN echo sample too small (total=${rev_total:-0})"
 								elif [ "$rev_bad" -gt 0 ]; then
 									fail "active[2/7]: reverse WAN->LAN ECN CE stripped on $rev_bad/$rev_total packets (996-07 hw_dscp_valid regression): $(cat "$rev_cap")"
+								elif [ "${rep_total:-0}" -lt 5 ] || [ "${cli_recvd:-0}" -lt 5 ]; then
+									incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) and WAN->LAN OK ($rev_ce/$rev_total), but LAN->WAN echo reply sample too small (rep_total=${rep_total:-0}, cli_recvd=${cli_recvd:-0}, echo_replied=${echo_replied:-0})"
+								elif [ "$rep_bad" -gt 0 ]; then
+									fail "active[2/7]: LAN->WAN echo reply ECN CE stripped on $rep_bad/$rep_total packets: $(cat "$rep_cap")"
+								elif [ -z "$ppe_entries" ]; then
+									incomplete "active[2/7]: bidirectional ECN CE preserved (fwd $ce_ok/$tos_count, rev $rev_ce/$rev_total, reply $rep_ce/$rep_total) but /sys/kernel/debug/ppe/entries unreadable; cannot prove PPE hardware BND (--ecn-bidir)"
+								elif [ "${ppe_w2l_bnd:-0}" -lt 1 ] || [ "${ppe_l2w_bnd:-0}" -lt 1 ]; then
+									incomplete "active[2/7]: bidirectional ECN CE packets OK (rev $rev_ce/$rev_total, reply $rep_ce/$rep_total) but PPE hardware BND missing (wan2lan_bnd=${ppe_w2l_bnd:-0}, lan2wan_bnd=${ppe_l2w_bnd:-0}, unb_hits=${ppe_unb_hits:-0}); flow stayed on slow path — refusing false PASS (--ecn-bidir)"
 								else
-									pass "active[2/7]: bidirectional ECN CE preserved via real WAN->LAN DNAT (fwd $ce_ok/$tos_count, rev $rev_ce/$rev_total)"
+									pass "active[2/7]: true bidirectional ECN CE preserved with dual-direction PPE BND (fwd $ce_ok/$tos_count, wan2lan $rev_ce/$rev_total, lan2wan $rep_ce/$rep_total, cli ${cli_recvd}/${cli_sent:-0}, bnd w2l=${ppe_w2l_bnd} l2w=${ppe_l2w_bnd})"
 								fi
 							fi
 						fi
@@ -837,6 +981,8 @@ while time.time() - t0 < dur:
 	elif ! rsh_exec 'command -v xr-box >/dev/null 2>&1 && [ -d /sys/class/net/wan ]' >/dev/null 2>&1; then
 		incomplete "active[3/7]: router xr-box or wan netdev missing; SOE RX10 unmeasured"
 	else
+		local esp_orig_state esp_restore_res
+		esp_orig_state="$(rsh_exec 'ethtool -k wan 2>/dev/null | sed -n "s/^[[:space:]]*esp-hw-offload:[[:space:]]*\([a-z]*\).*/\1/p" | head -n1' 2>/dev/null | tr -d '[:space:]' || true)"
 		soe_key="0x$(python3 -c 'import secrets; print(secrets.token_hex(20))')"
 		rsh_exec "printf '%s\n' '$soe_key' > /tmp/soe.key; xr-box soe-ipsec rollback >/dev/null 2>&1 || true; ethtool -K wan esp-hw-offload on >/dev/null 2>&1 || true; xr-box soe-ipsec install --dev wan --local $rwan --remote $hip --spi-out $spi_out --spi-in $spi_in --key-file /tmp/soe.key" >/dev/null 2>&1 || true
 		sudo -n ip xfrm state add src "$hip" dst "$rwan" proto esp spi "$spi_in" mode tunnel aead 'rfc4106(gcm(aes))' "$soe_key" 128 2>/dev/null || true
@@ -864,7 +1010,48 @@ while time.time() - t0 < dur:
 				incomplete "active[3/7]: offloaded inbound SA counter did not advance during encrypted traffic (before=${in_before}, after=${in_after}); RX10 not exercised"
 			fi
 		fi
-		rsh_exec 'xr-box soe-ipsec rollback >/dev/null 2>&1 || true; rm -f /tmp/soe.key; ethtool -K wan esp-hw-offload off >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
+		rsh_exec 'xr-box soe-ipsec rollback >/dev/null 2>&1 || true; rm -f /tmp/soe.key' >/dev/null 2>&1 || true
+		# Only restore esp-hw-offload to off if it was originally off.
+		# After rollback, airoha_soe decrements soe_xfrm_state_count in an async
+		# RCU callback (xdo_dev_state_free). Run the fractional sleep grace wait
+		# and retry loop on the host side because OpenWrt BusyBox defaults to
+		# BUSYBOX_DEFAULT_FLOAT_DURATION=n (no fractional sleep). Use POSIX sed
+		# instead of grep -m1 on the router.
+		if [ "$esp_orig_state" = "off" ]; then
+			local esp_try esp_line esp_restored=0
+			sleep 0.25
+			esp_line=""
+			for esp_try in 1 2 3 4 5 6 7 8 9 10; do
+				esp_line="$(rsh_exec '
+					line="$(ethtool -k wan 2>/dev/null | sed -n "/^[[:space:]]*esp-hw-offload:/{p;q;}")"
+					case "$line" in
+						*"esp-hw-offload: off"*)
+							printf "%s\n" "$line"
+							exit 0
+							;;
+						*"on [requested off]"*)
+							ethtool -K wan esp-hw-offload on >/dev/null 2>&1 || true
+							ethtool -K wan esp-hw-offload off >/dev/null 2>&1 || true
+							;;
+						*)
+							ethtool -K wan esp-hw-offload off >/dev/null 2>&1 || true
+							;;
+					esac
+					ethtool -k wan 2>/dev/null | sed -n "/^[[:space:]]*esp-hw-offload:/{p;q;}"
+				' 2>/dev/null | tr -d '\r' | tail -n1 || true)"
+				case "$esp_line" in
+					*"esp-hw-offload: off"*)
+						esp_restored=1
+						break
+						;;
+				esac
+				[ "$esp_try" -lt 10 ] && sleep 0.2
+			done
+			esp_restore_res="$([ "$esp_restored" -eq 1 ] && echo "RESTORED_OFF" || echo "STILL:${esp_line:-unknown}")"
+			if [ "$esp_restore_res" != "RESTORED_OFF" ]; then
+				info "active[3/7]: esp-hw-offload restore warning (${esp_restore_res:-unknown})"
+			fi
+		fi
 		rsh_exec "while hs=\$(nft -a list chain inet fw4 input 2>/dev/null | sed -n 's/.*ip saddr $hip ip protocol \(esp\|icmp\) accept.*# handle \([0-9][0-9]*\).*/\2/p'); do for h in \$hs; do nft delete rule inet fw4 input handle \"\$h\" 2>/dev/null || break; done; [ -z \"\$hs\" ] && break; done" >/dev/null 2>&1 || true
 		sudo -n ip xfrm policy delete src "$rwan/32" dst "$hip/32" dir in 2>/dev/null || true
 		sudo -n ip xfrm policy delete src "$hip/32" dst "$rwan/32" dir out 2>/dev/null || true
