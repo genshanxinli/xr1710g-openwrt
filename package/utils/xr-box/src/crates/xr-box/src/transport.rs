@@ -318,7 +318,9 @@ impl MockTransport {
         mibs.insert(19, 0x0000_0000);
         mibs.insert(20, 0x0000_0008);
         mibs.insert(22, 0x0000_0000);
-        mibs.insert(24, 0x0000_03E8);
+        // MIB24 = NPU_MIB_TUN_CAP (tunnel capability word, NOT a queue depth).
+        // Real AN7581 firmware publishes 0xE401_FF10 (3,825,336,080).
+        mibs.insert(24, 0xE401_FF10);
         mibs.insert(25, 0x0000_0000);
         mibs.insert(26, 0x0000_0000);
         mibs.insert(27, 0x0000_0001);

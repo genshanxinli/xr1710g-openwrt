@@ -59,8 +59,12 @@ pub struct AiQosConfig {
     pub tree_conf_path: PathBuf,
     pub status_path: PathBuf,
     pub fe_stats_path: PathBuf,
+    pub npu_telemetry_path: PathBuf,
+    pub mt76_token_info_path: PathBuf,
     pub bulker_bytes_per_sec: u64,
-    pub wifi_congestion_mib24_thresh: u32,
+    pub wifi_cdm4_oq_thresh: u64,
+    pub wifi_token_inflight_thresh: u64,
+    pub fe_drop_delta_thresh: u64,
 }
 
 impl Default for AiQosConfig {
@@ -77,8 +81,12 @@ impl Default for AiQosConfig {
             tree_conf_path: PathBuf::from(DEFAULT_TREE_CONF_PATH),
             status_path: PathBuf::from(STATUS_JSON_PATH),
             fe_stats_path: PathBuf::from("/sys/kernel/debug/fe/stats"),
+            npu_telemetry_path: PathBuf::from("/sys/kernel/debug/airoha_npu/telemetry"),
+            mt76_token_info_path: PathBuf::from("/sys/kernel/debug/ieee80211/phy0/mt76/token_info"),
             bulker_bytes_per_sec: 12_500_000, // 100 Mbps sustained bulk per LAN host
-            wifi_congestion_mib24_thresh: 500,
+            wifi_cdm4_oq_thresh: 64,
+            wifi_token_inflight_thresh: 1024,
+            fe_drop_delta_thresh: 100,
         }
     }
 }
@@ -188,7 +196,11 @@ pub struct AiQosController {
     pub ppe_reweights: u64,
     pub ppe_migrations: u64,
     pub qdma_updates: u64,
-    pub last_fe_drops: u64,
+    pub last_fe_drops: Option<u64>,
+    pub last_cdm4_drops: Option<u64>,
+    /// Per-slot baselines for NPU telemetry `rro_drop[2]` (tx_ring_full),
+    /// `rro_drop[9]` (txdone_fwd_drops), and `rro_drop[12]` (host_out_full).
+    pub last_npu_drop_slots: [Option<u64>; 3],
     pub last_status_write_tick: u64,
     model_uploaded: bool,
     htb_ready: bool,
@@ -355,6 +367,124 @@ fn detect_lan_subnet(lan_conf_path: &str, network_uci_path: &str) -> LanSubnetCf
     parsed
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct FeStatsSample {
+    fe_drops: u64,
+    fe_drops_opt: Option<u64>,
+    cdm4_oq: u64,
+    cdm4_drops: Option<u64>,
+}
+
+/// Update an optional baseline counter and return its non-negative delta.
+/// Returns 0 on the first observation (baseline capture), when `cur` is `None`
+/// (missing/unavailable debugfs), or when a counter resets to a smaller value.
+fn baseline_delta_opt(prev: &mut Option<u64>, cur: Option<u64>) -> u64 {
+    match cur {
+        Some(c) => {
+            let delta = prev.map_or(0, |p| c.saturating_sub(p));
+            *prev = Some(c);
+            delta
+        }
+        None => 0,
+    }
+}
+
+/// Parse `/sys/kernel/debug/fe/stats` in a single pass.
+/// Extracts `pse_port ... cdm4 ... oq=<OQ> ... drops=<D>` (AN7581 PSE port
+/// feeding Wi-Fi/NPU) and preserves total `fe_drops` for `status.json`.
+fn parse_fe_stats(text: &str) -> FeStatsSample {
+    let mut drops = 0u64;
+    let mut cdm4_oq = 0u64;
+    let mut cdm4_drops: Option<u64> = None;
+
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first() == Some(&"pse_port") && tokens.contains(&"cdm4") {
+            for tok in &tokens {
+                if let Some(v) = tok.strip_prefix("oq=") {
+                    if let Ok(n) = v.parse::<u64>() {
+                        cdm4_oq = n;
+                    }
+                } else if let Some(v) = tok.strip_prefix("drops=") {
+                    if let Ok(n) = v.parse::<u64>() {
+                        cdm4_drops = Some(n);
+                    }
+                }
+            }
+        }
+
+        // Preserve existing total `fe_drops` semantics: prefer explicit `rx_drops=N`
+        // per gdm line; otherwise fall back to the last numeric token on lines that
+        // contain the literal word "drop".
+        let mut picked = None;
+        for tok in &tokens {
+            if let Some(v) = tok.strip_prefix("rx_drops=") {
+                if let Ok(n) = v.parse::<u64>() {
+                    picked = Some(n);
+                    break;
+                }
+            }
+        }
+        if picked.is_none() && line.to_ascii_lowercase().contains("drop") {
+            picked = line
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .last()
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+        if let Some(n) = picked {
+            drops = drops.saturating_add(n);
+        }
+    }
+
+    FeStatsSample {
+        fe_drops: drops,
+        fe_drops_opt: Some(drops),
+        cdm4_oq,
+        cdm4_drops,
+    }
+}
+
+/// Parse `/sys/kernel/debug/airoha_npu/telemetry` for real Wi-Fi TX/TXDONE
+/// backpressure drop counters (`rro_drop[2]` = tx_ring_full, `rro_drop[9]` =
+/// txdone_fwd_drops, `rro_drop[12]` = host_out_full).
+fn parse_npu_telemetry_drops(text: &str) -> [Option<u64>; 3] {
+    let mut out = [None; 3];
+    for line in text.lines() {
+        let t = line.trim();
+        let (slot, rest) = if let Some(r) = t.strip_prefix("rro_drop[2]:") {
+            (0, r)
+        } else if let Some(r) = t.strip_prefix("rro_drop[9]:") {
+            (1, r)
+        } else if let Some(r) = t.strip_prefix("rro_drop[12]:") {
+            (2, r)
+        } else {
+            continue;
+        };
+        if let Some(tok) = rest.split_whitespace().next() {
+            if let Ok(n) = tok.parse::<u64>() {
+                out[slot] = Some(n);
+            }
+        }
+    }
+    out
+}
+
+/// Parse `/sys/kernel/debug/ieee80211/phy0/mt76/token_info` for in-flight SW
+/// token count (`token_count: <N> / <POOL>`).
+fn parse_mt76_token_count(text: &str) -> u64 {
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("token_count:") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(n) = tok.parse::<u64>() {
+                    return n;
+                }
+            }
+        }
+    }
+    0
+}
+
 impl AiQosController {
     pub fn new(cfg: AiQosConfig) -> Result<Self, String> {
         let nodes = load_or_builtin_forest(&cfg.tree_conf_path)?;
@@ -399,7 +529,9 @@ impl AiQosController {
             ppe_reweights: 0,
             ppe_migrations: 0,
             qdma_updates: 0,
-            last_fe_drops: 0,
+            last_fe_drops: None,
+            last_cdm4_drops: None,
+            last_npu_drop_slots: [None; 3],
             last_status_write_tick: 0,
             model_uploaded: false,
             htb_ready: false,
@@ -421,39 +553,25 @@ impl AiQosController {
         self.used_chans.remove(&ch);
     }
 
-    fn read_fe_drops(&self) -> u64 {
+    fn read_fe_stats(&self) -> FeStatsSample {
         let Ok(text) = fs::read_to_string(&self.cfg.fe_stats_path) else {
+            return FeStatsSample::default();
+        };
+        parse_fe_stats(&text)
+    }
+
+    fn read_npu_telemetry_drops(&self) -> [Option<u64>; 3] {
+        let Ok(text) = fs::read_to_string(&self.cfg.npu_telemetry_path) else {
+            return [None; 3];
+        };
+        parse_npu_telemetry_drops(&text)
+    }
+
+    fn read_mt76_token_count(&self) -> u64 {
+        let Ok(text) = fs::read_to_string(&self.cfg.mt76_token_info_path) else {
             return 0;
         };
-        let mut drops = 0u64;
-        // Legacy fast path: explicit `rx_drops=N` token per gdm line.
-        // Only fall back to the last numeric token on lines that contain the
-        // literal word "drop" without an explicit `rx_drops=`.
-        for line in text.lines() {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            let mut picked = None;
-            for tok in &tokens {
-                if let Some(v) = tok.strip_prefix("rx_drops=") {
-                    if let Ok(n) = v.parse::<u64>() {
-                        picked = Some(n);
-                        break;
-                    }
-                }
-            }
-            if picked.is_none()
-                && line.to_ascii_lowercase().contains("drop")
-            {
-                picked = line
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|s| !s.is_empty())
-                    .last()
-                    .and_then(|s| s.parse::<u64>().ok());
-            }
-            if let Some(n) = picked {
-                drops = drops.saturating_add(n);
-            }
-        }
-        drops
+        parse_mt76_token_count(&text)
     }
 
     /// Execute one 1 Hz control tick across BPF maps, PPE Genl, QDMA Netlink, and NPU MIB13.
@@ -794,14 +912,28 @@ impl AiQosController {
         }
 
         // NPU Wi-Fi downlink congestion check -> single-writer MIB13 AQM toggle.
-        let fe_drops = self.read_fe_drops();
-        let fe_drop_delta = fe_drops.saturating_sub(self.last_fe_drops);
-        self.last_fe_drops = fe_drops;
+        // Note: MIB24 is NPU_MIB_TUN_CAP (0xE401_FF10 on AN7581), NOT a queue depth.
+        // Fuse zero-ABI debugfs signals with Option<u64> first-tick baselines:
+        // 1. /sys/kernel/debug/fe/stats (single read/tick): cdm4 oq/drops + total fe_drops delta
+        // 2. /sys/kernel/debug/airoha_npu/telemetry: rro_drop[2,9,12] deltas
+        // 3. /sys/kernel/debug/ieee80211/phy0/mt76/token_info: SW in-flight token_count
+        let fe_sample = self.read_fe_stats();
+        let fe_drops = fe_sample.fe_drops;
+        let fe_drop_delta = baseline_delta_opt(&mut self.last_fe_drops, fe_sample.fe_drops_opt);
+        let cdm4_drop_delta = baseline_delta_opt(&mut self.last_cdm4_drops, fe_sample.cdm4_drops);
 
         if self.cfg.npu_aqm_dynamic {
-            let mib24_depth = npu.get_mib(24).unwrap_or(0);
-            let wifi_congested =
-                mib24_depth >= self.cfg.wifi_congestion_mib24_thresh || fe_drop_delta > 100;
+            let npu_slots = self.read_npu_telemetry_drops();
+            let mut npu_drop_delta = 0u64;
+            for (prev, cur) in self.last_npu_drop_slots.iter_mut().zip(npu_slots) {
+                npu_drop_delta = npu_drop_delta.saturating_add(baseline_delta_opt(prev, cur));
+            }
+            let token_count = self.read_mt76_token_count();
+            let wifi_congested = fe_sample.cdm4_oq >= self.cfg.wifi_cdm4_oq_thresh
+                || cdm4_drop_delta > 0
+                || fe_drop_delta > self.cfg.fe_drop_delta_thresh
+                || npu_drop_delta > 0
+                || token_count >= self.cfg.wifi_token_inflight_thresh;
             let _ = self.aqm.evaluate(npu, wifi_congested, now_ns, self.cfg.dry_run);
         }
 
@@ -885,14 +1017,49 @@ pub fn write_status_json_atomic(
 pub fn run_self_test() -> Result<(), String> {
     let tmp = std::env::temp_dir().join(format!("xr-aiqos-selftest-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("mkdir {}: {e}", tmp.display()))?;
+    let fe_stats_path = tmp.join("fe_stats");
+    let npu_telemetry_path = tmp.join("npu_telemetry");
+    let mt76_token_info_path = tmp.join("token_info");
+
+    // Seed realistic idle hardware debugfs snapshots (including boot-cumulative
+    // `pse_port 10 cdm5 drops=544`) while MockTransport carries the real AN7581
+    // `MIB24 = NPU_MIB_TUN_CAP = 0xE401_FF10`.
+    let idle_fe_stats = concat!(
+        "pse_port 7 cdm4 iq=2 oq=0 drops=0\n",
+        "pse_port 10 cdm5 iq=0 oq=0 drops=544\n",
+        "cdm1 tx=5353 rx_cpu=4242 rx_hwf=0 rx_cpu_drop=0 rx_hwf_drop=0\n",
+        "cdm2 tx=184 rx_cpu=1332 rx_hwf=0 rx_cpu_drop=0 rx_hwf_drop=0\n",
+        "cdm5 rx_oq1_drop=0\n",
+        "gdm1 rx_drops=0\n",
+        "gdm2 rx_drops=0\n",
+        "gdm4 rx_drops=0\n",
+    );
+    let idle_telemetry = concat!(
+        "rro_drop[2]: 0\n",
+        "rro_drop[9]: 0\n",
+        "rro_drop[12]: 0\n",
+    );
+    let idle_token_info = "  token_count:     0 / 16384 (SW in-flight / pool size)\n  wed_token_count: 0\n";
+    fs::write(&fe_stats_path, idle_fe_stats).map_err(|e| format!("write fe_stats: {e}"))?;
+    fs::write(&npu_telemetry_path, idle_telemetry)
+        .map_err(|e| format!("write npu_telemetry: {e}"))?;
+    fs::write(&mt76_token_info_path, idle_token_info)
+        .map_err(|e| format!("write token_info: {e}"))?;
+
     let mut cfg = AiQosConfig::default();
     cfg.dry_run = false;
     cfg.status_path = tmp.join("status.json");
+    cfg.fe_stats_path = fe_stats_path.clone();
+    cfg.npu_telemetry_path = npu_telemetry_path.clone();
+    cfg.mt76_token_info_path = mt76_token_info_path;
     let mut ctrl = AiQosController::new(cfg)?;
     let mut maps = MockBpfMaps::default();
     let mut ppe = MockPpeBackend::default();
     let mut qdma = MockQdmaBackend::default();
     let mut npu = MockTransport::new();
+    // Mirror `npud.rs` startup transaction resetting MIB13 to pure ECN baseline.
+    npu.set_mib(13, MIB13_AQM_NORMAL)?;
 
     let host = XrHostKey::from_ipv4_octets([192, 168, 1, 88]);
     maps.host_stats.insert(
@@ -921,8 +1088,14 @@ pub fn run_self_test() -> Result<(), String> {
         cls_dscp: TrafficClass::InteractiveProxy.dscp(),
         last_seen_ns: 1_000_000_000,
     });
-    // Tick 1 establishes baseline bytes; tick 2 injects 30 MB/s bulk burst.
-    let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)?;
+    // Tick 1 establishes baseline bytes & debugfs baselines; idle MIB24=0xE401_FF10
+    // + boot cdm5 drops=544 MUST stay uncongested (MIB13=0xA501_0019).
+    let s1 = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)?;
+    if s1.mib13 != MIB13_AQM_NORMAL || s1.aqm_congested || npu.get_mib(13)? != MIB13_AQM_NORMAL {
+        return Err("self-test failed: idle tick falsely triggered AQM congestion".into());
+    }
+    // Tick 2 injects 30 MB/s bulk burst (still idle Wi-Fi queues) -> isolates host,
+    // keeps MIB13 pure ECN.
     maps.host_stats.get_mut(&host).unwrap().total_bytes = 30_000_000;
     let s2 = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)?;
     if s2.isolated_hosts != 1
@@ -935,15 +1108,26 @@ pub fn run_self_test() -> Result<(), String> {
     if !maps.host_actions.contains_key(&host) {
         return Err("self-test failed: xr_host_chan_map not populated".into());
     }
-    if npu.get_mib(13)? != MIB13_AQM_CONGESTED {
-        return Err("self-test failed: MIB13 did not transition on mock congestion".into());
+    if s2.mib13 != MIB13_AQM_NORMAL || s2.aqm_congested || npu.get_mib(13)? != MIB13_AQM_NORMAL {
+        return Err("self-test failed: uncongested tick falsely set MIB13 congested".into());
     }
-    // Tick 3 writes status.json (every 2 ticks after tick 1).
-    let _ = ctrl.tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)?;
+    // Tick 3 injects real Wi-Fi downlink congestion (cdm4 oq=128 + rro_drop[2] delta)
+    // and writes status.json (every 2 ticks after tick 1).
+    let congested_fe_stats = idle_fe_stats.replace("cdm4 iq=2 oq=0 drops=0", "cdm4 iq=2 oq=128 drops=0");
+    fs::write(&fe_stats_path, congested_fe_stats).map_err(|e| format!("write fe_stats: {e}"))?;
+    fs::write(&npu_telemetry_path, "rro_drop[2]: 5\nrro_drop[9]: 0\nrro_drop[12]: 0\n")
+        .map_err(|e| format!("write npu_telemetry: {e}"))?;
+    let s3 = ctrl.tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)?;
+    if s3.mib13 != MIB13_AQM_CONGESTED
+        || !s3.aqm_congested
+        || npu.get_mib(13)? != MIB13_AQM_CONGESTED
+    {
+        return Err("self-test failed: MIB13 did not transition on real Wi-Fi congestion".into());
+    }
     let status_txt = fs::read_to_string(&ctrl.cfg.status_path)
         .map_err(|e| format!("self-test status.json missing: {e}"))?;
-    if !status_txt.contains("192.168.1.88") {
-        return Err("self-test status.json missing isolated host IP".into());
+    if !status_txt.contains("192.168.1.88") || !status_txt.contains("\"aqm_congested\": true") {
+        return Err("self-test status.json missing isolated host IP or aqm_congested=true".into());
     }
     ctrl.shutdown(&mut maps, &mut qdma);
     if !qdma.torn_down || maps.cfg.flags != 0 {
@@ -952,11 +1136,11 @@ pub fn run_self_test() -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp);
     println!(
         "ai-qos self-test: PASS (bpf_nodes=64 isolated={} ppe_reweights={} ppe_migrations={} qdma_updates={} mib13=0x{:08x})",
-        s2.isolated_hosts,
+        s3.isolated_hosts,
         ppe.reweights.len(),
         ppe.migrations.len(),
         qdma.updates.len(),
-        s2.mib13
+        s3.mib13
     );
     Ok(())
 }
@@ -1410,5 +1594,190 @@ mod tests {
         assert_eq!(from_uci.lan_net, u32::from_ne_bytes([10, 42, 0, 0]));
         assert_eq!(from_uci.lan_mask, u32::from_ne_bytes([255, 255, 0, 0]));
         assert_eq!(from_uci.lan_v6_prefix_len, 48);
+    }
+
+    #[test]
+    fn idle_with_real_mib24_tun_cap_and_boot_cdm5_drops_stays_uncongested() {
+        let tmp = std::env::temp_dir().join(format!("xr-aiqos-idle-mib24-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fe_path = tmp.join("fe_stats");
+        let tel_path = tmp.join("telemetry");
+        let tok_path = tmp.join("token_info");
+
+        let real_idle_fe = concat!(
+            "pse_port 7 cdm4 iq=2 oq=0 drops=0\n",
+            "pse_port 10 cdm5 iq=0 oq=0 drops=544\n",
+            "cdm1 tx=5353 rx_cpu=4242 rx_hwf=0 rx_cpu_drop=0 rx_hwf_drop=0\n",
+            "cdm2 tx=184 rx_cpu=1332 rx_hwf=0 rx_cpu_drop=0 rx_hwf_drop=0\n",
+            "cdm5 rx_oq1_drop=0\n",
+            "gdm1 rx_drops=0\n",
+            "gdm2 rx_drops=0\n",
+            "gdm4 rx_drops=0\n",
+        );
+        let real_idle_tel = "rro_drop[2]: 0\nrro_drop[9]: 0\nrro_drop[12]: 0\n";
+        let real_idle_tok = "  token_count:     0 / 16384 (SW in-flight / pool size)\n  wed_token_count: 0\n";
+        fs::write(&fe_path, real_idle_fe).unwrap();
+        fs::write(&tel_path, real_idle_tel).unwrap();
+        fs::write(&tok_path, real_idle_tok).unwrap();
+
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.status_path = tmp.join("status.json");
+        cfg.fe_stats_path = fe_path;
+        cfg.npu_telemetry_path = tel_path;
+        cfg.mt76_token_info_path = tok_path;
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = MockPpeBackend::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+        assert_eq!(npu.get_mib(24).unwrap(), 0xE401_FF10);
+        npu.set_mib(13, MIB13_AQM_NORMAL).unwrap();
+
+        for tick_idx in 1..=5u64 {
+            let s = ctrl
+                .tick(tick_idx * 1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+                .unwrap();
+            assert_eq!(s.mib13, MIB13_AQM_NORMAL);
+            assert!(!s.aqm_congested);
+            assert_eq!(s.fe_drops, 544);
+            assert_eq!(npu.get_mib(13).unwrap(), MIB13_AQM_NORMAL);
+        }
+        assert_eq!(ctrl.aqm.transitions, 0);
+        let status_txt = fs::read_to_string(&ctrl.cfg.status_path).unwrap();
+        assert!(status_txt.contains("\"mib13\": \"0xa5010019\""));
+        assert!(status_txt.contains("\"aqm_congested\": false"));
+        assert!(status_txt.contains("\"fe_drops\": 544"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wifi_congestion_triggers_on_cdm4_oq_or_npu_tx_full_or_token_pressure_and_recovers_after_cooldown() {
+        let tmp = std::env::temp_dir().join(format!("xr-aiqos-signals-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fe_path = tmp.join("fe_stats");
+        let tel_path = tmp.join("telemetry");
+        let tok_path = tmp.join("token_info");
+
+        let idle_fe = "pse_port 7 cdm4 iq=2 oq=0 drops=0\npse_port 10 cdm5 iq=0 oq=0 drops=544\ngdm1 rx_drops=0\n";
+        let idle_tel = "rro_drop[2]: 0\nrro_drop[9]: 0\nrro_drop[12]: 0\n";
+        let idle_tok = "  token_count:     0 / 16384 (SW in-flight / pool size)\n";
+
+        let cases: Vec<(&str, String, String, String)> = vec![
+            (
+                "cdm4_oq",
+                idle_fe.replace("oq=0", "oq=64"),
+                idle_tel.to_string(),
+                idle_tok.to_string(),
+            ),
+            (
+                "cdm4_drops_delta",
+                idle_fe.replace("cdm4 iq=2 oq=0 drops=0", "cdm4 iq=2 oq=0 drops=1"),
+                idle_tel.to_string(),
+                idle_tok.to_string(),
+            ),
+            (
+                "npu_tx_ring_full",
+                idle_fe.to_string(),
+                "rro_drop[2]: 3\nrro_drop[9]: 0\nrro_drop[12]: 0\n".to_string(),
+                idle_tok.to_string(),
+            ),
+            (
+                "npu_txdone_fwd_drops",
+                idle_fe.to_string(),
+                "rro_drop[2]: 0\nrro_drop[9]: 2\nrro_drop[12]: 0\n".to_string(),
+                idle_tok.to_string(),
+            ),
+            (
+                "npu_host_out_full",
+                idle_fe.to_string(),
+                "rro_drop[2]: 0\nrro_drop[9]: 0\nrro_drop[12]: 1\n".to_string(),
+                idle_tok.to_string(),
+            ),
+            (
+                "mt76_token_pressure",
+                idle_fe.to_string(),
+                idle_tel.to_string(),
+                "  token_count:     1024 / 16384 (SW in-flight / pool size)\n".to_string(),
+            ),
+        ];
+
+        for (label, cong_fe, cong_tel, cong_tok) in cases {
+            fs::write(&fe_path, idle_fe).unwrap();
+            fs::write(&tel_path, idle_tel).unwrap();
+            fs::write(&tok_path, idle_tok).unwrap();
+
+            let mut cfg = AiQosConfig::default();
+            cfg.dry_run = false;
+            cfg.status_path = tmp.join(format!("status-{label}.json"));
+            cfg.fe_stats_path = fe_path.clone();
+            cfg.npu_telemetry_path = tel_path.clone();
+            cfg.mt76_token_info_path = tok_path.clone();
+            let mut ctrl = AiQosController::new(cfg).unwrap();
+            let mut maps = MockBpfMaps::default();
+            let mut ppe = MockPpeBackend::default();
+            let mut qdma = MockQdmaBackend::default();
+            let mut npu = MockTransport::new();
+            npu.set_mib(13, MIB13_AQM_NORMAL).unwrap();
+
+            // Tick 1: baseline capture (uncongested).
+            let s1 = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+            assert!(!s1.aqm_congested, "{label}: tick 1 should be uncongested");
+
+            // Tick 2: inject single congestion signal -> transitions to 0xA501_001D.
+            fs::write(&fe_path, &cong_fe).unwrap();
+            fs::write(&tel_path, &cong_tel).unwrap();
+            fs::write(&tok_path, &cong_tok).unwrap();
+            let s2 = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+            assert!(s2.aqm_congested, "{label}: tick 2 should trigger congestion");
+            assert_eq!(s2.mib13, MIB13_AQM_CONGESTED, "{label}: mib13 congested");
+            assert_eq!(npu.get_mib(13).unwrap(), MIB13_AQM_CONGESTED, "{label}: npu mib13");
+
+            // Clear congestion inside 10s cooldown -> stays congested (anti-oscillation).
+            fs::write(&fe_path, idle_fe).unwrap();
+            fs::write(&tok_path, idle_tok).unwrap();
+            let s3 = ctrl.tick(7_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+            assert!(s3.aqm_congested, "{label}: cooldown must hold congested state");
+
+            // After 10s cooldown -> smoothly recovers to 0xA501_0019.
+            let s4 = ctrl.tick(13_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+            assert!(!s4.aqm_congested, "{label}: should recover after cooldown");
+            assert_eq!(s4.mib13, MIB13_AQM_NORMAL, "{label}: mib13 normal");
+            assert_eq!(npu.get_mib(13).unwrap(), MIB13_AQM_NORMAL, "{label}: npu mib13 normal");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_debugfs_files_degrade_gracefully_without_panic_or_false_positive() {
+        let tmp = std::env::temp_dir().join(format!("xr-aiqos-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.status_path = tmp.join("status.json");
+        cfg.fe_stats_path = tmp.join("does-not-exist/fe_stats");
+        cfg.npu_telemetry_path = tmp.join("does-not-exist/telemetry");
+        cfg.mt76_token_info_path = tmp.join("does-not-exist/token_info");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = MockPpeBackend::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+        npu.set_mib(13, MIB13_AQM_NORMAL).unwrap();
+
+        for tick_idx in 1..=3u64 {
+            let s = ctrl
+                .tick(tick_idx * 1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+                .unwrap();
+            assert_eq!(s.mib13, MIB13_AQM_NORMAL);
+            assert!(!s.aqm_congested);
+            assert_eq!(s.fe_drops, 0);
+        }
+        assert!(ctrl.last_fe_drops.is_none());
+        assert!(ctrl.last_cdm4_drops.is_none());
+        assert_eq!(ctrl.last_npu_drop_slots, [None; 3]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

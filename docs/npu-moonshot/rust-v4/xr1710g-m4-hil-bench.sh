@@ -230,34 +230,82 @@ probe_ns_teardown() {
 	PROBE_LINK_KIND=""
 }
 
-# Cleanup helper for temporary --ecn-bidir UDP echo server and DUT nft rules.
-ecn_bidir_cleanup() {
-	if [ -n "${ECN_BIDIR_ECHO_PID:-}" ]; then
-		sudo -n kill -TERM "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -TERM "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
+# Terminate a background helper launched via `sudo -n ip netns exec` cleanly:
+# SIGTERM the wrapper PID, wait up to 1 s, and before escalating to SIGKILL
+# signal matching inner PID(s) directly inside $PROBE_NS (since sudo(8) does
+# not relay SIGKILL). Then sweep any remaining matching orphan in $PROBE_NS
+# with SIGTERM and a symmetric 0.2 s settle window.
+kill_netns_helper_pid() {
+	local pid="${1:-}" match_pat="${2:-}"
+	if [ -n "$pid" ]; then
+		sudo -n kill -TERM "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
 		local _w=0
-		while [ "$_w" -lt 10 ] && { sudo -n kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null; }; do
+		while [ "$_w" -lt 10 ] && { sudo -n kill -0 "$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; }; do
 			sleep 0.1
 			_w=$((_w + 1))
 		done
-		if sudo -n kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null; then
-			sudo -n kill -KILL "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -KILL "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
+		if sudo -n kill -0 "$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
+			if [ "$PROBE_NS_ACTIVE" -eq 1 ] && [ -n "$match_pat" ]; then
+				local _kp _kcmd
+				for _kp in $(sudo -n ip netns pids "$PROBE_NS" 2>/dev/null || true); do
+					_kcmd="$(tr '\0' ' ' <"/proc/$_kp/cmdline" 2>/dev/null || true)"
+					case "$_kcmd" in
+						*"$match_pat"*)
+							sudo -n kill -KILL "$_kp" 2>/dev/null || true
+							;;
+					esac
+				done
+			fi
+			sudo -n kill -KILL "$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
 		fi
-		wait "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
-		ECN_BIDIR_ECHO_PID=""
+		wait "$pid" 2>/dev/null || true
 	fi
-	if [ "$PROBE_NS_ACTIVE" -eq 1 ] && [ -n "${PROBE_CLIENT_IP:-}" ]; then
+	if [ "$PROBE_NS_ACTIVE" -eq 1 ] && [ -n "$match_pat" ]; then
 		local _p _cmd _killed=0
 		for _p in $(sudo -n ip netns pids "$PROBE_NS" 2>/dev/null || true); do
 			_cmd="$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null || true)"
 			case "$_cmd" in
-				*"xr1710g-ecn-echo ${PROBE_CLIENT_IP}:9998"*)
+				*"$match_pat"*)
 					sudo -n kill -TERM "$_p" 2>/dev/null || true
 					_killed=1
 					;;
 			esac
 		done
-		[ "$_killed" -eq 1 ] && sleep 0.2
+		if [ "$_killed" -eq 1 ]; then
+			sleep 0.2
+		fi
 	fi
+}
+
+# Read the monotonic kernel timestamp ([sec.usec]) of the last dmesg line so
+# incremental scans stay immune to ring-buffer wraps or earlier boot noise.
+dmesg_tail_ts() {
+	local ts="" ts_rc=0
+	ts="$(rsh_exec 'dmesg | awk "/^\[[ ]*[0-9]+\.[0-9]+\]/{s=\$0; sub(/^\[[ ]*/,\"\",s); sub(/\].*/,\"\",s); ts=s} END{printf \"%.6f\\n\", ts+0}"' 2>/dev/null | tr -cd '0-9.')" || ts_rc=$?
+	if [ "$ts_rc" -ne 0 ] || [ -z "$ts" ]; then
+		info "dmesg_tail_ts: failed to capture baseline dmesg timestamp (rc=${ts_rc}, output='${ts:-}'), falling back to 0.000000" >&2
+		printf '0.000000\n'
+		return 1
+	fi
+	printf '%s\n' "$ts"
+}
+
+# Print up to 10 dmesg lines strictly newer than base_ts matching regex.
+# Returns 0 on successful scan (empty stdout means 0 matches); non-zero on SSH/dmesg/awk/grep error.
+dmesg_new_match() {
+	local base_ts="${1:-0.000000}" pattern="$2" out="" rc=0
+	out="$(rsh_exec "dmesg_out=\$(dmesg) || exit 11; filtered=\$(printf '%s\n' \"\$dmesg_out\" | awk -v base=\"$base_ts\" '/^\\[[ ]*[0-9]+\\.[0-9]+\\]/{s=\$0; sub(/^\\[[ ]*/,\"\",s); sub(/\\].*/,\"\",s); if ((s+0) > (base+0)) print \$0}') || exit 12; matched=\$(printf '%s\n' \"\$filtered\" | grep -E '$pattern'); grc=\$?; if [ \"\$grc\" -eq 0 ]; then printf '%s\n' \"\$matched\" | head -n 10; elif [ \"\$grc\" -ne 1 ]; then exit 13; fi; exit 0" 2>/dev/null)" || rc=$?
+	if [ "$rc" -ne 0 ]; then
+		return "$rc"
+	fi
+	[ -n "$out" ] && printf '%s\n' "$out"
+	return 0
+}
+
+# Cleanup helper for temporary --ecn-bidir UDP echo server and DUT nft rules.
+ecn_bidir_cleanup() {
+	kill_netns_helper_pid "${ECN_BIDIR_ECHO_PID:-}" "${PROBE_CLIENT_IP:+xr1710g-ecn-echo ${PROBE_CLIENT_IP}:9998}"
+	ECN_BIDIR_ECHO_PID=""
 	if [ "$ECN_BIDIR_NFT_ACTIVE" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
 		rsh_exec 'nft delete table ip xr_hil_ecn_nat 2>/dev/null || true; for h in $(nft -a list chain inet fw4 forward 2>/dev/null | awk "/xr_hil_ecn_bidir/ && \$(NF-1)==\"handle\" && \$NF ~ /^[0-9]+\$/ {print \$NF}"); do nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true; done' >/dev/null 2>&1 || true
 		ECN_BIDIR_NFT_ACTIVE=0
@@ -455,7 +503,9 @@ EOF
 # Read current heartbeat_ns from /var/run/xr-ai-qos/status.json (0 if absent).
 aiqos_read_heartbeat() {
 	[ "$DRY_RUN" -eq 0 ] || { echo "0"; return 0; }
-	rsh_exec 'sed -n "s/.*\"heartbeat_ns\":[[:space:]]*\([0-9][0-9]*\).*/\1/p" /var/run/xr-ai-qos/status.json 2>/dev/null | head -n1' 2>/dev/null | tr -cd '0-9' || true
+	local hb
+	hb="$(rsh_exec 'sed -n "s/.*\"heartbeat_ns\":[[:space:]]*\([0-9][0-9]*\).*/\1/p" /var/run/xr-ai-qos/status.json 2>/dev/null | head -n1' 2>/dev/null | tr -cd '0-9' || true)"
+	printf '%s\n' "${hb:-0}"
 }
 
 # Bounded host-side readiness wait after `/etc/init.d/xr-ai-qos start` (or
@@ -479,7 +529,7 @@ wait_aiqos_ready() {
 		case "$state" in
 			ok:*)
 				hb="${state#ok:}"
-				if printf '%s' "$hb" | grep -Eq '^[1-9][0-9]*$' && { [ -z "$prev_hb" ] || [ "$hb" != "$prev_hb" ]; }; then
+				if printf '%s' "$hb" | grep -Eq '^[1-9][0-9]*$' && { [ -z "$prev_hb" ] || [ "$prev_hb" = "0" ] || [ "$hb" != "$prev_hb" ]; }; then
 					sleep 2
 					return 0
 				fi
@@ -537,30 +587,8 @@ probe_loaded_setup() {
 }
 
 probe_loaded_teardown() {
-	if [ -n "${PROBE_IPERF_PID:-}" ]; then
-		sudo -n kill -TERM "$PROBE_IPERF_PID" 2>/dev/null || kill -TERM "$PROBE_IPERF_PID" 2>/dev/null || true
-		local _w=0
-		while [ "$_w" -lt 10 ] && { sudo -n kill -0 "$PROBE_IPERF_PID" 2>/dev/null || kill -0 "$PROBE_IPERF_PID" 2>/dev/null; }; do
-			sleep 0.1
-			_w=$((_w + 1))
-		done
-		if sudo -n kill -0 "$PROBE_IPERF_PID" 2>/dev/null || kill -0 "$PROBE_IPERF_PID" 2>/dev/null; then
-			sudo -n kill -KILL "$PROBE_IPERF_PID" 2>/dev/null || kill -KILL "$PROBE_IPERF_PID" 2>/dev/null || true
-		fi
-		wait "$PROBE_IPERF_PID" 2>/dev/null || true
-		PROBE_IPERF_PID=""
-	fi
-	if [ "$PROBE_NS_ACTIVE" -eq 1 ] && [ -n "${PROBE_CLIENT_IP:-}" ]; then
-		local _p _cmd
-		for _p in $(sudo -n ip netns pids "$PROBE_NS" 2>/dev/null || true); do
-			_cmd="$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null || true)"
-			case "$_cmd" in
-				*"iperf3 -s -B $PROBE_CLIENT_IP -p 5201"*)
-					sudo -n kill -TERM "$_p" 2>/dev/null || true
-					;;
-			esac
-		done
-	fi
+	kill_netns_helper_pid "${PROBE_IPERF_PID:-}" "${PROBE_CLIENT_IP:+iperf3 -s -B ${PROBE_CLIENT_IP} -p 5201}"
+	PROBE_IPERF_PID=""
 	if [ -n "${PROBE_CLIENT_IP:-}" ]; then
 		probe_loaded_del_fw_rule
 		rsh_exec 'nft delete table ip xr_hil_nat 2>/dev/null || true' >/dev/null 2>&1 || true
@@ -772,6 +800,19 @@ run_tier_smoke() {
 		pass "smoke[7/7]: TC-BPF microtree pinned maps present under /sys/fs/bpf/tc/globals/"
 	else
 		skip "smoke[7/7]: TC-BPF microtree maps not pinned yet (ai-qos disabled in default RAM image)"
+	fi
+
+	# Read-only observability line for idle AQM/MIB13 state (does not alter 9/9 count).
+	local aqm_obs
+	aqm_obs="$(rsh_exec '
+		if [ -f /var/run/xr-ai-qos/status.json ]; then
+			mib13="$(sed -n "s/.*\"mib13\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" /var/run/xr-ai-qos/status.json 2>/dev/null | head -n1)"
+			cong="$(sed -n "s/.*\"aqm_congested\":[[:space:]]*\([a-zA-Z0-9]*\).*/\1/p" /var/run/xr-ai-qos/status.json 2>/dev/null | head -n1)"
+			printf "mib13=%s aqm_congested=%s\n" "${mib13:-unknown}" "${cong:-unknown}"
+		fi
+	' 2>/dev/null | tr -d '\r' || true)"
+	if [ -n "$aqm_obs" ]; then
+		info "smoke[obs]: xr-ai-qos status.json ${aqm_obs}"
 	fi
 }
 
@@ -1095,8 +1136,14 @@ open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
 	elif ! rsh_exec 'command -v xr-box >/dev/null 2>&1 && [ -d /sys/class/net/wan ]' >/dev/null 2>&1; then
 		incomplete "active[3/7]: router xr-box or wan netdev missing; SOE RX10 unmeasured"
 	else
-		local esp_orig_state esp_restore_res
+		local esp_orig_state esp_restore_res esp_final_state soe_dmesg_base_ts soe_dmesg_bad
+		local soe_dmesg_base_rc=0 soe_dmesg_rc=0
+		local soe_probe_status="incomplete" soe_probe_msg=""
 		esp_orig_state="$(rsh_exec 'ethtool -k wan 2>/dev/null | sed -n "s/^[[:space:]]*esp-hw-offload:[[:space:]]*\([a-z]*\).*/\1/p" | head -n1' 2>/dev/null | tr -d '[:space:]' || true)"
+		soe_dmesg_base_ts="$(dmesg_tail_ts)" || soe_dmesg_base_rc=$?
+		if [ "$soe_dmesg_base_rc" -ne 0 ]; then
+			info "active[3/7]: failed to capture dmesg baseline timestamp (rc=${soe_dmesg_base_rc}); incremental dmesg check invalid"
+		fi
 		soe_key="0x$(python3 -c 'import secrets; print(secrets.token_hex(20))')"
 		rsh_exec "printf '%s\n' '$soe_key' > /tmp/soe.key; xr-box soe-ipsec rollback >/dev/null 2>&1 || true; ethtool -K wan esp-hw-offload on >/dev/null 2>&1 || true; xr-box soe-ipsec install --dev wan --local $rwan --remote $hip --spi-out $spi_out --spi-in $spi_in --key-file /tmp/soe.key" >/dev/null 2>&1 || true
 		sudo -n ip xfrm state add src "$hip" dst "$rwan" proto esp spi "$spi_in" mode tunnel aead 'rfc4106(gcm(aes))' "$soe_key" 128 2>/dev/null || true
@@ -1113,15 +1160,19 @@ open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
 		off_in="$(printf '%s\n' "$soe_xfrm" | grep -cE 'crypto offload parameters:.*dir in' 2>/dev/null || true)"
 		in_after="$(printf '%s\n' "$soe_xfrm" | awk '/crypto offload parameters:.*dir in/{f=1} /crypto offload parameters:.*dir out/{f=0} f && match($0, /[0-9]+\(packets\)/){v=substr($0, RSTART, RLENGTH); gsub(/\(packets\)/, "", v); print v; exit}' || true)"
 		if [ "${off_out:-0}" -lt 1 ] || [ "${off_in:-0}" -lt 1 ]; then
-			fail "active[3/7]: SOE xfrm state lacks packet-offload SAs (out=${off_out:-0}, in=${off_in:-0})"
+			soe_probe_status="fail"
+			soe_probe_msg="SOE xfrm state lacks packet-offload SAs (out=${off_out:-0}, in=${off_in:-0})"
 		elif ! is_uint "${in_before:-}" || ! is_uint "${in_after:-}"; then
-			incomplete "active[3/7]: xfrm SA packet counters unavailable (before='${in_before:-}', after='${in_after:-}')"
+			soe_probe_status="incomplete"
+			soe_probe_msg="xfrm SA packet counters unavailable (before='${in_before:-}', after='${in_after:-}')"
 		else
 			in_delta=$((in_after - in_before))
 			if [ "$in_delta" -gt 0 ]; then
-				pass "active[3/7]: SOE RX10 offload exercised (offload SAs out=$off_out in=$off_in, inbound SA packets ${in_before}->${in_after}, delta=$in_delta)"
+				soe_probe_status="pass"
+				soe_probe_msg="offload SAs out=$off_out in=$off_in, inbound SA packets ${in_before}->${in_after}, delta=$in_delta"
 			else
-				incomplete "active[3/7]: offloaded inbound SA counter did not advance during encrypted traffic (before=${in_before}, after=${in_after}); RX10 not exercised"
+				soe_probe_status="incomplete"
+				soe_probe_msg="offloaded inbound SA counter did not advance during encrypted traffic (before=${in_before}, after=${in_after}); RX10 not exercised"
 			fi
 		fi
 		rsh_exec 'xr-box soe-ipsec rollback >/dev/null 2>&1 || true; rm -f /tmp/soe.key' >/dev/null 2>&1 || true
@@ -1131,8 +1182,11 @@ open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
 		# and retry loop on the host side because OpenWrt BusyBox defaults to
 		# BUSYBOX_DEFAULT_FLOAT_DURATION=n (no fractional sleep). Use POSIX sed
 		# instead of grep -m1 on the router.
+		local esp_restored=1
+		esp_final_state="${esp_orig_state:-unknown}"
 		if [ "$esp_orig_state" = "off" ]; then
-			local esp_try esp_line esp_restored=0
+			local esp_try esp_line
+			esp_restored=0
 			sleep 0.25
 			esp_line=""
 			for esp_try in 1 2 3 4 5 6 7 8 9 10; do
@@ -1156,6 +1210,7 @@ open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
 				case "$esp_line" in
 					*"esp-hw-offload: off"*)
 						esp_restored=1
+						esp_final_state="off"
 						break
 						;;
 				esac
@@ -1163,14 +1218,40 @@ open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
 			done
 			esp_restore_res="$([ "$esp_restored" -eq 1 ] && echo "RESTORED_OFF" || echo "STILL:${esp_line:-unknown}")"
 			if [ "$esp_restore_res" != "RESTORED_OFF" ]; then
+				esp_final_state="${esp_line:-unknown}"
 				info "active[3/7]: esp-hw-offload restore warning (${esp_restore_res:-unknown})"
 			fi
+		fi
+		soe_dmesg_bad=""
+		if [ "$soe_dmesg_base_rc" -eq 0 ]; then
+			soe_dmesg_bad="$(dmesg_new_match "$soe_dmesg_base_ts" 'failed.*-16|Oops|BUG:|WARNING:|Call Trace')" || soe_dmesg_rc=$?
 		fi
 		rsh_exec "while hs=\$(nft -a list chain inet fw4 input 2>/dev/null | sed -n 's/.*ip saddr $hip ip protocol \(esp\|icmp\) accept.*# handle \([0-9][0-9]*\).*/\2/p'); do for h in \$hs; do nft delete rule inet fw4 input handle \"\$h\" 2>/dev/null || break; done; [ -z \"\$hs\" ] && break; done" >/dev/null 2>&1 || true
 		sudo -n ip xfrm policy delete src "$rwan/32" dst "$hip/32" dir in 2>/dev/null || true
 		sudo -n ip xfrm policy delete src "$hip/32" dst "$rwan/32" dir out 2>/dev/null || true
 		sudo -n ip xfrm state delete src "$rwan" dst "$hip" proto esp spi "$spi_out" 2>/dev/null || true
 		sudo -n ip xfrm state delete src "$hip" dst "$rwan" proto esp spi "$spi_in" 2>/dev/null || true
+		local esp_restore_note=""
+		if [ "$esp_orig_state" = "off" ] && [ "$esp_restored" -ne 1 ]; then
+			esp_restore_note="; esp-hw-offload failed to restore off (${esp_restore_res})"
+		fi
+		if [ "$soe_probe_status" = "fail" ]; then
+			fail "active[3/7]: ${soe_probe_msg}${esp_restore_note}${soe_dmesg_bad:+; new_dmesg_err=$(printf '%s' "$soe_dmesg_bad" | tr '\n' '; ')}"
+		elif [ "$esp_orig_state" = "off" ] && [ "$esp_restored" -ne 1 ]; then
+			fail "active[3/7]: ${soe_probe_msg}; esp-hw-offload failed to restore off (${esp_restore_res})${soe_dmesg_bad:+; new_dmesg_err=$(printf '%s' "$soe_dmesg_bad" | tr '\n' '; ')}"
+		elif [ -n "$soe_dmesg_bad" ]; then
+			fail "active[3/7]: ${soe_probe_msg}; new kernel error(s) in dmesg since t=${soe_dmesg_base_ts}s: $(printf '%s' "$soe_dmesg_bad" | tr '\n' '; ')"
+		elif [ "$soe_probe_status" = "incomplete" ]; then
+			incomplete "active[3/7]: ${soe_probe_msg}"
+		elif [ "$soe_dmesg_base_rc" -ne 0 ]; then
+			incomplete "active[3/7]: ${soe_probe_msg}, but dmesg baseline capture failed (rc=${soe_dmesg_base_rc}); cannot certify new_dmesg_err=0"
+		elif [ "$soe_dmesg_rc" -ne 0 ]; then
+			incomplete "active[3/7]: ${soe_probe_msg}, but dmesg scan failed (rc=${soe_dmesg_rc}); cannot certify new_dmesg_err=0"
+		elif [ "$esp_orig_state" != "off" ] && [ "$esp_orig_state" != "on" ]; then
+			incomplete "active[3/7]: ${soe_probe_msg}, but original esp-hw-offload state unknown (final=${esp_final_state})"
+		else
+			pass "active[3/7]: SOE RX10 offload exercised (${soe_probe_msg}, esp-hw-offload=${esp_final_state}, new_dmesg_err=0)"
+		fi
 	fi
 
 	# 4. QDMA1 WAN LRO 8-ring check: enable LRO ephemerally if off, then verify
@@ -1319,25 +1400,39 @@ open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
 			# router forward path (host -> WAN -> DNAT -> LAN netns iperf3);
 			# compare medians so one noisy p99 sample cannot flip the verdict.
 			local -a on_samples=() off_samples=()
-			local r prev_hb=""
-			wait_aiqos_ready 15 "" || true
-			for r in 1 2 3; do
-				on_samples+=("$(probe_loaded_p99 "$PROBE_RWAN" "$router_ip" 3 || true)")
-				rsh_exec '/etc/init.d/xr-ai-qos stop >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
-				AIQOS_STOPPED=1
-				wait_aiqos_stopped 10 || true
-				probe_loaded_ensure_fw_rule || true
-				off_samples+=("$(probe_loaded_p99 "$PROBE_RWAN" "$router_ip" 3 || true)")
-				prev_hb="$(aiqos_read_heartbeat)"
-				rsh_exec '/etc/init.d/xr-ai-qos start >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
-				AIQOS_STOPPED=0
-				wait_aiqos_ready 15 "$prev_hb" || true
-				probe_loaded_ensure_fw_rule || true
-			done
+			local r prev_hb="" ready_timeout=0 ready_timeout_reason=""
+			if ! wait_aiqos_ready 15 ""; then
+				ready_timeout=1
+				ready_timeout_reason="pre-round1"
+			else
+				for r in 1 2 3; do
+					on_samples+=("$(probe_loaded_p99 "$PROBE_RWAN" "$router_ip" 3 || true)")
+					rsh_exec '/etc/init.d/xr-ai-qos stop >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
+					AIQOS_STOPPED=1
+					wait_aiqos_stopped 10 || true
+					probe_loaded_ensure_fw_rule || true
+					off_samples+=("$(probe_loaded_p99 "$PROBE_RWAN" "$router_ip" 3 || true)")
+					prev_hb="$(aiqos_read_heartbeat)"
+					rsh_exec '/etc/init.d/xr-ai-qos start >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
+					AIQOS_STOPPED=0
+					if ! wait_aiqos_ready 15 "$prev_hb"; then
+						ready_timeout=1
+						ready_timeout_reason="round-${r}-restart"
+						break
+					fi
+					probe_loaded_ensure_fw_rule || true
+				done
+			fi
 			probe_loaded_teardown
-			p99_on="$(printf '%s\n' "${on_samples[@]}" | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n | awk '{a[NR]=$1} END{if(NR)print a[int((NR+1)/2)]}')"
-			p99_off="$(printf '%s\n' "${off_samples[@]}" | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n | awk '{a[NR]=$1} END{if(NR)print a[int((NR+1)/2)]}')"
-			if ! printf '%s' "$p99_on" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || ! printf '%s' "$p99_off" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+			if [ "$ready_timeout" -eq 1 ]; then
+				incomplete "active[7/7]: xr-ai-qos did not become ready within 15s (${ready_timeout_reason}); on=[${on_samples[*]}] off=[${off_samples[*]}]"
+			else
+				p99_on="$(printf '%s\n' "${on_samples[@]}" | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n | awk '{a[NR]=$1} END{if(NR)print a[int((NR+1)/2)]}' || true)"
+				p99_off="$(printf '%s\n' "${off_samples[@]}" | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n | awk '{a[NR]=$1} END{if(NR)print a[int((NR+1)/2)]}' || true)"
+			fi
+			if [ "$ready_timeout" -eq 1 ]; then
+				: # already reported incomplete above
+			elif ! printf '%s' "$p99_on" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || ! printf '%s' "$p99_off" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
 				incomplete "active[7/7]: ping-under-load p99 samples missing (on='${on_samples[*]}' off='${off_samples[*]}')"
 			elif awk -v on="$p99_on" -v off="$p99_off" 'BEGIN{tol=(off*0.25); if(tol<0.5)tol=0.5; exit !(on <= off + tol)}'; then
 				pass "active[7/7]: ping-under-routed-TCP-saturation median p99 ai-qos ON=${p99_on} ms vs OFF=${p99_off} ms (3-round alternating, max(0.5ms,25%) noise band; flent absent fallback; on=[${on_samples[*]}] off=[${off_samples[*]}])"
@@ -1455,12 +1550,29 @@ run_tier_x1_reboot_check() {
 		fail "x1[4/6]: NPU hart health degraded (state1_ok=${harts_up:-0}/8, ndbg_traps_lines=${traps_bad:-0})"
 	fi
 
-	irq_out="$(rsh_exec 'for i in $(awk "/airoha-soe|1fc00000\.pcie|1fc40000\.pcie|airoha_eth\.0|airoha_eth\.4|mt76-npu\.0/{gsub(/:/,\"\",\$1); print \$1}" /proc/interrupts); do printf "%s:%s:%s\n" "$i" "$(cat /proc/irq/$i/smp_affinity_list 2>/dev/null)" "$(awk -v id="$i:" "\$1==id{print \$NF}" /proc/interrupts)"; done' 2>/dev/null || true)"
-	if printf '%s\n' "$irq_out" | grep -Eq ':2:.*1fc00000\.pcie' &&
-	   printf '%s\n' "$irq_out" | grep -Eq ':3:.*airoha-soe' &&
-	   printf '%s\n' "$irq_out" | grep -Eq ':0:.*airoha_eth\.0' &&
-	   printf '%s\n' "$irq_out" | grep -Eq ':1:.*airoha_eth\.4' &&
-	   printf '%s\n' "$irq_out" | grep -Eq ':1:.*mt76-npu\.0'; then
+	local irq_rc=0 irq_try
+	irq_out=""
+	for irq_try in 1 2; do
+		irq_rc=0
+		irq_out="$(rsh_exec 'for i in $(awk "/airoha-soe|1fc00000\.pcie|1fc40000\.pcie|airoha_eth\.0|airoha_eth\.4|mt76-npu\.0/{gsub(/:/,\"\",\$1); print \$1}" /proc/interrupts); do printf "%s:%s:%s\n" "$i" "$(cat /proc/irq/$i/smp_affinity_list 2>/dev/null)" "$(awk -v id="$i:" "\$1==id{print \$NF}" /proc/interrupts)"; done' 2>/dev/null)" || irq_rc=$?
+		if [ "$irq_rc" -eq 0 ] && [ -n "$irq_out" ]; then
+			break
+		fi
+		if [ "$irq_try" -eq 1 ]; then
+			sleep 1
+		fi
+	done
+	if [ "$irq_rc" -ne 0 ]; then
+		local irq_snip
+		irq_snip="$(printf '%s' "$irq_out" | tr '\n' ' ' | cut -c1-120)"
+		incomplete "x1[5/6]: SSH command failed while reading qdma-irq-affinity (ssh_rc=${irq_rc}, retried once${irq_snip:+, partial='${irq_snip}'})"
+	elif [ -z "$irq_out" ]; then
+		incomplete "x1[5/6]: empty qdma-irq-affinity output (ssh_rc=${irq_rc}, retried once)"
+	elif printf '%s\n' "$irq_out" | grep -Eq ':2:.*1fc00000\.pcie' &&
+	     printf '%s\n' "$irq_out" | grep -Eq ':3:.*airoha-soe' &&
+	     printf '%s\n' "$irq_out" | grep -Eq ':0:.*airoha_eth\.0' &&
+	     printf '%s\n' "$irq_out" | grep -Eq ':1:.*airoha_eth\.4' &&
+	     printf '%s\n' "$irq_out" | grep -Eq ':1:.*mt76-npu\.0'; then
 		pass "x1[5/6]: qdma-irq-affinity active across CPU0/1/2/3"
 	else
 		fail "x1[5/6]: qdma-irq-affinity mismatch ($irq_out)"
@@ -1499,8 +1611,11 @@ run_tier_soak() {
 	local dmesg_base_ts dmesg_new_bad soak_aborted=0
 	# Record the monotonic kernel timestamp ([sec.usec]) of the last existing
 	# dmesg line so ring-buffer wrap during 24h soak never hides new faults.
-	dmesg_base_ts="$(rsh_exec 'dmesg | awk "/^\[[ ]*[0-9]+\.[0-9]+\]/{s=\$0; sub(/^\[[ ]*/,\"\",s); sub(/\].*/,\"\",s); ts=s} END{printf \"%.6f\\n\", ts+0}"' 2>/dev/null | tr -cd '0-9.')"
-	[ -n "$dmesg_base_ts" ] || dmesg_base_ts="0.000000"
+	local dmesg_base_rc=0 dmesg_scan_rc=0
+	dmesg_base_ts="$(dmesg_tail_ts)" || dmesg_base_rc=$?
+	if [ "$dmesg_base_rc" -ne 0 ]; then
+		info "soak: failed to capture dmesg baseline timestamp (rc=${dmesg_base_rc}); falling back to 0.000000"
+	fi
 
 	while [ "$s" -le "$total_samples" ]; do
 		snap="$(rsh_exec '
@@ -1555,8 +1670,12 @@ run_tier_soak() {
 			fail "soak sample ${s}: NPU traps != 0"
 			soak_aborted=1; break
 		fi
-		dmesg_new_bad="$(rsh_exec "dmesg | awk -v base=\"$dmesg_base_ts\" '/^\\[[ ]*[0-9]+\\.[0-9]+\\]/{s=\$0; sub(/^\\[[ ]*/,\"\",s); sub(/\\].*/,\"\",s); if ((s+0) > (base+0)) print \$0}' | grep -E 'Oops|BUG:|WARNING:|Call Trace|AER|0xdead2117' | head -n 10 || true" 2>/dev/null || true)"
-		if [ -n "$dmesg_new_bad" ]; then
+		dmesg_scan_rc=0
+		dmesg_new_bad="$(dmesg_new_match "$dmesg_base_ts" 'Oops|BUG:|WARNING:|Call Trace|AER|0xdead2117')" || dmesg_scan_rc=$?
+		if [ "$dmesg_scan_rc" -ne 0 ]; then
+			incomplete "soak sample ${s}: dmesg scan failed (rc=${dmesg_scan_rc})"
+			soak_aborted=1; break
+		elif [ -n "$dmesg_new_bad" ]; then
 			fail "soak sample ${s}: new kernel fault(s) in dmesg: $(printf '%s' "$dmesg_new_bad" | tr '\n' '; ')"
 			soak_aborted=1; break
 		fi
@@ -1595,8 +1714,13 @@ run_tier_soak() {
 		pass "soak[rss]: xr-npud RSS ${first_rss}->${last_rss} kB (growth=+${rss_growth_kb} kB <= ${SOAK_RSS_GROWTH_MAX_KB} kB)"
 	fi
 
-	dmesg_new_bad="$(rsh_exec "dmesg | awk -v base=\"$dmesg_base_ts\" '/^\\[[ ]*[0-9]+\\.[0-9]+\\]/{s=\$0; sub(/^\\[[ ]*/,\"\",s); sub(/\\].*/,\"\",s); if ((s+0) > (base+0)) print \$0}' | grep -E 'Oops|BUG:|WARNING:|Call Trace|AER|0xdead2117' | head -n 10 || true" 2>/dev/null || true)"
-	if [ -n "$dmesg_new_bad" ]; then
+	dmesg_scan_rc=0
+	dmesg_new_bad="$(dmesg_new_match "$dmesg_base_ts" 'Oops|BUG:|WARNING:|Call Trace|AER|0xdead2117')" || dmesg_scan_rc=$?
+	if [ "$dmesg_base_rc" -ne 0 ]; then
+		incomplete "soak[dmesg]: dmesg baseline capture failed (rc=${dmesg_base_rc}); cannot certify 0 new faults"
+	elif [ "$dmesg_scan_rc" -ne 0 ]; then
+		incomplete "soak[dmesg]: dmesg scan failed (rc=${dmesg_scan_rc}, base_ts=${dmesg_base_ts})"
+	elif [ -n "$dmesg_new_bad" ]; then
 		fail "soak[dmesg]: new kernel fault(s) during soak: $(printf '%s' "$dmesg_new_bad" | tr '\n' '; ')"
 	else
 		pass "soak[dmesg]: 0 new Oops/BUG/WARNING/Call Trace/AER/0xdead2117 since t=${dmesg_base_ts}s (max nct7802 temp=${max_temp} mC < ${SOAK_TEMP_MAX_MC} mC)"
