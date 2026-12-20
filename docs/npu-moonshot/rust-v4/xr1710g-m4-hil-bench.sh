@@ -233,12 +233,30 @@ probe_ns_teardown() {
 # Cleanup helper for temporary --ecn-bidir UDP echo server and DUT nft rules.
 ecn_bidir_cleanup() {
 	if [ -n "${ECN_BIDIR_ECHO_PID:-}" ]; then
-		sudo -n kill "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
+		sudo -n kill -TERM "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -TERM "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
+		local _w=0
+		while [ "$_w" -lt 10 ] && { sudo -n kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null; }; do
+			sleep 0.1
+			_w=$((_w + 1))
+		done
+		if sudo -n kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -0 "$ECN_BIDIR_ECHO_PID" 2>/dev/null; then
+			sudo -n kill -KILL "$ECN_BIDIR_ECHO_PID" 2>/dev/null || kill -KILL "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
+		fi
 		wait "$ECN_BIDIR_ECHO_PID" 2>/dev/null || true
 		ECN_BIDIR_ECHO_PID=""
 	fi
 	if [ "$PROBE_NS_ACTIVE" -eq 1 ] && [ -n "${PROBE_CLIENT_IP:-}" ]; then
-		sudo -n pkill -f "xr1710g-ecn-echo ${PROBE_CLIENT_IP}:9998" 2>/dev/null || true
+		local _p _cmd _killed=0
+		for _p in $(sudo -n ip netns pids "$PROBE_NS" 2>/dev/null || true); do
+			_cmd="$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null || true)"
+			case "$_cmd" in
+				*"xr1710g-ecn-echo ${PROBE_CLIENT_IP}:9998"*)
+					sudo -n kill -TERM "$_p" 2>/dev/null || true
+					_killed=1
+					;;
+			esac
+		done
+		[ "$_killed" -eq 1 ] && sleep 0.2
 	fi
 	if [ "$ECN_BIDIR_NFT_ACTIVE" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
 		rsh_exec 'nft delete table ip xr_hil_ecn_nat 2>/dev/null || true; for h in $(nft -a list chain inet fw4 forward 2>/dev/null | awk "/xr_hil_ecn_bidir/ && \$(NF-1)==\"handle\" && \$NF ~ /^[0-9]+\$/ {print \$NF}"); do nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true; done' >/dev/null 2>&1 || true
@@ -413,15 +431,90 @@ EOF
 	rsh_exec "$rcmd" >/dev/null 2>&1 || true
 }
 
-# Idempotently re-insert the ephemeral accept rule tagged with
-# comment "xr_hil_loaded_ab" into inet fw4 forward. Called from
-# probe_loaded_setup() and after every /etc/init.d/xr-ai-qos stop/start in
-# active[7/7], because revert_ram_defaults()/ensure_offload_gate() may trigger
-# /etc/init.d/firewall reload and flush runtime rules from inet fw4.
+# Idempotently place the ephemeral accept rule tagged with
+# comment "xr_hil_loaded_ab" into inet fw4 forward AFTER the last
+# `flow add @ft` rule so WAN->LAN traffic enters hardware flow offload on the
+# same path as production. Falls back to `insert` when no `flow add @ft` rule
+# exists (e.g. flow offload disabled after `xr-ai-qos stop`).
 probe_loaded_ensure_fw_rule() {
 	is_ipv4 "${PROBE_CLIENT_IP:-}" || return 1
 	probe_loaded_del_fw_rule
-	rsh_exec "nft insert rule inet fw4 forward iifname wan ip daddr $PROBE_CLIENT_IP tcp dport 5201 accept comment '\"xr_hil_loaded_ab\"'" >/dev/null 2>&1
+	local rcmd
+	rcmd=$(cat <<EOF
+fh=\$(nft -a list chain inet fw4 forward 2>/dev/null | awk '/flow add @ft/ && \$(NF-1) == "handle" && \$NF ~ /^[0-9]+\$/ { h = \$NF } END { print h }')
+if [ -n "\$fh" ]; then
+	nft add rule inet fw4 forward position "\$fh" iifname wan ip daddr ${PROBE_CLIENT_IP} tcp dport 5201 accept comment '"xr_hil_loaded_ab"'
+else
+	nft insert rule inet fw4 forward iifname wan ip daddr ${PROBE_CLIENT_IP} tcp dport 5201 accept comment '"xr_hil_loaded_ab"'
+fi
+EOF
+)
+	rsh_exec "$rcmd" >/dev/null 2>&1
+}
+
+# Read current heartbeat_ns from /var/run/xr-ai-qos/status.json (0 if absent).
+aiqos_read_heartbeat() {
+	[ "$DRY_RUN" -eq 0 ] || { echo "0"; return 0; }
+	rsh_exec 'sed -n "s/.*\"heartbeat_ns\":[[:space:]]*\([0-9][0-9]*\).*/\1/p" /var/run/xr-ai-qos/status.json 2>/dev/null | head -n1' 2>/dev/null | tr -cd '0-9' || true
+}
+
+# Bounded host-side readiness wait after `/etc/init.d/xr-ai-qos start` (or
+# before active[7/7] Round 1). Avoids racing asynchronous procd launch and
+# xr-npud's init_htb_tree() teardown/rebuild of wan qdisc.
+# Router-side commands stay strictly POSIX (no grep -m1, no fractional sleep).
+wait_aiqos_ready() {
+	[ "$DRY_RUN" -eq 0 ] || return 0
+	local timeout_s="${1:-15}" prev_hb="${2:-}"
+	local max_tries=$((timeout_s * 2)) try=0 state hb
+	while [ "$try" -lt "$max_tries" ]; do
+		state="$(rsh_exec '
+			pidof xr-npud >/dev/null 2>&1 || { echo "nopid"; exit 0; }
+			qdma="$(uci -q get xr-ai-qos.main.qdma_shaping 2>/dev/null)"
+			if [ "$qdma" != "0" ]; then
+				tc qdisc show dev wan 2>/dev/null | grep -Eq "qdisc htb 1:.*offload" || { echo "nohtb"; exit 0; }
+			fi
+			hb="$(sed -n "s/.*\"heartbeat_ns\":[[:space:]]*\([0-9][0-9]*\).*/\1/p" /var/run/xr-ai-qos/status.json 2>/dev/null | head -n1)"
+			echo "ok:${hb:-0}"
+		' 2>/dev/null | tr -d '\r\n' || true)"
+		case "$state" in
+			ok:*)
+				hb="${state#ok:}"
+				if printf '%s' "$hb" | grep -Eq '^[1-9][0-9]*$' && { [ -z "$prev_hb" ] || [ "$hb" != "$prev_hb" ]; }; then
+					sleep 2
+					return 0
+				fi
+				;;
+		esac
+		sleep 0.5
+		try=$((try + 1))
+	done
+	info "wait_aiqos_ready: timed out after ${timeout_s}s (last='${state:-empty}', prev_hb='${prev_hb:-}')"
+	return 1
+}
+
+# Bounded host-side wait after `/etc/init.d/xr-ai-qos stop` until wan qdisc
+# returns to non-HTB (or timeout expires), avoiding torn-down qdisc transients.
+wait_aiqos_stopped() {
+	[ "$DRY_RUN" -eq 0 ] || return 0
+	local timeout_s="${1:-10}"
+	local max_tries=$((timeout_s * 2)) try=0 state
+	while [ "$try" -lt "$max_tries" ]; do
+		state="$(rsh_exec '
+			if tc qdisc show dev wan 2>/dev/null | grep -Eq "qdisc htb 1:"; then
+				echo "busy"
+			else
+				echo "stopped"
+			fi
+		' 2>/dev/null | tr -d '\r\n' || true)"
+		if [ "$state" = "stopped" ]; then
+			sleep 1
+			return 0
+		fi
+		sleep 0.5
+		try=$((try + 1))
+	done
+	info "wait_aiqos_stopped: timed out after ${timeout_s}s (last='${state:-empty}')"
+	return 1
 }
 
 # Temporary DNAT + forward accept so the host can drive routed TCP saturation
@@ -445,11 +538,28 @@ probe_loaded_setup() {
 
 probe_loaded_teardown() {
 	if [ -n "${PROBE_IPERF_PID:-}" ]; then
-		sudo -n kill "$PROBE_IPERF_PID" 2>/dev/null || true
+		sudo -n kill -TERM "$PROBE_IPERF_PID" 2>/dev/null || kill -TERM "$PROBE_IPERF_PID" 2>/dev/null || true
+		local _w=0
+		while [ "$_w" -lt 10 ] && { sudo -n kill -0 "$PROBE_IPERF_PID" 2>/dev/null || kill -0 "$PROBE_IPERF_PID" 2>/dev/null; }; do
+			sleep 0.1
+			_w=$((_w + 1))
+		done
+		if sudo -n kill -0 "$PROBE_IPERF_PID" 2>/dev/null || kill -0 "$PROBE_IPERF_PID" 2>/dev/null; then
+			sudo -n kill -KILL "$PROBE_IPERF_PID" 2>/dev/null || kill -KILL "$PROBE_IPERF_PID" 2>/dev/null || true
+		fi
+		wait "$PROBE_IPERF_PID" 2>/dev/null || true
 		PROBE_IPERF_PID=""
 	fi
 	if [ "$PROBE_NS_ACTIVE" -eq 1 ] && [ -n "${PROBE_CLIENT_IP:-}" ]; then
-		sudo -n pkill -f "iperf3 -s -B $PROBE_CLIENT_IP -p 5201" 2>/dev/null || true
+		local _p _cmd
+		for _p in $(sudo -n ip netns pids "$PROBE_NS" 2>/dev/null || true); do
+			_cmd="$(tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null || true)"
+			case "$_cmd" in
+				*"iperf3 -s -B $PROBE_CLIENT_IP -p 5201"*)
+					sudo -n kill -TERM "$_p" 2>/dev/null || true
+					;;
+			esac
+		done
 	fi
 	if [ -n "${PROBE_CLIENT_IP:-}" ]; then
 		probe_loaded_del_fw_rule
@@ -819,7 +929,7 @@ open(out, "w").write("total=%d ce_ok=%d sample=%s\n" % (len(tos_list), sum(1 for
 							incomplete "active[2/7]: forward ECN OK ($ce_ok/$tos_count) but failed to install temporary WAN->LAN DNAT rule on DUT (--ecn-bidir)"
 						else
 							echo_py='
-import signal, socket, sys, time
+import os, signal, socket, sys, time
 tag, bind_ip, port, tos_s, dur, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], float(sys.argv[5]), sys.argv[6]
 stop = False
 def _stop(_sig, _frm):
@@ -849,8 +959,12 @@ try:
             pass
 finally:
     try:
-        with open(out, "w") as fh:
+        tmp = out + ".tmp"
+        with open(tmp, "w") as fh:
             fh.write(f"replied={replied}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, out)
     except OSError:
         pass
     try:
@@ -1205,18 +1319,20 @@ open(out, "w").write(f"sent={sent} recvd={recvd} sport={sport}\n")
 			# router forward path (host -> WAN -> DNAT -> LAN netns iperf3);
 			# compare medians so one noisy p99 sample cannot flip the verdict.
 			local -a on_samples=() off_samples=()
-			local r
+			local r prev_hb=""
+			wait_aiqos_ready 15 "" || true
 			for r in 1 2 3; do
 				on_samples+=("$(probe_loaded_p99 "$PROBE_RWAN" "$router_ip" 3 || true)")
 				rsh_exec '/etc/init.d/xr-ai-qos stop >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
 				AIQOS_STOPPED=1
+				wait_aiqos_stopped 10 || true
 				probe_loaded_ensure_fw_rule || true
-				sleep 1
 				off_samples+=("$(probe_loaded_p99 "$PROBE_RWAN" "$router_ip" 3 || true)")
+				prev_hb="$(aiqos_read_heartbeat)"
 				rsh_exec '/etc/init.d/xr-ai-qos start >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
 				AIQOS_STOPPED=0
+				wait_aiqos_ready 15 "$prev_hb" || true
 				probe_loaded_ensure_fw_rule || true
-				sleep 1
 			done
 			probe_loaded_teardown
 			p99_on="$(printf '%s\n' "${on_samples[@]}" | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n | awk '{a[NR]=$1} END{if(NR)print a[int((NR+1)/2)]}')"

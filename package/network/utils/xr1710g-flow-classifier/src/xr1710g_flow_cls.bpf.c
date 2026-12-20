@@ -279,12 +279,24 @@ static __always_inline int xr_key_cmp_rev(const struct xr_flow_key *k)
 	return 0;
 }
 
-static __attribute__((__noinline__, minsize)) void xr_emit_event(const struct xr_flow_key *key,
-				     const struct xr_stat_snap *snap,
-				     struct xr_flow_metrics *m,
-				     __u16 event_type)
+/*
+ * Non-skb helper subprograms are global (BTF_FUNC_GLOBAL) so Linux 7.4's
+ * verifier checks each subprogram once in do_check_subprogs() instead of
+ * re-verifying it under every caller state.  With CONFIG_DEBUG_INFO_BTF=n,
+ * btf_prepare_func_args() maps generic struct pointers to
+ * ARG_PTR_TO_MEM | PTR_MAYBE_NULL using only the ELF .BTF section, so every
+ * pointer argument must be null-checked before dereference.
+ */
+__attribute__((__noinline__, minsize))
+void xr_emit_event(const struct xr_flow_key *key,
+		   const struct xr_stat_snap *snap,
+		   struct xr_flow_metrics *m,
+		   __u16 event_type)
 {
 	struct xr_flow_event *evt;
+
+	if (!key || !snap)
+		return;
 
 	evt = bpf_ringbuf_reserve(&xr_flow_events, sizeof(*evt), 0);
 	if (!evt) {
@@ -379,8 +391,8 @@ static long xr_eval_one_tree_cb(__u32 t, void *ctx)
 
 			if (c >= XR_AIQOS_NUM_CLASSES)
 				c = XR_AIQOS_CLS_DEFAULT;
-			/* Constant-offset vote writes avoid variable-offset
-			 * stack/context taint tracking in the BPF verifier. */
+			/* c is clamped to 0..5; clang-22 lowers this switch to a
+			 * bounded indexed write into ectx->votes[c]. */
 			switch (c) {
 			case 0: ectx->votes[0] += w; break;
 			case 1: ectx->votes[1] += w; break;
@@ -408,6 +420,8 @@ static __always_inline int xr_eval_model_map(struct xr_tree_eval_ctx *ectx,
 {
 	__u32 t, best_cls = XR_AIQOS_CLS_DEFAULT, best_score = 0;
 
+	/* Constant nr_loops=8 (<= BPF_MAX_LOOPS) with flags=0 cannot fail;
+	 * if zero votes are produced (empty map), !best_score falls back safely. */
 	bpf_loop(XR_AIQOS_NUM_TREES, xr_eval_one_tree_cb, ectx, 0);
 
 	/* Tie-breaking aligned with Agent 5 micro_ml.rs: lowest class index wins */
@@ -426,11 +440,15 @@ static __always_inline int xr_eval_model_map(struct xr_tree_eval_ctx *ectx,
 	return 1;
 }
 
-static __attribute__((__noinline__, minsize)) void xr_classify_snapshot(const struct xr_flow_key *key,
-					    const struct xr_stat_snap *snap,
-					    struct xr_cls_result *res)
+__attribute__((__noinline__, minsize))
+void xr_classify_snapshot(const struct xr_flow_key *key,
+			  const struct xr_stat_snap *snap,
+			  struct xr_cls_result *res)
 {
 	struct xr_tree_eval_ctx ectx = {};
+
+	if (!key || !snap || !res)
+		return;
 
 	xr_extract_features(&snap->fin, ectx.feat);
 
@@ -485,10 +503,14 @@ static __always_inline int xr_rewrite_dscp(struct __sk_buff *skb,
 	return 0;
 }
 
-static __attribute__((__noinline__, minsize)) int xr_build_lan_host_key(const struct xr_aiqos_cfg *cfg,
-						 const struct xr_flow_key *orig_key,
-						 struct xr_host_key *hkey)
+__attribute__((__noinline__, minsize))
+int xr_build_lan_host_key(const struct xr_aiqos_cfg *cfg,
+			  const struct xr_flow_key *orig_key,
+			  struct xr_host_key *hkey)
 {
+	if (!orig_key || !hkey)
+		return 0;
+
 	/*
 	 * Contract C / 992-60: xr_host_key.family uses AF_INET=2 / AF_INET6=10.
 	 * Never fall back to bare `ingress_ifindex != ifindex`; use explicit
@@ -509,11 +531,17 @@ static __attribute__((__noinline__, minsize)) int xr_build_lan_host_key(const st
 	return 1;
 }
 
-static __attribute__((__noinline__, minsize)) void xr_update_host_stats(const struct xr_pkt_ctx *pctx,
-					    __u64 pkt_len)
+__attribute__((__noinline__, minsize))
+void xr_update_host_stats(const struct xr_pkt_ctx *pctx,
+			  __u64 pkt_len)
 {
 	struct xr_host_stats *hs;
-	__u8 cls_id = pctx->cls.class_id;
+	__u8 cls_id;
+
+	if (!pctx)
+		return;
+
+	cls_id = pctx->cls.class_id;
 
 	hs = bpf_map_lookup_elem(&xr_host_stats_map, &pctx->hkey);
 	if (!hs) {
@@ -539,10 +567,14 @@ static __attribute__((__noinline__, minsize)) void xr_update_host_stats(const st
 	hs->last_seen_ns = pctx->now;
 }
 
-static __attribute__((__noinline__, minsize)) int xr_insert_new_flow(const struct xr_pkt_ctx *pctx,
-					 __u64 len)
+__attribute__((__noinline__, minsize))
+int xr_insert_new_flow(const struct xr_pkt_ctx *pctx,
+		       __u64 len)
 {
 	struct xr_flow_stat fresh = {};
+
+	if (!pctx)
+		return -1;
 
 	fresh.bytes = len;
 	fresh.packets = 1;
