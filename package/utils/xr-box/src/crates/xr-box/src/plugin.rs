@@ -360,6 +360,44 @@ pub fn parse_uci_section_options(text: &str, section_type: &str) -> HashMap<Stri
     opts
 }
 
+/// Parse scalar `option` key-value pairs per section for every section matching
+/// `section_type` in a UCI config file, preserving section boundaries.
+/// Skips `list` lines and ignores other section types.
+pub fn parse_uci_sections(text: &str, section_type: &str) -> Vec<HashMap<String, String>> {
+    let mut sections: Vec<HashMap<String, String>> = Vec::new();
+    let mut cur_idx: Option<usize> = None;
+    for line in text.lines() {
+        let tokens = tokenize_uci_line(line);
+        if tokens.is_empty() {
+            continue;
+        }
+        match tokens[0].as_str() {
+            "config" => {
+                if tokens.get(1).map(|s| s.as_str()) == Some(section_type) {
+                    cur_idx = Some(sections.len());
+                    sections.push(HashMap::new());
+                } else {
+                    cur_idx = None;
+                }
+            }
+            "option" if tokens.len() >= 3 => {
+                if let Some(idx) = cur_idx {
+                    sections[idx].insert(tokens[1].clone(), tokens[2].clone());
+                }
+            }
+            "list" => {
+                // Explicitly skip list directives so they cannot overwrite scalar options.
+            }
+            _ => {}
+        }
+    }
+    sections
+}
+
+fn is_uci_strict_one(val: Option<&String>) -> bool {
+    val.map(|s| s.as_str() == "1").unwrap_or(false)
+}
+
 fn parse_uci_bool(val: Option<&String>) -> bool {
     let Some(s) = val else {
         return false;
@@ -390,7 +428,16 @@ fn read_gates(sysroot: &str) -> GateStatus {
 
     let ai_text = fs::read_to_string(sysroot_path(sysroot, "/etc/config/xr-ai-qos"))
         .unwrap_or_default();
-    let ai_opts = parse_uci_section_options(&ai_text, "global");
+    let ai_sections = parse_uci_sections(&ai_text, "global");
+    // Mirror fw4.uc ai_qos_gate_enabled(): iterate all `global` sections and
+    // activate auto-gate if ANY single section strictly has enabled === "1"
+    // && ai_qos_gate === "1". Report the matching active section's flags, or
+    // else the first `global` section so split sections never appear both true
+    // while auto-gate is inactive.
+    let active_ai_sec = ai_sections
+        .iter()
+        .find(|s| is_uci_strict_one(s.get("enabled")) && is_uci_strict_one(s.get("ai_qos_gate")));
+    let reported_ai_sec = active_ai_sec.or_else(|| ai_sections.first());
 
     let flow_offloading = parse_uci_bool(fw_opts.get("flow_offloading"));
     let flow_offloading_hw = parse_uci_bool(fw_opts.get("flow_offloading_hw"));
@@ -399,8 +446,13 @@ fn read_gates(sysroot: &str) -> GateStatus {
     let dae_l2_intercept = parse_uci_bool(fw_opts.get("dae_l2_intercept"));
     let ai_qos_gate_opt = parse_uci_bool(fw_opts.get("ai_qos_gate"));
 
-    let xr_ai_qos_enabled = parse_uci_bool(ai_opts.get("enabled"));
-    let xr_ai_qos_gate = parse_uci_bool(ai_opts.get("ai_qos_gate"));
+    let xr_ai_qos_enabled = reported_ai_sec
+        .map(|s| is_uci_strict_one(s.get("enabled")))
+        .unwrap_or(false);
+    let xr_ai_qos_gate = reported_ai_sec
+        .map(|s| is_uci_strict_one(s.get("ai_qos_gate")))
+        .unwrap_or(false);
+    let xr_ai_qos_auto_gate = active_ai_sec.is_some();
 
     let flow_cls_state_present = sysroot_path(sysroot, "/var/run/xr1710g-flow-cls.state").exists();
     let xr_aiqos_cfg_pinned =
@@ -445,7 +497,7 @@ fn read_gates(sysroot: &str) -> GateStatus {
     // classifier state file and pinned xr_aiqos_cfg map, else fail-open.
     let ai_active = flow_cls_state_present
         && xr_aiqos_cfg_pinned
-        && (ai_qos_gate_opt || (xr_ai_qos_enabled && xr_ai_qos_gate));
+        && (ai_qos_gate_opt || xr_ai_qos_auto_gate);
 
     let (effective_mode, effective_mark, effective_mask, dae_ct_mask, dae_ct_mark, ai_mask, ai_mark, soe_exempt) =
         match (dae_guard, ai_active) {
@@ -1959,5 +2011,135 @@ config zone
         assert_eq!(g_ai.effective_mark.as_deref(), Some("0x20000000"));
         assert_eq!(g_ai.effective_mask.as_deref(), Some("0x20000000"));
         assert!(g_ai.soe_exempt);
+    }
+
+    // 21. xr-ai-qos multi-global section iteration and strict "1" equality
+    // aligned with fw4.uc ai_qos_gate_enabled().
+    #[test]
+    fn xr_ai_qos_multi_global_and_strict_one_parity() {
+        let setup_attached = |sr: &TempSysroot| {
+            sr.write("etc/config/firewall", "config defaults\n\toption flow_offloading '1'\n");
+            sr.write("var/run/xr1710g-flow-cls.state", "active\n");
+            sr.write("sys/fs/bpf/tc/globals/xr_aiqos_cfg", "pinned");
+        };
+
+        // First global disabled, second global strictly enabled -> ai_only
+        let sr_second = TempSysroot::new("ai_multi_second");
+        setup_attached(&sr_second);
+        sr_second.write(
+            "etc/config/xr-ai-qos",
+            "config global 'first'\n\toption enabled '0'\n\toption ai_qos_gate '0'\n\n\
+             config global 'second'\n\toption enabled '1'\n\toption ai_qos_gate '1'\n",
+        );
+        let g_second = read_gates(sr_second.path());
+        assert!(g_second.xr_ai_qos_enabled);
+        assert!(g_second.xr_ai_qos_gate);
+        assert_eq!(g_second.effective_mode, "ai_only");
+        assert_eq!(g_second.effective_mark.as_deref(), Some("0x20000000"));
+        assert!(g_second.soe_exempt);
+
+        // First global strictly enabled, second disabled -> must remain ai_only
+        let sr_first = TempSysroot::new("ai_multi_first");
+        setup_attached(&sr_first);
+        sr_first.write(
+            "etc/config/xr-ai-qos",
+            "config global 'first'\n\toption enabled '1'\n\toption ai_qos_gate '1'\n\n\
+             config global 'second'\n\toption enabled '0'\n\toption ai_qos_gate '0'\n",
+        );
+        let g_first = read_gates(sr_first.path());
+        assert!(g_first.xr_ai_qos_enabled);
+        assert!(g_first.xr_ai_qos_gate);
+        assert_eq!(g_first.effective_mode, "ai_only");
+        assert!(g_first.soe_exempt);
+
+        // Split across two sections must NOT combine into auto-gate
+        let sr_split = TempSysroot::new("ai_multi_split");
+        setup_attached(&sr_split);
+        sr_split.write(
+            "etc/config/xr-ai-qos",
+            "config global 'a'\n\toption enabled '1'\n\toption ai_qos_gate '0'\n\n\
+             config global 'b'\n\toption enabled '0'\n\toption ai_qos_gate '1'\n",
+        );
+        let g_split = read_gates(sr_split.path());
+        assert!(g_split.xr_ai_qos_enabled);
+        assert!(!g_split.xr_ai_qos_gate);
+        assert_eq!(g_split.effective_mode, "unconditional");
+        assert!(!g_split.soe_exempt);
+
+        // Non-global section with 1/1 must be ignored
+        let sr_other = TempSysroot::new("ai_multi_other");
+        setup_attached(&sr_other);
+        sr_other.write(
+            "etc/config/xr-ai-qos",
+            "config policy 'p'\n\toption enabled '1'\n\toption ai_qos_gate '1'\n",
+        );
+        let g_other = read_gates(sr_other.path());
+        assert!(!g_other.xr_ai_qos_enabled);
+        assert!(!g_other.xr_ai_qos_gate);
+        assert_eq!(g_other.effective_mode, "unconditional");
+
+        // Non-"1" truthy values and list directives must NOT activate auto-gate
+        for (idx, (en, gt)) in [
+            ("true", "1"),
+            ("yes", "1"),
+            ("on", "1"),
+            ("1", "true"),
+            ("1", "yes"),
+            ("1", "on"),
+            (" 1 ", "1"),
+            ("1", " 1 "),
+            ("01", "1"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sr = TempSysroot::new(&format!("ai_nonstrict_{idx}"));
+            setup_attached(&sr);
+            sr.write(
+                "etc/config/xr-ai-qos",
+                &format!("config global\n\toption enabled '{en}'\n\toption ai_qos_gate '{gt}'\n"),
+            );
+            let g = read_gates(sr.path());
+            assert_eq!(g.effective_mode, "unconditional", "case enabled='{en}' gate='{gt}'");
+            assert!(!g.soe_exempt, "case enabled='{en}' gate='{gt}'");
+        }
+
+        let sr_list = TempSysroot::new("ai_list_ignored");
+        setup_attached(&sr_list);
+        sr_list.write(
+            "etc/config/xr-ai-qos",
+            "config global\n\tlist enabled '1'\n\tlist ai_qos_gate '1'\n",
+        );
+        let g_list = read_gates(sr_list.path());
+        assert!(!g_list.xr_ai_qos_enabled);
+        assert!(!g_list.xr_ai_qos_gate);
+        assert_eq!(g_list.effective_mode, "unconditional");
+
+        // First section uses loose 'yes'/'on', second uses strict '1'/'1' -> active
+        let sr_mixed = TempSysroot::new("ai_multi_mixed");
+        setup_attached(&sr_mixed);
+        sr_mixed.write(
+            "etc/config/xr-ai-qos",
+            "config global 'loose'\n\toption enabled 'yes'\n\toption ai_qos_gate 'on'\n\n\
+             config global 'strict'\n\toption enabled '1'\n\toption ai_qos_gate '1'\n",
+        );
+        let g_mixed = read_gates(sr_mixed.path());
+        assert!(g_mixed.xr_ai_qos_enabled);
+        assert!(g_mixed.xr_ai_qos_gate);
+        assert_eq!(g_mixed.effective_mode, "ai_only");
+
+        // Multi-global active section still fails open without classifier state/pin
+        let sr_nopin = TempSysroot::new("ai_multi_nopin");
+        sr_nopin.write("etc/config/firewall", "config defaults\n\toption flow_offloading '1'\n");
+        sr_nopin.write(
+            "etc/config/xr-ai-qos",
+            "config global 'a'\n\toption enabled '0'\n\n\
+             config global 'b'\n\toption enabled '1'\n\toption ai_qos_gate '1'\n",
+        );
+        let g_nopin = read_gates(sr_nopin.path());
+        assert!(g_nopin.xr_ai_qos_enabled);
+        assert!(g_nopin.xr_ai_qos_gate);
+        assert_eq!(g_nopin.effective_mode, "unconditional");
+        assert!(!g_nopin.soe_exempt);
     }
 }

@@ -1,2 +1,6 @@
 #!/bin/sh
+# Keep the one-time first-boot Wi-Fi 7 UCI provisioner as the single source of
+# truth (it exits on _xr1710g_tuned='1' after first boot and already enables
+# implicit_txbf); avoid redundant execution on ieee80211 add events.
+[ -f /etc/hotplug.d/ieee80211/20-xr1710g-wireless-defaults ] && exit 0
 [ -x /usr/sbin/xr-hotplug ] && exec /usr/sbin/xr-hotplug ieee80211

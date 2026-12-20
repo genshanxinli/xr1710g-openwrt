@@ -1,20 +1,31 @@
-//! `xr-box hotplug` — unified pure-Rust handler consolidating all 10 scripts in
-//! `target/linux/airoha/an7581/base-files/etc/hotplug.d/`:
-//!   - firewall/54-pppoe-flowtable (with nft add write-back when missing)
-//!   - ieee80211/20-xr1710g-wireless-defaults
+//! `xr-box hotplug` — unified pure-Rust handler covering OpenWrt hotplug.d scripts:
+//!   - firewall/54-pppoe-flowtable (direct fallback when canonical shell include is absent;
+//!     canonical fw4 include / dae-guard path remains `etc/hotplug.d/firewall/54-pppoe-flowtable`)
+//!   - ieee80211/20-xr1710g-wireless-defaults (implicit_txbf fallback when first-boot shell
+//!     provisioner is absent; canonical one-time provisioner stays in shell)
 //!   - iface/51-bridge-hw-offload
 //!   - iface/52-wan-lro (LAN -> lan2 rx-udp-gro-forwarding; WAN -> resolved phys dev)
-//!   - iface/54-pppoe-flowtable
-//!   - iface/55-pppoe-mtu (strictly proto==pppoe + VLAN parent MTU 1508; never IPoE)
-//!   - net/20-xr1710g-implicit-txbf
-//!   - net/21-xr1710g-txpower-guard
-//!   - net/50-bridge-hw-offload
-//!   - net/52-lan-eee
+//!   - iface/54-pppoe-flowtable (default wan reload path)
+//!   - iface/55-pppoe-mtu (all proto==pppoe interfaces + VLAN parent MTU 1508; never IPoE)
+//!   - net/20-xr1710g-implicit-txbf (phy80211/name lookup + symlink guard)
+//!   - net/21-xr1710g-txpower-guard (0/0.0/0.00 dBm cold-boot recovery)
+//!   - net/50-bridge-hw-offload (add/remove + full ignore list + .dirty lock debounce)
+//!   - net/52-lan-eee (10G wan/lan2 off; 1G lan3/lan4 respect network.@globals[0].gphy_eee)
 
-use std::fs;
-use std::process::Command;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use crate::common::{extract_flowtable_devices, read_board_name, sysroot_path, valid_ifname};
+
+const DEFAULT_BRIDGE: &str = "br-lan";
+const BRIDGE_HW_LOCK_PATH: &str = "/var/run/xr1710g-locks/bridge-hw-offload.lock";
+const DEFAULT_BRIDGE_HW_DEBOUNCE_SECS: u64 = 3;
+const STALE_LOCK_DEAD_PID_AGE: Duration = Duration::from_secs(1);
+const STALE_LOCK_MAX_AGE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct HotplugEvent {
@@ -91,36 +102,121 @@ fn run_capture(sysroot: &str, bin: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Minimal flat JSON string extractor for `ubus call network.interface.<x> status`.
+/// Validate a UCI logical interface name (matches `55-pppoe-mtu` `[A-Za-z0-9_-]+`,
+/// without the 15-byte netdev cap so names like `wan_secondary_pppoe` are accepted).
+fn valid_uci_iface(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_ppp_numbered(name: &str) -> bool {
+    name.strip_prefix("ppp")
+        .is_some_and(|rest| rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()))
+}
+
+/// Find the slice immediately following `:` for a top-level (depth 1) JSON object key.
+fn find_top_level_json_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    if escaped {
+                        escaped = false;
+                    } else if bytes[i] == b'\\' {
+                        escaped = true;
+                    } else if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let tok = &json[start..i];
+                i += 1;
+                if brace_depth == 1 && bracket_depth == 0 {
+                    let rest = json[i..].trim_start();
+                    if let Some(after_colon) = rest.strip_prefix(':') {
+                        if tok == key {
+                            return Some(after_colon.trim_start());
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Minimal top-level JSON string extractor for `ubus call network.interface.<x> status`.
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let pos = json.find(&pat)?;
-    let rest = &json[pos + pat.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
+    let after = find_top_level_json_value(json, key)?;
     let stripped = after.strip_prefix('"')?;
-    let end = stripped.find('"')?;
-    Some(stripped[..end].to_string())
+    let mut out = String::new();
+    let mut chars = stripped.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let pat = format!("\"{key}\"");
-    let pos = json.find(&pat)?;
-    let rest = &json[pos + pat.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if after.starts_with("true") {
-        Some(true)
-    } else if after.starts_with("false") {
-        Some(false)
-    } else {
-        None
+    let after = find_top_level_json_value(json, key)?;
+    for (lit, val) in [("true", true), ("false", false)] {
+        if let Some(rest) = after.strip_prefix(lit) {
+            if rest
+                .as_bytes()
+                .first()
+                .is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                return Some(val);
+            }
+        }
     }
+    None
 }
 
 fn query_iface_status(sysroot: &str, iface: &str) -> IfaceStatus {
     let mut st = IfaceStatus::default();
-    if valid_ifname(iface) {
+    let is_uci = valid_uci_iface(iface);
+    if is_uci || valid_ifname(iface) {
         let obj = format!("network.interface.{iface}");
         if let Some(json) = run_capture(sysroot, "ubus", &["-t", "5", "call", &obj, "status"]) {
             st.proto = extract_json_string(&json, "proto").unwrap_or_default();
@@ -128,14 +224,20 @@ fn query_iface_status(sysroot: &str, iface: &str) -> IfaceStatus {
             st.device = extract_json_string(&json, "device").unwrap_or_default();
             st.l3_device = extract_json_string(&json, "l3_device").unwrap_or_default();
         }
-        if st.proto.is_empty() {
-            if let Some(v) = run_capture(sysroot, "uci", &["-q", "get", &format!("network.{iface}.proto")]) {
-                st.proto = v.trim().to_string();
+        if is_uci {
+            if st.proto.is_empty() {
+                if let Some(v) =
+                    run_capture(sysroot, "uci", &["-q", "get", &format!("network.{iface}.proto")])
+                {
+                    st.proto = v.trim().to_string();
+                }
             }
-        }
-        if st.device.is_empty() {
-            if let Some(v) = run_capture(sysroot, "uci", &["-q", "get", &format!("network.{iface}.device")]) {
-                st.device = v.trim().to_string();
+            if st.device.is_empty() {
+                if let Some(v) =
+                    run_capture(sysroot, "uci", &["-q", "get", &format!("network.{iface}.device")])
+                {
+                    st.device = v.trim().to_string();
+                }
             }
         }
     }
@@ -207,29 +309,31 @@ fn raise_mtu_if_needed(
     target: u32,
     dry_run: bool,
     actions: &mut Vec<String>,
-) -> Result<(), String> {
+) {
     if !valid_mtu_target(dev) {
-        return Ok(());
+        return;
     }
     let mtu_path = sysroot_path(sysroot, &format!("/sys/class/net/{dev}/mtu"));
     let cur = match fs::read_to_string(&mtu_path) {
         Ok(s) => match s.trim().parse::<u32>() {
             Ok(v) => v,
-            Err(_) => return Ok(()),
+            Err(_) => return,
         },
-        Err(_) => return Ok(()),
+        Err(_) => return,
     };
     if cur < target {
         let target_s = target.to_string();
-        run_live_cmd(
+        if let Err(e) = run_live_cmd(
             sysroot,
             dry_run,
             "ip",
             &["link", "set", "dev", dev, "mtu", &target_s],
             actions,
-        )?;
+        ) {
+            // Match `55-pppoe-mtu`: `ip link set ... || true` must not abort hotplug.
+            actions.push(format!("warn: {e}"));
+        }
     }
-    Ok(())
 }
 
 fn handle_pppoe_flowtable(ev: &HotplugEvent, rep: &mut HotplugReport) -> Result<(), String> {
@@ -257,7 +361,7 @@ fn handle_pppoe_flowtable(ev: &HotplugEvent, rep: &mut HotplugReport) -> Result<
                 .collect();
             names.sort();
             for name in names {
-                if name.starts_with("pppoe-") || name.starts_with("ppp") {
+                if name.starts_with("pppoe-") || is_ppp_numbered(&name) {
                     ppp_dev = name;
                     break;
                 }
@@ -368,20 +472,372 @@ fn handle_wan_lro(ev: &HotplugEvent, rep: &mut HotplugReport) -> Result<(), Stri
     Ok(())
 }
 
-fn handle_pppoe_mtu(ev: &HotplugEvent, rep: &mut HotplugReport) -> Result<(), String> {
+fn handle_pppoe_mtu(ev: &HotplugEvent, rep: &mut HotplugReport) {
+    if !valid_uci_iface(&ev.interface) {
+        return;
+    }
     let st = query_iface_status(&ev.sysroot, &ev.interface);
     // Strict 55-pppoe-mtu semantics: NEVER touch IPoE / DHCP / static WAN!
     if st.proto != "pppoe" {
-        return Ok(());
+        return;
     }
     if !valid_mtu_target(&st.device) {
-        return Ok(());
+        return;
     }
     if let Some((parent, _vlan)) = st.device.split_once('.') {
-        raise_mtu_if_needed(&ev.sysroot, parent, 1508, ev.dry_run, &mut rep.actions)?;
+        raise_mtu_if_needed(&ev.sysroot, parent, 1508, ev.dry_run, &mut rep.actions);
     }
-    raise_mtu_if_needed(&ev.sysroot, &st.device, 1508, ev.dry_run, &mut rep.actions)?;
+    raise_mtu_if_needed(&ev.sysroot, &st.device, 1508, ev.dry_run, &mut rep.actions);
+}
+
+fn resolve_wifi_phy(sysroot: &str, ifname: &str) -> String {
+    if valid_ifname(ifname) {
+        let name_path = sysroot_path(sysroot, &format!("/sys/class/net/{ifname}/phy80211/name"));
+        if let Ok(raw) = fs::read_to_string(&name_path) {
+            let phy = raw.trim();
+            if !phy.is_empty() && valid_ifname(phy) {
+                return phy.to_string();
+            }
+        }
+    }
+    if ifname.starts_with("phy") {
+        if let Some((prefix, _)) = ifname.split_once('-') {
+            let base = prefix.split_once('.').map(|(b, _)| b).unwrap_or(prefix);
+            if !base.is_empty() && valid_ifname(base) {
+                return base.to_string();
+            }
+        }
+    }
+    "phy0".to_string()
+}
+
+fn parse_txpower_is_zero(iw_info: &str) -> bool {
+    for line in iw_info.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("txpower ") else {
+            continue;
+        };
+        let Some((val, tail)) = rest.split_once(' ') else {
+            continue;
+        };
+        if !val.is_empty()
+            && val.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && tail.starts_with("dBm")
+        {
+            return matches!(val, "0" | "0.0" | "0.00");
+        }
+    }
+    false
+}
+
+fn handle_txpower_guard(ev: &HotplugEvent, ifname: &str, rep: &mut HotplugReport) {
+    if !valid_ifname(ifname) {
+        return;
+    }
+    let Some(info) = run_capture(&ev.sysroot, "iw", &["dev", ifname, "info"]) else {
+        return;
+    };
+    if parse_txpower_is_zero(&info) {
+        let msg = format!("cold-boot txpower=0 dBm on {ifname}; refreshing auto power limit");
+        let _ = run_live_cmd(
+            &ev.sysroot,
+            ev.dry_run,
+            "logger",
+            &["-t", "xr1710g-wifi", &msg],
+            &mut rep.actions,
+        );
+        if let Err(e) = run_live_cmd(
+            &ev.sysroot,
+            ev.dry_run,
+            "iw",
+            &["dev", ifname, "set", "txpower", "auto"],
+            &mut rep.actions,
+        ) {
+            rep.actions.push(format!("warn: {e}"));
+        }
+    }
+}
+
+fn is_bridge_hw_ignored(dev: &str, bridge: &str) -> bool {
+    if dev.is_empty() || dev == "lo" || dev == bridge || is_ppp_numbered(dev) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "pppoe-",
+        "wan",
+        "wg",
+        "tun",
+        "ifb",
+        "tailscale",
+        "veth",
+        "docker",
+        "dummy",
+        "sit",
+        "gre",
+    ];
+    PREFIXES.iter().any(|p| dev.starts_with(p))
+}
+
+fn should_trigger_bridge_hw_offload(sysroot: &str, action: &str, dev: &str, bridge: &str) -> bool {
+    if !valid_ifname(dev) {
+        return false;
+    }
+    let master_path = sysroot_path(sysroot, &format!("/sys/class/net/{dev}/master"));
+    if fs::symlink_metadata(&master_path).is_ok() {
+        return fs::read_link(&master_path)
+            .ok()
+            .and_then(|t| t.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .as_deref()
+            == Some(bridge);
+    }
+    // On ACTION=remove the sysfs master symlink is usually already gone.
+    action == "remove"
+}
+
+fn bridge_hw_lock_paths(sysroot: &str) -> (PathBuf, PathBuf) {
+    let lock = sysroot_path(sysroot, BRIDGE_HW_LOCK_PATH);
+    let dirty = PathBuf::from(format!("{}.dirty", lock.display()));
+    (lock, dirty)
+}
+
+fn ensure_lock_dir_and_paths(lock_path: &Path, dirty_path: &Path) -> Result<(), String> {
+    if let Some(dir) = lock_path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink lock dir: {}", dir.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("lock dir is not a directory: {}", dir.display()));
+            }
+        } else {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("create lock dir {}: {e}", dir.display()))?;
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("stat lock dir {}: {e}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("invalid lock dir after create: {}", dir.display()));
+            }
+        }
+        let mut perm = fs::metadata(dir)
+            .map_err(|e| format!("metadata {}: {e}", dir.display()))?
+            .permissions();
+        perm.set_mode(0o700);
+        fs::set_permissions(dir, perm)
+            .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+    }
+    for p in [lock_path, dirty_path] {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink path: {}", p.display()));
+            }
+        }
+    }
     Ok(())
+}
+
+fn lock_is_stale(lock_path: &Path, dead_pid_age: Duration, max_age: Duration) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(lock_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(format!("stat {}: {e}", lock_path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink lock file: {}", lock_path.display()));
+    }
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .unwrap_or(Duration::ZERO);
+    if age >= max_age {
+        return Ok(true);
+    }
+    if age >= dead_pid_age {
+        if let Ok(raw) = fs::read_to_string(lock_path) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                if !Path::new(&format!("/proc/{pid}")).exists() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn is_lock_live(lock_path: &Path) -> bool {
+    match fs::symlink_metadata(lock_path) {
+        Ok(m) if !m.file_type().is_symlink() => {
+            !matches!(lock_is_stale(lock_path, STALE_LOCK_DEAD_PID_AGE, STALE_LOCK_MAX_AGE), Ok(true))
+        }
+        _ => false,
+    }
+}
+
+struct LockFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn try_acquire_lock_with_ages(
+    lock_path: &Path,
+    dead_pid_age: Duration,
+    max_age: Duration,
+) -> Result<Option<LockFileGuard>, String> {
+    for _ in 0..3 {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(Some(LockFileGuard {
+                    path: lock_path.to_path_buf(),
+                }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !lock_is_stale(lock_path, dead_pid_age, max_age)? {
+                    return Ok(None);
+                }
+                let _ = fs::remove_file(lock_path);
+            }
+            Err(e) => return Err(format!("open lock {}: {e}", lock_path.display())),
+        }
+    }
+    Ok(None)
+}
+
+fn touch_dirty_file(lock_path: &Path, dirty_path: &Path) -> Result<(), String> {
+    ensure_lock_dir_and_paths(lock_path, dirty_path)?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dirty_path)
+        .map_err(|e| format!("touch dirty {}: {e}", dirty_path.display()))?;
+    Ok(())
+}
+
+fn run_bridge_hw_debounce_loop<F>(
+    lock_path: &Path,
+    dirty_path: &Path,
+    debounce: Duration,
+    mut reload_fn: F,
+) -> Result<usize, String>
+where
+    F: FnMut(),
+{
+    ensure_lock_dir_and_paths(lock_path, dirty_path)?;
+    let mut reloads = 0usize;
+    loop {
+        let Some(guard) =
+            try_acquire_lock_with_ages(lock_path, STALE_LOCK_DEAD_PID_AGE, STALE_LOCK_MAX_AGE)?
+        else {
+            return Ok(reloads);
+        };
+        while dirty_path.exists() {
+            if !debounce.is_zero() {
+                std::thread::sleep(debounce);
+            }
+            match fs::remove_file(dirty_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("remove dirty {}: {e}", dirty_path.display())),
+            }
+            reload_fn();
+            reloads += 1;
+        }
+        drop(guard);
+        // Close the lost-wakeup window if another event dirtied the flag right as we unlocked.
+        if !dirty_path.exists() {
+            return Ok(reloads);
+        }
+    }
+}
+
+fn handle_bridge_hw_offload(ev: &HotplugEvent, rep: &mut HotplugReport) -> Result<(), String> {
+    if is_bridge_hw_ignored(&ev.devicename, DEFAULT_BRIDGE) {
+        return Ok(());
+    }
+    rep.matched_handlers.push("net/50-bridge-hw-offload");
+    if !should_trigger_bridge_hw_offload(&ev.sysroot, &ev.action, &ev.devicename, DEFAULT_BRIDGE) {
+        return Ok(());
+    }
+    let (lock_path, dirty_path) = bridge_hw_lock_paths(&ev.sysroot);
+    if ev.dry_run {
+        rep.actions.push(format!(
+            "dry-run: touch {} && debounce={DEFAULT_BRIDGE_HW_DEBOUNCE_SECS}s /etc/init.d/firewall reload",
+            dirty_path.display()
+        ));
+        return Ok(());
+    }
+    touch_dirty_file(&lock_path, &dirty_path)?;
+    if is_lock_live(&lock_path) {
+        rep.actions.push(format!(
+            "coalesced bridge-hw-offload reload for {} ({})",
+            ev.devicename, ev.action
+        ));
+        return Ok(());
+    }
+    let exe =
+        std::env::current_exe().map_err(|e| format!("current_exe for bridge-hw worker: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    if exe.file_name().and_then(|s| s.to_str()) != Some("xr-hotplug") {
+        cmd.arg("hotplug");
+    }
+    cmd.arg("--bridge-hw-worker");
+    if !ev.sysroot.is_empty() {
+        cmd.arg("--sysroot").arg(&ev.sysroot);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn bridge-hw worker: {e}"))?;
+    rep.actions.push(format!(
+        "scheduled bridge-hw-offload reload for {} ({}, debounce={DEFAULT_BRIDGE_HW_DEBOUNCE_SECS}s)",
+        ev.devicename, ev.action
+    ));
+    Ok(())
+}
+
+fn handle_lan_eee(ev: &HotplugEvent, rep: &mut HotplugReport) {
+    let mode = match ev.devicename.as_str() {
+        "wan" | "lan2" => "off",
+        "lan3" | "lan4" => match run_capture(
+            &ev.sysroot,
+            "uci",
+            &["-q", "get", "network.@globals[0].gphy_eee"],
+        ) {
+            Some(v) if v.trim() == "1" => "on",
+            _ => "off",
+        },
+        _ => return,
+    };
+    rep.matched_handlers.push("net/52-lan-eee");
+    if let Err(e) = run_live_cmd(
+        &ev.sysroot,
+        ev.dry_run,
+        "ethtool",
+        &["--set-eee", ev.devicename.as_str(), "eee", mode],
+        &mut rep.actions,
+    ) {
+        // Match `52-lan-eee`: `ethtool --set-eee ... || true`.
+        rep.actions.push(format!("warn: {e}"));
+    }
+}
+
+fn record_err(slot: &mut Option<String>, res: Result<(), String>) {
+    if let Err(e) = res {
+        if slot.is_none() {
+            *slot = Some(e);
+        }
+    }
 }
 
 pub fn dispatch_event(ev: &HotplugEvent) -> Result<HotplugReport, String> {
@@ -389,6 +845,7 @@ pub fn dispatch_event(ev: &HotplugEvent) -> Result<HotplugReport, String> {
         matched_handlers: Vec::new(),
         actions: Vec::new(),
     };
+    let mut first_err: Option<String> = None;
     let board = read_board_name(&ev.sysroot);
     let is_xr1710g = board == "gemtek,xr1710g-ubi";
 
@@ -404,51 +861,54 @@ pub fn dispatch_event(ev: &HotplugEvent) -> Result<HotplugReport, String> {
         }
         "ieee80211" => {
             if ev.action == "add" && is_xr1710g {
-                rep.matched_handlers.push("ieee80211/20-xr1710g-wireless-defaults");
+                rep.matched_handlers
+                    .push("ieee80211/20-xr1710g-wireless-defaults");
                 let phy = if ev.devicename.is_empty() {
                     "phy0"
                 } else {
                     ev.devicename.as_str()
                 };
                 enable_implicit_txbf(&ev.sysroot, phy, ev.dry_run, &mut rep.actions)?;
-                run_live_cmd(
-                    &ev.sysroot,
-                    ev.dry_run,
-                    "uci",
-                    &["-q", "get", "wireless.radio0.type"],
-                    &mut rep.actions,
-                )?;
             }
         }
         "iface" => {
             if ev.action == "ifup" && ev.interface == "lan" {
                 rep.matched_handlers.push("iface/51-bridge-hw-offload");
-                run_live_cmd(
-                    &ev.sysroot,
-                    ev.dry_run,
-                    "/etc/init.d/firewall",
-                    &["reload"],
-                    &mut rep.actions,
-                )?;
+                record_err(
+                    &mut first_err,
+                    run_live_cmd(
+                        &ev.sysroot,
+                        ev.dry_run,
+                        "/etc/init.d/firewall",
+                        &["reload"],
+                        &mut rep.actions,
+                    ),
+                );
             }
             if matches!(ev.action.as_str(), "ifup" | "ifupdate" | "ifdown")
                 && matches!(ev.interface.as_str(), "wan" | "lan")
             {
                 rep.matched_handlers.push("iface/52-wan-lro");
-                handle_wan_lro(ev, &mut rep)?;
+                record_err(&mut first_err, handle_wan_lro(ev, &mut rep));
             }
-            if matches!(ev.action.as_str(), "ifup" | "ifupdate") && ev.interface == "wan" {
-                rep.matched_handlers.push("iface/54-pppoe-flowtable");
-                run_live_cmd(
-                    &ev.sysroot,
-                    ev.dry_run,
-                    "/etc/init.d/firewall",
-                    &["reload"],
-                    &mut rep.actions,
-                )?;
-
-                rep.matched_handlers.push("iface/55-pppoe-mtu");
-                handle_pppoe_mtu(ev, &mut rep)?;
+            if matches!(ev.action.as_str(), "ifup" | "ifupdate") {
+                if ev.interface == "wan" {
+                    rep.matched_handlers.push("iface/54-pppoe-flowtable");
+                    record_err(
+                        &mut first_err,
+                        run_live_cmd(
+                            &ev.sysroot,
+                            ev.dry_run,
+                            "/etc/init.d/firewall",
+                            &["reload"],
+                            &mut rep.actions,
+                        ),
+                    );
+                }
+                if valid_uci_iface(&ev.interface) {
+                    rep.matched_handlers.push("iface/55-pppoe-mtu");
+                    handle_pppoe_mtu(ev, &mut rep);
+                }
             }
         }
         "net" => {
@@ -462,60 +922,29 @@ pub fn dispatch_event(ev: &HotplugEvent) -> Result<HotplugReport, String> {
                 || ifname.starts_with("ap-mld");
             if ev.action == "add" && is_xr1710g && is_ap {
                 rep.matched_handlers.push("net/20-xr1710g-implicit-txbf");
-                let phy = ifname.split('-').next().unwrap_or("phy0");
-                enable_implicit_txbf(&ev.sysroot, phy, ev.dry_run, &mut rep.actions)?;
+                let phy = resolve_wifi_phy(&ev.sysroot, ifname);
+                record_err(
+                    &mut first_err,
+                    enable_implicit_txbf(&ev.sysroot, &phy, ev.dry_run, &mut rep.actions),
+                );
 
                 rep.matched_handlers.push("net/21-xr1710g-txpower-guard");
-                run_live_cmd(
-                    &ev.sysroot,
-                    ev.dry_run,
-                    "iw",
-                    &["dev", ifname, "info"],
-                    &mut rep.actions,
-                )?;
+                handle_txpower_guard(ev, ifname, &mut rep);
             }
             if matches!(ev.action.as_str(), "add" | "remove") && !ev.devicename.is_empty() {
-                let ignored = ev.devicename == "lo"
-                    || ev.devicename == "br-lan"
-                    || ev.devicename.starts_with("pppoe-")
-                    || ev.devicename.starts_with("wan");
-                if !ignored {
-                    rep.matched_handlers.push("net/50-bridge-hw-offload");
-                    let br_port = sysroot_path(
-                        &ev.sysroot,
-                        &format!("/sys/class/net/br-lan/brif/{}", ev.devicename),
-                    );
-                    if br_port.exists() || ev.dry_run {
-                        run_live_cmd(
-                            &ev.sysroot,
-                            ev.dry_run,
-                            "/etc/init.d/firewall",
-                            &["reload"],
-                            &mut rep.actions,
-                        )?;
-                    }
-                }
+                record_err(&mut first_err, handle_bridge_hw_offload(ev, &mut rep));
             }
             if matches!(ev.action.as_str(), "add" | "move") {
-                match ev.devicename.as_str() {
-                    "wan" | "lan2" | "lan3" | "lan4" => {
-                        rep.matched_handlers.push("net/52-lan-eee");
-                        run_live_cmd(
-                            &ev.sysroot,
-                            ev.dry_run,
-                            "ethtool",
-                            &["--set-eee", ev.devicename.as_str(), "eee", "off"],
-                            &mut rep.actions,
-                        )?;
-                    }
-                    _ => {}
-                }
+                handle_lan_eee(ev, &mut rep);
             }
         }
         other => return Err(format!("unknown hotplug subsystem: {other}")),
     }
 
-    Ok(rep)
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(rep),
+    }
 }
 
 fn enable_implicit_txbf(
@@ -531,21 +960,77 @@ fn enable_implicit_txbf(
         sysroot,
         &format!("/sys/kernel/debug/ieee80211/{phy}/mt76/implicit_txbf"),
     );
-    if dry_run {
-        actions.push(format!("dry-run: write 1 -> {}", p.display()));
-        return Ok(());
-    }
-    if p.exists() {
-        let cur = fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-        if cur.trim() != "1" {
-            fs::write(&p, "1\n").map_err(|e| format!("write {}: {e}", p.display()))?;
-            actions.push(format!("enabled implicit_txbf on {phy}"));
+    match fs::symlink_metadata(&p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                actions.push(format!("skip symlink: {}", p.display()));
+                return Ok(());
+            }
+            if !meta.file_type().is_file() {
+                return Ok(());
+            }
+            if let Ok(cur) = fs::read_to_string(&p) {
+                if cur.trim() == "1" {
+                    return Ok(());
+                }
+            }
+            if dry_run {
+                actions.push(format!("dry-run: write 1 -> {}", p.display()));
+                return Ok(());
+            }
+            match fs::write(&p, "1\n") {
+                Ok(()) => actions.push(format!("enabled implicit_txbf on {phy}")),
+                Err(e) => actions.push(format!("warn: write {}: {e}", p.display())),
+            }
+        }
+        Err(_) => {
+            if dry_run {
+                actions.push(format!("dry-run: write 1 -> {}", p.display()));
+            }
         }
     }
     Ok(())
 }
 
+fn run_bridge_hw_worker(args: &[String]) -> Result<(), String> {
+    let mut sysroot = std::env::var("NPU_SYSROOT").unwrap_or_default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sysroot" => {
+                i += 1;
+                sysroot = args.get(i).ok_or("--sysroot requires path")?.clone();
+            }
+            other => return Err(format!("unknown bridge-hw-worker option: {other}")),
+        }
+        i += 1;
+    }
+    let (lock_path, dirty_path) = bridge_hw_lock_paths(&sysroot);
+    let _ = run_bridge_hw_debounce_loop(
+        &lock_path,
+        &dirty_path,
+        Duration::from_secs(DEFAULT_BRIDGE_HW_DEBOUNCE_SECS),
+        || {
+            let resolved = if !sysroot.is_empty() {
+                sysroot_path(&sysroot, "/etc/init.d/firewall")
+            } else {
+                PathBuf::from("/etc/init.d/firewall")
+            };
+            let _ = Command::new(resolved)
+                .arg("reload")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        },
+    )?;
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
+    if args.first().map(|s| s.as_str()) == Some("--bridge-hw-worker") {
+        return run_bridge_hw_worker(&args[1..]);
+    }
     let mut ev = HotplugEvent {
         subsystem: args.first().cloned().unwrap_or_default(),
         action: std::env::var("ACTION").unwrap_or_default(),
@@ -802,6 +1287,445 @@ mod tests {
         assert!(rep.actions.iter().any(|a| {
             a.contains("nft add flowtable inet fw4 ft") && a.contains("\"pppoe-wan\"")
         }));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn json_top_level_ignores_nested_keys_and_multi_wan_pppoe_mtu_generalizes() {
+        let nested = r#"{"inactive":{"proto":"dhcp","device":"eth9"},"proto":"pppoe","up":true,"device":"wan2.200","l3_device":"pppoe-wan2"}"#;
+        assert_eq!(extract_json_string(nested, "proto").as_deref(), Some("pppoe"));
+        assert_eq!(extract_json_string(nested, "device").as_deref(), Some("wan2.200"));
+        assert_eq!(extract_json_bool(nested, "up"), Some(true));
+        assert_eq!(extract_json_bool(r#"{"nested":{"up":false},"up":true}"#, "up"), Some(true));
+        assert_eq!(extract_json_bool(r#"{"up":true_ish}"#, "up"), None);
+
+        let tmp = std::env::temp_dir().join(format!("xr-hp-multiwan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for d in ["wan2", "wan2.200", "br-lan", "phy0-ap0"] {
+            fs::create_dir_all(tmp.join("sys/class/net").join(d)).unwrap();
+            fs::write(tmp.join("sys/class/net").join(d).join("mtu"), "1500\n").unwrap();
+        }
+        write_exe(
+            &tmp.join("usr/bin/ubus"),
+            "#!/bin/sh\ncase \"$4\" in\n  network.interface.wan2) echo '{\"proto\":\"pppoe\",\"up\":true,\"device\":\"wan2.200\"}' ;;\n  network.interface.wan_secondary_pppoe) echo '{\"proto\":\"pppoe\",\"up\":true,\"device\":\"wan2.200\"}' ;;\n  network.interface.wan3) echo '{\"proto\":\"pppoe\",\"up\":true,\"device\":\"br-lan\"}' ;;\n  network.interface.wan4) echo '{\"proto\":\"pppoe\",\"up\":true,\"device\":\"phy0-ap0\"}' ;;\n  *) echo '{\"proto\":\"dhcp\",\"up\":true,\"device\":\"eth0\"}' ;;\nesac\n",
+        );
+        // Failing `ip` command must NOT abort hotplug (shell `|| true` parity).
+        write_exe(&tmp.join("sbin/ip"), "#!/bin/sh\nexit 1\n");
+        let sr = tmp.to_str().unwrap().to_string();
+
+        // wan2 (non-default PPPoE): raises parent & VLAN to 1508 without fw4 reload.
+        let r_wan2 = dispatch_event(&HotplugEvent {
+            subsystem: "iface".into(),
+            action: "ifupdate".into(),
+            interface: "wan2".into(),
+            devicename: String::new(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(r_wan2.matched_handlers.contains(&"iface/55-pppoe-mtu"));
+        assert!(!r_wan2.matched_handlers.contains(&"iface/54-pppoe-flowtable"));
+        assert!(r_wan2
+            .actions
+            .iter()
+            .any(|a| a.contains("ip link set dev wan2 mtu 1508")));
+        assert!(r_wan2
+            .actions
+            .iter()
+            .any(|a| a.contains("ip link set dev wan2.200 mtu 1508")));
+
+        // >15-char UCI logical interface name (allowed by 438d2f6399).
+        let r_long = dispatch_event(&HotplugEvent {
+            subsystem: "iface".into(),
+            action: "ifup".into(),
+            interface: "wan_secondary_pppoe".into(),
+            devicename: String::new(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(r_long
+            .actions
+            .iter()
+            .any(|a| a.contains("ip link set dev wan2.200 mtu 1508")));
+
+        // Never modify br-* or phy* even if proto=pppoe.
+        for skip_if in ["wan3", "wan4"] {
+            let r = dispatch_event(&HotplugEvent {
+                subsystem: "iface".into(),
+                action: "ifup".into(),
+                interface: skip_if.into(),
+                devicename: String::new(),
+                sysroot: sr.clone(),
+                dry_run: true,
+            })
+            .unwrap();
+            assert!(!r.actions.iter().any(|a| a.contains("mtu 1508")));
+        }
+
+        // Invalid INTERFACE with '.' is rejected by valid_uci_iface.
+        let r_bad = dispatch_event(&HotplugEvent {
+            subsystem: "iface".into(),
+            action: "ifup".into(),
+            interface: "wan.100".into(),
+            devicename: String::new(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(!r_bad.matched_handlers.contains(&"iface/55-pppoe-mtu"));
+
+        // Live failing `ip link set` is tolerated with warning (never Err).
+        let r_fail = dispatch_event(&HotplugEvent {
+            subsystem: "iface".into(),
+            action: "ifup".into(),
+            interface: "wan2".into(),
+            devicename: String::new(),
+            sysroot: sr,
+            dry_run: false,
+        })
+        .unwrap();
+        assert!(r_fail.actions.iter().any(|a| a.starts_with("warn:")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn implicit_txbf_uses_phy80211_name_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("xr-hp-txbf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();
+        fs::write(tmp.join("tmp/sysinfo/board_name"), "gemtek,xr1710g-ubi\n").unwrap();
+
+        // Multi-radio MT7996 phy0.1-ap0 and MLD ap-mld0 both resolve to phy0 via phy80211/name.
+        for ifname in ["phy0.1-ap0", "ap-mld0"] {
+            let p = tmp.join("sys/class/net").join(ifname).join("phy80211");
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("name"), "phy0\n").unwrap();
+        }
+        // Fallback when phy80211/name is absent.
+        assert_eq!(resolve_wifi_phy(tmp.to_str().unwrap(), "phy0.2-ap0"), "phy0");
+        assert_eq!(resolve_wifi_phy(tmp.to_str().unwrap(), "phy1-ap0"), "phy1");
+        assert_eq!(resolve_wifi_phy(tmp.to_str().unwrap(), "ap-mld9"), "phy0");
+
+        let dbg_dir = tmp.join("sys/kernel/debug/ieee80211/phy0/mt76");
+        fs::create_dir_all(&dbg_dir).unwrap();
+        let node = dbg_dir.join("implicit_txbf");
+        fs::write(&node, "0\n").unwrap();
+        let sr = tmp.to_str().unwrap().to_string();
+
+        // Live write via phy0.1-ap0 enables phy0's node.
+        let r1 = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "phy0.1-ap0".into(),
+            devicename: "phy0.1-ap0".into(),
+            sysroot: sr.clone(),
+            dry_run: false,
+        })
+        .unwrap();
+        assert!(r1.actions.iter().any(|a| a == "enabled implicit_txbf on phy0"));
+        assert_eq!(fs::read_to_string(&node).unwrap(), "1\n");
+
+        // Reset via ap-mld0 using phy80211/name -> phy2.
+        let p_mld = tmp.join("sys/class/net/ap-mld0/phy80211/name");
+        fs::write(&p_mld, "phy2\n").unwrap();
+        let dbg2 = tmp.join("sys/kernel/debug/ieee80211/phy2/mt76");
+        fs::create_dir_all(&dbg2).unwrap();
+        fs::write(dbg2.join("implicit_txbf"), "0\n").unwrap();
+        let _ = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "ap-mld0".into(),
+            devicename: "ap-mld0".into(),
+            sysroot: sr.clone(),
+            dry_run: false,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(dbg2.join("implicit_txbf")).unwrap(), "1\n");
+
+        // Symlink guard: must NEVER write through symlink target.
+        let victim = tmp.join("victim");
+        fs::write(&victim, "0\n").unwrap();
+        fs::remove_file(&node).unwrap();
+        symlink(&victim, &node).unwrap();
+        let r_sym = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "phy0.1-ap0".into(),
+            devicename: "phy0.1-ap0".into(),
+            sysroot: sr,
+            dry_run: false,
+        })
+        .unwrap();
+        assert!(r_sym.actions.iter().any(|a| a.starts_with("skip symlink:")));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "0\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn txpower_guard_recovers_zero_dbm_variants_and_skips_healthy() {
+        assert!(parse_txpower_is_zero("\ttxpower 0 dBm\n"));
+        assert!(parse_txpower_is_zero("  txpower 0.0 dBm\n"));
+        assert!(parse_txpower_is_zero("\ttxpower 0.00 dBm\n"));
+        assert!(!parse_txpower_is_zero("\ttxpower 20.00 dBm\n"));
+        assert!(!parse_txpower_is_zero("\ttxpower 0.50 dBm\n"));
+        assert!(!parse_txpower_is_zero("\ttxpower 20.00 dBm\n\ttxpower 0.00 dBm\n"));
+
+        let tmp = std::env::temp_dir().join(format!("xr-hp-txp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();
+        fs::write(tmp.join("tmp/sysinfo/board_name"), "gemtek,xr1710g-ubi\n").unwrap();
+        let sr = tmp.to_str().unwrap().to_string();
+
+        for sample in ["0 dBm", "0.0 dBm", "0.00 dBm"] {
+            write_exe(
+                &tmp.join("usr/sbin/iw"),
+                &format!("#!/bin/sh\nprintf '\\ttxpower {sample}\\n'\n"),
+            );
+            let rep = dispatch_event(&HotplugEvent {
+                subsystem: "net".into(),
+                action: "add".into(),
+                interface: "phy0.1-ap0".into(),
+                devicename: "phy0.1-ap0".into(),
+                sysroot: sr.clone(),
+                dry_run: true,
+            })
+            .unwrap();
+            assert!(rep
+                .actions
+                .iter()
+                .any(|a| a.contains("logger -t xr1710g-wifi cold-boot txpower=0 dBm on phy0.1-ap0")));
+            assert!(rep
+                .actions
+                .iter()
+                .any(|a| a.contains("iw dev phy0.1-ap0 set txpower auto")));
+        }
+
+        write_exe(
+            &tmp.join("usr/sbin/iw"),
+            "#!/bin/sh\nprintf '\\ttxpower 23.00 dBm\\n'\n",
+        );
+        let rep_ok = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "phy0.1-ap0".into(),
+            devicename: "phy0.1-ap0".into(),
+            sysroot: sr,
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(!rep_ok.actions.iter().any(|a| a.contains("set txpower auto")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_hw_offload_ignore_list_remove_and_debounce_coalescing() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        for ignored in [
+            "lo",
+            "br-lan",
+            "pppoe-wan",
+            "ppp0",
+            "ppp12",
+            "wan",
+            "wan2",
+            "wg0",
+            "tun0",
+            "ifb4wan",
+            "tailscale0",
+            "vethabc",
+            "docker0",
+            "dummy0",
+            "sit0",
+            "gre0",
+        ] {
+            assert!(
+                is_bridge_hw_ignored(ignored, DEFAULT_BRIDGE),
+                "expected {ignored} to be ignored"
+            );
+        }
+        for allowed in ["lan2", "lan3", "phy0-ap0", "phy0.1-ap0", "ap-mld0", "pppx"] {
+            assert!(
+                !is_bridge_hw_ignored(allowed, DEFAULT_BRIDGE),
+                "expected {allowed} to pass ignore filter"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!("xr-hp-brhw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sys/class/net/lan3")).unwrap();
+        fs::create_dir_all(tmp.join("sys/class/net/lan4")).unwrap();
+        fs::create_dir_all(tmp.join("sys/class/net/eth_other")).unwrap();
+        symlink(
+            "../br-lan",
+            tmp.join("sys/class/net/lan3/master"),
+        )
+        .unwrap();
+        symlink(
+            "../br-guest",
+            tmp.join("sys/class/net/eth_other/master"),
+        )
+        .unwrap();
+        let sr = tmp.to_str().unwrap().to_string();
+
+        // add with master->br-lan triggers; add without master or master->br-guest does not.
+        assert!(should_trigger_bridge_hw_offload(&sr, "add", "lan3", DEFAULT_BRIDGE));
+        assert!(!should_trigger_bridge_hw_offload(&sr, "add", "lan4", DEFAULT_BRIDGE));
+        assert!(!should_trigger_bridge_hw_offload(&sr, "add", "eth_other", DEFAULT_BRIDGE));
+        // remove with missing master MUST still trigger; remove with master->br-guest does not.
+        assert!(should_trigger_bridge_hw_offload(&sr, "remove", "lan4", DEFAULT_BRIDGE));
+        assert!(!should_trigger_bridge_hw_offload(&sr, "remove", "eth_other", DEFAULT_BRIDGE));
+
+        // Ignored dev never appears in matched_handlers.
+        let r_ign = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: String::new(),
+            devicename: "tailscale0".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(!r_ign.matched_handlers.contains(&"net/50-bridge-hw-offload"));
+
+        // ACTION=remove without sysfs master still schedules reload.
+        let r_rem = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "remove".into(),
+            interface: String::new(),
+            devicename: "lan4".into(),
+            sysroot: sr,
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(r_rem.matched_handlers.contains(&"net/50-bridge-hw-offload"));
+        assert!(r_rem.actions.iter().any(|a| a.contains("debounce=3s")));
+
+        // Debounce loop coalesces multiple dirty touches into a single reload.
+        let lock_path = tmp.join("locks/bridge-hw-offload.lock");
+        let dirty_path = PathBuf::from(format!("{}.dirty", lock_path.display()));
+        touch_dirty_file(&lock_path, &dirty_path).unwrap();
+        let dirty_clone = dirty_path.clone();
+        let lock_clone = lock_path.clone();
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads_w = Arc::clone(&reloads);
+        let worker = std::thread::spawn(move || {
+            run_bridge_hw_debounce_loop(
+                &lock_clone,
+                &dirty_clone,
+                Duration::from_millis(80),
+                || {
+                    reloads_w.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap()
+        });
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(5));
+            touch_dirty_file(&lock_path, &dirty_path).unwrap();
+        }
+        assert_eq!(worker.join().unwrap(), 1);
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert!(!lock_path.exists());
+        assert!(!dirty_path.exists());
+
+        // Stale lock (dead PID) is recovered cleanly.
+        fs::write(&lock_path, "99999999\n").unwrap();
+        let guard = try_acquire_lock_with_ages(
+            &lock_path,
+            Duration::ZERO,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        assert!(guard.is_some());
+        drop(guard);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lan_eee_respects_gphy_eee_opt_in_and_tolerates_ethtool_error() {
+        let tmp = std::env::temp_dir().join(format!("xr-hp-eee-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        write_exe(&tmp.join("usr/bin/uci"), "#!/bin/sh\necho 1\n");
+        let sr = tmp.to_str().unwrap().to_string();
+
+        // gphy_eee=1 keeps EEE ON for lan3 and lan4, OFF for wan and lan2.
+        for (dev, want) in [("wan", "off"), ("lan2", "off"), ("lan3", "on"), ("lan4", "on")] {
+            let rep = dispatch_event(&HotplugEvent {
+                subsystem: "net".into(),
+                action: "move".into(),
+                interface: String::new(),
+                devicename: dev.into(),
+                sysroot: sr.clone(),
+                dry_run: true,
+            })
+            .unwrap();
+            assert!(rep
+                .actions
+                .iter()
+                .any(|a| a.contains(&format!("ethtool --set-eee {dev} eee {want}"))));
+        }
+
+        // gphy_eee=0 turns EEE OFF for lan3/lan4.
+        write_exe(&tmp.join("usr/bin/uci"), "#!/bin/sh\necho 0\n");
+        let rep_off = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: String::new(),
+            devicename: "lan3".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(rep_off
+            .actions
+            .iter()
+            .any(|a| a.contains("ethtool --set-eee lan3 eee off")));
+
+        // Failing ethtool in live mode is tolerated (`|| true` parity).
+        write_exe(&tmp.join("usr/sbin/ethtool"), "#!/bin/sh\nexit 1\n");
+        let rep_err = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: String::new(),
+            devicename: "lan4".into(),
+            sysroot: sr,
+            dry_run: false,
+        })
+        .unwrap();
+        assert!(rep_err.actions.iter().any(|a| a.starts_with("warn:")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ieee80211_drops_noop_uci_fork() {
+        let tmp = std::env::temp_dir().join(format!("xr-hp-ieee-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();
+        fs::write(tmp.join("tmp/sysinfo/board_name"), "gemtek,xr1710g-ubi\n").unwrap();
+        let rep = dispatch_event(&HotplugEvent {
+            subsystem: "ieee80211".into(),
+            action: "add".into(),
+            interface: String::new(),
+            devicename: "phy0".into(),
+            sysroot: tmp.to_str().unwrap().to_string(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(rep
+            .matched_handlers
+            .contains(&"ieee80211/20-xr1710g-wireless-defaults"));
+        assert!(!rep.actions.iter().any(|a| a.contains("uci -q get wireless.radio0.type")));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

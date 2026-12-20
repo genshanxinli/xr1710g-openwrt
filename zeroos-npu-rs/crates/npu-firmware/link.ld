@@ -24,10 +24,11 @@ SECTIONS
         . = ALIGN(64);
         /* Wave 9 per-hart contiguous L1 I-Cache groups (hash-independent wildcards +
          * LLD --symbol-ordering-file):
-         *   [H2/H5_etxf_hot] -> [H3_ec3l_txdone_hot] -> [.text.hot hub]
-         *   -> [shared_helpers] -> [H4_erfl_rx_hot] -> [H1_erxd_hot] -> [run_hart1..5]
-         * Placing inner hot bodies of H2/H5 and H3 immediately before `.text.hot`
-         * and H4/H1 immediately after shared helpers keeps EVERY hart's hot closure
+         *   [H2/H5_etxf_hot] -> [H4_refill_rx_ring_fill] -> [.text.hot hub]
+         *   -> [nop guard] -> [shared_helpers] -> [H3_ec3l_txdone_hot]
+         *   -> [H1_erxd_hot] -> [run_hart1..5] -> [.text.asm] -> [.text]
+         * Placing H2/H5 and H4's refill body immediately before `.text.hot`
+         * and shared helpers / H3 / H1 immediately after keeps EVERY hart's hot closure
          * AND physical address span strictly <= 8,192 B (private 8 KiB L1 I-Cache). */
         *(.text.*poll_band_batch* .text.*dispatch_tdma_frame* .text.*tx_ring_fill_fast* .text.*refresh_tx_didx* .text.*kick_tdma_and_tx* .text.*kick_tx_band* .text.*wait_tx_desc_ddone* .text.*tx_desc_retry* .text.*on_tx_ring_fill_fail* .text.*check_enqueue_active* .text.*delay_ticks* .text.*record_sent_inner* .text.*record_unsent_inner* .text.*snapshot_ctl* .text.*TxTokenElasticPool*alloc_band_spsc* .text.*mirror_live_tx_cidx_band* .text.*derive_frame_tok_slow* .text.*gate_pkt_buf_range_ok*)
         *(.text.*refill_rx_ring_fill*)
@@ -36,17 +37,16 @@ SECTIONS
         KEEP(*(.text.hot.asm))
         *(.text.hot .text.hot.*)
         __text_hot_end = .;
-        . = ALIGN(64);
-        *(.text.asm .text.asm.*)
+        . = ALIGN(4);
+        LONG(0x00000013); /* nop guard: prevent __text_hot_end from aliasing next fn */
         *(.text.*resolve_hif_reg* .text.*eagle_buf_phys* .text.*eagle_buf_uncached* .text.*gate_dma_range_ok* .text.*RxBufIdPool*alloc_batch_fenced* .text.*RxBufIdPool*free_batch_fenced_checked* .text.*TxTokenPool*free_batch_fenced*)
-        . = ALIGN(64);
         *(.text.hart3 .text.hart3.*)
-        *(.text.*process_txdone_entry* .text.*process_txdone_report* .text.*handle_token* .text.*kick_txdone* .text.*record_done_tok_inner* .text.*forward_txdone_to_host* .text.*reclaim_tx_tokens* .text.*TxTokenElasticPool*h3_push_central_batch* .text.*TxTokenElasticPool*h3_refill_spsc_queues*)
-        . = ALIGN(64);
-        *(.text.*process_rro_v3_cmd* .text.*process_rro_v3_elem* .text.*v3_rxd_frame* .text.*try_push_tdma_tx_ppe* .text.*flush_v3_txq_batch* .text.*kick_tdma_tx_ring0* .text.*write_ack_sn* .text.*flush_msdu_pg_free_batch* .text.*try_free_msdu_page* .text.*MsduPgPool*free_batch* .text.*MsduPgPool*free_one* .text.*delay_cycles*)
+        *(.text.*process_txdone_entry* .text.*process_txdone_report* .text.*handle_token* .text.*kick_txdone* .text.*record_done_tok_inner* .text.*forward_txdone_to_host* .text.*TxTokenElasticPool*h3_push_central_batch* .text.*TxTokenElasticPool*h3_refill_spsc_queues*)
+        *(.text.*process_rro_v3_cmd* .text.*process_rro_v3_elem* .text.*v3_rxd_frame* .text.*try_push_tdma_tx_ppe* .text.*flush_v3_txq_batch* .text.*kick_tdma_tx_ring0* .text.*write_ack_sn* .text.*flush_msdu_pg_free_batch* .text.*MsduPgPool*free_batch* .text.*MsduPgPool*free_one* .text.*delay_cycles*)
         . = ALIGN(64);
         *(.text.*run_hart1_erxd* .text.*run_hart2_etxf* .text.*run_hart3_ec3l* .text.*run_hart4_erfl* .text.*run_hart5_etxf1*)
         . = ALIGN(64);
+        *(.text.asm .text.asm.*)
         *(.text .text.*)
     } > DRAM
 

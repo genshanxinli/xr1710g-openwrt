@@ -1227,24 +1227,10 @@ impl TxTokenElasticPool {
         pushed
     }
 
-    /// Hart 3 single-writer push of reclaimed TX tokens into `H3_CENTRAL` with explicit
-    /// overflow-drop accounting when no park buffer is supplied.
-    #[inline(always)]
-    pub fn h3_push_central_batch_counted<H: MmioOps + CacheOps>(
-        &self,
-        hal: &H,
-        toks: &[u16],
-        overflow_drops: &mut u32,
-    ) -> usize {
-        let mut ignored = 0usize;
-        self.h3_push_central_batch_or_park(hal, toks, &mut [], &mut ignored, overflow_drops)
-    }
-
     /// Hart 3 single-writer try-push of reclaimed TX tokens into `H3_CENTRAL`.
     /// Returns the number of tokens pushed (first `pushed` valid entries); callers MUST
     /// retain any unpushed tail `toks[pushed..]` (as `drain_emergency_tokens` and
-    /// `return_tok_cache_to_pool` do) or call `h3_push_central_batch_or_park` /
-    /// `h3_push_central_batch_counted`.
+    /// `return_tok_cache_to_pool` do) or call `h3_push_central_batch_or_park`.
     #[inline(always)]
     pub fn h3_push_central_batch<H: MmioOps + CacheOps>(&self, hal: &H, toks: &[u16]) -> usize {
         let mut ignored = 0usize;

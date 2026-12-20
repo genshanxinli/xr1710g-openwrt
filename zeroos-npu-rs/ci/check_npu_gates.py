@@ -2339,6 +2339,10 @@ def print_size_table(r1: ModeReport, r0: ModeReport) -> None:
             f"{hk:<10} {st['funcs']:>7} {st['bytes']:>10,} {pb_str:>13} {fr_str:>14} {st['span']:>10,} {st['budget']:>12,}"
         )
     print(f"{'UNION':<10} {r1.wave9_union_funcs:>7} {r1.wave9_union_bytes:>10,} {'-':>13} {'-':>14} {'(trend)':>10} {'informational':>12}")
+    print(
+        "  Note: H3_hot full_reach includes cold 3-pool-full/EMLSR paths (informational only); "
+        "steady-state gates enforce warm <= 4,096 B and Span <= 8,192 B."
+    )
 
     print("\n=== SHA256 Manifest ===")
     print(f"  nputx1 en7581_MT7996_npu_rv32.bin : {r1.rv32_sha256}")

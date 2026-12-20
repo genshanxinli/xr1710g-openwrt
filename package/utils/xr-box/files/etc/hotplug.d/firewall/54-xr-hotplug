@@ -1,2 +1,6 @@
 #!/bin/sh
+# Keep firewall/54-pppoe-flowtable (registered by 50_firewall-offload as fw4
+# include and called directly by dae-guard with PF_IFACE) as the single source
+# of truth; avoid duplicate execution and flock-vs-lockfile contention.
+[ -f /etc/hotplug.d/firewall/54-pppoe-flowtable ] && exit 0
 [ -x /usr/sbin/xr-hotplug ] && exec /usr/sbin/xr-hotplug firewall

@@ -2481,13 +2481,24 @@ function read_gates_overview() {
 		return false;
 	});
 
+	// Mirror fw4.uc ai_qos_gate_enabled(): iterate all `global` sections and
+	// activate auto-gate if ANY single section strictly has enabled === '1'
+	// && ai_qos_gate === '1'. Report the matching active section's flags, or
+	// else the first `global` section so split sections never appear both true
+	// while auto-gate is inactive.
 	const ai_cur = cursor();
 	ai_cur.load('xr-ai-qos');
-	let ai_global = {};
+	let ai_first = null;
+	let ai_active_sec = null;
 	ai_cur.foreach('xr-ai-qos', 'global', function(s) {
-		ai_global = s;
-		return false;
+		if (ai_first == null)
+			ai_first = s;
+		if (s.enabled === '1' && s.ai_qos_gate === '1') {
+			ai_active_sec = s;
+			return false;
+		}
 	});
+	const ai_global = ai_active_sec ?? ai_first ?? {};
 
 	const flow_offloading = parse_uci_bool_val(fw_defaults.flow_offloading);
 	const flow_offloading_hw = parse_uci_bool_val(fw_defaults.flow_offloading_hw);
@@ -2496,8 +2507,9 @@ function read_gates_overview() {
 	const dae_l2_intercept = parse_uci_bool_val(fw_defaults.dae_l2_intercept);
 	const ai_qos_gate_opt = parse_uci_bool_val(fw_defaults.ai_qos_gate);
 
-	const xr_ai_qos_enabled = parse_uci_bool_val(ai_global.enabled);
-	const xr_ai_qos_gate = parse_uci_bool_val(ai_global.ai_qos_gate);
+	const xr_ai_qos_enabled = (ai_global.enabled === '1');
+	const xr_ai_qos_gate = (ai_global.ai_qos_gate === '1');
+	const xr_ai_qos_auto_gate = (ai_active_sec != null);
 
 	const flow_cls_state_present = (stat('/var/run/xr1710g-flow-cls.state') != null);
 	const xr_aiqos_cfg_pinned = (stat('/sys/fs/bpf/tc/globals/xr_aiqos_cfg') != null);
@@ -2526,7 +2538,7 @@ function read_gates_overview() {
 	// classifier state file and pinned xr_aiqos_cfg map, else fail-open.
 	const ai_active = flow_cls_state_present &&
 		xr_aiqos_cfg_pinned &&
-		(ai_qos_gate_opt || (xr_ai_qos_enabled && xr_ai_qos_gate));
+		(ai_qos_gate_opt || xr_ai_qos_auto_gate);
 
 	let effective_mode = 'unconditional';
 	let effective_mark = null;

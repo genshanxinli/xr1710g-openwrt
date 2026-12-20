@@ -1464,5 +1464,56 @@ class TestWave9M4StrictGates(unittest.TestCase):
             f"check_enqueue_ecn_slow pushing per_batch > 6144 B must fail, got {fails}",
         )
 
+
+class TestWave9SizeTableFootnote(unittest.TestCase):
+    def test_print_size_table_includes_h3_hot_full_reach_footnote(self) -> None:
+        import contextlib
+        import io
+
+        def mk_report(mode: str) -> gates.ModeReport:
+            return gates.ModeReport(
+                mode=mode,
+                text_size=70000,
+                text_hot_size=1300,
+                rodata_size=3000,
+                data_size=104,
+                bss_size=12000,
+                dram_bss_size=100000,
+                image_end=0x84013000,
+                stack7=0x84033000,
+                bss_end=0x3E903000,
+                rv32_bin_size=73000,
+                data_bin_size=104,
+                rv32_sha256="a" * 64,
+                data_sha256="b" * 64,
+                rv32a_count=0,
+                panic_fmt_count=0,
+                hot_divrem_count=0,
+                all_divrem_count=0,
+                wave9_per_hart={
+                    "H3_hot": {
+                        "funcs": 21,
+                        "bytes": 4012,
+                        "per_batch_bytes": 4012,
+                        "full_reachable_bytes": 8596,
+                        "span": 5218,
+                        "budget": 4096,
+                    }
+                },
+                wave9_union_funcs=21,
+                wave9_union_bytes=4012,
+            )
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gates.print_size_table(mk_report("nputx1"), mk_report("nputx0"))
+        out = buf.getvalue()
+        self.assertIn("H3_hot", out)
+        self.assertIn("8,596", out)
+        self.assertIn("H3_hot full_reach includes cold 3-pool-full/EMLSR paths", out)
+        self.assertIn("warm <= 4,096 B", out)
+        self.assertIn("Span <= 8,192 B", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,14 @@
 #!/bin/sh
 # Refresh MT7996 firmware TX power if cold-boot TMAC=0 leaves an AP at 0 dBm.
 
+# F23: yield to unified Rust xr-hotplug (net/20-xr-hotplug) when installed
+# to eliminate duplicate shell/iw/board_name forks and CPU/power spikes.
+if [ "${XR_LEGACY_HOTPLUG_FORCE:-0}" != "1" ] &&
+	[ -x /usr/sbin/xr-hotplug ] &&
+	[ -f /etc/hotplug.d/net/20-xr-hotplug ]; then
+	exit 0
+fi
+
 [ "$ACTION" = "add" ] || exit 0
 IFNAME="${INTERFACE:-${DEVICENAME:-}}"
 case "$IFNAME" in
