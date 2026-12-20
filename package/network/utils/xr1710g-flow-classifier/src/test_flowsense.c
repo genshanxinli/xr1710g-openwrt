@@ -93,6 +93,8 @@ static void test_abi_contract_c(void)
 	assert(offsetof(struct xr_aiqos_cfg, lan_mask) == 36);
 	assert(offsetof(struct xr_aiqos_cfg, lan_v6_prefix) == 40);
 	assert(XR_AIQOS_DEFAULT_GATE_PKTS == 16U);
+	assert(XR_AIQOS_FLAG_SUPPRESS_RINGBUF == (1U << 5));
+	assert((XR_AIQOS_ACTIVE_FLAGS_MASK & XR_AIQOS_FLAG_SUPPRESS_RINGBUF) == 0U);
 	assert(XR_FLOW_KEY_SIZE == 48U);
 	assert(sizeof(struct xr_tree_node) == 16);
 	assert(sizeof(struct xr_host_key) == 20);
@@ -971,6 +973,7 @@ static void test_ready_mark_and_gate_semantics(void)
 	/* When ENABLE_GATE is off (e.g. ai_qos_gate=0), READY mark is immediate */
 	assert(xr_should_set_ready_mark(0, 1, 0, 1, 16) == 1);
 	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_DRY_RUN, 1, 0, 1, 16) == 1);
+	assert(xr_should_set_ready_mark(XR_AIQOS_FLAG_SUPPRESS_RINGBUF, 1, 0, 1, 16) == 1);
 }
 
 static void test_cross_language_differential_vectors(void)

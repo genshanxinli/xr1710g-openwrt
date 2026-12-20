@@ -71,6 +71,7 @@
 #define XR_AIQOS_FLAG_ENABLE_HOST_CHAN	(1U << 2)
 #define XR_AIQOS_FLAG_ELEPHANT_MARK	(1U << 3) /* opt-in legacy BIT(31) elephant mark */
 #define XR_AIQOS_FLAG_DRY_RUN		(1U << 4) /* classify + telemetry only, no DSCP/chan mutation */
+#define XR_AIQOS_FLAG_SUPPRESS_RINGBUF	(1U << 5) /* skip xr_emit_event when no RingBuf consumer socket exists */
 #define XR_AIQOS_ACTIVE_FLAGS_MASK	(XR_AIQOS_FLAG_ENABLE_DSCP | \
 					 XR_AIQOS_FLAG_ENABLE_GATE | \
 					 XR_AIQOS_FLAG_ENABLE_HOST_CHAN | \

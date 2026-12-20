@@ -26,6 +26,7 @@ pub const XR_AIQOS_F_ENABLE_HOST_CHAN: u32 = 1 << 2;
 #[allow(dead_code)]
 pub const XR_AIQOS_F_ELEPHANT_MARK: u32 = 1 << 3;
 pub const XR_AIQOS_F_DRY_RUN: u32 = 1 << 4;
+pub const XR_AIQOS_F_SUPPRESS_RINGBUF: u32 = 1 << 5;
 pub const XR_AIQOS_DEFAULT_GATE_PKTS: u32 = 16;
 
 pub const XR_HOST_ACT_F_HEAVY_BULKER: u8 = 1 << 0;

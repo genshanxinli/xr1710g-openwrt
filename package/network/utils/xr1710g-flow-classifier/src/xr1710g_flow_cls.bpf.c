@@ -814,7 +814,7 @@ static __attribute__((__noinline__, minsize)) int xr_account_existing(struct __s
 #endif
 	}
 
-	if (emit_mask) {
+	if (emit_mask && !(cfg && (cfg->flags & XR_AIQOS_FLAG_SUPPRESS_RINGBUF))) {
 		__u32 bit;
 
 #pragma clang loop unroll(disable)
