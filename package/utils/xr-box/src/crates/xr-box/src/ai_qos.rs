@@ -377,11 +377,74 @@ struct FeStatsSample {
     cdm4_oq: u64,
 }
 
-/// Return `true` only when `path` is a real Unix domain socket (never follows symlinks).
+const SO_ACCEPTCON: u32 = 0x0001_0000;
+
+/// Return `true` if `proc_unix_text` (in `/proc/net/unix` format) contains an
+/// active listening socket (`Flags & __SO_ACCEPTCON`, `St == "01"`) matching
+/// `path` or its canonicalized parent directory joined with the file name
+/// (handling OpenWrt `/var/run` -> `/tmp/run` or `/run` symlinks).
+fn unix_socket_is_listening_in_proc(proc_unix_text: &str, path: &Path) -> bool {
+    let raw = path.as_os_str();
+    let mut canon_buf: Option<Option<PathBuf>> = None;
+
+    for line in proc_unix_text.lines().skip(1) {
+        let mut rest = line.trim_start();
+        let mut cols = [""; 7];
+        let mut ok = true;
+        for slot in &mut cols {
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(rest.len());
+            if end == 0 {
+                ok = false;
+                break;
+            }
+            *slot = &rest[..end];
+            rest = rest[end..].trim_start();
+        }
+        if !ok || rest.is_empty() {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        if (flags & SO_ACCEPTCON) == 0 || cols[5] != "01" {
+            continue;
+        }
+        let sock_path = std::ffi::OsStr::new(rest.trim_end());
+        if sock_path == raw {
+            return true;
+        }
+        let canon = canon_buf.get_or_insert_with(|| {
+            let dir = fs::canonicalize(path.parent()?).ok()?;
+            let name = path.file_name()?;
+            let joined = dir.join(name);
+            (joined.as_os_str() != raw).then_some(joined)
+        });
+        if canon.as_deref().map(Path::as_os_str) == Some(sock_path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` only when `path` is a real Unix domain socket (never follows
+/// symlinks) with an active listener in `/proc/net/unix`.
+///
+/// Never calls `connect()` (would consume one of the 8 client slots and wake
+/// epoll). If `/proc/net/unix` cannot be read, fails open (`true`) so a live
+/// consumer is never falsely suppressed.
 fn flowsense_consumer_present(path: &Path) -> bool {
-    fs::symlink_metadata(path)
+    let is_sock = fs::symlink_metadata(path)
         .map(|m| m.file_type().is_socket())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !is_sock {
+        return false;
+    }
+    let Ok(proc_unix) = fs::read_to_string("/proc/net/unix") else {
+        return true;
+    };
+    unix_socket_is_listening_in_proc(&proc_unix, path)
 }
 
 /// Zero-allocation ASCII case-insensitive substring check for `"drop"`.
@@ -391,11 +454,16 @@ fn contains_ascii_ignore_case_drop(s: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"drop"))
 }
 
-fn parse_explicit_fe_drop_kv(tok: &str) -> Option<u64> {
+/// Parse an explicit FE/GDM/CDM drop `key=value` token without allocating.
+///
+/// Distinguishes unrelated tokens (`None`), known drop keys with malformed
+/// values (`Some(None)` — blocks the trailing-number fallback), and valid
+/// drop counts (`Some(Some(n))`).
+fn parse_explicit_fe_drop_kv(tok: &str) -> Option<Option<u64>> {
     let (key, val) = tok.split_once('=')?;
     match key {
         "rx_drops" | "tx_drops" | "rx_fc_drops" | "rx_rc_drops" | "rx_cpu_drop"
-        | "rx_hwf_drop" | "rx_oq1_drop" => val.parse::<u64>().ok(),
+        | "rx_hwf_drop" | "rx_oq1_drop" => Some(val.parse::<u64>().ok()),
         _ => None,
     }
 }
@@ -453,9 +521,11 @@ fn parse_fe_stats(text: &str) -> FeStatsSample {
         let mut matched_explicit = false;
         let mut line_drops = 0u64;
         for tok in std::iter::once(first).chain(tokens) {
-            if let Some(n) = parse_explicit_fe_drop_kv(tok) {
+            if let Some(parsed) = parse_explicit_fe_drop_kv(tok) {
                 matched_explicit = true;
-                line_drops = line_drops.saturating_add(n);
+                if let Some(n) = parsed {
+                    line_drops = line_drops.saturating_add(n);
+                }
             }
         }
         if matched_explicit {
@@ -1481,9 +1551,11 @@ mod tests {
     fn all_miss_batch_uses_matched_present_and_does_not_fall_back_per_flow() {
         let tmp = std::env::temp_dir().join(format!("xr-aiqos-allmiss-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
         let mut cfg = AiQosConfig::default();
         cfg.dry_run = false;
         cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
         let mut ctrl = AiQosController::new(cfg).unwrap();
         let mut maps = MockBpfMaps::default();
         let mut ppe = AllMissPpe::default();
@@ -1516,13 +1588,13 @@ mod tests {
         // Backed-off flows are skipped on the next tick.
         let _ = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
         assert_eq!(ppe.batches, 1);
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn dry_run_sets_dry_run_flag_and_gate_pkts_16() {
         let tmp = std::env::temp_dir().join(format!("xr-aiqos-dryrun-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
         // Case 1: dry_run=true + ai_qos_gate=true MUST preserve XR_AIQOS_F_ENABLE_GATE
         // orthogonally while keeping DSCP and HOST_CHAN disabled, and suppress
         // RingBuf emission when no flowsense consumer socket exists.
@@ -1580,17 +1652,18 @@ mod tests {
         ctrl.shutdown(&mut maps, &mut qdma);
         assert_eq!(maps.cfg.flags, 0);
         assert_eq!(maps.cfg.heartbeat_ns, 0);
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn map_generation_change_reuploads_model_and_resyncs_host_actions() {
         let tmp = std::env::temp_dir().join(format!("xr-aiqos-reload-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
         let mut cfg = AiQosConfig::default();
         cfg.dry_run = false;
         cfg.bulker_bytes_per_sec = 1_000_000;
         cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
         let mut ctrl = AiQosController::new(cfg).unwrap();
         let mut maps = MockBpfMaps::default();
         let mut ppe = AllMissPpe::default();
@@ -1624,7 +1697,6 @@ mod tests {
         assert_eq!(maps.model_upload_count, 2);
         assert_eq!(maps.nodes, ctrl.engine.nodes);
         assert!(maps.host_actions.contains_key(&host));
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1667,6 +1739,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xr-aiqos-idle-mib24-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
         let fe_path = tmp.join("fe_stats");
         let tel_path = tmp.join("telemetry");
         let tok_path = tmp.join("token_info");
@@ -1690,6 +1763,7 @@ mod tests {
         let mut cfg = AiQosConfig::default();
         cfg.dry_run = false;
         cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
         cfg.fe_stats_path = fe_path;
         cfg.npu_telemetry_path = tel_path;
         cfg.mt76_token_info_path = tok_path;
@@ -1715,7 +1789,6 @@ mod tests {
         assert!(status_txt.contains("\"mib13\": \"0xa5010019\""));
         assert!(status_txt.contains("\"aqm_congested\": false"));
         assert!(status_txt.contains("\"fe_drops\": 0"));
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1803,6 +1876,62 @@ mod tests {
     }
 
     #[test]
+    fn parse_fe_stats_malformed_explicit_drop_blocks_fallback() {
+        assert_eq!(parse_fe_stats("gdm1 tx_pkts=100 rx_drops=N/A rx_errors=42\n").fe_drops, 0);
+        assert_eq!(
+            parse_fe_stats("gdm1 tx_pkts=100 rx_drops=N/A tx_drops=7 rx_errors=42\n").fe_drops,
+            7
+        );
+    }
+
+    #[test]
+    fn unix_socket_is_listening_in_proc_parses_state_flags_and_exact_path() {
+        let sock = Path::new("/var/run/flowsense-ringbuf/flow.sock");
+        let header = "Num       RefCount Protocol Flags    Type St Inode Path\n";
+        let listening = format!(
+            "{header}0000000000000000: 00000002 00000000 00010000 0001 01 12345 /var/run/flowsense-ringbuf/flow.sock\n"
+        );
+        assert!(unix_socket_is_listening_in_proc(&listening, sock));
+
+        let connected_only = format!(
+            "{header}0000000000000000: 00000003 00000000 00000000 0001 03 12346 /var/run/flowsense-ringbuf/flow.sock\n"
+        );
+        assert!(!unix_socket_is_listening_in_proc(&connected_only, sock));
+
+        let wrong_state = format!(
+            "{header}0000000000000000: 00000003 00000000 00010000 0001 03 12347 /var/run/flowsense-ringbuf/flow.sock\n"
+        );
+        assert!(!unix_socket_is_listening_in_proc(&wrong_state, sock));
+
+        let prefix_or_suffix = format!(
+            "{header}\
+             0000000000000000: 00000002 00000000 00010000 0001 01 12348 /var/run/flowsense-ringbuf/flow.soc\n\
+             0000000000000000: 00000002 00000000 00010000 0001 01 12349 /var/run/flowsense-ringbuf/flow.sock.bak\n\
+             0000000000000000: 00000002 00000000 00010000 0001 01 12350 @/var/run/flowsense-ringbuf/flow.sock\n\
+             0000000000000000: 00000002 00000000 00010000 0001 01 12351\n"
+        );
+        assert!(!unix_socket_is_listening_in_proc(&prefix_or_suffix, sock));
+
+        // Symlinked parent directory (OpenWrt /var/run -> /tmp/run style) matches canonical path.
+        let tmp = std::env::temp_dir().join(format!("xr-aiqos-procsock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let real_dir = tmp.join("real");
+        let link_dir = tmp.join("link");
+        fs::create_dir_all(&real_dir).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let real_sock = real_dir.join("flow.sock");
+        let link_sock = link_dir.join("flow.sock");
+        let canon_proc = format!(
+            "{header}0000000000000000: 00000002 00000000 00010000 0001 01 12352 {}\n",
+            fs::canonicalize(&real_dir).unwrap().join("flow.sock").display()
+        );
+        assert!(unix_socket_is_listening_in_proc(&canon_proc, &link_sock));
+        assert!(!unix_socket_is_listening_in_proc(&canon_proc, &real_dir.join("flow")));
+        let _ = real_sock;
+    }
+
+    #[test]
     fn suppress_ringbuf_flag_tracks_flowsense_socket_and_clears_on_shutdown() {
         use std::os::unix::net::UnixListener;
 
@@ -1840,8 +1969,9 @@ mod tests {
         assert_ne!(maps.cfg.flags & XR_AIQOS_F_SUPPRESS_RINGBUF, 0);
         fs::remove_file(&sock_path).unwrap();
 
-        // Real Unix domain socket -> cleared on next tick.
+        // Real listening Unix domain socket -> cleared on next tick.
         let listener = UnixListener::bind(&sock_path).unwrap();
+        assert!(flowsense_consumer_present(&sock_path));
         let _ = ctrl.tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
         assert_eq!(maps.cfg.flags & XR_AIQOS_F_SUPPRESS_RINGBUF, 0);
         assert_eq!(ctrl.bpf_cfg.flags & XR_AIQOS_F_SUPPRESS_RINGBUF, 0);
@@ -1850,9 +1980,11 @@ mod tests {
             0
         );
 
-        // Socket removed -> SUPPRESS_RINGBUF re-asserted on next tick.
+        // Simulated SIGKILL: drop listener without unlinking so a real stale socket
+        // inode remains on disk; `/proc/net/unix` confirms no listener -> re-suppressed.
         drop(listener);
-        fs::remove_file(&sock_path).unwrap();
+        assert!(fs::symlink_metadata(&sock_path).unwrap().file_type().is_socket());
+        assert!(!flowsense_consumer_present(&sock_path));
         let _ = ctrl.tick(4_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
         assert_ne!(maps.cfg.flags & XR_AIQOS_F_SUPPRESS_RINGBUF, 0);
 
@@ -1867,6 +1999,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xr-aiqos-signals-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
         let fe_path = tmp.join("fe_stats");
         let tel_path = tmp.join("telemetry");
         let tok_path = tmp.join("token_info");
@@ -1933,6 +2066,7 @@ mod tests {
             let mut cfg = AiQosConfig::default();
             cfg.dry_run = false;
             cfg.status_path = tmp.join(format!("status-{label}.json"));
+            cfg.flowsense_sock_path = tmp.join("flow.sock");
             cfg.fe_stats_path = fe_path.clone();
             cfg.npu_telemetry_path = tel_path.clone();
             cfg.mt76_token_info_path = tok_path.clone();
@@ -1968,16 +2102,17 @@ mod tests {
             assert_eq!(s4.mib13, MIB13_AQM_NORMAL, "{label}: mib13 normal");
             assert_eq!(npu.get_mib(13).unwrap(), MIB13_AQM_NORMAL, "{label}: npu mib13 normal");
         }
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn missing_debugfs_files_degrade_gracefully_without_panic_or_false_positive() {
         let tmp = std::env::temp_dir().join(format!("xr-aiqos-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
         let mut cfg = AiQosConfig::default();
         cfg.dry_run = false;
         cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
         cfg.fe_stats_path = tmp.join("does-not-exist/fe_stats");
         cfg.npu_telemetry_path = tmp.join("does-not-exist/telemetry");
         cfg.mt76_token_info_path = tmp.join("does-not-exist/token_info");
@@ -1998,6 +2133,5 @@ mod tests {
         }
         assert!(ctrl.last_fe_drops.is_none());
         assert_eq!(ctrl.last_npu_drop_slots, [None; 3]);
-        let _ = fs::remove_dir_all(&tmp);
     }
 }
