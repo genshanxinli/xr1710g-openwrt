@@ -76,7 +76,7 @@ _Static_assert(sizeof(struct airoha_abi_l4s_qsample) == sizeof(struct l4s_qsampl
 _Static_assert(AIROHA_NPU_AQM_MIB_MAGIC == AQM_MIB_MAGIC, "AQM_MIB_MAGIC mismatch");
 _Static_assert(AIROHA_NPU_AQM_MIB_RSV_MASK == 0x0000FFC0u, "AQM_MIB_RSV_MASK mismatch");
 
-/* ---- Live Linux 7.4-rc4 airoha_offload.h direct include cross-check ---- */
+/* ---- Live Linux 7.4 airoha_offload.h direct include cross-check ---- */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include <linux/soc/airoha/airoha_offload.h>
