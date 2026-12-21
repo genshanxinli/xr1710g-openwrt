@@ -1,0 +1,48 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: xsk: use xsk_buff_set_size() and clear ext_sinfo on teardown
+Origin: local, xr1710g linux-7.4
+
+Linux 7.4 final introduced XDP_FLAGS_SINFO_EXT, moving skb_shared_info
+out of the UMEM frame tail into pool->sinfo and referencing it via
+xdp_rxq_info.ext_sinfo (set by xp_set_rxq_info()).
+
+Align airoha_eth.c with the Linux 7.4 XSK buffer and lifecycle contract:
+- Use xsk_buff_set_size(xdp, len) instead of open-coding
+  xdp->data_end = xdp->data + len in airoha_qdma_rx_process_xsk() so
+  data, data_meta, data_end, and XDP_FLAGS_SINFO_EXT are maintained
+  consistently with upstream zero-copy drivers.
+- Clear q->xdp_rxq.ext_sinfo = NULL in airoha_qdma_xsk_rx_isolate()
+  (tx_dma_stop / rx_dma_stop timeout quarantine paths) and immediately
+  after xdp_rxq_info_unreg() in airoha_netdev_xsk_pool_setup(), because
+  xdp_rxq_info_unreg() does not clear ext_sinfo and xp_release_deferred()
+  frees the backing pool.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1898,7 +1898,7 @@
+ 		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+ 		msg2 = le32_to_cpu(READ_ONCE(desc->msg2));
+ 
+-		xdp->data_end = xdp->data + len;
++		xsk_buff_set_size(xdp, len);
+ 		xsk_buff_dma_sync_for_cpu(xdp);
+ 
+ #if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
+@@ -6774,6 +6774,7 @@
+ 	WRITE_ONCE(q->xsk_halted, true);
+ 	WRITE_ONCE(q->xsk_pool, NULL);
+ 	WRITE_ONCE(q->xsk_netdev, NULL);
++	q->xdp_rxq.ext_sinfo = NULL;
+ 	q->queued = 0;
+ }
+ 
+@@ -7066,6 +7067,7 @@
+ 
+ 	if (q->xsk_pool) {
+ 		xdp_rxq_info_unreg(&q->xdp_rxq);
++		q->xdp_rxq.ext_sinfo = NULL;
+ 		xsk_pool_dma_unmap(q->xsk_pool, DMA_ATTR_SKIP_CPU_SYNC);
+ 		q->xsk_pool = NULL;
+ 		q->xsk_netdev = NULL;
