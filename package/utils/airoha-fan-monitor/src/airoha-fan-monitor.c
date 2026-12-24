@@ -18,17 +18,34 @@
 #include <sys/stat.h>
 #include <syslog.h>
 #include <time.h>
+#ifndef AIROHA_FAN_MONITOR_UNDER_TEST
 #include <uci.h>
+#endif
 #include <unistd.h>
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 #define STOCK_POINT_COUNT 5
-static const int STOCK_TEMPS_MC[STOCK_POINT_COUNT] = { 40000, 50000, 60000, 70000, 80000 };
-static const int STOCK_PWMS[STOCK_POINT_COUNT - 1] = { 54, 69, 95, 199 };
+#define STOCK_TEMP_1_MC 40000
+#define STOCK_TEMP_2_MC 50000
+#define STOCK_TEMP_3_MC 60000
+#define STOCK_TEMP_4_MC 70000
+#define STOCK_TEMP_5_MC 80000
+#define STOCK_PWM_1 54
+#define STOCK_PWM_2 69
+#define STOCK_PWM_3 95
+#define STOCK_PWM_4 199
+static const int STOCK_TEMPS_MC[STOCK_POINT_COUNT] = {
+	STOCK_TEMP_1_MC, STOCK_TEMP_2_MC, STOCK_TEMP_3_MC, STOCK_TEMP_4_MC, STOCK_TEMP_5_MC
+};
+static const int STOCK_PWMS[STOCK_POINT_COUNT - 1] = {
+	STOCK_PWM_1, STOCK_PWM_2, STOCK_PWM_3, STOCK_PWM_4
+};
 
 #define AUTO_HYST_MC 3000
 #define MANUAL_ZERO_TEMP_MC 65000
+#define MANUAL_OVERTEMP_FORCE_MC 80000 /* eff 80C = CPU/PHY/Wi-Fi 95C passive, NCT7802 80C */
+#define MANUAL_OVERTEMP_HYST_MC 5000   /* recover strictly below eff 75C (real 90C) */
 #define FF_TEMP_LOW_MC 65000
 #define FF_TEMP_HIGH_MC 85000
 #define FF_HYST_MC 3000
@@ -38,6 +55,21 @@ static const int STOCK_PWMS[STOCK_POINT_COUNT - 1] = { 54, 69, 95, 199 };
 #define DELTA_CPU_MC 15000
 #define DELTA_PHY_MC 15000
 #define DELTA_WIFI_MC 15000
+
+/*
+ * NCT7802 voltage rails (read-only telemetry, zero I2C writes):
+ * - in0_input: VCC 3.3V supply (~3320-3328 mV measured in S4-05).
+ * - in1_input: static voltage-divider rail (~622-626 mV measured in S4-05),
+ *              NOT a dynamic power/Vcore proxy.
+ */
+#define IN0_MIN_MV 3000
+#define IN0_MAX_MV 3600
+#define IN1_MIN_MV 500
+#define IN1_MAX_MV 750
+#define VOLT_WARN_COOLDOWN_SAMPLES 45
+
+#define DEFAULT_STATUS_PATH "/run/airoha-fan-monitor.status"
+#define STATUS_HEARTBEAT_SAMPLES 4
 
 enum sensor_id {
 	SENS_NCT_EXT = 0,
@@ -51,6 +83,39 @@ enum sensor_id {
 	SENS_WIFI_6G,
 	SENS_MAX
 };
+
+/* Compile-time locks for GRILL-09 A integer constants and safety invariants. */
+_Static_assert(STOCK_POINT_COUNT == 5, "STOCK_POINT_COUNT must be 5");
+_Static_assert(ARRAY_SIZE(STOCK_TEMPS_MC) == STOCK_POINT_COUNT, "STOCK_TEMPS_MC size mismatch");
+_Static_assert(ARRAY_SIZE(STOCK_PWMS) == STOCK_POINT_COUNT - 1, "STOCK_PWMS size mismatch");
+_Static_assert(STOCK_TEMP_1_MC == 40000 && STOCK_TEMP_2_MC == 50000 &&
+	       STOCK_TEMP_3_MC == 60000 && STOCK_TEMP_4_MC == 70000 &&
+	       STOCK_TEMP_5_MC == 80000, "STOCK_TEMPS_MC must match GRILL-09 A");
+_Static_assert(STOCK_PWM_1 == 54 && STOCK_PWM_2 == 69 &&
+	       STOCK_PWM_3 == 95 && STOCK_PWM_4 == 199,
+	       "STOCK_PWMS must match GRILL-09 A");
+_Static_assert(STOCK_PWM_1 > 0 && STOCK_PWM_4 <= 255, "STOCK_PWMS must forbid zero-spin");
+_Static_assert(STOCK_TEMP_1_MC < STOCK_TEMP_2_MC && STOCK_TEMP_2_MC < STOCK_TEMP_3_MC &&
+	       STOCK_TEMP_3_MC < STOCK_TEMP_4_MC && STOCK_TEMP_4_MC < STOCK_TEMP_5_MC,
+	       "STOCK_TEMPS_MC must be strictly ascending");
+_Static_assert(STOCK_PWM_1 <= STOCK_PWM_2 && STOCK_PWM_2 <= STOCK_PWM_3 &&
+	       STOCK_PWM_3 <= STOCK_PWM_4, "STOCK_PWMS must be non-decreasing");
+_Static_assert(FF_TEMP_LOW_MC == 65000, "FF_TEMP_LOW_MC must be 65000 mC");
+_Static_assert(FF_TEMP_HIGH_MC == 85000, "FF_TEMP_HIGH_MC must be 85000 mC");
+_Static_assert(FF_HYST_MC == 3000, "FF_HYST_MC must be 3000 mC");
+_Static_assert(FF_PWM_MIN == 95, "FF_PWM_MIN must be 95");
+_Static_assert(FF_PWM_MAX == 255, "FF_PWM_MAX must be 255");
+_Static_assert(FF_TEMP_HIGH_MC > FF_TEMP_LOW_MC, "FF_TEMP_HIGH_MC must exceed FF_TEMP_LOW_MC");
+_Static_assert(FF_HYST_MC < FF_TEMP_LOW_MC, "FF_HYST_MC must be below FF_TEMP_LOW_MC");
+_Static_assert(MANUAL_OVERTEMP_FORCE_MC == 80000, "MANUAL_OVERTEMP_FORCE_MC must be 80000 mC");
+_Static_assert(MANUAL_OVERTEMP_HYST_MC == 5000, "MANUAL_OVERTEMP_HYST_MC must be 5000 mC");
+_Static_assert(MANUAL_OVERTEMP_HYST_MC > 0 && MANUAL_OVERTEMP_HYST_MC < MANUAL_OVERTEMP_FORCE_MC,
+	       "MANUAL_OVERTEMP_HYST_MC out of range");
+_Static_assert(DELTA_CPU_MC == 15000, "DELTA_CPU_MC must be 15000 mC");
+_Static_assert(DELTA_PHY_MC == 15000, "DELTA_PHY_MC must be 15000 mC");
+_Static_assert(DELTA_WIFI_MC == 15000, "DELTA_WIFI_MC must be 15000 mC");
+_Static_assert(SENS_MAX == 9, "SENS_MAX must be 9");
+_Static_assert(IN0_MIN_MV < IN0_MAX_MV && IN1_MIN_MV < IN1_MAX_MV, "voltage bounds inverted");
 
 struct sensor_slot {
 	const char *label;
@@ -66,8 +131,23 @@ struct nct_fds {
 	int fan1_fd;
 	int pwm1_fd;
 	int pwm1_en_fd;
+	int in0_fd; /* optional read-only VCC 3.3V */
+	int in1_fd; /* optional read-only static divider rail (~622-626 mV) */
 	int auto_temp_fd[STOCK_POINT_COUNT];
 	int auto_pwm_fd[STOCK_POINT_COUNT - 1];
+};
+
+struct status_snapshot {
+	int pwm1_enable;
+	int pwm1;
+	int rpm;
+	int temp1_mc;
+	int eff_temp_mc;
+	bool ff_active;
+	bool forced;
+	bool manual_forced;
+	int in0_mv;
+	int in1_mv;
 };
 
 struct fan_uci_cfg {
@@ -83,6 +163,7 @@ struct monitor_cfg {
 	const char *hwmon_root;
 	const char *thermal_root;
 	const char *uci_confdir;
+	const char *status_path;
 	int failsafe_temp_mc;
 	int failsafe_samples;
 	int unstall_samples;
@@ -95,6 +176,11 @@ struct monitor_cfg {
 };
 
 static volatile sig_atomic_t g_stop_requested = 0;
+
+#ifdef AIROHA_FAN_MONITOR_UNDER_TEST
+static void (*g_test_after_sample_cb)(long sample, void *ctx) = NULL;
+static void *g_test_after_sample_ctx = NULL;
+#endif
 
 static void handle_signal(int sig)
 {
@@ -144,6 +230,7 @@ static const char *env_str(const char *name, const char *def_val)
 static void load_monitor_cfg(struct monitor_cfg *cfg)
 {
 	const char *confdir = getenv("AIROHA_FAN_UCI_CONFDIR");
+	const char *status_path = getenv("AIROHA_FAN_STATUS_PATH");
 
 	if (!confdir || !*confdir)
 		confdir = getenv("UCI_CONFIG_DIR");
@@ -151,6 +238,8 @@ static void load_monitor_cfg(struct monitor_cfg *cfg)
 	cfg->hwmon_root = env_str("AIROHA_FAN_HWMON_ROOT", "/sys/class/hwmon");
 	cfg->thermal_root = env_str("AIROHA_FAN_THERMAL_ROOT", "/sys/class/thermal");
 	cfg->uci_confdir = (confdir && *confdir) ? confdir : "/etc/config";
+	/* Unset -> default tmpfs path; explicitly empty "" -> disabled. */
+	cfg->status_path = status_path ? status_path : DEFAULT_STATUS_PATH;
 	cfg->failsafe_temp_mc = (int)env_long("AIROHA_FAN_FAILSAFE_TEMP", 45000, 0, 150000);
 	cfg->failsafe_samples = (int)env_long("AIROHA_FAN_FAILSAFE_SAMPLES", 5, 1, 1000);
 	cfg->unstall_samples = (int)env_long("AIROHA_FAN_UNSTALL_SAMPLES", 3, 1, 1000);
@@ -291,6 +380,8 @@ static void nct_fds_init(struct nct_fds *nct)
 	nct->fan1_fd = -1;
 	nct->pwm1_fd = -1;
 	nct->pwm1_en_fd = -1;
+	nct->in0_fd = -1;
+	nct->in1_fd = -1;
 	for (i = 0; i < STOCK_POINT_COUNT; i++)
 		nct->auto_temp_fd[i] = -1;
 	for (i = 0; i < STOCK_POINT_COUNT - 1; i++)
@@ -305,6 +396,8 @@ static void nct_fds_close(struct nct_fds *nct)
 	close_fd(&nct->fan1_fd);
 	close_fd(&nct->pwm1_fd);
 	close_fd(&nct->pwm1_en_fd);
+	close_fd(&nct->in0_fd);
+	close_fd(&nct->in1_fd);
 	for (i = 0; i < STOCK_POINT_COUNT; i++)
 		close_fd(&nct->auto_temp_fd[i]);
 	for (i = 0; i < STOCK_POINT_COUNT - 1; i++)
@@ -380,6 +473,8 @@ static bool open_nct7802_from_dir(struct nct_fds *nct, const char *dir)
 
 	nct->temp1_fd = open_sysfs(dir, "temp1_input", O_RDONLY);
 	nct->fan1_fd = open_sysfs(dir, "fan1_input", O_RDONLY);
+	nct->in0_fd = open_sysfs(dir, "in0_input", O_RDONLY);
+	nct->in1_fd = open_sysfs(dir, "in1_input", O_RDONLY);
 	nct->pwm1_fd = open_sysfs(dir, "pwm1", O_RDWR);
 	if (nct->pwm1_fd < 0)
 		nct->pwm1_fd = open_sysfs(dir, "pwm1", O_RDONLY);
@@ -702,7 +797,9 @@ static int get_auto_threshold(struct nct_fds *nct, const struct monitor_cfg *cfg
 				if (pread_int(nct->auto_pwm_fd[i], &p) && p <= 0)
 					continue;
 			}
-			if (t + AUTO_HYST_MC > auto_thr)
+			if (t > INT_MAX - AUTO_HYST_MC)
+				auto_thr = INT_MAX;
+			else if (t + AUTO_HYST_MC > auto_thr)
 				auto_thr = t + AUTO_HYST_MC;
 			break;
 		}
@@ -767,6 +864,8 @@ static int compute_feedforward_temp(struct sensor_slot slots[SENS_MAX], int fall
 			continue;
 		if (!pread_int(slots[i].fd, &val))
 			continue;
+		if (val < INT_MIN + slots[i].delta_mc)
+			continue;
 		eff = val - slots[i].delta_mc;
 		if (eff > max_eff)
 			max_eff = eff;
@@ -790,13 +889,116 @@ static int feedforward_pwm_for_temp(int eff_temp_mc)
 	return (int)pwm;
 }
 
+static void read_voltage_rail_mv(int fd, bool *has_val, int *mv)
+{
+	int v;
+
+	if (fd >= 0 && pread_int(fd, &v) && v >= 0) {
+		*has_val = true;
+		*mv = v;
+	} else {
+		*has_val = false;
+		*mv = -1;
+	}
+}
+
+static bool write_all(int fd, const char *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = write(fd, buf + off, len - off);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (n == 0)
+			return false;
+		off += (size_t)n;
+	}
+	return true;
+}
+
+static int write_status_snapshot(const char *status_path, const struct status_snapshot *st)
+{
+	struct timespec ts;
+	char tmp_path[PATH_MAX];
+	char buf[384];
+	int path_len, buf_len, fd;
+	bool ok;
+
+	if (!status_path || !*status_path)
+		return -1;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		ts.tv_sec = 0;
+		ts.tv_nsec = 0;
+	}
+	path_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld",
+			    status_path, (long)getpid());
+	if (path_len <= 0 || (size_t)path_len >= sizeof(tmp_path))
+		return -1;
+	buf_len = snprintf(buf, sizeof(buf),
+			   "mono_s=%ld\n"
+			   "pwm1_enable=%d\n"
+			   "pwm1=%d\n"
+			   "rpm=%d\n"
+			   "temp1_mc=%d\n"
+			   "eff_temp_mc=%d\n"
+			   "ff_active=%d\n"
+			   "forced=%d\n"
+			   "manual_forced=%d\n"
+			   "in0_mv=%d\n"
+			   "in1_mv=%d\n",
+			   (long)ts.tv_sec,
+			   st->pwm1_enable,
+			   st->pwm1,
+			   st->rpm,
+			   st->temp1_mc,
+			   st->eff_temp_mc,
+			   st->ff_active ? 1 : 0,
+			   st->forced ? 1 : 0,
+			   st->manual_forced ? 1 : 0,
+			   st->in0_mv,
+			   st->in1_mv);
+	if (buf_len <= 0 || (size_t)buf_len >= sizeof(buf))
+		return -1;
+
+	fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return -1;
+	ok = write_all(fd, buf, (size_t)buf_len);
+	if (close(fd) != 0)
+		ok = false;
+	if (!ok || rename(tmp_path, status_path) != 0) {
+		(void)unlink(tmp_path);
+		return -1;
+	}
+	return 0;
+}
+
+static bool status_snapshot_equal(const struct status_snapshot *a, const struct status_snapshot *b)
+{
+	return a->pwm1_enable == b->pwm1_enable &&
+	       a->pwm1 == b->pwm1 &&
+	       a->rpm == b->rpm &&
+	       a->temp1_mc == b->temp1_mc &&
+	       a->eff_temp_mc == b->eff_temp_mc &&
+	       a->ff_active == b->ff_active &&
+	       a->forced == b->forced &&
+	       a->manual_forced == b->manual_forced &&
+	       a->in0_mv == b->in0_mv &&
+	       a->in1_mv == b->in1_mv;
+}
+
 static int init_fan(const struct monitor_cfg *cfg)
 {
 	struct nct_fds nct;
 	struct sensor_slot slots[SENS_MAX];
 	struct fan_uci_cfg uci_cfg;
-	int t = -1, f = -1, p = -1, e = -1;
-	bool has_t, has_f, has_p, has_e;
+	int t = -1, f = -1, p = -1, e = -1, in0_mv = -1, in1_mv = -1;
+	bool has_t, has_f, has_p, has_e, has_in0, has_in1;
 
 	nct_fds_init(&nct);
 	init_sensor_slots(slots);
@@ -810,12 +1012,17 @@ static int init_fan(const struct monitor_cfg *cfg)
 	has_f = (nct.fan1_fd >= 0) && pread_int(nct.fan1_fd, &f);
 	has_p = pread_int(nct.pwm1_fd, &p);
 	has_e = pread_int(nct.pwm1_en_fd, &e);
-	syslog(LOG_INFO, "%s: temp1_input=%d%s fan1_input=%d%s pwm1=%d%s pwm1_enable=%d%s",
+	read_voltage_rail_mv(nct.in0_fd, &has_in0, &in0_mv);
+	read_voltage_rail_mv(nct.in1_fd, &has_in1, &in1_mv);
+	syslog(LOG_INFO,
+	       "%s: temp1_input=%d%s fan1_input=%d%s pwm1=%d%s pwm1_enable=%d%s in0_mv=%d%s in1_static_rail_mv=%d%s",
 	       nct.dir,
 	       has_t ? t : -1, has_t ? "" : "(?)",
 	       has_f ? f : -1, has_f ? "" : "(?)",
 	       has_p ? p : -1, has_p ? "" : "(?)",
-	       has_e ? e : -1, has_e ? "" : "(?)");
+	       has_e ? e : -1, has_e ? "" : "(?)",
+	       has_in0 ? in0_mv : -1, has_in0 ? "" : "(?)",
+	       has_in1 ? in1_mv : -1, has_in1 ? "" : "(?)");
 
 	load_fan_uci(cfg, &uci_cfg);
 	if (!uci_cfg.has_config) {
@@ -852,11 +1059,15 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 	struct nct_fds nct;
 	struct sensor_slot slots[SENS_MAX];
 	struct fan_uci_cfg uci_cfg;
-	long samples = 0;
+	long samples = 0, status_last_written_sample = 0;
 	int zero = 0, unstall = 0;
-	bool forced = false, manual_forced = false, ff_active = false;
-	int recover_cooldown = 0;
+	bool forced = false, manual_forced = false, manual_overtemp_forced = false;
+	bool ff_active = false, has_last_status = false;
+	int recover_cooldown = 0, in0_warn_cd = 0, in1_warn_cd = 0;
 	bool reported_missing = false, late_bind_applied = false, tach_missing = false;
+	struct status_snapshot last_status;
+
+	memset(&last_status, 0, sizeof(last_status));
 
 	if (cfg->monitor_max_samples == 0)
 		return 0;
@@ -865,14 +1076,20 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 	init_sensor_slots(slots);
 
 	while (!g_stop_requested) {
-		bool healed = false;
+		bool healed = false, sample_valid = false;
 		int temp_mc = 0, enable = 0, pwm = 0, eff_temp_mc = 0;
 		int rpm = 0, auto_thr = 0, ff_pwm = 0;
+		int in0_mv = -1, in1_mv = -1;
 		bool has_rpm = false, skip_zero_confirm = false;
+		bool has_in0 = false, has_in1 = false;
 
 		samples++;
 		if (recover_cooldown > 0)
 			recover_cooldown--;
+		if (in0_warn_cd > 0)
+			in0_warn_cd--;
+		if (in1_warn_cd > 0)
+			in1_warn_cd--;
 
 		if (!nct.valid || has_missing_optional_sensors(slots)) {
 			discover_hwmon_devices(cfg, &nct, slots);
@@ -899,6 +1116,22 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 
 		if (!read_sample(&nct, &temp_mc, &enable, &pwm))
 			goto next_sample;
+		sample_valid = true;
+		eff_temp_mc = temp_mc;
+
+		read_voltage_rail_mv(nct.in0_fd, &has_in0, &in0_mv);
+		read_voltage_rail_mv(nct.in1_fd, &has_in1, &in1_mv);
+		if (has_in0 && (in0_mv < IN0_MIN_MV || in0_mv > IN0_MAX_MV) && in0_warn_cd == 0) {
+			syslog(LOG_WARNING, "nct7802 in0 (VCC 3.3V) out of range: %d mV [%d, %d]",
+			       in0_mv, IN0_MIN_MV, IN0_MAX_MV);
+			in0_warn_cd = VOLT_WARN_COOLDOWN_SAMPLES;
+		}
+		if (has_in1 && (in1_mv < IN1_MIN_MV || in1_mv > IN1_MAX_MV) && in1_warn_cd == 0) {
+			syslog(LOG_WARNING,
+			       "nct7802 in1 (static divider rail, not dynamic power) out of range: %d mV [%d, %d]",
+			       in1_mv, IN1_MIN_MV, IN1_MAX_MV);
+			in1_warn_cd = VOLT_WARN_COOLDOWN_SAMPLES;
+		}
 
 		if (nct.fan1_fd < 0) {
 			if (!tach_missing) {
@@ -912,8 +1145,10 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 				has_rpm = true;
 				if (rpm == 0 && !skip_zero_confirm &&
 				    cfg->zero_confirm_reads > 0 && cfg->zero_confirm_sleep_s > 0) {
-					if (!read_sample(&nct, &temp_mc, &enable, &pwm))
+					if (!read_sample(&nct, &temp_mc, &enable, &pwm)) {
+						sample_valid = false;
 						goto next_sample;
+					}
 				}
 			}
 		}
@@ -924,13 +1159,45 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		load_fan_uci(cfg, &uci_cfg);
 		eff_temp_mc = compute_feedforward_temp(slots, temp_mc);
 		auto_thr = get_auto_threshold(&nct, cfg, uci_cfg.manual_mode, temp_mc);
-		if (!(uci_cfg.manual_mode && enable == 1 && pwm == 255))
+		if (!(uci_cfg.manual_mode && enable == 1 && pwm == 255)) {
 			manual_forced = false;
+			manual_overtemp_forced = false;
+		}
 		if (ff_active && (uci_cfg.manual_mode || enable != 1 || pwm == 0)) {
 			syslog(LOG_INFO,
 			       "exiting feedforward state (manual=%d pwm1_enable=%d pwm1=%d)",
 			       uci_cfg.manual_mode ? 1 : 0, enable, pwm);
 			ff_active = false;
+		}
+
+		/* Tier-3 overtemp safety floor for manual_mode (even when pwm > 0). */
+		if (uci_cfg.manual_mode) {
+			if (manual_overtemp_forced &&
+			    eff_temp_mc < (MANUAL_OVERTEMP_FORCE_MC - MANUAL_OVERTEMP_HYST_MC)) {
+				if (restore_fan_control(&nct, cfg, &uci_cfg,
+							"manual overtemp cooldown",
+							temp_mc, true)) {
+					manual_forced = false;
+					manual_overtemp_forced = false;
+					read_pwm_state(&nct, &enable, &pwm);
+				}
+			} else if (!manual_overtemp_forced &&
+				   eff_temp_mc >= MANUAL_OVERTEMP_FORCE_MC &&
+				   !(enable == 1 && pwm == 255)) {
+				if (force_full_pwm(&nct, "manual overtemp",
+						   eff_temp_mc, rpm, has_rpm, enable, pwm)) {
+					syslog(LOG_CRIT,
+					       "manual overtemp failsafe engaged: eff_temp=%d mC nct_temp=%d mC prev_pwm=%d",
+					       eff_temp_mc, temp_mc, pwm);
+					manual_forced = true;
+					manual_overtemp_forced = true;
+					healed = true;
+					zero = 0;
+					unstall = 0;
+					enable = 1;
+					pwm = 255;
+				}
+			}
 		}
 
 		if (!forced && !manual_forced && !ff_active && !healed && recover_cooldown == 0 &&
@@ -945,11 +1212,12 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			read_pwm_state(&nct, &enable, &pwm);
 		}
 
-		if (enable == 1 && pwm == 0 && !ff_active) {
+		if (enable == 1 && pwm == 0 && !ff_active && !healed) {
 			if (uci_cfg.manual_mode) {
 				if (eff_temp_mc >= MANUAL_ZERO_TEMP_MC &&
 				    force_full_pwm(&nct, "manual zero overtemp", eff_temp_mc, rpm, has_rpm, enable, pwm)) {
 					manual_forced = true;
+					manual_overtemp_forced = false;
 					healed = true;
 					zero = 0;
 					unstall = 0;
@@ -961,6 +1229,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 				   force_full_pwm(&nct, "manual zero", temp_mc, rpm, has_rpm, enable, pwm)) {
 				forced = true;
 				manual_forced = false;
+				manual_overtemp_forced = false;
 				healed = true;
 				zero = 0;
 				unstall = 0;
@@ -1013,6 +1282,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 				unstall = 0;
 				forced = true;
 				ff_active = false;
+				enable = 1;
+				pwm = 255;
 			}
 			goto next_sample;
 		}
@@ -1028,6 +1299,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					ff_active = false;
 					unstall = 0;
 					zero = 0;
+					read_pwm_state(&nct, &enable, &pwm);
 				} else {
 					unstall = cfg->unstall_samples - 1;
 				}
@@ -1035,6 +1307,34 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		}
 
 next_sample:
+		if (sample_valid && cfg->status_path && *cfg->status_path) {
+			struct status_snapshot cur;
+
+			cur.pwm1_enable = enable;
+			cur.pwm1 = pwm;
+			cur.rpm = has_rpm ? rpm : -1;
+			cur.temp1_mc = temp_mc;
+			cur.eff_temp_mc = eff_temp_mc;
+			cur.ff_active = ff_active;
+			cur.forced = forced;
+			cur.manual_forced = manual_forced;
+			cur.in0_mv = has_in0 ? in0_mv : -1;
+			cur.in1_mv = has_in1 ? in1_mv : -1;
+
+			if (!has_last_status ||
+			    !status_snapshot_equal(&cur, &last_status) ||
+			    (samples - status_last_written_sample) >= STATUS_HEARTBEAT_SAMPLES) {
+				if (write_status_snapshot(cfg->status_path, &cur) == 0) {
+					last_status = cur;
+					has_last_status = true;
+					status_last_written_sample = samples;
+				}
+			}
+		}
+#ifdef AIROHA_FAN_MONITOR_UNDER_TEST
+		if (g_test_after_sample_cb)
+			g_test_after_sample_cb(samples, g_test_after_sample_ctx);
+#endif
 		if (cfg->monitor_max_samples >= 0 && samples >= cfg->monitor_max_samples)
 			break;
 		sleep_interruptible(cfg->failsafe_interval_s);

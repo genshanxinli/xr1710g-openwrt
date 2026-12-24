@@ -142,21 +142,61 @@ health_check_ok() {
 	return 1
 }
 
+read_env_var() {
+	local key="$1" val
+	command -v fw_printenv >/dev/null 2>&1 || return 1
+	val="$(fw_printenv -n "$key" 2>/dev/null)" || return 1
+	[ -n "$val" ] || return 1
+	printf '%s' "$val"
+}
+
 boot_confirm() {
-	local upg cnt slot
+	local upg="" cnt="" slot="" upg_set=0 cnt_set=0 slot_set=0
+	local err_out="" err_rc=0
 
 	command -v fw_printenv >/dev/null 2>&1 || return 0
 	command -v fw_setenv >/dev/null 2>&1 || return 0
 
-	upg="$(fw_printenv -n upgrade_available 2>/dev/null || echo 0)"
-	cnt="$(fw_printenv -n bootcount 2>/dev/null || echo 0)"
-	slot="$(fw_printenv -n ab_slot 2>/dev/null || echo fit)"
+	if upg="$(read_env_var upgrade_available)"; then
+		upg_set=1
+	else
+		upg="0"
+	fi
+	if cnt="$(read_env_var bootcount)"; then
+		cnt_set=1
+	else
+		cnt="0"
+	fi
+	if slot="$(read_env_var ab_slot)"; then
+		slot_set=1
+	else
+		slot=""
+	fi
+
+	# Single-slot mode: zero fw_setenv writes (NAND 0 B/day), one clear info log.
+	if [ "$upg_set" -eq 0 ] && [ "$cnt_set" -eq 0 ] && [ "$slot_set" -eq 0 ]; then
+		logger -t xr1710g-bootcount -p daemon.info \
+			"single-slot mode: A/B env vars (upgrade_available/bootcount/ab_slot) unset; skipping fw_setenv (NAND 0 B/day)"
+		return 0
+	fi
 
 	if [ "$upg" = "1" ] || [ "${cnt:-0}" != "0" ]; then
 		health_check_ok || return 0
-		printf 'bootcount 0\nupgrade_available 0\n' | fw_setenv -s - 2>/dev/null || return 0
-		logger -t xr1710g-bootcount \
-			"boot confirmed atomically on slot=$slot (cleared bootcount=$cnt upgrade_available=$upg)"
+		err_rc=0
+		err_out="$(printf 'bootcount 0\nupgrade_available 0\n' | fw_setenv -s - 2>&1)" || err_rc=$?
+		if [ "$err_rc" -ne 0 ]; then
+			err_out="$(printf '%s' "$err_out" | tr '\r\n' '  ')"
+			if command -v logger >/dev/null 2>&1; then
+				logger -t xr1710g-bootcount -p daemon.err -- \
+					"failed to clear bootcount/upgrade_available via fw_setenv (rc=$err_rc): ${err_out:-no output}"
+			else
+				printf 'xr1710g-bootcount: ERROR: failed to clear bootcount/upgrade_available via fw_setenv (rc=%s): %s\n' \
+					"$err_rc" "${err_out:-no output}" >&2
+			fi
+			return 1
+		fi
+		logger -t xr1710g-bootcount -p daemon.info \
+			"boot confirmed atomically on slot=${slot:-<unset>} (cleared bootcount=$cnt upgrade_available=$upg)"
 	fi
 
 	if [ "$slot" = "fit_backup" ]; then

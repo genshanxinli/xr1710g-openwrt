@@ -1,0 +1,98 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: fix CDM4 PSE reserve clamp, u32 underflow, and comments
+Origin: local, xr1710g wave-0 w0-02
+
+Fix three defects in drivers/net/ethernet/airoha/airoha_eth.c stacked
+on top of 996-06:
+- Clarify that CDM4 q0..1 carry Wi-Fi 7 WDMA NBQ 0..1 (NPU-offloaded
+  Wi-Fi flows) and q8..9 carry TDMA/SOE, replacing the stale "10G QDMA1
+  traffic" comment and module parameter description. Keep the default
+  pse_cdm4_rsv_pages=128 and 0444 read-only mode.
+- Fix airoha_fe_pse_ports_init() CDM4 headroom calculation by summing
+  only q0..1 (the queues being rewritten) instead of all 10 CDM4 queues
+  in orig_sum, and clamp tight headroom (avail < 2 * PSE_QUEUE_RSV_PAGES)
+  to avail / 2 with a dev_warn() instead of forcing PSE_QUEUE_RSV_PAGES
+  and breaching the 0x400 shared-pool slack floor.
+- Guard airoha_fe_set_pse_oq_rsv() against u32 underflow when updating
+  all_rsv under extreme shadow drift, preventing silent wraparound into
+  FIELD_PREP(PSE_ALLRSV_MASK, all_rsv).
+
+Leave the unprobed +224 hardware reset offset and PPE2 init sequence
+unchanged for separate single-variable evaluation.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -77,7 +77,8 @@
+ static unsigned int pse_cdm4_rsv_pages = 128;
+ module_param(pse_cdm4_rsv_pages, uint, 0444);
+ MODULE_PARM_DESC(pse_cdm4_rsv_pages,
+-		 "Static PSE OQ reserve pages for CDM4 q0..1 (default: 128, 64=legacy, range: 64..256)");
++		 "Static PSE OQ reserve pages for CDM4 q0..1 (Wi-Fi 7 WDMA NBQ 0..1; "
++		 "default: 128, 64=legacy, range: 64..256)");
+ 
+ static inline int airoha_qdma_tx_irq_bank_idx(void)
+ {
+@@ -518,8 +519,14 @@
+ 	airoha_fe_set_pse_queue_rsv_pages(eth, port, queue, val);
+ 
+-	/* modify all rsv */
++	/* modify all rsv (guard against u32 underflow on shadow drift) */
+ 	all_rsv = airoha_fe_get_pse_all_rsv(eth);
+-	all_rsv += (val - orig_val);
++	if (val >= orig_val) {
++		all_rsv += val - orig_val;
++	} else {
++		u32 delta = orig_val - val;
++
++		all_rsv = all_rsv > delta ? all_rsv - delta : 0;
++	}
+ 	airoha_fe_rmw(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK,
+ 		      FIELD_PREP(PSE_ALLRSV_MASK, all_rsv));
+ 
+@@ -682,31 +689,37 @@
+ 	for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM3]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM3, q, 0);
+-	/* CDM4: q4..9 fixed weight first, then q0..1 (10G QDMA1 traffic)
+-	 * capped against remaining PSE shared-pool headroom so every CDM4
+-	 * reservation is accounted for before clamping.
++	/* CDM4: q0..1 are Wi-Fi 7 WDMA NBQs (NPU-offloaded Wi-Fi flows);
++	 * q8..9 carry TDMA/SOE. Program fixed q4..9 weights first, then
++	 * clamp q0..1 against remaining PSE shared-pool headroom (keeping
++	 * at least 0x400 pages slack) using only q0..1 in orig_sum.
+ 	 */
+ 	for (q = 4; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+ 					 pse_port_weight[FE_PSE_PORT_CDM4]);
+ 	{
+ 		u32 fq_limit = airoha_fe_get(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK);
+ 		u32 all_rsv = airoha_fe_get_pse_all_rsv(eth);
+ 		u32 orig_sum = 0, base_rsv, avail, weight;
+ 		u32 target = clamp_t(u32, pse_cdm4_rsv_pages,
+ 				     PSE_QUEUE_RSV_PAGES, 256);
+ 
+-		for (q = 0; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
++		for (q = 0; q < 2; q++)
+ 			orig_sum += airoha_fe_get_pse_queue_rsv_pages(eth,
+ 								      FE_PSE_PORT_CDM4,
+ 								      q);
+ 		base_rsv = all_rsv > orig_sum ? all_rsv - orig_sum : 0;
+ 		avail = fq_limit > base_rsv + 0x400 ?
+ 			fq_limit - base_rsv - 0x400 : 0;
+-		if (avail < 2 * PSE_QUEUE_RSV_PAGES)
+-			weight = PSE_QUEUE_RSV_PAGES;
+-		else
++		if (avail < 2 * PSE_QUEUE_RSV_PAGES) {
++			weight = avail / 2;
++			dev_warn(eth->dev,
++				 "PSE slack below 2*PSE_QUEUE_RSV_PAGES (%u < %u); "
++				 "clamping CDM4 q0..1 reserve to %u pages/queue\n",
++				 avail, 2 * PSE_QUEUE_RSV_PAGES, weight);
++		} else {
+ 			weight = min_t(u32, target, avail / 2);
++		}
+ 		for (q = 0; q < 2; q++)
+ 			airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+ 						 weight);
+ 	}

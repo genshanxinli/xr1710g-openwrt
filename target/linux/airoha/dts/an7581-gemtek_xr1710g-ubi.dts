@@ -246,3 +246,12 @@
 	/* Reduce idle MDIO thermal polling by 80% (no cooling-maps attached). */
 	polling-delay = <5000>;
 };
+
+&{/reserved-memory/ramoops@86ff0000} {
+	/*
+	 * W0-06 (CANON-009): 64 KiB [0x86ff0000, 0x87000000) exact ledger:
+	 *   console (16 KiB) + pmsg (16 KiB) + 8x 4 KiB dmesg oops records (32 KiB) = 64 KiB.
+	 * Zero DRAM increase; preserves HL-03 sysupgrade ceiling and qdma0_buf@87000000 boundary.
+	 */
+	pmsg-size = <0x4000>;
+};

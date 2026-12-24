@@ -1,0 +1,323 @@
+#!/bin/sh
+# Read-only populated-zone buddy fragmentation and watermark checker.
+# Part of W0-07 (CANON-017) low-memory (<0xc0000000) DMA lifeline.
+# On XR1710G (Linux 7.4, no dma-ranges) ZONE_DMA is the only populated zone
+# (0x80000000-0xffffffff); ZONE_DMA32 and ZONE_NORMAL are empty. Zones are
+# therefore selected from what /proc/zoneinfo reports as populated instead
+# of assuming DMA32/Normal exist.
+# Strictly read-only on /proc/*; never writes drop_caches or flash.
+
+BUDDYINFO="${XR_PROC_BUDDYINFO:-/proc/buddyinfo}"
+ZONEINFO="${XR_PROC_ZONEINFO:-/proc/zoneinfo}"
+VMSTAT="${XR_PROC_VMSTAT:-/proc/vmstat}"
+OUT_JSON="${XR_DMA_OUT_JSON:-}"
+MODE="text"
+
+usage() {
+	cat <<'EOF'
+Usage: xr1710g-dma-lifeline-check [--json] [--out <path>] [--help]
+
+Read-only inspection of the populated low-memory zone's /proc/buddyinfo
+(order>=4 contiguous blocks), /proc/zoneinfo free/low/high/present/managed
+watermarks, and /proc/vmstat allocstall_<zone> counters.
+
+Zone selection adapts to the running kernel: populated zones are those with
+present/managed > 0 (or nr_free_pages stats) in /proc/zoneinfo. ZONE_DMA is
+preferred when populated (the only populated zone on XR1710G); ZONE_DMA32 is
+used only if ZONE_DMA is not populated. ZONE_NORMAL watermarks are checked
+only when ZONE_NORMAL is populated.
+
+Environment overrides (for offline tests):
+  XR_PROC_BUDDYINFO  Path to buddyinfo (default: /proc/buddyinfo)
+  XR_PROC_ZONEINFO   Path to zoneinfo (default: /proc/zoneinfo)
+  XR_PROC_VMSTAT     Path to vmstat (default: /proc/vmstat)
+  XR_DMA_OUT_JSON    Optional atomic JSON output file path
+
+Exit codes:
+  0   OK (populated low zone free > low and order>=4 blocks >= 16; if
+      ZONE_NORMAL is populated, its free > low as well)
+  10  WARN (watermark breach, fragmentation, or missing required metrics)
+  2   USAGE (invalid arguments or output write failure)
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--json)
+		MODE="json"
+		shift
+		;;
+	--out)
+		if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+			printf 'ERROR: --out requires a non-empty file path\n' >&2
+			exit 2
+		fi
+		OUT_JSON="$2"
+		shift 2
+		;;
+	--help|-h)
+		usage
+		exit 0
+		;;
+	*)
+		printf 'ERROR: unknown option: %s\n' "$1" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+
+lowzone="none"
+lowzone_populated=0
+low_free=-1
+low_low=-1
+low_high=-1
+low_managed=-1
+low_present=-1
+normal_populated=0
+normal_free=-1
+normal_low=-1
+normal_high=-1
+normal_managed=-1
+normal_present=-1
+
+if [ -f "$ZONEINFO" ] && [ -r "$ZONEINFO" ]; then
+	zone_parsed="$(awk '
+		BEGIN {
+			zone = ""
+			n = split("DMA DMA32 Normal", znames, " ")
+			for (k = 1; k <= n; k++) {
+				z = znames[k]
+				seen[z] = 0; free[z] = -1; low[z] = -1; high[z] = -1
+				present[z] = -1; managed[z] = -1; stats[z] = 0
+				pop[z] = 0
+			}
+		}
+		$1 == "Node" && $3 == "zone" {
+			if ($2 == "0," && ($4 == "DMA" || $4 == "DMA32" || $4 == "Normal")) {
+				zone = $4
+				seen[zone] = 1
+			} else {
+				zone = ""
+			}
+			next
+		}
+		zone == "" { next }
+		$1 == "pages" && $2 == "free" && NF >= 3 && $3 ~ /^[0-9]+$/ { free[zone] = $3 + 0; next }
+		$1 == "low" && NF >= 2 && $2 ~ /^[0-9]+$/ { low[zone] = $2 + 0; next }
+		$1 == "high" && NF >= 2 && $2 ~ /^[0-9]+$/ { high[zone] = $2 + 0; next }
+		$1 == "present" && NF >= 2 && $2 ~ /^[0-9]+$/ { present[zone] = $2 + 0; next }
+		$1 == "managed" && NF >= 2 && $2 ~ /^[0-9]+$/ { managed[zone] = $2 + 0; next }
+		$1 == "nr_free_pages" && NF >= 2 && $2 ~ /^[0-9]+$/ { stats[zone] = 1; next }
+		END {
+			for (k = 1; k <= n; k++) {
+				z = znames[k]
+				if (seen[z] && (present[z] > 0 || managed[z] > 0 || stats[z]))
+					pop[z] = 1
+			}
+			if (pop["DMA"]) lz = "DMA"
+			else if (pop["DMA32"]) lz = "DMA32"
+			else lz = "none"
+			if (lz != "none") {
+				lp = 1
+				lf = free[lz]; ll = low[lz]; lh = high[lz]
+				lm = managed[lz]; lpr = present[lz]
+			} else {
+				lp = 0; lf = -1; ll = -1; lh = -1; lm = -1; lpr = -1
+			}
+			printf "%s %d %d %d %d %d %d %d %d %d %d %d %d\n",
+				lz, lp, lf, ll, lh, lm, lpr,
+				pop["Normal"], free["Normal"], low["Normal"],
+				high["Normal"], managed["Normal"], present["Normal"]
+		}
+	' < "$ZONEINFO")"
+	if [ -n "$zone_parsed" ]; then
+		set -- $zone_parsed
+		lowzone="${1:-none}"
+		lowzone_populated="${2:-0}"
+		low_free="${3:--1}"
+		low_low="${4:--1}"
+		low_high="${5:--1}"
+		low_managed="${6:--1}"
+		low_present="${7:--1}"
+		normal_populated="${8:-0}"
+		normal_free="${9:--1}"
+		normal_low="${10:--1}"
+		normal_high="${11:--1}"
+		normal_managed="${12:--1}"
+		normal_present="${13:--1}"
+	fi
+fi
+
+order_ge4_blocks=-1
+order_ge4_kib=-1
+if [ "$lowzone" != "none" ] && [ -f "$BUDDYINFO" ] && [ -r "$BUDDYINFO" ]; then
+	buddy_parsed="$(awk -v zone="$lowzone" '
+		BEGIN { found = 0 }
+		$1 == "Node" && $2 == "0," && $3 == "zone" && $4 == zone {
+			found = 1
+			if (NF < 9) {
+				printf "-1 -1\n"
+				exit 0
+			}
+			blocks = 0
+			kib = 0
+			# order 0 is field $5; order 4..N start at field $9
+			for (i = 5; i <= NF; i++) {
+				if ($i !~ /^[0-9]+$/) {
+					printf "-1 -1\n"
+					exit 0
+				}
+				order = i - 5
+				val = $i + 0
+				if (order >= 4) {
+					blocks += val
+					kib += val * (4 * (2 ^ order))
+				}
+			}
+			printf "%d %d\n", blocks, kib
+			exit 0
+		}
+		END {
+			if (!found)
+				print "-1 -1"
+		}
+	' < "$BUDDYINFO")"
+	if [ -n "$buddy_parsed" ]; then
+		set -- $buddy_parsed
+		order_ge4_blocks="${1:--1}"
+		order_ge4_kib="${2:--1}"
+	fi
+fi
+
+vm_dma=-1
+vm_dma32=-1
+vm_normal=-1
+if [ -f "$VMSTAT" ] && [ -r "$VMSTAT" ]; then
+	vmstat_parsed="$(awk '
+		BEGIN { d = -1; d32 = -1; n = -1 }
+		$1 == "allocstall_dma" && NF >= 2 && $2 ~ /^[0-9]+$/ { d = $2 + 0; next }
+		$1 == "allocstall_dma32" && NF >= 2 && $2 ~ /^[0-9]+$/ { d32 = $2 + 0; next }
+		$1 == "allocstall_normal" && NF >= 2 && $2 ~ /^[0-9]+$/ { n = $2 + 0; next }
+		END { printf "%d %d %d\n", d, d32, n }
+	' < "$VMSTAT")"
+	if [ -n "$vmstat_parsed" ]; then
+		set -- $vmstat_parsed
+		vm_dma="${1:--1}"
+		vm_dma32="${2:--1}"
+		vm_normal="${3:--1}"
+	fi
+fi
+
+case "$lowzone" in
+DMA) low_allocstall="$vm_dma" ;;
+DMA32) low_allocstall="$vm_dma32" ;;
+*) low_allocstall=-1 ;;
+esac
+normal_allocstall="$vm_normal"
+
+status="OK"
+reasons=""
+rc=0
+missing=0
+
+add_reason() {
+	if [ -z "$reasons" ]; then
+		reasons="$1"
+	else
+		reasons="${reasons},$1"
+	fi
+}
+
+if [ "$lowzone_populated" -ne 1 ] || [ "$order_ge4_blocks" -lt 0 ] || \
+   [ "$low_free" -lt 0 ] || [ "$low_low" -lt 0 ]; then
+	missing=1
+fi
+if [ "$normal_populated" -eq 1 ] && \
+   { [ "$normal_free" -lt 0 ] || [ "$normal_low" -lt 0 ]; }; then
+	missing=1
+fi
+
+if [ "$missing" -eq 1 ]; then
+	status="WARN"
+	add_reason "missing_metrics"
+	rc=10
+fi
+
+if [ "$lowzone_populated" -eq 1 ] && [ "$low_free" -ge 0 ] && \
+   [ "$low_low" -ge 0 ] && [ "$low_free" -le "$low_low" ]; then
+	status="WARN"
+	add_reason "lowzone_free_le_low"
+	rc=10
+fi
+
+if [ "$lowzone_populated" -eq 1 ] && [ "$order_ge4_blocks" -ge 0 ] && \
+   [ "$order_ge4_blocks" -lt 16 ]; then
+	status="WARN"
+	add_reason "lowzone_order_ge4_low"
+	rc=10
+fi
+
+if [ "$normal_populated" -eq 1 ] && [ "$normal_free" -ge 0 ] && \
+   [ "$normal_low" -ge 0 ] && [ "$normal_free" -le "$normal_low" ]; then
+	status="WARN"
+	add_reason "normal_free_le_low"
+	rc=10
+fi
+
+if [ -z "$reasons" ]; then
+	reasons="ok"
+fi
+
+if [ "$lowzone_populated" -eq 1 ]; then
+	low_pop_json="true"
+else
+	low_pop_json="false"
+fi
+if [ "$normal_populated" -eq 1 ]; then
+	normal_pop_json="true"
+else
+	normal_pop_json="false"
+fi
+
+json_payload="$(printf '{"schema":2,"status":"%s","reasons":"%s","lowzone":"%s","lowzone_populated":%s,"low":{"order_ge4_blocks":%d,"order_ge4_kib":%d,"free":%d,"low":%d,"high":%d,"allocstall":%d},"normal":{"populated":%s,"free":%d,"low":%d,"high":%d,"allocstall":%d}}\n' \
+	"$status" "$reasons" "$lowzone" "$low_pop_json" \
+	"$order_ge4_blocks" "$order_ge4_kib" \
+	"$low_free" "$low_low" "$low_high" "$low_allocstall" \
+	"$normal_pop_json" \
+	"$normal_free" "$normal_low" "$normal_high" "$normal_allocstall")"
+
+if [ -n "$OUT_JSON" ]; then
+	if [ -L "$OUT_JSON" ]; then
+		printf 'ERROR: refusing to write through symlink: %s\n' "$OUT_JSON" >&2
+		exit 2
+	fi
+	if [ -d "$OUT_JSON" ]; then
+		printf 'ERROR: refusing to write to directory: %s\n' "$OUT_JSON" >&2
+		exit 2
+	fi
+	tmp_out="$(mktemp "${OUT_JSON}.tmp.XXXXXX" 2>/dev/null)" || {
+		printf 'ERROR: failed to write output JSON: %s\n' "$OUT_JSON" >&2
+		exit 2
+	}
+	if ! (umask 022 && printf '%s\n' "$json_payload" > "$tmp_out") || \
+	   ! chmod 0644 "$tmp_out" || \
+	   ! mv -f "$tmp_out" "$OUT_JSON"; then
+		rm -f "$tmp_out"
+		printf 'ERROR: failed to write output JSON: %s\n' "$OUT_JSON" >&2
+		exit 2
+	fi
+fi
+
+if [ "$MODE" = "json" ]; then
+	printf '%s\n' "$json_payload"
+else
+	printf 'status=%s reasons=%s lowzone=%s lowzone_populated=%d order_ge4_blocks=%d order_ge4_kib=%d lowzone_free=%d lowzone_low=%d lowzone_high=%d lowzone_allocstall=%d normal_populated=%d normal_free=%d normal_low=%d normal_high=%d normal_allocstall=%d\n' \
+		"$status" "$reasons" "$lowzone" "$lowzone_populated" \
+		"$order_ge4_blocks" "$order_ge4_kib" \
+		"$low_free" "$low_low" "$low_high" "$low_allocstall" \
+		"$normal_populated" \
+		"$normal_free" "$normal_low" "$normal_high" "$normal_allocstall"
+fi
+
+exit "$rc"

@@ -1,7 +1,8 @@
 //! `xr-box irq` — pure-Rust replacement for `etc/init.d/qdma-irq-affinity`.
 //!
 //! Unified 4×A53 IRQ topology (Wave 9 M4):
-//!   CPU0: airoha_eth.0 (QDMA0 RX bank0), airoha_eth.2, airoha_eth.6
+//!   CPU0: airoha_eth.0 (QDMA0 RX bank0), airoha_eth.2, airoha_eth.6,
+//!         airoha_eth.fe_err, airoha_eth.pdma
 //!   CPU1: airoha_eth.4 (QDMA1 RX bank0), mt76-npu.0
 //!   CPU2: 1fc00000.pcie exclusively (carries mt7996e MSI)
 //!   CPU3: airoha_eth.1/.5 (TX bank1/SOE), airoha_eth.3/.7, mt76-npu.1,
@@ -10,6 +11,13 @@
 //! PCIe MSI domains marked `MSI_FLAG_NO_AFFINITY` cannot be pinned directly;
 //! mirroring kernel patch 992-35, their parent PCIe host IRQ is pinned instead
 //! so an `mt7996e` MSI never silently stays on CPU0.
+//!
+//! `FeRadarBackoff` and `parse_fe_err_radar` are pure host-side helpers that
+//! mirror kernel patch 996-17 (FE/PDMA error IRQ radar) for offline
+//! reconciliation with the debugfs `fe_err_radar` snapshot. They have no
+//! production caller in `xr-box` yet, so they carry `#[allow(dead_code)]`
+//! like the existing `qdma_bank0` helper; remove the attributes once a
+//! consumer (e.g. a `xr-box irq radar` diagnostic subcommand) is wired in.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -19,6 +27,8 @@ use crate::common::sysroot_path;
 
 const QDMA_IRQ_NAME: &str = "airoha_eth";
 const OTHER_IRQ_NAMES: &[&str] = &[
+    "airoha_eth.fe_err",
+    "airoha_eth.pdma",
     "mt76-npu",
     "mt7996e-hif",
     "mt7996e",
@@ -26,6 +36,158 @@ const OTHER_IRQ_NAMES: &[&str] = &[
     "1fc00000.pcie",
     "1fc40000.pcie",
 ];
+
+/// Backoff ladder (seconds) mirroring kernel patch 996-17 (`30s -> 120s -> 300s`).
+#[allow(dead_code)]
+pub const FE_RADAR_BACKOFF_SECS: [u64; 3] = [30, 120, 300];
+
+/// Read-only snapshot row parsed from debugfs `fe_err_radar`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeErrRadarEntry {
+    pub name: String,
+    pub irq: i32,
+    pub enabled: bool,
+    pub total_count: i64,
+    pub storm_trips: u64,
+    pub masked: bool,
+    pub backoff_sec: u64,
+    pub last_cdm4_drops: u32,
+}
+
+/// Pure rate-limit / backoff state machine for FE/PDMA error IRQ radar alerts.
+///
+/// Mirrors kernel patch 996-17 exactly, including the `rearm_work` step:
+/// a trip masks the IRQ for the current backoff window, `record_rearm(now)`
+/// marks the instant `rearm_work` re-enables it, and the backoff stage only
+/// resets when a later IRQ arrives strictly after
+/// `rearm_sec + active_window_sec` (i.e. one full backoff window past rearm).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeRadarBackoff {
+    stage: usize,
+    trip_count: u64,
+    last_alert_sec: Option<u64>,
+    active_window_sec: u64,
+    rearm_sec: Option<u64>,
+}
+
+impl Default for FeRadarBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl FeRadarBackoff {
+    pub const fn new() -> Self {
+        Self {
+            stage: 0,
+            trip_count: 0,
+            last_alert_sec: None,
+            active_window_sec: 0,
+            rearm_sec: None,
+        }
+    }
+
+    pub fn current_backoff_sec(&self) -> u64 {
+        let idx = self.stage.min(FE_RADAR_BACKOFF_SECS.len() - 1);
+        FE_RADAR_BACKOFF_SECS[idx]
+    }
+
+    pub fn trip_count(&self) -> u64 {
+        self.trip_count
+    }
+
+    /// Mirror kernel `rearm_work`: record the instant the IRQ was re-armed.
+    pub fn record_rearm(&mut self, now_sec: u64) {
+        self.rearm_sec = Some(now_sec);
+    }
+
+    /// Reset backoff to `30s` if quiet time past rearm exceeds one full
+    /// active backoff window (kernel `time_after(now, rearm + last_backoff)`).
+    pub fn check_quiet_reset(&mut self, now_sec: u64) -> bool {
+        if let (Some(rearm), Some(_last)) = (self.rearm_sec, self.last_alert_sec) {
+            if self.active_window_sec > 0
+                && now_sec > rearm.saturating_add(self.active_window_sec)
+                && self.stage > 0
+            {
+                self.stage = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Record a storm trip; returns `Some(backoff_sec)` when an alert should be emitted.
+    pub fn record_trip(&mut self, now_sec: u64) -> Option<u64> {
+        self.check_quiet_reset(now_sec);
+        if let Some(last) = self.last_alert_sec {
+            if now_sec < last.saturating_add(self.active_window_sec) {
+                return None;
+            }
+        }
+        let secs = self.current_backoff_sec();
+        self.trip_count = self.trip_count.saturating_add(1);
+        self.last_alert_sec = Some(now_sec);
+        self.active_window_sec = secs;
+        if self.stage + 1 < FE_RADAR_BACKOFF_SECS.len() {
+            self.stage += 1;
+        }
+        Some(secs)
+    }
+}
+
+/// Parse read-only debugfs `fe_err_radar` telemetry lines.
+///
+/// `backoff_sec` is the currently effective (last masked) backoff window from
+/// the kernel, `0` before the first storm trip. Lines without a valid `irq=`
+/// field are ignored; unknown keys are skipped.
+#[allow(dead_code)]
+pub fn parse_fe_err_radar(text: &str) -> Vec<FeErrRadarEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let mut entry = FeErrRadarEntry {
+            name: name.to_string(),
+            irq: 0,
+            enabled: false,
+            total_count: 0,
+            storm_trips: 0,
+            masked: false,
+            backoff_sec: 0,
+            last_cdm4_drops: 0,
+        };
+        let mut valid = false;
+        for kv in parts {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            match k {
+                "irq" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        entry.irq = n;
+                        valid = true;
+                    }
+                }
+                "enabled" => entry.enabled = v == "1",
+                "total_count" => entry.total_count = v.parse::<i64>().unwrap_or(0),
+                "storm_trips" => entry.storm_trips = v.parse::<u64>().unwrap_or(0),
+                "masked" => entry.masked = v == "1",
+                "backoff_sec" => entry.backoff_sec = v.parse::<u64>().unwrap_or(0),
+                "last_cdm4_drops" => entry.last_cdm4_drops = v.parse::<u32>().unwrap_or(0),
+                _ => {}
+            }
+        }
+        if valid {
+            out.push(entry);
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchedIrq {
@@ -264,6 +426,7 @@ fn decision_for(
     };
 
     match item.name.as_str() {
+        "airoha_eth.fe_err" | "airoha_eth.pdma" => pin_idx(0),
         "airoha_eth" => match qdma_target_index(&item.suffix) {
             Some(idx) => pin_idx(idx),
             None => Decision::Fallback,
@@ -605,5 +768,80 @@ mod tests {
         assert_eq!(fs::read_to_string(tmp.join("proc/irq/15/smp_affinity")).unwrap(), before15);
         assert_eq!(fs::read_to_string(tmp.join("proc/irq/55/smp_affinity")).unwrap(), before55);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fe_err_and_pdma_irqs_pin_to_cpu0_without_touching_cpu2() {
+        let cpus = cpus_0_3();
+        let intr = "\
+ 15:   686  0  801631  0  GICv3  1fc00000.pcie
+ 40:  7087  0       0  0  GICv3  airoha_eth.0
+ 49:     1  0       0  0  GICv3  airoha_eth.fe_err
+ 64:     2  0       0  0  GICv3  airoha_eth.pdma
+";
+        let matched = parse_matching_irqs(intr);
+        let plan = plan_irq_affinity(&cpus, &matched, &MsiTopology::default());
+        let m = plan_map(&plan);
+        assert_eq!(m.get(&49), Some(&0));
+        assert_eq!(m.get(&64), Some(&0));
+        assert_eq!(m.get(&40), Some(&0));
+        assert_eq!(m.get(&15), Some(&2));
+    }
+
+    #[test]
+    fn fe_radar_backoff_progresses_caps_and_resets_after_quiet() {
+        let mut b = FeRadarBackoff::new();
+        assert_eq!(b.record_trip(10), Some(30));
+        assert_eq!(b.record_trip(20), None, "suppressed inside 30s window");
+        b.record_rearm(40);
+        assert_eq!(b.record_trip(41), Some(120), "post-rearm trip escalates");
+        assert_eq!(b.record_trip(100), None, "suppressed inside 120s window");
+        b.record_rearm(161);
+        assert_eq!(b.record_trip(162), Some(300));
+        b.record_rearm(462);
+        assert_eq!(b.record_trip(463), Some(300), "capped at 300s");
+        assert_eq!(b.trip_count(), 4);
+
+        // Quiet past one full backoff window *after rearm* resets to 30s.
+        b.record_rearm(763);
+        assert!(!b.check_quiet_reset(1063), "exact boundary must not reset");
+        assert!(b.check_quiet_reset(1064));
+        assert_eq!(b.current_backoff_sec(), 30);
+        assert_eq!(b.record_trip(1064), Some(30));
+    }
+
+    #[test]
+    fn fe_radar_backoff_rearm_immediate_trip_does_not_reset() {
+        let mut b = FeRadarBackoff::new();
+        assert_eq!(b.record_trip(100), Some(30));
+        b.record_rearm(130);
+        assert_eq!(b.record_trip(131), Some(120), "must escalate, not reset");
+        assert!(!b.check_quiet_reset(131));
+        b.record_rearm(251);
+        assert!(!b.check_quiet_reset(251 + 120), "boundary is not quiet");
+        assert!(b.check_quiet_reset(251 + 120 + 1));
+        assert_eq!(b.current_backoff_sec(), 30);
+    }
+
+    #[test]
+    fn parse_fe_err_radar_reads_debugfs_snapshot() {
+        let text = "\
+airoha_eth.fe_err irq=49 enabled=1 total_count=5 storm_trips=1 masked=1 backoff_sec=30 last_cdm4_drops=7
+airoha_eth.pdma irq=64 enabled=1 total_count=0 storm_trips=0 masked=0 backoff_sec=0 last_cdm4_drops=0
+malformed line ignored
+";
+        let rows = parse_fe_err_radar(text);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "airoha_eth.fe_err");
+        assert_eq!(rows[0].irq, 49);
+        assert!(rows[0].enabled && rows[0].masked);
+        assert_eq!(rows[0].total_count, 5);
+        assert_eq!(rows[0].storm_trips, 1);
+        assert_eq!(rows[0].backoff_sec, 30);
+        assert_eq!(rows[0].last_cdm4_drops, 7);
+        assert_eq!(rows[1].name, "airoha_eth.pdma");
+        assert_eq!(rows[1].irq, 64);
+        assert!(!rows[1].masked);
+        assert_eq!(rows[1].backoff_sec, 0);
     }
 }

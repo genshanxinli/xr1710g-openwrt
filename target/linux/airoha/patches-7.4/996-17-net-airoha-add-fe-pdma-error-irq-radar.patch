@@ -1,0 +1,332 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: add optional FE error and PDMA IRQ radar with storm backoff
+Origin: local, xr1710g wave-0 w0-08
+
+Register optional non-fatal IRQ handlers for DT interrupts 8
+(airoha_eth.fe_err, SPI 49) and 9 (airoha_eth.pdma, SPI 64) on
+EN7581. Both lines are IRQ_TYPE_LEVEL_HIGH in an7581.dtsi and have no
+upstream-documented W1C status register in airoha_regs.h; never write
+unverified MMIO.
+
+Instead, each channel uses an independent airoha_err_irq_radar state
+machine that captures an atomic counter and a read-only
+REG_PSE_PORT_DROP(FE_PSE_PORT_CDM4) snapshot, masks immediately via
+disable_irq_nosync(), and re-arms via delayed_work on a capped
+30s -> 120s -> 300s backoff schedule. Backoff resets after one quiet
+window past rearm. Teardown sets stopping under spinlock, masks if
+still unmasked, then runs synchronize_irq(), cancel_delayed_work_sync(),
+and free_irq() to guarantee balanced enable/disable_irq and zero UAF.
+
+Expose a read-only debugfs node (fe_err_radar, 0444) reporting the
+currently effective backoff window (last_backoff_sec, 0 before first trip)
+and a 0444 module parameter airoha_eth.fe_err_radar=0 for instant
+zero-request rollback.
+Only touches the top #include block and tail probe/remove area of
+airoha_eth.c to remain completely disjoint from 996-15 (W0-02).
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -16,6 +16,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/pkt_sched.h>
+ #include <linux/reset.h>
++#include <linux/workqueue.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ #include <net/dsa.h>
+ #include <net/xdp.h>
+@@ -862,6 +863,30 @@
+ 	} ops;
+ };
+ 
++#define AIROHA_ERR_IRQ_RADAR_FE		0
++#define AIROHA_ERR_IRQ_RADAR_PDMA	1
++#define AIROHA_ERR_IRQ_RADAR_MAX	2
++#define AIROHA_ERR_IRQ_STORM_LIMIT	100
++
++struct airoha_err_irq_radar {
++	struct airoha_eth *eth;
++	const char *name;
++	spinlock_t lock;
++	int irq;
++	bool requested;
++	bool masked;
++	bool stopping;
++	u8 backoff_stage;
++	u32 last_backoff_sec;
++	u32 window_count;
++	u32 last_cdm4_drops;
++	u64 storm_trips;
++	unsigned long window_jiffies;
++	unsigned long rearm_jiffies;
++	atomic64_t total_count;
++	struct delayed_work rearm_work;
++};
++
+ struct airoha_eth {
+ 	struct device *dev;
+ 
+@@ -883,6 +908,8 @@
+ 	struct airoha_soe *soe;
+ 	bool soe_present;
+ 	bool natt_ifc_ready;
++	struct airoha_err_irq_radar err_radar[AIROHA_ERR_IRQ_RADAR_MAX];
++	struct dentry *err_radar_debugfs;
+ };
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3,12 +3,16 @@
+  * Copyright (c) 2024 AIROHA Inc
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
++#include <linux/debugfs.h>
++#include <linux/interrupt.h>
+ #include <linux/jump_label.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/seq_file.h>
+ #include <linux/tcp.h>
++#include <linux/workqueue.h>
+ #include <linux/pcs/pcs.h>
+ #include <linux/u64_stats_sync.h>
+ #include <linux/udp.h>
+@@ -7703,6 +7707,218 @@
+ 	airoha_hw_cleanup(eth);
+ }
+ 
++static bool fe_err_radar = true;
++module_param(fe_err_radar, bool, 0444);
++MODULE_PARM_DESC(fe_err_radar,
++		 "Enable FE error (SPI 49) and PDMA (SPI 64) IRQ radar with storm backoff (default: true)");
++
++static const unsigned int airoha_err_irq_backoff_sec[] = { 30, 120, 300 };
++
++static unsigned int airoha_err_irq_backoff_secs(u8 stage)
++{
++	if (stage >= ARRAY_SIZE(airoha_err_irq_backoff_sec))
++		stage = ARRAY_SIZE(airoha_err_irq_backoff_sec) - 1;
++
++	return airoha_err_irq_backoff_sec[stage];
++}
++
++static void airoha_err_irq_rearm_work(struct work_struct *work)
++{
++	struct airoha_err_irq_radar *radar =
++		container_of(to_delayed_work(work),
++			     struct airoha_err_irq_radar, rearm_work);
++	unsigned long flags;
++
++	spin_lock_irqsave(&radar->lock, flags);
++	if (!radar->stopping && radar->masked) {
++		radar->masked = false;
++		radar->window_count = 0;
++		radar->window_jiffies = jiffies;
++		radar->rearm_jiffies = jiffies;
++		enable_irq(radar->irq);
++	}
++	spin_unlock_irqrestore(&radar->lock, flags);
++}
++
++static irqreturn_t airoha_err_irq_handler(int irq, void *data)
++{
++	struct airoha_err_irq_radar *radar = data;
++	struct airoha_eth *eth = radar->eth;
++	unsigned long flags, now = jiffies;
++	unsigned int secs;
++
++	atomic64_inc(&radar->total_count);
++
++	spin_lock_irqsave(&radar->lock, flags);
++	if (radar->stopping || radar->masked) {
++		spin_unlock_irqrestore(&radar->lock, flags);
++		return IRQ_HANDLED;
++	}
++
++	if (radar->rearm_jiffies && radar->last_backoff_sec &&
++	    time_after(now, radar->rearm_jiffies + radar->last_backoff_sec * HZ))
++		radar->backoff_stage = 0;
++
++	if (!radar->window_jiffies ||
++	    time_after(now, radar->window_jiffies + HZ)) {
++		radar->window_jiffies = now;
++		radar->window_count = 0;
++	}
++	radar->window_count++;
++
++	/* No upstream W1C status register is documented for SPI 49/64
++	 * (IRQ_TYPE_LEVEL_HIGH in an7581.dtsi). Never write unverified MMIO:
++	 * always mask immediately and back off (30s -> 120s -> 300s), which
++	 * also trips well before AIROHA_ERR_IRQ_STORM_LIMIT.
++	 */
++	radar->masked = true;
++	radar->storm_trips++;
++	secs = airoha_err_irq_backoff_secs(radar->backoff_stage);
++	radar->last_backoff_sec = secs;
++	if (radar->backoff_stage < ARRAY_SIZE(airoha_err_irq_backoff_sec) - 1)
++		radar->backoff_stage++;
++	radar->last_cdm4_drops = airoha_fe_rr(eth,
++					      REG_PSE_PORT_DROP(FE_PSE_PORT_CDM4));
++	disable_irq_nosync(radar->irq);
++	schedule_delayed_work(&radar->rearm_work,
++			      msecs_to_jiffies(secs * 1000U));
++	dev_warn_ratelimited(eth->dev,
++			     "fe_err_radar: %s (irq %d) trip #%llu (win=%u), masking %us (cdm4_drops=%u)\n",
++			     radar->name, radar->irq, radar->storm_trips,
++			     radar->window_count, secs,
++			     radar->last_cdm4_drops);
++	spin_unlock_irqrestore(&radar->lock, flags);
++
++	return IRQ_HANDLED;
++}
++
++static int airoha_fe_err_radar_show(struct seq_file *s, void *data)
++{
++	struct airoha_eth *eth = s->private;
++	unsigned int i;
++
++	for (i = 0; i < AIROHA_ERR_IRQ_RADAR_MAX; i++) {
++		struct airoha_err_irq_radar *radar = &eth->err_radar[i];
++		unsigned long flags;
++		bool masked, requested;
++		u32 last_drops, backoff_sec;
++		u64 storm_trips;
++		s64 total;
++
++		spin_lock_irqsave(&radar->lock, flags);
++		requested = radar->requested;
++		masked = radar->masked;
++		storm_trips = radar->storm_trips;
++		last_drops = radar->last_cdm4_drops;
++		/* Report the currently effective (last masked) window, 0 before
++		 * the first trip, not the next ladder step.
++		 */
++		backoff_sec = radar->last_backoff_sec;
++		spin_unlock_irqrestore(&radar->lock, flags);
++
++		total = atomic64_read(&radar->total_count);
++		seq_printf(s,
++			   "%s irq=%d enabled=%u total_count=%lld storm_trips=%llu masked=%u backoff_sec=%u last_cdm4_drops=%u\n",
++			   radar->name ? radar->name : "-",
++			   radar->irq,
++			   requested ? 1U : 0U,
++			   total,
++			   storm_trips,
++			   masked ? 1U : 0U,
++			   requested ? backoff_sec : 0U,
++			   last_drops);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_fe_err_radar);
++
++static void airoha_err_irq_radar_init(struct platform_device *pdev,
++				      struct airoha_eth *eth)
++{
++	static const struct {
++		unsigned int dt_idx;
++		const char *name;
++	} irqs[AIROHA_ERR_IRQ_RADAR_MAX] = {
++		[AIROHA_ERR_IRQ_RADAR_FE] = { 8, "airoha_eth.fe_err" },
++		[AIROHA_ERR_IRQ_RADAR_PDMA] = { 9, "airoha_eth.pdma" },
++	};
++	struct dentry *parent;
++	unsigned int i;
++	bool any = false;
++
++	if (!fe_err_radar)
++		return;
++
++	for (i = 0; i < AIROHA_ERR_IRQ_RADAR_MAX; i++) {
++		struct airoha_err_irq_radar *radar = &eth->err_radar[i];
++		int irq, err;
++
++		radar->eth = eth;
++		radar->name = irqs[i].name;
++		spin_lock_init(&radar->lock);
++		atomic64_set(&radar->total_count, 0);
++		INIT_DELAYED_WORK(&radar->rearm_work, airoha_err_irq_rearm_work);
++
++		irq = platform_get_irq_optional(pdev, irqs[i].dt_idx);
++		if (irq < 0)
++			continue;
++
++		radar->irq = irq;
++		err = request_irq(irq, airoha_err_irq_handler, 0,
++				  radar->name, radar);
++		if (err) {
++			dev_warn(eth->dev,
++				 "fe_err_radar: optional %s (irq %d) unavailable: %d\n",
++				 radar->name, irq, err);
++			radar->irq = 0;
++			continue;
++		}
++		radar->requested = true;
++		any = true;
++	}
++
++	if (!any)
++		return;
++
++	parent = (eth->ppe && !IS_ERR_OR_NULL(eth->ppe->fe_debugfs_dir)) ?
++		 eth->ppe->fe_debugfs_dir : NULL;
++	eth->err_radar_debugfs = debugfs_create_file("fe_err_radar", 0444,
++						     parent, eth,
++						     &airoha_fe_err_radar_fops);
++	if (IS_ERR(eth->err_radar_debugfs))
++		eth->err_radar_debugfs = NULL;
++}
++
++static void airoha_err_irq_radar_fini(struct airoha_eth *eth)
++{
++	unsigned int i;
++
++	debugfs_remove(eth->err_radar_debugfs);
++	eth->err_radar_debugfs = NULL;
++
++	for (i = 0; i < AIROHA_ERR_IRQ_RADAR_MAX; i++) {
++		struct airoha_err_irq_radar *radar = &eth->err_radar[i];
++		unsigned long flags;
++
++		if (!radar->requested)
++			continue;
++
++		spin_lock_irqsave(&radar->lock, flags);
++		radar->stopping = true;
++		if (!radar->masked) {
++			radar->masked = true;
++			disable_irq_nosync(radar->irq);
++		}
++		spin_unlock_irqrestore(&radar->lock, flags);
++
++		synchronize_irq(radar->irq);
++		cancel_delayed_work_sync(&radar->rearm_work);
++		free_irq(radar->irq, radar);
++		radar->requested = false;
++	}
++}
++
+ static int airoha_probe(struct platform_device *pdev)
+ {
+ 	struct reset_control_bulk_data *xsi_rsts;
+@@ -7811,6 +8024,7 @@
+ 		goto error_napi_stop;
+ 
+ 	airoha_update_tx_hash_key(eth);
++	airoha_err_irq_radar_init(pdev, eth);
+ 
+ 	return 0;
+ 
+@@ -7833,6 +8047,7 @@
+ 	struct airoha_eth *eth = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	airoha_err_irq_radar_fini(eth);
+ 	airoha_teardown(eth);
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++)
+ 		if (eth->qdma[i].napi_dev)

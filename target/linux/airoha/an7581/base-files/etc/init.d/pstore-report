@@ -4,8 +4,17 @@
 
 START=15
 
+# Overridable paths/tunables (offline mock tests use PSTORE_REPORT_* overrides):
+#   - DT_REG / RAMOOPS_PARAM_DIR are the authoritative ramoops boundary sources;
+#     /proc/iomem only corroborates that the window is reserved (real no-map
+#     regions are merged into e.g. `86ff0000-8b7fffff : reserved`);
+#   - EXPECTED_RANGE is the W0-06 64 KiB window, kept in sync with an7581.dtsi
+#     `ramoops@86ff0000` reg = <0x0 0x86ff0000 0x0 0x10000>;
+#   - FINGERPRINT_FILE must stay under /run tmpfs (0 B NAND writes).
 PSTORE_DIR="${PSTORE_REPORT_DIR:-/sys/fs/pstore}"
 IOMEM_FILE="${PSTORE_REPORT_IOMEM:-/proc/iomem}"
+DT_REG="${PSTORE_REPORT_DT_REG:-/sys/firmware/devicetree/base/reserved-memory/ramoops@86ff0000/reg}"
+RAMOOPS_PARAM_DIR="${PSTORE_REPORT_RAMOOPS_PARAM_DIR:-/sys/module/ramoops/parameters}"
 MOUNTS_FILE="${PSTORE_REPORT_MOUNTS:-/proc/mounts}"
 RAMOOPS_DRIVER="${PSTORE_REPORT_RAMOOPS_DRIVER:-/sys/bus/platform/drivers/ramoops}"
 WDT_BOOTSTATUS="${PSTORE_REPORT_WDT_BOOTSTATUS:-/sys/class/watchdog/watchdog0/bootstatus}"
@@ -13,16 +22,163 @@ LOG_SOCK="${PSTORE_REPORT_LOG_SOCK:-/dev/log}"
 LOG_WAIT_MAX="${PSTORE_REPORT_LOG_WAIT:-2}"
 TAIL_BYTES="${PSTORE_REPORT_TAIL_BYTES:-2048}"
 TAIL_LINES="${PSTORE_REPORT_TAIL_LINES:-8}"
+FINGERPRINT_FILE="${PSTORE_REPORT_FINGERPRINT:-/run/xr-boot-fingerprint.json}"
+EXPECTED_RANGE="${PSTORE_REPORT_EXPECTED_RANGE:-86ff0000-86ffffff}"
+SHA256_CMD="${PSTORE_REPORT_SHA256SUM:-sha256sum}"
+
+# Print the DT `reg` window (2 address cells + 2 size cells, big-endian) as
+# normalized "start-end" hex, e.g. 86ff0000-86ffffff.
+ramoops_dt_range() {
+	local hex addr size
+
+	[ -r "$DT_REG" ] || return 1
+	if command -v hexdump >/dev/null 2>&1; then
+		hex=$(hexdump -v -e '1/1 "%02x"' "$DT_REG" 2>/dev/null)
+	elif command -v od >/dev/null 2>&1; then
+		hex=$(od -An -tx1 "$DT_REG" 2>/dev/null)
+	else
+		return 1
+	fi
+	hex=$(printf '%s' "$hex" | tr -d ' \t\r\n')
+	case "$hex" in
+	''|*[!0-9a-f]*)
+		return 1
+		;;
+	esac
+	case "${#hex}" in
+	32)
+		addr="${hex%????????????????}"
+		size="${hex#????????????????}"
+		;;
+	16)
+		addr="${hex%????????}"
+		size="${hex#????????}"
+		;;
+	*)
+		return 1
+		;;
+	esac
+	addr=$((0x$addr))
+	size=$((0x$size))
+	[ "$size" -gt 0 ] 2>/dev/null || return 1
+	printf '%x-%x' "$addr" "$((addr + size - 1))"
+}
+
+# Print the kernel module parameter window (decimal mem_address + mem_size)
+# as normalized "start-end" hex; mirrors /sys/module/ramoops/parameters.
+ramoops_param_range() {
+	local addr size
+
+	[ -r "$RAMOOPS_PARAM_DIR/mem_address" ] && [ -r "$RAMOOPS_PARAM_DIR/mem_size" ] || return 1
+	addr=$(tr -d ' \t\r\n' < "$RAMOOPS_PARAM_DIR/mem_address" 2>/dev/null)
+	size=$(tr -d ' \t\r\n' < "$RAMOOPS_PARAM_DIR/mem_size" 2>/dev/null)
+	case "$addr" in ''|*[!0-9]*) return 1 ;; esac
+	case "$size" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$size" -gt 0 ] 2>/dev/null || return 1
+	printf '%x-%x' "$((addr))" "$((addr + size - 1))"
+}
+
+ramoops_params_valid() {
+	local size
+
+	[ -r "$RAMOOPS_PARAM_DIR/mem_size" ] || return 1
+	size=$(tr -d ' \t\r\n' < "$RAMOOPS_PARAM_DIR/mem_size" 2>/dev/null)
+	case "$size" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$size" -gt 0 ] 2>/dev/null
+}
+
+# Single-pass /proc/iomem scan. Prints "<tag> <status>":
+#   tag    = normalized ramoops/persistent_ram tag range, "-" if none;
+#            a mismatching tag wins so it is surfaced.
+#   status = "ok" when EXPECTED_RANGE is fully covered by a `reserved` or
+#            ramoops/persistent_ram line without conflicting occupancy;
+#            "uncovered"/"conflict" otherwise; "na" if iomem is missing/empty
+#            (Fail-Open: caller trusts the authoritative DT/param window).
+iomem_probe() {
+	if [ ! -r "$IOMEM_FILE" ]; then
+		printf '%s\n' "- na"
+		return 0
+	fi
+	awk -v expected="$EXPECTED_RANGE" '
+		function norm(x) {
+			x = tolower(x)
+			sub(/^0+/, "", x)
+			if (x == "") x = "0"
+			return x
+		}
+		function pad(x) {
+			while (length(x) < 16) x = "0" x
+			return x
+		}
+		function le(x, y) { return ("x" x) <= ("x" y) }
+		function ge(x, y) { return ("x" x) >= ("x" y) }
+		function covers(a, b, s, e) { return le(a, s) && ge(b, e) }
+		function overlaps(a, b, s, e) { return le(a, e) && ge(b, s) }
+		BEGIN {
+			split(tolower(expected), er, "-")
+			es_raw = norm(er[1]); ee_raw = norm(er[2])
+			expected_norm = es_raw "-" ee_raw
+			es = pad(es_raw); ee = pad(ee_raw)
+			seen = 0; covered = 0
+			ram_overlap = 0; other_overlap = 0; tag_count = 0
+			tag_first = ""; tag_mismatch = ""
+		}
+		/^[ \t]*[0-9a-fA-F]+-[0-9a-fA-F]+[ \t]*:/ {
+			line = $0
+			sub(/^[ \t]+/, "", line)
+			p = index(line, ":")
+			if (p == 0) next
+			rng = substr(line, 1, p - 1)
+			sub(/[ \t]+$/, "", rng)
+			label = substr(line, p + 1)
+			sub(/^[ \t]+/, "", label)
+			sub(/[ \t\r]+$/, "", label)
+			if (split(rng, parts, "-") != 2) next
+			a0 = norm(parts[1]); b0 = norm(parts[2])
+			a = pad(a0); b = pad(b0)
+			ll = tolower(label)
+			seen++
+			if (ll == "reserved" || ll ~ /^([^ \t]*\.)?(persistent_ram|ramoops)([ \t@:]|$)/) {
+				if (covers(a, b, es, ee)) covered = 1
+				if (ll ~ /^([^ \t]*\.)?(persistent_ram|ramoops)([ \t@:]|$)/) {
+					norm_range = a0 "-" b0
+					tag_count++
+					if (tag_first == "") tag_first = norm_range
+					if (norm_range != expected_norm && tag_mismatch == "")
+						tag_mismatch = norm_range
+				}
+			} else if (overlaps(a, b, es, ee)) {
+				if (ll == "system ram") ram_overlap = 1
+				else other_overlap = 1
+			}
+		}
+		END {
+			tag = "-"
+			if (tag_count > 0)
+				tag = (tag_mismatch != "" ? tag_mismatch : tag_first)
+			if (seen == 0) {
+				printf "%s %s\n", tag, "na"
+				exit
+			}
+			status = "ok"
+			if (other_overlap || tag_mismatch != "" || (ram_overlap && !covered))
+				status = "conflict"
+			else if (!covered)
+				status = "uncovered"
+			printf "%s %s\n", tag, status
+		}
+	' "$IOMEM_FILE" 2>/dev/null
+}
 
 ramoops_is_bound() {
+	local detected_range="$1"
 	local dev
 
 	for dev in "$RAMOOPS_DRIVER"/*ramoops*; do
 		[ -e "$dev" ] && return 0
 	done
-	[ -r "$IOMEM_FILE" ] || return 1
-	awk '/^[ \t]+[0-9a-fA-F]+-[0-9a-fA-F]+[ \t]*:[ \t]*([^ \t]*\.)?(persistent_ram|ramoops)([ \t@:]|$)/ { found = 1; exit } END { exit(found ? 0 : 1) }' \
-		"$IOMEM_FILE" 2>/dev/null
+	ramoops_params_valid && return 0
+	[ -n "$detected_range" ]
 }
 
 pstore_is_mounted() {
@@ -34,8 +190,110 @@ pstore_is_mounted() {
 		"$MOUNTS_FILE" 2>/dev/null
 }
 
+json_escape() {
+	printf '%s' "$1" | awk '
+		BEGIN {
+			for (i = 1; i < 32; i++) {
+				ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+			}
+		}
+		{
+			if (NR > 1) printf "\\n"
+			n = length($0)
+			for (i = 1; i <= n; i++) {
+				c = substr($0, i, 1)
+				if (c == "\\") printf "\\\\"
+				else if (c == "\"") printf "\\\""
+				else if (c == "\b") printf "\\b"
+				else if (c == "\f") printf "\\f"
+				else if (c == "\r") printf "\\r"
+				else if (c == "\t") printf "\\t"
+				else if (c in ctrl) printf "%s", ctrl[c]
+				else printf "%s", c
+			}
+		}
+	'
+}
+
+fingerprint_path_is_safe() {
+	local path="$1"
+	local parent
+
+	[ -n "$path" ] || return 1
+	case "$path" in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	case "$path" in
+	*/../*|*/..|*/./*|/overlay|/overlay/*|/etc|/etc/*|/rom|/rom/*|/boot|/boot/*|/sys|/sys/*|/proc|/proc/*)
+		return 1
+		;;
+	esac
+	parent="${path%/*}"
+	[ -n "$parent" ] || parent="/"
+	[ -d "$parent" ] && [ -w "$parent" ]
+}
+
+write_fingerprint() {
+	local driver_status="$1"
+	local iomem_range="$2"
+	local boundary_ok="$3"
+	local pstore_mounted="$4"
+	local wdt_status="$5"
+	local record_count="$6"
+	local records_json="$7"
+	local crash_sha256="$8"
+	local wdt_json tmp_file
+
+	fingerprint_path_is_safe "$FINGERPRINT_FILE" || return 0
+	[ -d "$FINGERPRINT_FILE" ] && return 0
+
+	case "$wdt_status" in
+	0|[1-9]|[1-9][0-9]*)
+		case "$wdt_status" in
+		*[!0-9]*) wdt_json="\"$(json_escape "$wdt_status")\"" ;;
+		*) wdt_json="$wdt_status" ;;
+		esac
+		;;
+	'')
+		wdt_json="null"
+		;;
+	*)
+		wdt_json="\"$(json_escape "$wdt_status")\""
+		;;
+	esac
+
+	tmp_file="${FINGERPRINT_FILE}.tmp.$$"
+	{
+		printf '{\n'
+		printf '  "ramoops_driver": "%s",\n' "$(json_escape "$driver_status")"
+		printf '  "iomem_range": "%s",\n' "$(json_escape "$iomem_range")"
+		printf '  "boundary_ok": %s,\n' "$boundary_ok"
+		printf '  "pstore_mounted": %s,\n' "$pstore_mounted"
+		printf '  "wdt_bootstatus": %s,\n' "$wdt_json"
+		printf '  "record_count": %s,\n' "$record_count"
+		printf '  "records": [%s],\n' "$records_json"
+		printf '  "crash_sha256": "%s"\n' "$(json_escape "$crash_sha256")"
+		printf '}\n'
+	} > "$tmp_file" 2>/dev/null || {
+		rm -f "$tmp_file" 2>/dev/null
+		return 0
+	}
+
+	mv -f "$tmp_file" "$FINGERPRINT_FILE" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null
+	return 0
+}
+
 boot() {
-	local ramoops_status wdt_status waited=0 found=0 f name size line
+	local ramoops_status iomem_range boundary_ok="false" pstore_mounted="false"
+	local wdt_status="" waited=0 found=0 f name size line
+	local has_sha256=0 manifest="" records_json="" crash_sha256="clean" fhash sep=""
+	local prev_lc_all="${LC_ALL-}" prev_lc_all_set=0
+	local probe tag status dt_range param_range auth_range=""
+
+	if [ "${LC_ALL+x}" = "x" ]; then
+		prev_lc_all_set=1
+	fi
 
 	if [ -n "$LOG_SOCK" ] && [ "$LOG_WAIT_MAX" -gt 0 ] 2>/dev/null; then
 		while [ ! -S "$LOG_SOCK" ] && [ "$waited" -lt "$LOG_WAIT_MAX" ]; do
@@ -44,12 +302,46 @@ boot() {
 		done
 	fi
 
-	if ramoops_is_bound; then
+	dt_range=$(ramoops_dt_range) || dt_range=""
+	param_range=$(ramoops_param_range) || param_range=""
+	if [ -n "$dt_range" ]; then
+		auth_range="$dt_range"
+	elif [ -n "$param_range" ]; then
+		auth_range="$param_range"
+	fi
+
+	probe=$(iomem_probe)
+	[ -n "$probe" ] || probe="- na"
+	tag="${probe%% *}"
+	status="${probe##* }"
+	[ "$tag" = "-" ] && tag=""
+
+	if [ -n "$tag" ]; then
+		iomem_range="$tag"
+	elif [ -n "$auth_range" ]; then
+		iomem_range="$auth_range"
+	fi
+
+	if ramoops_is_bound "${auth_range:-$tag}"; then
 		ramoops_status="bound"
 	else
 		ramoops_status="unbound"
 	fi
 	logger -t pstore "ramoops: driver=$ramoops_status"
+
+	# Authoritative boundary: DT reg (preferred) or module parameters must
+	# match the expected 64 KiB window; /proc/iomem independently corroborates
+	# the reservation (no-map regions appear as a merged `reserved` line).
+	if [ -n "$auth_range" ] && [ "$auth_range" = "$EXPECTED_RANGE" ] \
+		&& [ "$status" != "conflict" ] && [ "$status" != "uncovered" ]; then
+		boundary_ok="true"
+	elif [ -z "$auth_range" ] && [ -n "$tag" ] && [ "$tag" = "$EXPECTED_RANGE" ] \
+		&& [ "$status" = "ok" ]; then
+		boundary_ok="true"
+	else
+		boundary_ok="false"
+		logger -t pstore "warning: ramoops iomem range mismatch (got=${iomem_range:-none}, expected=$EXPECTED_RANGE)"
+	fi
 
 	if [ -r "$WDT_BOOTSTATUS" ]; then
 		wdt_status=$(tr -d ' \t\r\n' < "$WDT_BOOTSTATUS" 2>/dev/null)
@@ -58,21 +350,50 @@ boot() {
 
 	if [ ! -d "$PSTORE_DIR" ] || ! pstore_is_mounted; then
 		logger -t pstore "warning: $PSTORE_DIR not mounted as pstore filesystem"
+		write_fingerprint "$ramoops_status" "$iomem_range" "$boundary_ok" "false" \
+			"$wdt_status" 0 "" "clean"
 		return 0
 	fi
+	pstore_mounted="true"
 
+	if command -v "$SHA256_CMD" >/dev/null 2>&1; then
+		has_sha256=1
+	fi
+
+	LC_ALL=C
+	export LC_ALL
 	for f in "$PSTORE_DIR"/*; do
+		[ -L "$f" ] && continue
 		[ -f "$f" ] || continue
 		found=$((found + 1))
 		name="${f##*/}"
 		size=$(wc -c < "$f" 2>/dev/null | tr -d ' \t\r\n')
+		case "$size" in
+		''|*[!0-9]*)
+			size=0
+			;;
+		*)
+			size=$(printf '%s' "$size" | awk '{ sub(/^0+/, ""); print ($0 == "" ? "0" : $0) }')
+			;;
+		esac
+
+		records_json="${records_json}${sep}{\"name\":\"$(json_escape "$name")\",\"size\":${size}}"
+		sep=","
+
+		if [ "$has_sha256" -eq 1 ]; then
+			fhash=$("$SHA256_CMD" -- "$f" 2>/dev/null | awk '{ print $1; exit }')
+			[ -n "$fhash" ] || fhash="unreadable"
+			manifest="${manifest}$(printf '%s\t%s\t%s\n' "$name" "$size" "$fhash")
+"
+		fi
+
 		case "$name" in
 		*.enc.z|*.z|*.gz|*.xz|*.bz2|*.lz4|*.zst)
-			logger -t pstore "record: $name (${size:-0} bytes) [compressed, tail skipped]"
+			logger -t pstore "record: $name (${size} bytes) [compressed, tail skipped]"
 			continue
 			;;
 		esac
-		logger -t pstore "record: $name (${size:-0} bytes)"
+		logger -t pstore "record: $name (${size} bytes)"
 		tail -c "$TAIL_BYTES" "$f" 2>/dev/null |
 			tr -cd '\011\012\040-\176' |
 			tail -n "$TAIL_LINES" |
@@ -83,9 +404,26 @@ boot() {
 	done
 
 	if [ "$found" -eq 0 ]; then
+		crash_sha256="clean"
 		logger -t pstore "clean boot: no surviving records in $PSTORE_DIR"
 	else
+		if [ "$has_sha256" -eq 1 ]; then
+			crash_sha256=$(printf '%s' "$manifest" | "$SHA256_CMD" 2>/dev/null | awk '{ print $1; exit }')
+			[ -n "$crash_sha256" ] || crash_sha256="unavailable"
+		else
+			crash_sha256="unavailable"
+		fi
 		logger -t pstore "found $found surviving record(s) in $PSTORE_DIR"
+	fi
+
+	write_fingerprint "$ramoops_status" "$iomem_range" "$boundary_ok" "$pstore_mounted" \
+		"$wdt_status" "$found" "$records_json" "$crash_sha256"
+
+	if [ "$prev_lc_all_set" -eq 1 ]; then
+		LC_ALL="$prev_lc_all"
+		export LC_ALL
+	else
+		unset LC_ALL
 	fi
 	return 0
 }

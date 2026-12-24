@@ -346,6 +346,13 @@ platform_check_image() {
 	gemtek,w1700k-ubi)
 		local devname desc
 
+		if [ "$board" = "gemtek,xr1710g-ubi" ] && [ "${FORCE:-0}" = "1" ]; then
+			echo "Invalid request: refusing -F/--force sysupgrade on gemtek,xr1710g-ubi." >&2
+			# 74 => validate_firmware_image notify_firmware_broken
+			# (VALID=0, FORCEABLE=0), so sysupgrade -F cannot override.
+			return 74
+		fi
+
 		fit_check_image "$1" || return $?
 
 		command -v dumpimage >/dev/null || {
@@ -407,9 +414,12 @@ platform_pre_upgrade() {
 		# Non-blocking slot visibility hint prior to stage2 RAMFS pivot.
 		if command -v fw_printenv >/dev/null 2>&1; then
 			local ab_slot
-			ab_slot="$(fw_printenv -n ab_slot 2>/dev/null || echo fit)"
-			if [ "$ab_slot" = "fit_backup" ]; then
-				v "xr1710g: currently booting from fallback slot 'fit_backup'; sysupgrade writes 'fit' (ensure 'xr1710g-ab-backup arm' or 'reset-slot fit' was run)"
+			if ab_slot="$(fw_printenv -n ab_slot 2>/dev/null)" && [ -n "$ab_slot" ]; then
+				if [ "$ab_slot" = "fit_backup" ]; then
+					v "WARNING: xr1710g: currently booting from fallback slot 'fit_backup' (FALLBACK_A); sysupgrade writes 'fit' (verify/restore 'fit' before upgrading and run 'xr1710g-ab-backup reset-slot fit')"
+				fi
+			else
+				v "xr1710g: ab_slot unset (single-slot mode); sysupgrade writes 'fit'"
 			fi
 		fi
 		;;

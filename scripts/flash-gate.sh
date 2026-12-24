@@ -70,7 +70,7 @@ case "$HEAD_KB" in ''|*[!0-9]*) die "$EXIT_USAGE" "--head-kb must be a positive 
 [ "$HEAD_KB" -gt 0 ] || die "$EXIT_USAGE" "--head-kb must be > 0"
 
 if [ "$RUN" = 1 ]; then
-	for _v in FG_BOARD_NAME FG_PROC_MTD FG_MTD_DEV_DIR FG_UBI_DIR FG_IMAGE_SHA256 FG_SYSUPGRADE FG_DEVICE_COMPAT FG_SYSTEM_CONFIG; do
+	for _v in FG_BOARD_NAME FG_PROC_MTD FG_MTD_DEV_DIR FG_SYS_MTD FG_PROC_CMDLINE FG_UBI_DIR FG_IMAGE_SHA256 FG_SYSUPGRADE FG_DEVICE_COMPAT FG_SYSTEM_CONFIG; do
 		eval "_val=\${$_v:-}"
 		[ -z "$_val" ] || { row env.override 'unset in --run' "$_v" FAIL; die "$EXIT_COMPAT" "$_v override is forbidden with --run"; }
 	done
@@ -79,6 +79,8 @@ fi
 BOARD_NAME=${FG_BOARD_NAME:-}
 PROC_MTD=${FG_PROC_MTD:-/proc/mtd}
 MTD_DEV_DIR=${FG_MTD_DEV_DIR:-/dev}
+SYS_MTD=${FG_SYS_MTD:-/sys/class/mtd}
+PROC_CMDLINE=${FG_PROC_CMDLINE:-/proc/cmdline}
 UBI_DIR=${FG_UBI_DIR:-/sys/class/ubi}
 ENV_DIGEST=${FG_IMAGE_SHA256:-}
 SYSUPGRADE=${FG_SYSUPGRADE:-sysupgrade}
@@ -134,6 +136,90 @@ else
 fi
 if [ -d "$UBI_DIR/ubi0_0" ]; then row ubi0_0.present present present PASS
 else row ubi0_0.present present missing FAIL; LAYOUT_FAIL=1; fi
+
+# Read-only attribute check for mtd0/mtd1/mtd3 (MTD_WRITEABLE bit 0x400 must be 0; never write mtd3).
+for ro_spec in 'mtd0 vendor' 'mtd1 chainloader' 'mtd3 reserved_bmt'; do
+	set -- $ro_spec
+	ro_pnum=$1; ro_pname=$2
+	ro_flags_file="$SYS_MTD/${ro_pnum}/flags"
+	if [ -r "$ro_flags_file" ]; then
+		ro_raw=$(cat "$ro_flags_file" 2>/dev/null | tr -d ' \t\r\n')
+		ro_valid=0
+		ro_val=0
+		case "$ro_raw" in
+		0x[0-9a-fA-F]*|0X[0-9a-fA-F]*)
+			ro_hex=${ro_raw#0[xX]}
+			case "$ro_hex" in
+			''|*[!0-9a-fA-F]*) ;;
+			*)
+				ro_val=$((0x$ro_hex))
+				ro_valid=1
+				;;
+			esac
+			;;
+		[0-9]*)
+			case "$ro_raw" in
+			*[!0-9]*) ;;
+			*)
+				# Strip leading zeros to prevent octal interpretation in POSIX arithmetic.
+				ro_dec=$(printf '%s' "$ro_raw" | sed 's/^0*//')
+				[ -n "$ro_dec" ] || ro_dec=0
+				ro_val=$((ro_dec))
+				ro_valid=1
+				;;
+			esac
+			;;
+		esac
+		if [ "$ro_valid" = 1 ]; then
+			if [ $((ro_val & 1024)) -eq 0 ]; then
+				row "mtd.${ro_pname}.ro" 'flags&0x400=0' "$ro_raw" PASS
+			else
+				row "mtd.${ro_pname}.ro" 'flags&0x400=0' "${ro_raw}(WRITEABLE)" FAIL
+				LAYOUT_FAIL=1
+			fi
+		else
+			row "mtd.${ro_pname}.ro" 'flags&0x400=0' "invalid:${ro_raw}" FAIL
+			err "WARN: unreadable/invalid flags '${ro_raw}' for ${ro_pnum} (${ro_pname}); refusing to treat as read-only"
+			LAYOUT_FAIL=1
+		fi
+	else
+		row "mtd.${ro_pname}.ro" 'flags&0x400=0' 'sysfs-missing' SKIP
+		err "WARN: $ro_flags_file missing; cannot verify RO flag (0x400=0) for ${ro_pnum} (${ro_pname})"
+	fi
+done
+
+if [ "$PROBE" = 1 ]; then
+	if [ -r "$PROC_CMDLINE" ]; then
+		CMDLINE_TXT=$(cat "$PROC_CMDLINE" 2>/dev/null || true)
+		FM_AUTO=$(printf '%s\n' "$CMDLINE_TXT" | tr ' ' '\n' | sed -n 's/^ubi\.fm_autoconvert=//p' | tail -n 1)
+		if [ "$FM_AUTO" = '1' ]; then
+			row ubi.fastmap 'U-Boot:y/auto=0' 'fm_autoconvert=1' WARN
+			err "WARN: cmdline sets ubi.fm_autoconvert=1 while U-Boot 403 has FASTMAP=y/AUTOCONVERT=0; power-loss during Fastmap update may fall back to full scan and rewrite anchor PEB (breaks NAND 0 B/day)"
+		elif [ -n "$FM_AUTO" ]; then
+			row ubi.fastmap 'U-Boot:y/auto=0' "fm_autoconvert=${FM_AUTO}" PASS
+		else
+			row ubi.fastmap 'U-Boot:y/auto=0' 'unset' PASS
+		fi
+	else
+		row ubi.fastmap 'cmdline readable' 'unreadable' SKIP
+		err "WARN: $PROC_CMDLINE unreadable; skipping Fastmap consistency check"
+	fi
+
+	if command -v fw_printenv >/dev/null 2>&1; then
+		PROBE_SLOT=$(fw_printenv -n ab_slot 2>/dev/null || true)
+		if [ "$PROBE_SLOT" = 'fit_backup' ]; then
+			row ab.slot 'not fit_backup' 'fit_backup' WARN
+			err "WARN: ab_slot=fit_backup (FALLBACK_A); verify/restore 'fit' before upgrading"
+		elif [ -n "$PROBE_SLOT" ]; then
+			row ab.slot 'not fit_backup' "$PROBE_SLOT" PASS
+		else
+			row ab.slot 'fit|unset' 'unset(single-slot)' PASS
+		fi
+	else
+		row ab.slot 'fw_printenv' 'not installed' SKIP
+	fi
+fi
+
 [ "$LAYOUT_FAIL" = 0 ] || die "$EXIT_COMPAT" "flash/UBI layout mismatch"
 
 extract_meta() {
@@ -301,7 +387,12 @@ fi
 BK_FAIL=''
 while read -r pnum psize perase pname; do
 	case "$pnum:$pname" in mtd0:vendor|mtd1:chainloader) ;; *) continue ;; esac
-	DEV="$MTD_DEV_DIR/${pnum}ro"; [ -e "$DEV" ] || DEV="$MTD_DEV_DIR/$pnum"
+	DEV="$MTD_DEV_DIR/${pnum}ro"
+	if [ ! -e "$DEV" ]; then
+		err "WARN: $DEV missing; falling back to read-only dd from $MTD_DEV_DIR/$pnum"
+		DEV="$MTD_DEV_DIR/$pnum"
+	fi
+	[ ! -L "$DEV" ] || { row "backup.${pname}" 'non-symlink' "symlink:$DEV" FAIL; BK_FAIL="$BK_FAIL $pname"; continue; }
 	[ -r "$DEV" ] || { row "backup.${pname}" readable "missing $DEV" FAIL; BK_FAIL="$BK_FAIL $pname"; continue; }
 	SIZE=$((0x$psize)); CAP=$((HEAD_KB * 1024)); [ "$CAP" -le "$SIZE" ] || CAP=$SIZE
 	CNT=$(( (CAP + 4095) / 4096 )); WANT=$((CNT * 4096)); [ "$WANT" -le "$SIZE" ] || WANT=$SIZE

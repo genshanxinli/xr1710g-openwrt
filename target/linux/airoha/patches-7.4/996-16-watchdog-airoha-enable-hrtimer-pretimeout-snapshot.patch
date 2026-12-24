@@ -1,0 +1,73 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] watchdog: airoha: enable hrtimer pretimeout snapshot
+Origin: local, xr1710g silicon-ceiling W0-05
+
+Enable Linux 7.4 watchdog hrtimer pretimeout support for the Airoha
+EN7581 Timer3 watchdog (150 MHz domain, min_timeout=1, max_timeout=28)
+without setting WDIOF_PRETIMEOUT in watchdog_info.options. In Linux 7.4,
+watchdog_hrtimer_pretimeout_start() explicitly requires
+!(wdd->info->options & WDIOF_PRETIMEOUT) so drivers without native
+pretimeout IRQ support can arm the monotonic hrtimer fallback.
+
+- Add read-only module parameter `pretimeout` (default 4 s; 0 disables
+  pretimeout while preserving the native 28 s hardware reset).
+- Add airoha_wdt_clamp_pretimeout() to guarantee pretimeout == 0 or
+  pretimeout < timeout across all boundary inputs.
+- Initialize wdog_dev->pretimeout in airoha_wdt_probe() when
+  CONFIG_WATCHDOG_HRTIMER_PRETIMEOUT is enabled and tighten it in
+  airoha_wdt_set_timeout() whenever userspace shrinks timeout.
+- Preserve 9907 (min_timeout=1), 9908 (read-only SCU PMC, WF0 dual-magic
+  values with low 2 bits clear), and TIMER_CTRL Timer0..2 bits.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/watchdog/airoha_wdt.c
++++ b/drivers/watchdog/airoha_wdt.c
+@@ -68,6 +68,21 @@
+ MODULE_PARM_DESC(nowayout, "Watchdog cannot be stopped once started (default="
+ 		 __stringify(WATCHDOG_NOWAYOUT) ")");
+ 
++#define WDT_DEFAULT_PRETIMEOUT		4
++static unsigned int pretimeout = WDT_DEFAULT_PRETIMEOUT;
++module_param(pretimeout, uint, 0444);
++MODULE_PARM_DESC(pretimeout, "Watchdog hrtimer pretimeout in seconds; 0 disables. (default="
++		 __stringify(WDT_DEFAULT_PRETIMEOUT) ")");
++
++static unsigned int airoha_wdt_clamp_pretimeout(unsigned int timeout,
++						unsigned int req)
++{
++	if (!req || timeout <= 1)
++		return 0;
++
++	return req >= timeout ? timeout - 1 : req;
++}
++
+ static int airoha_wdt_start(struct watchdog_device *wdog_dev)
+ {
+ 	struct airoha_wdt_desc *airoha_wdt = watchdog_get_drvdata(wdog_dev);
+@@ -109,6 +124,11 @@
+ static int airoha_wdt_set_timeout(struct watchdog_device *wdog_dev, unsigned int timeout)
+ {
+ 	wdog_dev->timeout = timeout;
++	if (IS_ENABLED(CONFIG_WATCHDOG_HRTIMER_PRETIMEOUT) &&
++	    wdog_dev->pretimeout)
++		wdog_dev->pretimeout =
++			airoha_wdt_clamp_pretimeout(timeout,
++						    wdog_dev->pretimeout);
+ 
+ 	if (watchdog_active(wdog_dev)) {
+ 		airoha_wdt_stop(wdog_dev);
+@@ -192,6 +212,13 @@
+ 	wdog_dev->max_timeout = FIELD_MAX(WDT_TIMER_VAL) / airoha_wdt->wdt_freq;
+ 	/* A zero-tick load value resets the board on the next tick */
+ 	wdog_dev->min_timeout = 1;
++	if (IS_ENABLED(CONFIG_WATCHDOG_HRTIMER_PRETIMEOUT)) {
++		wdog_dev->pretimeout =
++			airoha_wdt_clamp_pretimeout(wdog_dev->timeout,
++						    pretimeout);
++		dev_info(dev, "timeout=%us hrtimer pretimeout=%us\n",
++			 wdog_dev->timeout, wdog_dev->pretimeout);
++	}
+ 	wdog_dev->parent = dev;
+ 
+ 	scu = syscon_regmap_lookup_by_phandle_optional(dev->of_node,
