@@ -711,6 +711,7 @@ EXCLUDED = {
     os.path.normpath("package/libs/wolfssl/Makefile"),
     os.path.normpath("package/libs/wolfssl/Config.in"),
     os.path.normpath("scripts/build-preflight.sh"),
+    os.path.normpath("scripts/check-no-ce-drift.sh"),
 }
 SKIP_EXTS = (".patch", ".diff", ".bin", ".fw", ".elf", ".img", ".dtb", ".dtbo", ".dts", ".dtsi")
 

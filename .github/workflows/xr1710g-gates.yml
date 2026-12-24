@@ -36,3 +36,6 @@ jobs:
 
       - name: Run U-Boot / UBI / envtools / KASLR gate
         run: python3 scripts/check-uboot-ubi.py
+
+      - name: Run W1-03 no-ARM64-CE drift gate (HL-01)
+        run: ./scripts/check-no-ce-drift.sh

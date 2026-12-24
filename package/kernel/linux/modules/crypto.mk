@@ -109,14 +109,14 @@ define KernelPackage/crypto-ccm
  TITLE:=Support for Counter with CBC MAC (CCM)
  DEPENDS:=+kmod-crypto-ctr +kmod-crypto-aead
  KCONFIG:= \
-	CONFIG_CRYPTO_CCM \
-	CONFIG_CRYPTO_AES_ARM64_CE_CCM
+	CONFIG_CRYPTO_CCM
  FILES:=$(LINUX_DIR)/crypto/ccm.ko@le6.18
  AUTOLOAD:=$(call AutoLoad,09,ccm)
  $(call AddDepends/crypto)
 endef
 
 define KernelPackage/crypto-ccm/aarch64-ce
+  KCONFIG+=CONFIG_CRYPTO_AES_ARM64_CE_CCM
   FILES+=$(LINUX_DIR)/arch/arm64/crypto/aes-ce-ccm.ko
   AUTOLOAD+=aes-ce-ccm
 endef
@@ -182,15 +182,16 @@ define KernelPackage/crypto-ctr
   TITLE:=Counter Mode CryptoAPI module
   DEPENDS:=+kmod-crypto-manager +kmod-crypto-seqiv
   KCONFIG:= \
-	CONFIG_CRYPTO_CTR \
-	CONFIG_CRYPTO_AES_ARM64_CE \
-	CONFIG_CRYPTO_AES_ARM64_CE_BLK
+	CONFIG_CRYPTO_CTR
   FILES:=$(LINUX_DIR)/crypto/ctr.ko@le6.18
   AUTOLOAD:=$(call AutoLoad,09,ctr)
   $(call AddDepends/crypto)
 endef
 
 define KernelPackage/crypto-ctr/aarch64-ce
+  KCONFIG+= \
+	CONFIG_CRYPTO_AES_ARM64_CE \
+	CONFIG_CRYPTO_AES_ARM64_CE_BLK
   FILES+= \
 	$(LINUX_DIR)/arch/arm64/crypto/aes-ce-cipher.ko \
 	$(LINUX_DIR)/arch/arm64/crypto/aes-ce-blk.ko
@@ -351,8 +352,7 @@ define KernelPackage/crypto-ghash
   DEPENDS:=+kmod-crypto-gf128 +kmod-crypto-hash
   KCONFIG:= \
 	CONFIG_CRYPTO_GHASH@lt7.3 \
-	CONFIG_CRYPTO_GHASH_ARM_CE \
-	CONFIG_CRYPTO_GHASH_ARM64_CE
+	CONFIG_CRYPTO_GHASH_ARM_CE
   FILES:=$(LINUX_DIR)/crypto/ghash-generic.ko@lt7.3
   AUTOLOAD:=$(call AutoLoad,09,ghash-generic@lt7.3)
   $(call AddDepends/crypto)
@@ -369,6 +369,7 @@ KernelPackage/crypto-ghash/ipq40xx=$(KernelPackage/crypto-ghash/arm-ce)
 KernelPackage/crypto-ghash/mvebu/cortexa9=$(KernelPackage/crypto-ghash/arm-ce)
 
 define KernelPackage/crypto-ghash/aarch64-ce
+  KCONFIG+=CONFIG_CRYPTO_GHASH_ARM64_CE
   FILES+= $(LINUX_DIR)/arch/arm64/crypto/ghash-ce.ko
   AUTOLOAD+=ghash-ce
 endef
