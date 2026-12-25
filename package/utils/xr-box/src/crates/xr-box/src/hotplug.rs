@@ -1088,24 +1088,47 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    static TEST_FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn lock_exec() -> std::sync::MutexGuard<'static, ()> {
+        TEST_FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn write_exe(path: &Path, body: &str) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EXE: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
-        fs::write(path, body).unwrap();
-        let mut perm = fs::metadata(path).unwrap().permissions();
+        let seq = NEXT_EXE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let mut f = fs::File::create(&tmp_path).unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        let mut perm = f.metadata().unwrap().permissions();
         perm.set_mode(0o755);
-        fs::set_permissions(path, perm).unwrap();
+        f.set_permissions(perm).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        fs::rename(&tmp_path, path).unwrap();
+    }
+
+    fn unique_tmp_dir(prefix: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()))
     }
 
     #[test]
     fn hotplug_dispatches_all_10_scripts_dry_run() {
-        let tmp = std::env::temp_dir().join(format!("xr-hp-test-{}", std::process::id()));
+        let _exec_guard = lock_exec();
+        let tmp = unique_tmp_dir("xr-hp-test");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();
         fs::write(tmp.join("tmp/sysinfo/board_name"), "gemtek,xr1710g-ubi\n").unwrap();
@@ -1202,7 +1225,8 @@ mod tests {
 
     #[test]
     fn ipoe_wan_never_gets_mtu_1508_while_pppoe_vlan_raises_parent_and_vlan() {
-        let tmp = std::env::temp_dir().join(format!("xr-hp-mtu-{}", std::process::id()));
+        let _exec_guard = lock_exec();
+        let tmp = unique_tmp_dir("xr-hp-mtu");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("sys/class/net/wan")).unwrap();
         fs::create_dir_all(tmp.join("sys/class/net/wan.100")).unwrap();
@@ -1263,6 +1287,7 @@ mod tests {
 
     #[test]
     fn pppoe_flowtable_adds_missing_ppp_device_via_nft() {
+        let _exec_guard = lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-hp-ft-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("sys/class/net/pppoe-wan")).unwrap();
@@ -1299,6 +1324,7 @@ mod tests {
         assert_eq!(extract_json_bool(r#"{"nested":{"up":false},"up":true}"#, "up"), Some(true));
         assert_eq!(extract_json_bool(r#"{"up":true_ish}"#, "up"), None);
 
+        let _exec_guard = lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-hp-multiwan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         for d in ["wan2", "wan2.200", "br-lan", "phy0-ap0"] {
@@ -1393,6 +1419,7 @@ mod tests {
     #[test]
     fn implicit_txbf_uses_phy80211_name_and_rejects_symlinks() {
         use std::os::unix::fs::symlink;
+        let _exec_guard = lock_exec();
 
         let tmp = std::env::temp_dir().join(format!("xr-hp-txbf-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -1475,6 +1502,7 @@ mod tests {
         assert!(!parse_txpower_is_zero("\ttxpower 0.50 dBm\n"));
         assert!(!parse_txpower_is_zero("\ttxpower 20.00 dBm\n\ttxpower 0.00 dBm\n"));
 
+        let _exec_guard = lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-hp-txp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();
@@ -1526,6 +1554,7 @@ mod tests {
     #[test]
     fn bridge_hw_offload_ignore_list_remove_and_debounce_coalescing() {
         use std::os::unix::fs::symlink;
+        let _exec_guard = lock_exec();
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -1653,6 +1682,7 @@ mod tests {
 
     #[test]
     fn lan_eee_respects_gphy_eee_opt_in_and_tolerates_ethtool_error() {
+        let _exec_guard = lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-hp-eee-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         write_exe(&tmp.join("usr/bin/uci"), "#!/bin/sh\necho 1\n");
@@ -1709,6 +1739,7 @@ mod tests {
 
     #[test]
     fn ieee80211_drops_noop_uci_fork() {
+        let _exec_guard = lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-hp-ieee-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();

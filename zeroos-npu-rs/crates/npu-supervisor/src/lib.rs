@@ -28,7 +28,9 @@ mod tests {
     use npu_hal_iface::{regs, CacheOps, CycleCounter, HwMutexGuard, HwMutexOps, MmioOps};
 
     use crate::dp_arena::{
-        mib30_parse_flags, DpArena, DpArenaErr, MIB30_FLAG_DP_ARENA_EN, MIB30_FLAG_Q8_COALESCE_EN,
+        mib30_parse_flags, DpArena, DpArenaErr, DpArenaSlot, DP_ARENA_MAX_ACTIVE_BYTES,
+        DP_ARENA_S0_SIZE, DP_ARENA_S1_SIZE, DP_ARENA_S2_BASE, DP_ARENA_S3_BASE, DP_ARENA_S4_BASE,
+        DP_ARENA_S5_BASE, MIB30_FLAG_DP_ARENA_EN, MIB30_FLAG_Q8_COALESCE_EN,
         MIB30_V2_MAGIC,
     };
     use crate::emlsr::{
@@ -1000,5 +1002,174 @@ mod tests {
         assert_eq!(hal.read32(priv_uncached_s0 + OP_SLOT_HEADER_BYTES + 8), rodata_word);
         // Shared OP_SLOT_BASE uncached alias must NOT be written back.
         assert_eq!(hal.read32(uncached_s0 + 0), 0);
+    }
+
+    #[test]
+    fn test_dp_arena_6slot_mutex_guardband_zero_and_mib30_saturation() {
+        let hal = MockHal::new();
+        let mut arena = DpArena::new(false);
+        assert!(!arena.s4_experimental_enabled);
+
+        // Negotiate ABI v2.
+        let valid_v2 = (MIB30_V2_MAGIC << 16) | MIB30_FLAG_DP_ARENA_EN;
+        hal.write32(regs::NPU_MIB_V2_EXT, valid_v2);
+        assert!(arena.poll_mib30(&hal));
+
+        // 1. S5 guardband is permanently forbidden for reserve_slot/release_slot/zero_and_release_slot.
+        assert_eq!(
+            arena.reserve_slot(DpArenaSlot::S5, 0),
+            Err(DpArenaErr::GuardBandForbidden)
+        );
+        assert_eq!(
+            arena.release_slot(DpArenaSlot::S5),
+            Err(DpArenaErr::GuardBandForbidden)
+        );
+        assert_eq!(
+            arena.zero_and_release_slot(&hal, DpArenaSlot::S5),
+            Err(DpArenaErr::GuardBandForbidden)
+        );
+        assert!(arena.verify_s5_guardband_zero(&hal));
+        // Polluting one word in S5 causes guardband check to fail.
+        hal.write32(DpArenaSlot::S5.uncached_base() + 64, 0xDEAD_BEEF);
+        assert!(!arena.verify_s5_guardband_zero(&hal));
+        hal.write32(DpArenaSlot::S5.uncached_base() + 64, 0);
+        assert!(arena.verify_s5_guardband_zero(&hal));
+
+        // Bump reserve() and contains() must respect 768 KiB ceiling, exclude S4 when disabled,
+        // and never enter S5 [0x8412_0000, 0x8414_0000).
+        let max_bump = DP_ARENA_MAX_ACTIVE_BYTES;
+        let big = arena.reserve(900, 0, max_bump).expect("768 KiB ceiling fits");
+        assert_eq!(big.phys_addr + big.size, DP_ARENA_S4_BASE);
+        assert_eq!(arena.reserve(901, 0, 64), Err(DpArenaErr::OutOfMemory));
+        assert!(!arena.contains(DP_ARENA_S4_BASE, 64));
+        assert!(!arena.contains(DP_ARENA_S5_BASE, 64));
+        // Fixed slot reservation conflicts with active bump region.
+        assert_eq!(
+            arena.reserve_slot(DpArenaSlot::S0, 0),
+            Err(DpArenaErr::SlotConflict)
+        );
+        arena.release(900).unwrap();
+
+        // 2. S0+S1 resident + 100x S2/S3 reserve/release cycles with zero OOM/leak.
+        let r0 = arena.reserve_slot(DpArenaSlot::S0, 0).unwrap();
+        // Bump reservation conflicts with active fixed slot.
+        assert_eq!(arena.reserve(902, 1, 64), Err(DpArenaErr::SlotConflict));
+        let r1 = arena.reserve_slot(DpArenaSlot::S1, 1).unwrap();
+        assert_eq!(r0.size, DP_ARENA_S0_SIZE);
+        assert_eq!(r1.size, DP_ARENA_S1_SIZE);
+        assert_eq!(arena.active_slot_bytes(), 512 * 1024);
+        assert!(arena.contains(r0.phys_addr, 64));
+        assert!(arena.contains(r1.phys_addr, 64));
+
+        // S4 default disabled even with valid ABI v2.
+        assert_eq!(
+            arena.reserve_slot(DpArenaSlot::S4, 6),
+            Err(DpArenaErr::ExperimentalDisabled)
+        );
+
+        for _ in 0..100 {
+            let r2 = arena.reserve_slot(DpArenaSlot::S2, 7).unwrap();
+            let r3 = arena.reserve_slot(DpArenaSlot::S3, 7).unwrap();
+            assert_eq!(r2.phys_addr, DP_ARENA_S2_BASE);
+            assert_eq!(r3.phys_addr, DP_ARENA_S3_BASE);
+            assert_eq!(arena.active_slot_bytes(), DP_ARENA_MAX_ACTIVE_BYTES);
+            arena.release_slot(DpArenaSlot::S2).unwrap();
+            arena.release_slot(DpArenaSlot::S3).unwrap();
+            assert_eq!(arena.active_slot_bytes(), 512 * 1024);
+        }
+
+        // 3. Explicit S4 strictly mutually exclusive with S2 and S3.
+        arena.s4_experimental_enabled = true;
+        let _r2 = arena.reserve_slot(DpArenaSlot::S2, 7).unwrap();
+        assert_eq!(
+            arena.reserve_slot(DpArenaSlot::S4, 6),
+            Err(DpArenaErr::SlotConflict)
+        );
+        arena.release_slot(DpArenaSlot::S2).unwrap();
+
+        let _r3 = arena.reserve_slot(DpArenaSlot::S3, 7).unwrap();
+        assert_eq!(
+            arena.reserve_slot(DpArenaSlot::S4, 6),
+            Err(DpArenaErr::SlotConflict)
+        );
+        arena.release_slot(DpArenaSlot::S3).unwrap();
+
+        let r4 = arena.reserve_slot(DpArenaSlot::S4, 6).unwrap();
+        assert_eq!(r4.phys_addr, DP_ARENA_S4_BASE);
+        assert_eq!(arena.active_slot_bytes(), 640 * 1024);
+        assert_eq!(
+            arena.reserve_slot(DpArenaSlot::S2, 7),
+            Err(DpArenaErr::SlotConflict)
+        );
+        assert_eq!(
+            arena.reserve_slot(DpArenaSlot::S3, 7),
+            Err(DpArenaErr::SlotConflict)
+        );
+
+        // 4. 4-step zero_and_release_slot zeroes DRAM and releases ownership.
+        hal.write32(DpArenaSlot::S4.uncached_base() + 0, 0x1234_5678);
+        hal.write32(DpArenaSlot::S4.uncached_base() + 128, 0xCAFE_BABE);
+        arena.zero_and_release_slot(&hal, DpArenaSlot::S4).unwrap();
+        assert!(!arena.slot_active(DpArenaSlot::S4));
+        assert_eq!(hal.read32(DpArenaSlot::S4.uncached_base() + 0), 0);
+        assert_eq!(hal.read32(DpArenaSlot::S4.uncached_base() + 128), 0);
+
+        // 5. Revoking MIB30 to 0 clears all slots and resets s4_experimental_enabled.
+        let _ = arena.reserve_slot(DpArenaSlot::S4, 6).unwrap();
+        hal.write32(regs::NPU_MIB_V2_EXT, 0);
+        assert!(!arena.poll_mib30(&hal));
+        assert!(!arena.s4_experimental_enabled);
+        assert_eq!(arena.active_slot_bytes(), 0);
+        assert!(!arena.slot_active(DpArenaSlot::S0));
+        assert!(!arena.slot_active(DpArenaSlot::S1));
+        assert!(!arena.slot_active(DpArenaSlot::S4));
+
+        // 6. R5-m01 / R1-m01: Valid MIB30 without DP_ARENA_EN resets orphaned s4_experimental_enabled.
+        arena.s4_experimental_enabled = true;
+        hal.write32(
+            regs::NPU_MIB_V2_EXT,
+            (MIB30_V2_MAGIC << 16) | MIB30_FLAG_Q8_COALESCE_EN,
+        );
+        assert!(!arena.poll_mib30(&hal));
+        assert!(!arena.s4_experimental_enabled);
+
+        // 7. R5-m02: zero_and_release_slot returns VerifyZeroFailed on non-zero readback and preserves owner.
+        struct StickyZeroHal {
+            stuck_addr: u32,
+        }
+        impl MmioOps for StickyZeroHal {
+            fn read32(&self, addr: u32) -> u32 {
+                if addr == self.stuck_addr {
+                    0xDEAD_0001
+                } else {
+                    0
+                }
+            }
+            fn write32(&self, _addr: u32, _val: u32) {}
+        }
+        impl CacheOps for StickyZeroHal {
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+            fn dcache_inv_range(&self, _addr: u32, _len: u32) {}
+            fn fence_rw(&self) {}
+        }
+        hal.write32(regs::NPU_MIB_V2_EXT, valid_v2);
+        assert!(arena.poll_mib30(&hal));
+        let _ = arena.reserve_slot(DpArenaSlot::S2, 7).unwrap();
+        let sticky = StickyZeroHal {
+            stuck_addr: DpArenaSlot::S2.uncached_base() + 128,
+        };
+        assert_eq!(
+            arena.zero_and_release_slot(&sticky, DpArenaSlot::S2),
+            Err(DpArenaErr::VerifyZeroFailed)
+        );
+        assert!(arena.slot_active(DpArenaSlot::S2));
+        arena.zero_and_release_slot(&hal, DpArenaSlot::S2).unwrap();
+        assert!(!arena.slot_active(DpArenaSlot::S2));
+
+        // 8. R5-m04: mib30_rejects saturates at u32::MAX instead of wrapping to 0.
+        arena.mib30_rejects = u32::MAX;
+        hal.write32(regs::NPU_MIB_V2_EXT, 0xBAD0_0001);
+        assert!(!arena.poll_mib30(&hal));
+        assert_eq!(arena.mib30_rejects, u32::MAX);
     }
 }

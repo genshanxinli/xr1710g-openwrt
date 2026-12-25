@@ -23,6 +23,15 @@ pub const HW_MUTEX_SPIN_LIMIT: u32 = 65_536;
 pub const HW_MUTEX_LOCK_ERR_MASK: u32 = 0x8000_0000;
 pub const HW_MUTEX_LOCK_ERR_TIMEOUT: u32 = 0x8000_0000;
 pub const HW_MUTEX_LOCK_ERR_BUS: u32 = 0x8000_0001;
+pub const HW_MUTEX_LOCK_ERR_INVALID: u32 = 0x8000_0002;
+/// Permanently banned slot (CNF-007: Port-0 / Hart 4 alias bus deadlock erratum).
+pub const HW_MUTEX_BANNED_SLOT: u8 = 30;
+pub const HW_MUTEX_MAX_RETRY_ROUNDS: u32 = 16;
+pub const HW_MUTEX_GDMA_CH4_SLOTS: [u8; 5] = [16, 20, 21, 22, 23];
+#[inline(always)]
+pub const fn hw_mutex_id_valid(id: u8) -> bool { id < 32 && id != HW_MUTEX_BANNED_SLOT }
+#[inline(always)]
+pub const fn hw_mutex_gdma_ch4_allowed(id: u8) -> bool { matches!(id, 16 | 20..=23) }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum HwMutexLockError { Timeout, BusFault, InvalidId }
@@ -92,31 +101,30 @@ pub const fn decode_hw_mutex_lock_status(raw: u32) -> Result<u32, HwMutexLockErr
     else if raw == HW_MUTEX_LOCK_ERR_BUS { Err(HwMutexLockError::BusFault) }
     else { Err(HwMutexLockError::Timeout) }
 }
-/// Bounded spin-acquire (up to `HW_MUTEX_SPIN_LIMIT` iters, `0xFFFF_FFFF` fast exit).
-/// Returns `Ok(saved_mstatus & 8)` on success; restores `mstatus.MIE` and returns `Err` on failure.
+/// Bounded spin-acquire (returns `Ok(saved_mstatus & 8)` or `Err`; rejects slot 30 & `>=32`).
 #[inline(always)]
 pub fn hw_mutex_try_lock_bounded_raw(hart_id: u8, id: u8) -> Result<u32, HwMutexLockError> {
-    if id >= 32 { return Err(HwMutexLockError::InvalidId); }
+    if !hw_mutex_id_valid(id) { return Err(HwMutexLockError::InvalidId); }
     #[cfg(target_arch = "riscv32")]
     { decode_hw_mutex_lock_status(unsafe { npu_hw_mutex_lock((hart_id & 7) as u32, id as u32) }) }
     #[cfg(not(target_arch = "riscv32"))]
     { let _ = hart_id; Ok(0) }
 }
-/// IRQ-safe HW_MUTEX acquire for `HwMutexOps::lock`: uses bounded `npu_hw_mutex_lock` rounds
-/// (restoring `mstatus.MIE` on timeout/`0xFFFF_FFFF` so IRQs can preempt) and never returns unowned.
+/// Bounded IRQ-safe acquire for `HwMutexOps::lock`; panic/trap-free fail-closed sentinel on
+/// invalid/banned ID (bit31 set: release is a no-op) or retry exhaustion (`Err`).
 #[inline(always)]
 pub fn hw_mutex_lock_raw(hart_id: u8, id: u8) -> u32 {
-    loop {
-        if let Ok(saved_mie) = hw_mutex_try_lock_bounded_raw(hart_id, id & 31) {
-            return saved_mie;
-        }
+    if !hw_mutex_id_valid(id) { return HW_MUTEX_LOCK_ERR_INVALID; }
+    for _ in 0..HW_MUTEX_MAX_RETRY_ROUNDS {
+        if let Ok(saved_mie) = hw_mutex_try_lock_bounded_raw(hart_id, id) { return saved_mie; }
         core::hint::spin_loop();
     }
+    HW_MUTEX_LOCK_ERR_TIMEOUT
 }
-/// Zero-spill IRQ-safe single-shot try-acquire (returns `Some(saved_mstatus & 8)` on success).
+/// Zero-spill IRQ-safe single-shot try-acquire (rejects slot 30 & `>=32`).
 #[inline(always)]
 pub fn hw_mutex_try_lock_raw(hart_id: u8, id: u8) -> Option<u32> {
-    if id >= 32 { return None; }
+    if !hw_mutex_id_valid(id) { return None; }
     #[cfg(target_arch = "riscv32")]
     {
         let mut saved_irq = 0u32;
@@ -126,12 +134,12 @@ pub fn hw_mutex_try_lock_raw(hart_id: u8, id: u8) -> Option<u32> {
     #[cfg(not(target_arch = "riscv32"))]
     { let _ = hart_id; Some(0) }
 }
-/// Zero-spill IRQ-safe HW_MUTEX release + `mstatus.MIE` restore (no-op on error sentinel).
+/// Zero-spill IRQ-safe release + `mstatus.MIE` restore (no-op on invalid/banned ID or err sentinel).
 #[inline(always)]
 pub fn hw_mutex_unlock_raw(hart_id: u8, id: u8, saved_irq: u32) {
-    if (saved_irq & HW_MUTEX_LOCK_ERR_MASK) != 0 { return; }
+    if !hw_mutex_id_valid(id) || (saved_irq & HW_MUTEX_LOCK_ERR_MASK) != 0 { return; }
     #[cfg(target_arch = "riscv32")]
-    unsafe { npu_hw_mutex_unlock((hart_id & 7) as u32, (id & 31) as u32, saved_irq); }
+    unsafe { npu_hw_mutex_unlock((hart_id & 7) as u32, id as u32, saved_irq); }
     #[cfg(not(target_arch = "riscv32"))]
     let _ = (hart_id, id, saved_irq);
 }
@@ -241,42 +249,25 @@ unsafe fn raw_mmio_write32(addr: u32, val: u32) {
 }
 
 /// Non-copyable linear capability proving exclusive ownership of hart `H`'s lock state.
-pub struct HartLockToken<const H: u8> {
-    _private: PhantomData<*mut ()>,
-}
-
+pub struct HartLockToken<const H: u8> { _private: PhantomData<*mut ()> }
 /// Compile-time partitioned context for hart `H` (`0..8`).
-pub struct HartContext<const H: u8> {
-    pub lock_token: HartLockToken<H>,
-}
-
+pub struct HartContext<const H: u8> { pub lock_token: HartLockToken<H> }
 impl<const H: u8> HartContext<H> {
     const _VALID_HART: () = assert!(H < 8, "AN7581 has exactly 8 harts (0..8)");
-
     #[inline(always)]
     pub unsafe fn new_unchecked() -> Self {
         let _ = Self::_VALID_HART;
         Self { lock_token: HartLockToken { _private: PhantomData } }
     }
-
     #[inline(always)]
     pub fn try_lock_bounded(&self, id: u8) -> Result<RawHwMutexGuard<'_, H>, HwMutexLockError> {
         let saved_irq = hw_mutex_try_lock_bounded_raw(H, id)?;
         Ok(RawHwMutexGuard { id, saved_irq, _marker: PhantomData })
     }
 }
-
-impl<const H: u8> HartInfo for HartContext<H> {
-    #[inline(always)]
-    fn hart_id(&self) -> u8 { H }
-}
-impl<const H: u8> StaticHartInfo for HartContext<H> {
-    const HART_ID: u8 = H;
-}
-impl<const H: u8> CycleCounter for HartContext<H> {
-    #[inline(always)]
-    fn mcycle(&self) -> u32 { read_mcycle() }
-}
+impl<const H: u8> HartInfo for HartContext<H> { #[inline(always)] fn hart_id(&self) -> u8 { H } }
+impl<const H: u8> StaticHartInfo for HartContext<H> { const HART_ID: u8 = H; }
+impl<const H: u8> CycleCounter for HartContext<H> { #[inline(always)] fn mcycle(&self) -> u32 { read_mcycle() } }
 impl<const H: u8> CacheOps for HartContext<H> {
     #[inline(always)]
     fn fence_rw(&self) { fence_rw(); }
@@ -404,19 +395,19 @@ impl<const H: u8> HwMutexOps for HartContext<H> {
     #[inline(always)]
     fn lock(&self, id: u8) -> Self::Guard<'_> {
         let saved_irq = hw_mutex_lock_raw(H, id);
-        RawHwMutexGuard { id: id & 31, saved_irq, _marker: PhantomData }
+        RawHwMutexGuard { id, saved_irq, _marker: PhantomData }
     }
 }
-
-pub struct HwMutex<const ID: u8, const HART_MASK: u8, T> {
-    inner: UnsafeCell<T>,
-}
-
+/// Compile-time validated hardware mutex (slot `30` is permanently banned).
+/// ```compile_fail
+/// let _ = an7581_npu_hal::HwMutex::<30, 1, u32>::new(0);
+/// ```
+pub struct HwMutex<const ID: u8, const HART_MASK: u8, T> { inner: UnsafeCell<T> }
 unsafe impl<const ID: u8, const HART_MASK: u8, T: Send> Sync for HwMutex<ID, HART_MASK, T> {}
-
 impl<const ID: u8, const HART_MASK: u8, T> HwMutex<ID, HART_MASK, T> {
     const _VALID_MUTEX: () = {
         assert!(ID < 32, "AN7581 supports HW mutex IDs 0..31");
+        assert!(ID != HW_MUTEX_BANNED_SLOT, "AN7581 HW_MUTEX slot 30 is permanently banned (CNF-007)");
         assert!(HART_MASK != 0, "HW mutex must allow at least one hart");
         assert!(
             ((HART_MASK & 0x0F) & ((HART_MASK >> 4) & 0x0F)) == 0,

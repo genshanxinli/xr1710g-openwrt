@@ -13,23 +13,57 @@ START=15
 STOP=90
 USE_PROCD=1
 
-EXTRA_COMMANDS="selfcheck metrics cpustats attach_npud attach_services"
-EXTRA_HELP="        selfcheck    Verify cgroup2 mount, controllers, quotas, and ctl/obs/app slices
+EXTRA_COMMANDS="selfcheck metrics cpustats attach_npud attach_services set_profile"
+EXTRA_HELP="        selfcheck    Verify cgroup2 mount, controllers, quotas, oom_score_adj, and ctl/obs/app slices
         metrics      Sample xr-npud RSS (MiB/KiB) and CPU-s/s from ctl.slice
         cpustats     Sample total ARM u_cp and idle i_task_pct over window
-        attach_npud  Move running xr-npud PID(s) into ctl.slice
-        attach_services Move hostapd/dnsmasq/ntpd/uhttpd/fan/flowsense/app services into slices"
+        attach_npud  Move running xr-npud PID(s) into ctl.slice and set oom_score_adj=-500
+        attach_services Move hostapd/dnsmasq/ntpd/uhttpd/fan/flowsense/app services into slices
+        set_profile  Switch app.slice (edge.slice) quota profile: mainline | vpn-edge"
 
 CGROUP_ROOT="${XR_CGROUP_ROOT:-/sys/fs/cgroup}"
+PROC_ROOT="${XR_PROC_ROOT:-/proc}"
+EDGE_PROFILE_FILE="${XR_EDGE_PROFILE_FILE:-/run/xr-box/edge-profile}"
 CTL_SLICE="$CGROUP_ROOT/ctl.slice"
 OBS_SLICE="$CGROUP_ROOT/obs.slice"
 WIFI_CTL_SLICE="$CGROUP_ROOT/wifi-ctl.slice"
 SYS_CTL_SLICE="$CGROUP_ROOT/sys-ctl.slice"
+# app.slice is the cgroup2 directory mapping for logical edge.slice (kept for service compatibility).
 APP_SLICE="$CGROUP_ROOT/app.slice"
 APP_PROXY_SLICE="$APP_SLICE/proxy.slice"
 APP_VPN_SLICE="$APP_SLICE/vpn.slice"
 APP_DNS_SLICE="$APP_SLICE/dns.slice"
 LOG_TAG="xr-cgroup2"
+
+# Exact converged byte budgets (S3-04 §4.2 + GRILL-04 B)
+# mainline: app 320/384 MiB, proxy 128/160 MiB, vpn 96/128 MiB, dns 32/64 MiB
+MAINLINE_APP_HIGH=335544320
+MAINLINE_APP_MAX=402653184
+MAINLINE_PROXY_HIGH=134217728
+MAINLINE_PROXY_MAX=167772160
+MAINLINE_VPN_HIGH=100663296
+MAINLINE_VPN_MAX=134217728
+MAINLINE_DNS_HIGH=33554432
+MAINLINE_DNS_MAX=67108864
+
+# vpn-edge (reversible elastic): app 416/512 MiB, proxy 128/160 MiB, vpn 128/160 MiB, dns 48/64 MiB
+VPN_EDGE_APP_HIGH=436207616
+VPN_EDGE_APP_MAX=536870912
+VPN_EDGE_PROXY_HIGH=134217728
+VPN_EDGE_PROXY_MAX=167772160
+VPN_EDGE_VPN_HIGH=134217728
+VPN_EDGE_VPN_MAX=167772160
+VPN_EDGE_DNS_HIGH=50331648
+VPN_EDGE_DNS_MAX=67108864
+
+# Hard invariants (IDEA-EDGE-17 <= 160 MiB per child slice; GRILL-04 B parent <= 512 MiB)
+EDGE_CHILD_MAX_CAP=167772160
+EDGE_PARENT_MAX_CAP=536870912
+
+# OOM score adjustments (F-S304-02 / GRILL-04 B / S3-15 §3.1)
+OOM_CTL_NPUD=-500
+OOM_EDGE_SVC=600
+OOM_EDGE_DNS=800
 
 log_info() {
 	logger -t "$LOG_TAG" "$@" 2>/dev/null || true
@@ -52,6 +86,93 @@ valid_uint() {
 	esac
 	[ "$1" -ge 1 ] && [ "$1" -le 100000 ] 2>/dev/null || return 1
 	return 0
+}
+
+valid_pid() {
+	case "$1" in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] 2>/dev/null || return 1
+	return 0
+}
+
+valid_oom_score() {
+	local s="$1" num
+	case "$s" in
+	"") return 1 ;;
+	-*)
+		num="${s#-}"
+		case "$num" in ""|*[!0-9]*) return 1 ;; esac
+		;;
+	*)
+		case "$s" in *[!0-9]*) return 1 ;; esac
+		;;
+	esac
+	[ "$s" -ge -1000 ] && [ "$s" -le 1000 ] 2>/dev/null || return 1
+	return 0
+}
+
+set_oom_score_adj() {
+	local pid="$1" score="$2" adj_path
+	valid_pid "$pid" || {
+		log_info "WARN: invalid pid '$pid' for oom_score_adj"
+		return 1
+	}
+	valid_oom_score "$score" || {
+		log_info "WARN: invalid oom_score_adj '$score' (must be -1000..1000)"
+		return 1
+	}
+	adj_path="$PROC_ROOT/$pid/oom_score_adj"
+	if [ -L "$adj_path" ]; then
+		log_info "ERROR: refusing to write symlink $adj_path"
+		return 1
+	fi
+	if [ ! -f "$adj_path" ] || [ ! -w "$adj_path" ]; then
+		return 1
+	fi
+	printf '%s\n' "$score" > "$adj_path" 2>/dev/null || {
+		log_info "WARN: failed to set oom_score_adj=$score for pid=$pid"
+		return 1
+	}
+	log_info "set oom_score_adj=$score for pid=$pid"
+	return 0
+}
+
+resolve_edge_profile() {
+	local p="${XR_EDGE_PROFILE:-}"
+	if [ -z "$p" ] && [ -r "$EDGE_PROFILE_FILE" ] && [ ! -L "$EDGE_PROFILE_FILE" ]; then
+		p="$(tr -d ' \t\r\n' < "$EDGE_PROFILE_FILE" 2>/dev/null || true)"
+	fi
+	case "$p" in
+	vpn-edge|VPN-EDGE) echo "vpn-edge" ;;
+	*) echo "mainline" ;;
+	esac
+}
+
+load_edge_budget() {
+	local profile="$1"
+	case "$profile" in
+	vpn-edge)
+		EDGE_APP_HIGH="$VPN_EDGE_APP_HIGH"
+		EDGE_APP_MAX="$VPN_EDGE_APP_MAX"
+		EDGE_PROXY_HIGH="$VPN_EDGE_PROXY_HIGH"
+		EDGE_PROXY_MAX="$VPN_EDGE_PROXY_MAX"
+		EDGE_VPN_HIGH="$VPN_EDGE_VPN_HIGH"
+		EDGE_VPN_MAX="$VPN_EDGE_VPN_MAX"
+		EDGE_DNS_HIGH="$VPN_EDGE_DNS_HIGH"
+		EDGE_DNS_MAX="$VPN_EDGE_DNS_MAX"
+		;;
+	*)
+		EDGE_APP_HIGH="$MAINLINE_APP_HIGH"
+		EDGE_APP_MAX="$MAINLINE_APP_MAX"
+		EDGE_PROXY_HIGH="$MAINLINE_PROXY_HIGH"
+		EDGE_PROXY_MAX="$MAINLINE_PROXY_MAX"
+		EDGE_VPN_HIGH="$MAINLINE_VPN_HIGH"
+		EDGE_VPN_MAX="$MAINLINE_VPN_MAX"
+		EDGE_DNS_HIGH="$MAINLINE_DNS_HIGH"
+		EDGE_DNS_MAX="$MAINLINE_DNS_MAX"
+		;;
+	esac
 }
 
 ensure_cgroup2_mounted() {
@@ -114,15 +235,19 @@ setup_slices() {
 	[ -w "$SYS_CTL_SLICE/cpuset.mems" ] && printf '0\n' > "$SYS_CTL_SLICE/cpuset.mems" 2>/dev/null || true
 	[ -w "$SYS_CTL_SLICE/cpuset.cpus" ] && printf '0\n' > "$SYS_CTL_SLICE/cpuset.cpus" 2>/dev/null || true
 
-	# app.slice: nested parent cage for 3rd-party network services (strict no-internal-process).
+	# app.slice (edge.slice): nested parent cage for 3rd-party network services (strict no-internal-process).
 	# Never place PIDs in app.slice/cgroup.procs. Set cpuset.mems/cpus and limits BEFORE enabling
 	# subtree_control and creating child slices.
 	# Note: CONFIG_KERNEL_SWAP=n means hitting memory.max triggers immediate OOM-kill; Go services
 	# should set GOMEMLIMIT to 70%-75% of their slice's memory.high and keep GOGC <= 200.
+	local edge_profile
+	edge_profile="$(resolve_edge_profile)"
+	load_edge_budget "$edge_profile"
+
 	mkdir -p "$APP_SLICE"
 	[ -w "$APP_SLICE/cpu.max" ] && printf '160000 100000\n' > "$APP_SLICE/cpu.max" 2>/dev/null || true
-	[ -w "$APP_SLICE/memory.high" ] && printf '367001600\n' > "$APP_SLICE/memory.high" 2>/dev/null || true
-	[ -w "$APP_SLICE/memory.max" ] && printf '469762048\n' > "$APP_SLICE/memory.max" 2>/dev/null || true
+	[ -w "$APP_SLICE/memory.high" ] && printf '%s\n' "$EDGE_APP_HIGH" > "$APP_SLICE/memory.high" 2>/dev/null || true
+	[ -w "$APP_SLICE/memory.max" ] && printf '%s\n' "$EDGE_APP_MAX" > "$APP_SLICE/memory.max" 2>/dev/null || true
 	[ -w "$APP_SLICE/pids.max" ] && printf '256\n' > "$APP_SLICE/pids.max" 2>/dev/null || true
 	[ -w "$APP_SLICE/cpuset.mems" ] && printf '0\n' > "$APP_SLICE/cpuset.mems" 2>/dev/null || true
 	[ -w "$APP_SLICE/cpuset.cpus" ] && printf '0-1\n' > "$APP_SLICE/cpuset.cpus" 2>/dev/null || true
@@ -130,32 +255,58 @@ setup_slices() {
 
 	mkdir -p "$APP_PROXY_SLICE" "$APP_VPN_SLICE" "$APP_DNS_SLICE"
 
-	# app.slice/proxy.slice: dae (weight 150, 1.5 cores, 192/256 MiB, 128 pids, CPU0-1)
+	# app.slice/proxy.slice: dae (weight 150, 1.5 cores, 128/160 MiB locked <= IDEA-EDGE-17, 128 pids, CPU0-1)
 	[ -w "$APP_PROXY_SLICE/cpu.weight" ] && printf '150\n' > "$APP_PROXY_SLICE/cpu.weight" 2>/dev/null || true
 	[ -w "$APP_PROXY_SLICE/cpu.max" ] && printf '150000 100000\n' > "$APP_PROXY_SLICE/cpu.max" 2>/dev/null || true
-	[ -w "$APP_PROXY_SLICE/memory.high" ] && printf '201326592\n' > "$APP_PROXY_SLICE/memory.high" 2>/dev/null || true
-	[ -w "$APP_PROXY_SLICE/memory.max" ] && printf '268435456\n' > "$APP_PROXY_SLICE/memory.max" 2>/dev/null || true
+	[ -w "$APP_PROXY_SLICE/memory.high" ] && printf '%s\n' "$EDGE_PROXY_HIGH" > "$APP_PROXY_SLICE/memory.high" 2>/dev/null || true
+	[ -w "$APP_PROXY_SLICE/memory.max" ] && printf '%s\n' "$EDGE_PROXY_MAX" > "$APP_PROXY_SLICE/memory.max" 2>/dev/null || true
 	[ -w "$APP_PROXY_SLICE/pids.max" ] && printf '128\n' > "$APP_PROXY_SLICE/pids.max" 2>/dev/null || true
 	[ -w "$APP_PROXY_SLICE/cpuset.mems" ] && printf '0\n' > "$APP_PROXY_SLICE/cpuset.mems" 2>/dev/null || true
 	[ -w "$APP_PROXY_SLICE/cpuset.cpus" ] && printf '0-1\n' > "$APP_PROXY_SLICE/cpuset.cpus" 2>/dev/null || true
 
-	# app.slice/vpn.slice: easytier-core/tailscaled/sing-box (weight 100, 1.0 core, 96/128 MiB, 64 pids, CPU0-1)
+	# app.slice/vpn.slice: easytier-core/tailscaled/sing-box (weight 100, 1.0 core, 96/128 MiB mainline | 128/160 MiB vpn-edge, 64 pids, CPU0-1)
 	[ -w "$APP_VPN_SLICE/cpu.weight" ] && printf '100\n' > "$APP_VPN_SLICE/cpu.weight" 2>/dev/null || true
 	[ -w "$APP_VPN_SLICE/cpu.max" ] && printf '100000 100000\n' > "$APP_VPN_SLICE/cpu.max" 2>/dev/null || true
-	[ -w "$APP_VPN_SLICE/memory.high" ] && printf '100663296\n' > "$APP_VPN_SLICE/memory.high" 2>/dev/null || true
-	[ -w "$APP_VPN_SLICE/memory.max" ] && printf '134217728\n' > "$APP_VPN_SLICE/memory.max" 2>/dev/null || true
+	[ -w "$APP_VPN_SLICE/memory.high" ] && printf '%s\n' "$EDGE_VPN_HIGH" > "$APP_VPN_SLICE/memory.high" 2>/dev/null || true
+	[ -w "$APP_VPN_SLICE/memory.max" ] && printf '%s\n' "$EDGE_VPN_MAX" > "$APP_VPN_SLICE/memory.max" 2>/dev/null || true
 	[ -w "$APP_VPN_SLICE/pids.max" ] && printf '64\n' > "$APP_VPN_SLICE/pids.max" 2>/dev/null || true
 	[ -w "$APP_VPN_SLICE/cpuset.mems" ] && printf '0\n' > "$APP_VPN_SLICE/cpuset.mems" 2>/dev/null || true
 	[ -w "$APP_VPN_SLICE/cpuset.cpus" ] && printf '0-1\n' > "$APP_VPN_SLICE/cpuset.cpus" 2>/dev/null || true
 
-	# app.slice/dns.slice: smartdns/AdGuardHome/mosdns (weight 120, 0.5 core, 32/64 MiB, 64 pids, CPU0)
+	# app.slice/dns.slice: smartdns/AdGuardHome/mosdns (weight 120, 0.5 core, 32/64 MiB mainline | 48/64 MiB vpn-edge, 64 pids, CPU0)
 	[ -w "$APP_DNS_SLICE/cpu.weight" ] && printf '120\n' > "$APP_DNS_SLICE/cpu.weight" 2>/dev/null || true
 	[ -w "$APP_DNS_SLICE/cpu.max" ] && printf '50000 100000\n' > "$APP_DNS_SLICE/cpu.max" 2>/dev/null || true
-	[ -w "$APP_DNS_SLICE/memory.high" ] && printf '33554432\n' > "$APP_DNS_SLICE/memory.high" 2>/dev/null || true
-	[ -w "$APP_DNS_SLICE/memory.max" ] && printf '67108864\n' > "$APP_DNS_SLICE/memory.max" 2>/dev/null || true
+	[ -w "$APP_DNS_SLICE/memory.high" ] && printf '%s\n' "$EDGE_DNS_HIGH" > "$APP_DNS_SLICE/memory.high" 2>/dev/null || true
+	[ -w "$APP_DNS_SLICE/memory.max" ] && printf '%s\n' "$EDGE_DNS_MAX" > "$APP_DNS_SLICE/memory.max" 2>/dev/null || true
 	[ -w "$APP_DNS_SLICE/pids.max" ] && printf '64\n' > "$APP_DNS_SLICE/pids.max" 2>/dev/null || true
 	[ -w "$APP_DNS_SLICE/cpuset.mems" ] && printf '0\n' > "$APP_DNS_SLICE/cpuset.mems" 2>/dev/null || true
 	[ -w "$APP_DNS_SLICE/cpuset.cpus" ] && printf '0\n' > "$APP_DNS_SLICE/cpuset.cpus" 2>/dev/null || true
+	log_info "applied edge.slice (app.slice) profile=$edge_profile (max=${EDGE_APP_MAX} B)"
+}
+
+set_profile() {
+	local target="${1:-}" state_dir
+	case "$target" in
+	mainline|vpn-edge) ;;
+	*)
+		echo "ERROR: usage: set_profile <mainline|vpn-edge> (got '$target')" >&2
+		return 1
+		;;
+	esac
+	if [ -L "$EDGE_PROFILE_FILE" ]; then
+		echo "ERROR: refusing to write symlink $EDGE_PROFILE_FILE" >&2
+		return 1
+	fi
+	state_dir="${EDGE_PROFILE_FILE%/*}"
+	if [ -n "$state_dir" ] && [ "$state_dir" != "$EDGE_PROFILE_FILE" ]; then
+		mkdir -p "$state_dir" 2>/dev/null || true
+	fi
+	printf '%s\n' "$target" > "$EDGE_PROFILE_FILE" 2>/dev/null || {
+		echo "ERROR: failed to persist profile to $EDGE_PROFILE_FILE" >&2
+		return 1
+	}
+	XR_EDGE_PROFILE="$target"
+	setup_slices
 }
 
 attach_npud() {
@@ -163,39 +314,51 @@ attach_npud() {
 	pids="$(pidof xr-npud 2>/dev/null || true)"
 	[ -n "$pids" ] || return 0
 	for pid in $pids; do
-		grep -qx "$pid" "$CTL_SLICE/cgroup.procs" 2>/dev/null && continue
-		if [ -w "$CTL_SLICE/cgroup.procs" ]; then
-			printf '%s\n' "$pid" > "$CTL_SLICE/cgroup.procs" 2>/dev/null && \
-				log_info "attached xr-npud pid=$pid to ctl.slice"
+		if ! grep -qx "$pid" "$CTL_SLICE/cgroup.procs" 2>/dev/null; then
+			if [ -w "$CTL_SLICE/cgroup.procs" ]; then
+				printf '%s\n' "$pid" > "$CTL_SLICE/cgroup.procs" 2>/dev/null && \
+					log_info "attached xr-npud pid=$pid to ctl.slice"
+			fi
 		fi
+		set_oom_score_adj "$pid" "$OOM_CTL_NPUD" || true
 	done
 }
 
-attach_by_name() {
-	local slice="$1"
-	shift
+attach_by_name_oom() {
+	local slice="$1" oom_score="$2"
+	shift 2
 	local name pids pid
 
 	for name in "$@"; do
 		pids="$(pidof "$name" 2>/dev/null || true)"
 		[ -n "$pids" ] || continue
 		for pid in $pids; do
-			grep -qx "$pid" "$slice/cgroup.procs" 2>/dev/null && continue
-			if [ -w "$slice/cgroup.procs" ]; then
-				printf '%s\n' "$pid" > "$slice/cgroup.procs" 2>/dev/null && \
-					log_info "attached $name pid=$pid to ${slice##*/}"
+			if ! grep -qx "$pid" "$slice/cgroup.procs" 2>/dev/null; then
+				if [ -w "$slice/cgroup.procs" ]; then
+					printf '%s\n' "$pid" > "$slice/cgroup.procs" 2>/dev/null && \
+						log_info "attached $name pid=$pid to ${slice##*/}"
+				fi
+			fi
+			if [ -n "$oom_score" ]; then
+				set_oom_score_adj "$pid" "$oom_score" || true
 			fi
 		done
 	done
+}
+
+attach_by_name() {
+	local slice="$1"
+	shift
+	attach_by_name_oom "$slice" "" "$@"
 }
 
 attach_services() {
 	attach_by_name "$WIFI_CTL_SLICE" hostapd
 	attach_by_name "$SYS_CTL_SLICE" dnsmasq ntpd uhttpd
 	attach_by_name "$OBS_SLICE" airoha-fan-monitor xr1710g-flowsense-ringbuf vnstatd
-	attach_by_name "$APP_PROXY_SLICE" dae
-	attach_by_name "$APP_VPN_SLICE" easytier-core tailscaled sing-box
-	attach_by_name "$APP_DNS_SLICE" smartdns AdGuardHome mosdns
+	attach_by_name_oom "$APP_PROXY_SLICE" "$OOM_EDGE_SVC" dae
+	attach_by_name_oom "$APP_VPN_SLICE" "$OOM_EDGE_SVC" easytier-core tailscaled sing-box
+	attach_by_name_oom "$APP_DNS_SLICE" "$OOM_EDGE_DNS" smartdns AdGuardHome mosdns
 }
 
 start_service() {
@@ -242,8 +405,8 @@ start_service() {
 			valid_uint "$wan_up" || wan_up="1000"
 			valid_uint "$wan_down" || wan_down="2500"
 			procd_set_param command /bin/sh -c \
-				'echo $$ > "$1/cgroup.procs" 2>/dev/null || true; shift; exec "$@"' \
-				_ "$CTL_SLICE" /usr/sbin/xr-npud --ai-qos \
+				'echo $$ > "$1/cgroup.procs" 2>/dev/null || true; printf "%s\n" "$2" > "$3/$$/oom_score_adj" 2>/dev/null || true; shift 3; exec "$@"' \
+				_ "$CTL_SLICE" "$OOM_CTL_NPUD" "$PROC_ROOT" /usr/sbin/xr-npud --ai-qos \
 				--wan-dev "$wan_dev" --wan-up-mbit "$wan_up" --wan-down-mbit "$wan_down"
 			[ "$ai_dry" = "1" ] && procd_append_param command --ai-qos-dry-run
 			[ "$ai_gate" = "1" ] && procd_append_param command --ai-qos-gate
@@ -252,8 +415,8 @@ start_service() {
 			[ "$aqm_en" = "0" ] && procd_append_param command --no-npu-aqm
 		else
 			procd_set_param command /bin/sh -c \
-				'echo $$ > "$1/cgroup.procs" 2>/dev/null || true; shift; exec "$@"' \
-				_ "$CTL_SLICE" /usr/sbin/xr-npud
+				'echo $$ > "$1/cgroup.procs" 2>/dev/null || true; printf "%s\n" "$2" > "$3/$$/oom_score_adj" 2>/dev/null || true; shift 3; exec "$@"' \
+				_ "$CTL_SLICE" "$OOM_CTL_NPUD" "$PROC_ROOT" /usr/sbin/xr-npud
 		fi
 		procd_set_param respawn 30 5 0
 		procd_close_instance
@@ -317,14 +480,56 @@ check_slice_eq() {
 	return 1
 }
 
+check_slice_le() {
+	local label="$1" path="$2" cap="$3" got
+	got="$(cat "$path" 2>/dev/null || echo n/a)"
+	case "$got" in
+	""|*[!0-9]*)
+		echo "FAIL: $label=$got (expected <= $cap)"
+		return 1
+		;;
+	esac
+	if [ "$got" -le "$cap" ]; then
+		echo "PASS: $label=$got <= $cap"
+		return 0
+	fi
+	echo "FAIL: $label=$got (exceeds cap $cap)"
+	return 1
+}
+
+check_slice_oom() {
+	local label="$1" procs_file="$2" want="$3" pid adj_path got rc=0
+	[ -r "$procs_file" ] || return 0
+	for pid in $(cat "$procs_file" 2>/dev/null || true); do
+		valid_pid "$pid" || continue
+		adj_path="$PROC_ROOT/$pid/oom_score_adj"
+		if [ -L "$adj_path" ]; then
+			echo "FAIL: $label pid=$pid oom_score_adj is a symlink ($adj_path)"
+			rc=1
+			continue
+		fi
+		[ -r "$adj_path" ] || continue
+		got="$(cat "$adj_path" 2>/dev/null || echo n/a)"
+		if [ "$got" = "$want" ]; then
+			echo "PASS: $label pid=$pid oom_score_adj=$want"
+		else
+			echo "FAIL: $label pid=$pid oom_score_adj=$got (expected $want)"
+			rc=1
+		fi
+	done
+	return "$rc"
+}
+
 selfcheck() {
 	local rc=0 sub app_sub app_procs ctl_cpus obs_cpus wifi_cpus sys_cpus
-	local app_cpus proxy_cpus vpn_cpus dns_cpus app_w npud_pids pid ctrl
+	local app_cpus proxy_cpus vpn_cpus dns_cpus app_w npud_pids pid ctrl edge_profile
+	edge_profile="$(resolve_edge_profile)"
+	load_edge_budget "$edge_profile"
 	if [ ! -f "$CGROUP_ROOT/cgroup.controllers" ]; then
 		echo "FAIL: cgroup2 not mounted at $CGROUP_ROOT"
 		return 1
 	fi
-	echo "PASS: cgroup2 unified mounted at $CGROUP_ROOT"
+	echo "PASS: cgroup2 unified mounted at $CGROUP_ROOT (edge_profile=$edge_profile)"
 
 	sub="$(cat "$CGROUP_ROOT/cgroup.subtree_control" 2>/dev/null || true)"
 	for ctrl in cpu memory pids cpuset; do
@@ -386,30 +591,39 @@ selfcheck() {
 		fi
 		check_slice_eq "app.slice cpuset.cpus" "$APP_SLICE/cpuset.cpus" "0-1" || rc=1
 		check_slice_eq "app.slice cpu.max" "$APP_SLICE/cpu.max" "160000 100000" || rc=1
-		check_slice_eq "app.slice memory.high" "$APP_SLICE/memory.high" "367001600" || rc=1
-		check_slice_eq "app.slice memory.max" "$APP_SLICE/memory.max" "469762048" || rc=1
+		check_slice_eq "app.slice memory.high" "$APP_SLICE/memory.high" "$EDGE_APP_HIGH" || rc=1
+		check_slice_eq "app.slice memory.max" "$APP_SLICE/memory.max" "$EDGE_APP_MAX" || rc=1
+		check_slice_le "app.slice memory.max cap" "$APP_SLICE/memory.max" "$EDGE_PARENT_MAX_CAP" || rc=1
 		check_slice_eq "app.slice pids.max" "$APP_SLICE/pids.max" "256" || rc=1
 
 		check_slice_eq "app.slice/proxy.slice cpuset.cpus" "$APP_PROXY_SLICE/cpuset.cpus" "0-1" || rc=1
 		check_slice_eq "app.slice/proxy.slice cpu.weight" "$APP_PROXY_SLICE/cpu.weight" "150" || rc=1
 		check_slice_eq "app.slice/proxy.slice cpu.max" "$APP_PROXY_SLICE/cpu.max" "150000 100000" || rc=1
-		check_slice_eq "app.slice/proxy.slice memory.high" "$APP_PROXY_SLICE/memory.high" "201326592" || rc=1
-		check_slice_eq "app.slice/proxy.slice memory.max" "$APP_PROXY_SLICE/memory.max" "268435456" || rc=1
+		check_slice_eq "app.slice/proxy.slice memory.high" "$APP_PROXY_SLICE/memory.high" "$EDGE_PROXY_HIGH" || rc=1
+		check_slice_eq "app.slice/proxy.slice memory.max" "$APP_PROXY_SLICE/memory.max" "$EDGE_PROXY_MAX" || rc=1
+		check_slice_le "app.slice/proxy.slice IDEA-EDGE-17 cap" "$APP_PROXY_SLICE/memory.max" "$EDGE_CHILD_MAX_CAP" || rc=1
 		check_slice_eq "app.slice/proxy.slice pids.max" "$APP_PROXY_SLICE/pids.max" "128" || rc=1
 
 		check_slice_eq "app.slice/vpn.slice cpuset.cpus" "$APP_VPN_SLICE/cpuset.cpus" "0-1" || rc=1
 		check_slice_eq "app.slice/vpn.slice cpu.weight" "$APP_VPN_SLICE/cpu.weight" "100" || rc=1
 		check_slice_eq "app.slice/vpn.slice cpu.max" "$APP_VPN_SLICE/cpu.max" "100000 100000" || rc=1
-		check_slice_eq "app.slice/vpn.slice memory.high" "$APP_VPN_SLICE/memory.high" "100663296" || rc=1
-		check_slice_eq "app.slice/vpn.slice memory.max" "$APP_VPN_SLICE/memory.max" "134217728" || rc=1
+		check_slice_eq "app.slice/vpn.slice memory.high" "$APP_VPN_SLICE/memory.high" "$EDGE_VPN_HIGH" || rc=1
+		check_slice_eq "app.slice/vpn.slice memory.max" "$APP_VPN_SLICE/memory.max" "$EDGE_VPN_MAX" || rc=1
+		check_slice_le "app.slice/vpn.slice child cap" "$APP_VPN_SLICE/memory.max" "$EDGE_CHILD_MAX_CAP" || rc=1
 		check_slice_eq "app.slice/vpn.slice pids.max" "$APP_VPN_SLICE/pids.max" "64" || rc=1
 
 		check_slice_eq "app.slice/dns.slice cpuset.cpus" "$APP_DNS_SLICE/cpuset.cpus" "0" || rc=1
 		check_slice_eq "app.slice/dns.slice cpu.weight" "$APP_DNS_SLICE/cpu.weight" "120" || rc=1
 		check_slice_eq "app.slice/dns.slice cpu.max" "$APP_DNS_SLICE/cpu.max" "50000 100000" || rc=1
-		check_slice_eq "app.slice/dns.slice memory.high" "$APP_DNS_SLICE/memory.high" "33554432" || rc=1
-		check_slice_eq "app.slice/dns.slice memory.max" "$APP_DNS_SLICE/memory.max" "67108864" || rc=1
+		check_slice_eq "app.slice/dns.slice memory.high" "$APP_DNS_SLICE/memory.high" "$EDGE_DNS_HIGH" || rc=1
+		check_slice_eq "app.slice/dns.slice memory.max" "$APP_DNS_SLICE/memory.max" "$EDGE_DNS_MAX" || rc=1
+		check_slice_le "app.slice/dns.slice child cap" "$APP_DNS_SLICE/memory.max" "$EDGE_CHILD_MAX_CAP" || rc=1
 		check_slice_eq "app.slice/dns.slice pids.max" "$APP_DNS_SLICE/pids.max" "64" || rc=1
+
+		check_slice_oom "ctl.slice" "$CTL_SLICE/cgroup.procs" "$OOM_CTL_NPUD" || rc=1
+		check_slice_oom "app.slice/proxy.slice" "$APP_PROXY_SLICE/cgroup.procs" "$OOM_EDGE_SVC" || rc=1
+		check_slice_oom "app.slice/vpn.slice" "$APP_VPN_SLICE/cgroup.procs" "$OOM_EDGE_SVC" || rc=1
+		check_slice_oom "app.slice/dns.slice" "$APP_DNS_SLICE/cgroup.procs" "$OOM_EDGE_DNS" || rc=1
 
 		app_cpus="$(cat "$APP_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
 		proxy_cpus="$(cat "$APP_PROXY_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"

@@ -5,12 +5,27 @@
 WIRELESS_CFG="${WIRELESS_CONFIG:-${IPKG_INSTROOT:-}/etc/config/wireless}"
 [ -f "$WIRELESS_CFG" ] && chmod 600 "$WIRELESS_CFG"
 # shellcheck disable=SC1090,SC1091
-. "${IPKG_INSTROOT:-}/lib/functions.sh"
-[ "$(board_name)" = "gemtek,xr1710g-ubi" ] || exit 0
+if [ -n "${XR1710G_BOARD_NAME:-}" ]; then
+	_board_name="$XR1710G_BOARD_NAME"
+else
+	. "${IPKG_INSTROOT:-}/lib/functions.sh"
+	_board_name="$(board_name)"
+fi
+[ "$_board_name" = "gemtek,xr1710g-ubi" ] || exit 0
 
 enable_implicit_txbf() {
+	_txbf_dev="${DEVICENAME:-phy0}"
+	case "$_txbf_dev" in
+	phy[0-9]*)
+		_txbf_idx="${_txbf_dev#phy}"
+		case "$_txbf_idx" in
+		''|*[!0-9]*) return 0 ;;
+		esac
+		;;
+	*) return 0 ;;
+	esac
 	_txbf_root="${XR1710G_DEBUGFS_DIR:-/sys/kernel/debug/ieee80211}"
-	_txbf_node="$_txbf_root/${DEVICENAME:-phy0}/mt76/implicit_txbf"
+	_txbf_node="$_txbf_root/$_txbf_dev/mt76/implicit_txbf"
 	[ -L "$_txbf_node" ] && return 0
 	[ -w "$_txbf_node" ] || return 0
 	_txbf_cur="$(cat "$_txbf_node" 2>/dev/null || true)"
@@ -22,6 +37,8 @@ enable_implicit_txbf
 [ -s "$WIRELESS_CFG" ] || exit 0
 [ "$(uci -q get wireless.radio0._xr1710g_tuned)" = "1" ] && exit 0
 
+# Trust boundary: the final LOCK_DIR and LOCK_FILE are symlink-checked below; ancestor
+# directories (e.g. /var -> /tmp on OpenWrt) are trusted and intentionally not rejected.
 LOCK_FILE="${XR1710G_WIFI_LOCK:-/var/run/xr1710g-locks/xr1710g-wifi-defaults.lock}"
 LOCK_DIR="${LOCK_FILE%/*}"
 if [ "$LOCK_DIR" != "$LOCK_FILE" ] && [ -n "$LOCK_DIR" ]; then
@@ -57,8 +74,9 @@ has_sae_key() {
 	_hsk_sec="$1"
 	_hsk_key="$(uci -q get "wireless.$_hsk_sec.key")"
 	if [ -n "$_hsk_key" ]; then
+		_hsk_nw="$(printf '%s' "$_hsk_key" | tr -d ' \t\r\n')"
 		_hsk_len=${#_hsk_key}
-		if [ "$_hsk_len" -ge 8 ] && [ "$_hsk_len" -le 63 ]; then
+		if [ -n "$_hsk_nw" ] && [ "$_hsk_len" -ge 8 ] && [ "$_hsk_len" -le 63 ]; then
 			return 0
 		fi
 	fi
@@ -81,9 +99,37 @@ has_sae_key() {
 	done
 
 	[ "$(uci -q get wireless.radio0._xr1710g_tuned)" = "1" ] && exit 0
-	[ "$(uci -q get wireless.radio0.band)" = "2g" ] || exit 0
-	[ "$(uci -q get wireless.radio1.band)" = "5g" ] || exit 0
-	[ "$(uci -q get wireless.radio2.band)" = "6g" ] || exit 0
+
+	# Dual-HIF golden band consistency guard (6G+5G -> PCIe0, 2.4G -> PCIe2, pcie1 disabled).
+	_b0="$(uci -q get wireless.radio0.band)"
+	_b1="$(uci -q get wireless.radio1.band)"
+	_b2="$(uci -q get wireless.radio2.band)"
+	if [ "$_b0" != "2g" ] || [ "$_b1" != "5g" ] || [ "$_b2" != "6g" ]; then
+		logger -t xr1710g-wifi "dual-hif band mismatch (radio0=${_b0:-unset} radio1=${_b1:-unset} radio2=${_b2:-unset}, expected 2g/5g/6g); skipping defaults"
+		exit 0
+	fi
+	# shellcheck disable=SC2018,SC2019
+	_p0="$(uci -q get wireless.radio0.path | tr 'A-Z' 'a-z')"
+	# shellcheck disable=SC2018,SC2019
+	_p1="$(uci -q get wireless.radio1.path | tr 'A-Z' 'a-z')"
+	# shellcheck disable=SC2018,SC2019
+	_p2="$(uci -q get wireless.radio2.path | tr 'A-Z' 'a-z')"
+	case "$_p0" in
+	*1fc20000.pcie*|*0001:01:00.*)
+		logger -t xr1710g-wifi "dual-hif path mismatch (radio0=$_p0 references disabled pcie1); skipping defaults"
+		exit 0
+		;;
+	esac
+	for _rp in "radio1:$_p1" "radio2:$_p2"; do
+		_rn="${_rp%%:*}"
+		_rv="${_rp#*:}"
+		case "$_rv" in
+		*1fc20000.pcie*|*0001:01:00.*|*1fc40000.pcie*|*0002:01:00.*)
+			logger -t xr1710g-wifi "dual-hif path mismatch ($_rn=$_rv; Plan 2 requires 5G+6G on PCIe0); skipping defaults"
+			exit 0
+			;;
+		esac
+	done
 
 	changed=0
 	set_from radio0 channel 6 1 auto
@@ -140,6 +186,8 @@ has_sae_key() {
 			set_from default_radio2 ieee80211w 2 0 1
 			if has_sae_key default_radio2; then
 				set_from default_radio2 disabled 0 1
+			else
+				set_from default_radio2 disabled 1 0
 			fi
 			;;
 		esac
@@ -151,7 +199,12 @@ has_sae_key() {
 	for _sec in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
 		if [ "$(uci -q get "wireless.$_sec.mlo")" = "1" ]; then
 			has_mlo=1
-			break
+			_mlo_devs=" $(uci -q get "wireless.$_sec.device" | tr '\t\r\n' '   ') "
+			case "$_mlo_devs" in
+			*" radio0 "*)
+				logger -t xr1710g-wifi "warning: mlo section '$_sec' mixes radio0 (2.4G PCIe2 Host DMA); keeping user config (Fail-Open)"
+				;;
+			esac
 		fi
 	done
 	if [ "$has_mlo" -eq 0 ] && ! uci -q get wireless.mlo0 >/dev/null 2>&1; then
@@ -181,7 +234,7 @@ has_sae_key() {
 	uci -q commit wireless
 	[ -f "$WIRELESS_CFG" ] && chmod 600 "$WIRELESS_CFG"
 	exec 9>&-
-	if [ "$changed" -eq 1 ] && command -v ubus >/dev/null 2>&1; then
+	if [ "$changed" -eq 1 ] && [ "${XR1710G_NO_UBUS:-0}" != "1" ] && [ -z "${IPKG_INSTROOT:-}" ] && command -v ubus >/dev/null 2>&1; then
 		ubus -t 5 call network reload >/dev/null 2>&1 || true
 		ubus -t 5 call network.wireless retry >/dev/null 2>&1 || true
 	fi

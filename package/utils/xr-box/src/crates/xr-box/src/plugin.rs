@@ -17,6 +17,10 @@ use crate::dae_guard::{find_blocking_tc_shaper, DAE_RESERVED_MARK_BITS};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const TMPFS_MAX_MIB: u64 = 512;
 pub const TMPFS_MAX_BYTES: u64 = TMPFS_MAX_MIB * 1024 * 1024;
+/// Converged `edge.slice` (`app.slice`) memory caps (S3-04 §4.2 + GRILL-04 B).
+pub const EDGE_SLICE_MAINLINE_MAX_BYTES: u64 = 402_653_184; // 384 MiB
+pub const EDGE_SLICE_VPN_MAX_BYTES: u64 = 536_870_912; // 512 MiB
+pub const EDGE_CHILD_SLICE_MAX_BYTES: u64 = 167_772_160; // 160 MiB (IDEA-EDGE-17)
 const DEFAULT_DAE_MARK_HEX: &str = "0x40000000";
 const DEFAULT_DAE_MARK: u32 = 0x4000_0000;
 const AI_QOS_MARK: u32 = 0x2000_0000;
@@ -1099,6 +1103,26 @@ pub fn run_check(sysroot: &str, strict: bool, strict_tmpfs: bool, with_tc: bool)
         r.warn_op(strict, "app.slice/cgroup.procs missing");
     }
 
+    let app_mem_max = st
+        .slices
+        .iter()
+        .find(|(k, _)| *k == "app")
+        .and_then(|(_, s)| s.mem_max_b);
+    match app_mem_max {
+        Some(v) if v <= EDGE_SLICE_MAINLINE_MAX_BYTES => {
+            r.pass(format!("slice app (edge.slice) memory.max={v} <= 384 MiB mainline cap"));
+        }
+        Some(v) if v <= EDGE_SLICE_VPN_MAX_BYTES => {
+            r.pass(format!("slice app (edge.slice) memory.max={v} <= 512 MiB vpn-edge cap"));
+        }
+        Some(v) => {
+            r.fail(format!(
+                "slice app (edge.slice) memory.max={v} exceeds 512 MiB hard cap ({EDGE_SLICE_VPN_MAX_BYTES})"
+            ));
+        }
+        None => r.fail("slice app (edge.slice) memory.max is unset/max"),
+    }
+
     for &(child_key, _) in APP_CHILD_SLICES {
         let mem_max = st
             .slices
@@ -1106,7 +1130,14 @@ pub fn run_check(sysroot: &str, strict: bool, strict_tmpfs: bool, with_tc: bool)
             .find(|(k, _)| *k == child_key)
             .and_then(|(_, s)| s.mem_max_b);
         match mem_max {
-            Some(v) => r.pass(format!("slice {child_key} memory.max={v}")),
+            Some(v) if v <= EDGE_CHILD_SLICE_MAX_BYTES => {
+                r.pass(format!("slice {child_key} memory.max={v} <= 160 MiB"));
+            }
+            Some(v) => {
+                r.fail(format!(
+                    "slice {child_key} memory.max={v} exceeds IDEA-EDGE-17 160 MiB cap ({EDGE_CHILD_SLICE_MAX_BYTES})"
+                ));
+            }
             None => r.fail(format!("slice {child_key} memory.max is unset/max")),
         }
     }
@@ -1413,8 +1444,8 @@ mod tests {
                 ("obs.slice", "0", "25000 100000", "100", "max", "max", "32"),
                 ("wifi-ctl.slice", "0-1", "max 100000", "200", "max", "max", "max"),
                 ("sys-ctl.slice", "0", "max 100000", "100", "max", "max", "max"),
-                ("app.slice", "0-1", "160000 100000", "100", "367001600", "469762048", "256"),
-                ("app.slice/proxy.slice", "0-1", "150000 100000", "150", "201326592", "268435456", "128"),
+                ("app.slice", "0-1", "160000 100000", "100", "335544320", "402653184", "256"),
+                ("app.slice/proxy.slice", "0-1", "150000 100000", "150", "134217728", "167772160", "128"),
                 ("app.slice/vpn.slice", "0-1", "100000 100000", "100", "100663296", "134217728", "64"),
                 ("app.slice/dns.slice", "0", "50000 100000", "120", "33554432", "67108864", "64"),
             ];
@@ -1490,6 +1521,15 @@ mod tests {
         assert!(r2.lines.iter().any(|l| l.starts_with("FAIL:") && l.contains("app/proxy")));
 
         sr.write("sys/fs/cgroup/app.slice/proxy.slice/memory.max", "268435456");
+        let r_over = run_check(sr.path(), false, false, false);
+        assert!(r_over.lines.iter().any(|l| l.starts_with("FAIL:") && l.contains("160 MiB")));
+
+        sr.write("sys/fs/cgroup/app.slice/proxy.slice/memory.max", "167772160");
+        sr.write("sys/fs/cgroup/app.slice/memory.max", "536870913");
+        let r_parent = run_check(sr.path(), false, false, false);
+        assert!(r_parent.lines.iter().any(|l| l.starts_with("FAIL:") && l.contains("512 MiB")));
+
+        sr.write("sys/fs/cgroup/app.slice/memory.max", "402653184");
         sr.write("proc/meminfo", "MemTotal: 1930448 kB\nSwapTotal: 524288 kB\n");
         let r3 = run_check(sr.path(), false, false, false);
         assert!(r3.lines.iter().any(|l| l.starts_with("FAIL:") && l.contains("SwapTotal")));
@@ -1622,6 +1662,7 @@ mod tests {
     #[test]
     fn with_tc_mock_checks_cpu_cake_and_allows_offloaded_htb() {
         use std::os::unix::fs::PermissionsExt;
+        let _exec_guard = crate::hotplug::tests::lock_exec();
         let sr = TempSysroot::new("tc");
         sr.populate_valid_base();
         let tc_path = sr.0.join("usr/sbin/tc");
@@ -1823,10 +1864,10 @@ config zone
         sr.populate_valid_base();
         sr.write("sys/fs/cgroup/app.slice/proxy.slice/cgroup.procs", "7777\n");
         sr.write("proc/7777/comm", "dae\n");
-        sr.write_bytes("proc/7777/environ", b"GOMEMLIMIT=144MiB\0GOGC=100\0");
+        sr.write_bytes("proc/7777/environ", b"GOMEMLIMIT=96MiB\0GOGC=100\0");
         let r = run_check(sr.path(), false, true, false);
         assert!(r.is_ok(), "unexpected failures: {:?}", r.lines);
-        assert!(r.lines.iter().any(|l| l.starts_with("PASS:") && l.contains("GOMEMLIMIT=144MiB")));
+        assert!(r.lines.iter().any(|l| l.starts_with("PASS:") && l.contains("GOMEMLIMIT=96MiB")));
     }
 
     // 18. Managed Go daemon fails on bad GOMEMLIMIT / GOGC

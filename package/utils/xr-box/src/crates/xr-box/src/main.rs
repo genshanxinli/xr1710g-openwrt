@@ -14,6 +14,7 @@ mod netlink_qos;
 mod npud;
 mod pcs;
 mod plugin;
+mod profile;
 mod soe_ipsec;
 mod transport;
 
@@ -37,6 +38,7 @@ fn applet_from_argv0(argv0: &str) -> Option<&'static str> {
         "xr-hotplug" => Some("hotplug"),
         "xr-ai-qos" => Some("ai-qos"),
         "xr-plugin" => Some("plugin"),
+        "xr-profile" => Some("profile"),
         _ => None,
     }
 }
@@ -53,6 +55,7 @@ fn dispatch(applet: &str, args: &[String]) -> Result<(), String> {
         "hotplug" => hotplug::run(args),
         "ai-qos" => ai_qos::run(args),
         "plugin" => plugin::run(args),
+        "profile" => profile::run(args),
         "version" | "--version" | "-V" => {
             println!(
                 "xr-box 0.1.0 (XR1710G Wave 9 M4, ABI v{}, forbid(unsafe_code))",
@@ -73,7 +76,8 @@ fn dispatch(applet: &str, args: &[String]) -> Result<(), String> {
                    pcs        (pcs-carrier-recover)\n\
                    fan        (airoha_fan / airoha-fan-monitor)\n\
                    hotplug    (etc/hotplug.d unified 10-script handler)\n\
-                   plugin     (xr-plugin <status|check>)"
+                   plugin     (xr-plugin <status|check>)\n\
+                   profile    (xr-profile <status|plan|watch-events>)"
             );
             Ok(())
         }
@@ -118,6 +122,7 @@ mod tests {
         assert_eq!(applet_from_argv0("/usr/sbin/xr-fan"), Some("fan"));
         assert_eq!(applet_from_argv0("/usr/sbin/xr-hotplug"), Some("hotplug"));
         assert_eq!(applet_from_argv0("/usr/sbin/xr-plugin"), Some("plugin"));
+        assert_eq!(applet_from_argv0("/usr/sbin/xr-profile"), Some("profile"));
         assert_eq!(applet_from_argv0("/usr/bin/xr-box"), None);
     }
 }

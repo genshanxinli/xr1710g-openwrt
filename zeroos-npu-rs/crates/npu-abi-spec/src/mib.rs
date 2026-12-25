@@ -27,7 +27,9 @@ pub const MIB_READ_MASK: u32 = (1u32 << 13)
 pub const MIB_WRITE_MASK: u32 =
     (1u32 << 13) | (1u32 << 15) | (1u32 << 18) | (1u32 << 19) | (1u32 << 22);
 
-/// `MIB30` (`NPU_MIB_V2_EXT`): ABI v2 negotiation register (`DP_Arena` + Q8 coalescing + Wi-Fi RX PPE bypass).
+/// `MIB30` (`NPU_MIB_V2_EXT`): ABI v2 negotiation register (`0x000F`, bits `0..=3`:
+/// `BIT(0)` `DP_Arena`, `BIT(1)` `Q8 coalescing`, `BIT(2)` `Wi-Fi RX PPE bypass`,
+/// `BIT(3)` `Wi-Fi TX WDMA DSCP remark`).
 pub const MIB30_IDX: u32 = 30;
 pub const MIB30_MASK: u32 = 1u32 << MIB30_IDX;
 
@@ -101,6 +103,13 @@ const _: () = {
     assert!((MIB_READ_MASK_V2 & !MIB_READ_MASK) == MIB30_MASK);
     assert!((MIB_WRITE_MASK_V2 & !MIB_WRITE_MASK) == MIB30_MASK);
     assert!((MIB30_VALID_FLAGS_MASK & !0xFFFF) == 0);
+    assert!(MIB30_VALID_FLAGS_MASK == 0x000F);
+    assert!((MIB30_FLAG_DP_ARENA_EN & MIB30_FLAG_Q8_COALESCE_EN) == 0);
+    assert!((MIB30_FLAG_DP_ARENA_EN & MIB30_FLAG_WIFI_RX_PPE_BYPASS) == 0);
+    assert!((MIB30_FLAG_DP_ARENA_EN & MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK) == 0);
+    assert!((MIB30_FLAG_Q8_COALESCE_EN & MIB30_FLAG_WIFI_RX_PPE_BYPASS) == 0);
+    assert!((MIB30_FLAG_Q8_COALESCE_EN & MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK) == 0);
+    assert!((MIB30_FLAG_WIFI_RX_PPE_BYPASS & MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK) == 0);
     assert!(
         (AQM_MIB_MAGIC_MASK | AQM_MIB_EPOCH_MASK | AQM_MIB_RESERVED_MASK | AQM_MIB_VALID_FLAGS_MASK)
             == 0xFFFF_FFFF
@@ -302,6 +311,22 @@ mod tests {
         );
         assert_eq!(check_mib_write_v2(30, 0xDEAD_0001), Err(MibError::BadMib30Magic));
         assert_eq!(check_mib_write_v2(30, 0x5632_8000), Err(MibError::BadMib30ReservedBits));
+
+        // Explicit 4-bit S305-F03 combinations (bits 2|3, full 0x000F, and bit-4 rejection).
+        assert_eq!(
+            check_mib_write_v2(
+                30,
+                (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT)
+                    | MIB30_FLAG_WIFI_RX_PPE_BYPASS
+                    | MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK
+            ),
+            Ok(())
+        );
+        assert_eq!(check_mib_write_v2(30, 0x5632_000F), Ok(()));
+        assert_eq!(
+            check_mib_write_v2(30, 0x5632_0010),
+            Err(MibError::BadMib30ReservedBits)
+        );
 
         // All v1 whitelisted MIBs remain accessible under v2.
         for idx in [13u32, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29] {

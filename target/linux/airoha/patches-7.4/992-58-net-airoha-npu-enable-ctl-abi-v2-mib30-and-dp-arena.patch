@@ -8,7 +8,8 @@ ABI v2 without relaxing any existing whitelist:
 - NPU_CTL_MIB_RD/WR_MASK gain exactly BIT(30) (MIB30 / NPU_MIB_V2_EXT), the
   ABI v2 negotiation register. All ABI v1 bits, and the blacklist, are
   unchanged. MIB30 writes accept 0 (revoke v2) or the 0x5632 "V2" magic with
-  only valid DP_Arena/Q8 coalescing/Wi-Fi RX PPE bypass flags (bits 0..2).
+  only valid DP_Arena (BIT(0)), Q8 coalescing (BIT(1)), Wi-Fi RX PPE bypass
+  (BIT(2)), and Wi-Fi TX WDMA DSCP remark (BIT(3)) flags (bits 0..3, 0x000F).
 - airoha_npu_ctl_dram_write_slot() now supports AIROHA_NPU_WR_DP_ARENA_V2
   (0x84040000..0x84140000, 1 MiB) with the same strict 64-byte alignment,
   chunk-size, overflow and range checks as the v1 windows, replacing the
@@ -38,7 +39,7 @@ Signed-off-by: XR1710G NPU Moonshot <npu-moonshot@local>
  #define NPU_CTL_DRAM_MAX_CHUNK	4096U
 +#define NPU_CTL_MIB30_IDX	30U
 +#define NPU_CTL_MIB30_V2_MAGIC	0x5632U
-+#define NPU_CTL_MIB30_FLAGS	0xfU
++#define NPU_CTL_MIB30_FLAGS	0xfU /* bits 0..3: DP_Arena | Q8_COALESCE | WIFI_RX_PPE_BYPASS | WIFI_TX_WDMA_DSCP_REMARK */
 +/* NPU_BOOT_DATA layout at local SRAM offset 0 (firmware .data.npu_boot). */
 +#define NPU_BOOT_DATA_MAGIC	0x5a4f5334U /* "ZOS4" */
 +#define NPU_BOOT_DATA_MAGIC_OFF	0x004U

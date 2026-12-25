@@ -29,6 +29,23 @@ pub const MANUAL_ZERO_TEMP_MC: i32 = 65_000;
 pub const ZERO_CONFIRM_READS: usize = 2;
 pub const ZERO_CONFIRM_SLEEP_MS: u64 = 1_000;
 
+const _: () = {
+    assert!(AUTO_POINT_TEMPS_MC[0] == 40_000);
+    assert!(AUTO_POINT_TEMPS_MC[1] == 50_000);
+    assert!(AUTO_POINT_TEMPS_MC[2] == 60_000);
+    assert!(AUTO_POINT_TEMPS_MC[3] == 70_000);
+    assert!(AUTO_POINT_TEMPS_MC[4] == 80_000);
+    assert!(AUTO_POINT_PWMS[0] == 54);
+    assert!(AUTO_POINT_PWMS[1] == 69);
+    assert!(AUTO_POINT_PWMS[2] == 95);
+    assert!(AUTO_POINT_PWMS[3] == 199);
+    assert!(AUTO_MAX_PWM == 255);
+    assert!(SENSOR_DELTA_MC == 15_000);
+    assert!(FF_TEMP_LOW_MC == 65_000);
+    assert!(FF_TEMP_HIGH_MC == 85_000);
+    assert!(FF_HYST_MC == 3_000);
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FanCurvePoint {
     pub temp_mc: i32,
@@ -496,6 +513,34 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_test_dir(prefix: &str) -> TempDir {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
 
     fn setup_nct(tmp: &Path, enable: &str, pwm: &str, temp: &str, fan: &str) {
         let d = tmp.join("sys/class/hwmon/hwmon0");
@@ -532,74 +577,68 @@ mod tests {
 
     #[test]
     fn init_programs_hardware_auto_curve_and_never_writes_raw_pwm() {
-        let tmp = std::env::temp_dir().join(format!("xr-fan-init-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        setup_nct(&tmp, "0", "100", "45000", "2000");
+        let tmp = unique_test_dir("xr-fan-init");
+        setup_nct(tmp.path(), "0", "100", "45000", "2000");
         run(&[
             "--sysroot".into(),
-            tmp.to_str().unwrap().into(),
+            tmp.path().to_str().unwrap().into(),
             "--init".into(),
         ])
         .unwrap();
-        assert_eq!(read_file(&tmp, "sys/class/hwmon/hwmon0/pwm1_enable"), "2");
-        assert_eq!(read_file(&tmp, "sys/class/hwmon/hwmon0/pwm1"), "100");
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1_enable"), "2");
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1"), "100");
         for (i, t) in AUTO_POINT_TEMPS_MC.iter().enumerate() {
             let rel = format!("sys/class/hwmon/hwmon0/pwm1_auto_point{}_temp", i + 1);
-            assert_eq!(read_file(&tmp, &rel), t.to_string());
+            assert_eq!(read_file(tmp.path(), &rel), t.to_string());
         }
         for (i, p) in AUTO_POINT_PWMS.iter().enumerate() {
             let rel = format!("sys/class/hwmon/hwmon0/pwm1_auto_point{}_pwm", i + 1);
-            assert_eq!(read_file(&tmp, &rel), p.to_string());
+            assert_eq!(read_file(tmp.path(), &rel), p.to_string());
         }
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn feedforward_switches_enable_before_raw_pwm_and_cools_back_to_auto() {
-        let tmp = std::env::temp_dir().join(format!("xr-fan-ff-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        setup_nct(&tmp, "2", "54", "50000", "2000");
+        let tmp = unique_test_dir("xr-fan-ff");
+        setup_nct(tmp.path(), "2", "54", "50000", "2000");
         // Hot CPU sensor: 100000 - 15000 = 85000 -> full feedforward PWM.
-        let cpu = tmp.join("sys/class/thermal/thermal_zone1");
+        let cpu = tmp.path().join("sys/class/thermal/thermal_zone1");
         fs::create_dir_all(&cpu).unwrap();
         fs::write(cpu.join("type"), "cpu-thermal\n").unwrap();
         fs::write(cpu.join("temp"), "100000\n").unwrap();
         run(&[
             "--sysroot".into(),
-            tmp.to_str().unwrap().into(),
+            tmp.path().to_str().unwrap().into(),
             "--once".into(),
         ])
         .unwrap();
-        assert_eq!(read_file(&tmp, "sys/class/hwmon/hwmon0/pwm1_enable"), "1");
-        assert_eq!(read_file(&tmp, "sys/class/hwmon/hwmon0/pwm1"), "255");
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1_enable"), "1");
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1"), "255");
 
         // Cool everything: feedforward drops below low-hysteresis and auto returns.
         fs::write(cpu.join("temp"), "40000\n").unwrap();
-        fs::write(tmp.join("sys/class/thermal/thermal_zone0/temp"), "45000\n").unwrap();
+        fs::write(tmp.path().join("sys/class/thermal/thermal_zone0/temp"), "45000\n").unwrap();
         run(&[
             "--sysroot".into(),
-            tmp.to_str().unwrap().into(),
+            tmp.path().to_str().unwrap().into(),
             "--once".into(),
         ])
         .unwrap();
-        assert_eq!(read_file(&tmp, "sys/class/hwmon/hwmon0/pwm1_enable"), "2");
-        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1_enable"), "2");
     }
 
     #[test]
     fn stall_failsafe_forces_enable_1_before_pwm_255() {
-        let tmp = std::env::temp_dir().join(format!("xr-fan-stall-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        setup_nct(&tmp, "2", "54", "45000", "0");
+        let tmp = unique_test_dir("xr-fan-stall");
+        setup_nct(tmp.path(), "2", "54", "45000", "0");
         run(&[
             "--sysroot".into(),
-            tmp.to_str().unwrap().into(),
+            tmp.path().to_str().unwrap().into(),
             "--once".into(),
         ])
         .unwrap();
-        assert_eq!(read_file(&tmp, "sys/class/hwmon/hwmon0/pwm1_enable"), "1");
-        assert_eq!(read_file(&tmp, "sys/class/hwmon/hwmon0/pwm1"), "255");
-        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1_enable"), "1");
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1"), "255");
     }
 
     #[test]
@@ -639,9 +678,8 @@ mod tests {
 
     #[test]
     fn discovers_nine_feedforward_sensors() {
-        let tmp = std::env::temp_dir().join(format!("xr-fan-sens-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        setup_nct(&tmp, "2", "54", "45000", "2000");
+        let tmp = unique_test_dir("xr-fan-sens");
+        setup_nct(tmp.path(), "2", "54", "45000", "2000");
         let types = [
             ("thermal_zone7", "cpu-thermal"),
             ("thermal_zone1", "cpu-die-thermal"),
@@ -652,15 +690,53 @@ mod tests {
             ("thermal_zone6", "wifi-6g-thermal"),
         ];
         for (zone, ty) in types {
-            let d = tmp.join("sys/class/thermal").join(zone);
+            let d = tmp.path().join("sys/class/thermal").join(zone);
             fs::create_dir_all(&d).unwrap();
             fs::write(d.join("type"), format!("{ty}\n")).unwrap();
             fs::write(d.join("temp"), "40000\n").unwrap();
         }
         // nct7802 temp4 makes the second nct internal sensor.
-        fs::write(tmp.join("sys/class/hwmon/hwmon0/temp4_input"), "40000\n").unwrap();
-        let sensors = discover_sensors(tmp.to_str().unwrap());
+        fs::write(tmp.path().join("sys/class/hwmon/hwmon0/temp4_input"), "40000\n").unwrap();
+        let sensors = discover_sensors(tmp.path().to_str().unwrap());
         assert_eq!(sensors.len(), 9, "expected 9 feedforward sensors: {:?}", sensors);
-        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn feedforward_80c_boundary_respects_15c_sensor_delta() {
+        let tmp = unique_test_dir("xr-fan-ff-boundary");
+        setup_nct(tmp.path(), "2", "54", "45000", "2000");
+        let cpu = tmp.path().join("sys/class/thermal/thermal_zone1");
+        fs::create_dir_all(&cpu).unwrap();
+        fs::write(cpu.join("type"), "cpu-thermal\n").unwrap();
+
+        // Exact boundary: 80_000 - 15_000 = 65_000 -> must NOT trigger feedforward.
+        fs::write(cpu.join("temp"), "80000\n").unwrap();
+        let sensors = discover_sensors(tmp.path().to_str().unwrap());
+        let eff_exact = effective_temp_mc(45_000, &sensors);
+        assert_eq!(eff_exact, 65_000);
+        assert_eq!(feedforward_pwm_for_temp(eff_exact), 0);
+
+        // One millidegree above: 80_001 - 15_000 = 65_001 -> triggers >= 95 PWM.
+        fs::write(cpu.join("temp"), "80001\n").unwrap();
+        let eff_above = effective_temp_mc(45_000, &sensors);
+        assert_eq!(eff_above, 65_001);
+        let pwm = feedforward_pwm_for_temp(eff_above);
+        assert!(pwm >= FF_PWM_MIN, "expected >= {FF_PWM_MIN}, got {pwm}");
+    }
+
+    #[test]
+    fn manual_and_failsafe_refuse_blind_pwm1_write_when_enable_fails() {
+        let tmp = unique_test_dir("xr-fan-nowrite");
+        let d = tmp.path().join("sys/class/hwmon/hwmon0");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("pwm1"), "54\n").unwrap();
+        // Make pwm1_enable a directory so fs::write fails deterministically even as root.
+        fs::create_dir_all(d.join("pwm1_enable")).unwrap();
+
+        assert!(force_full_pwm(&d).is_err());
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1"), "54");
+
+        assert!(set_manual_pwm(&d, 199).is_err());
+        assert_eq!(read_file(tmp.path(), "sys/class/hwmon/hwmon0/pwm1"), "54");
     }
 }

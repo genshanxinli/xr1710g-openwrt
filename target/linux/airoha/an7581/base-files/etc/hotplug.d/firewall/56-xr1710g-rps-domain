@@ -7,11 +7,13 @@ case "$ACTION" in
 *) exit 0 ;;
 esac
 
+LOCK_FILE="${XR_RPS_LOCK:-/var/run/xr-rps-domain.lock}"
+INIT_SCRIPT="${XR_RPS_INIT:-/etc/init.d/xr-rps-domain}"
+DELAY="${XR_RPS_DELAY:-2}"
+
 (
-	sleep 2
-	exec 9>"${XR_RPS_LOCK:-/var/run/xr-rps-domain.lock}"
-	flock -n 9 || exit 0
-	[ -x /etc/init.d/xr-rps-domain ] && /etc/init.d/xr-rps-domain reload
+	sleep "$DELAY"
+	[ -x "$INIT_SCRIPT" ] && XR_RPS_LOCK="$LOCK_FILE" "$INIT_SCRIPT" reapply
 ) </dev/null >/dev/null 2>&1 &
 
 exit 0

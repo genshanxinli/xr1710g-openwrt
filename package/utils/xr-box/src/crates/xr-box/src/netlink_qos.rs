@@ -1,8 +1,8 @@
 //! Contract B: Pure-Rust `AF_NETLINK` Hardware Executors (`NETLINK_GENERIC` + `NETLINK_ROUTE`).
 //!
-//! 1. `PpeGenlBackend`: Binary Generic Netlink `"airoha_ppe"` (`992-60`) client with
+//! 1. `PpeGenlBackend`: Binary Generic Netlink `"airoha_ppe"` (`996-02 / 996-06 / 996-18`) client with
 //!    dynamic `CTRL_CMD_GETFAMILY` resolution, batched `CMD_REWEIGHT_BATCH` (<= 32),
-//!    `CMD_MIGRATE_HOST`, `CMD_GET_STATS`, token-bucket rate limiter & backoff.
+//!    `CMD_MIGRATE_HOST`, `CMD_GET_STATS`, `CMD_GET_HEALTH`, token-bucket rate limiter & backoff.
 //!    ZERO ASCII debugfs!
 //! 2. `QdmaNetlinkBackend`: One-time `tc` HTB tree initialization (`offload default 2`,
 //!    main `1:2` + pre-created isolation pool `1:10..=1:24`, never `sh -c`), followed by
@@ -25,6 +25,7 @@ pub const AIROHA_PPE_CMD_UNSPEC: u8 = 0;
 pub const AIROHA_PPE_CMD_REWEIGHT_BATCH: u8 = 1;
 pub const AIROHA_PPE_CMD_MIGRATE_HOST: u8 = 2;
 pub const AIROHA_PPE_CMD_GET_STATS: u8 = 3;
+pub const AIROHA_PPE_CMD_GET_HEALTH: u8 = 4;
 
 #[allow(dead_code)]
 pub const AIROHA_PPE_ATTR_UNSPEC: u16 = 0;
@@ -36,6 +37,15 @@ pub const AIROHA_PPE_ATTR_STATS: u16 = 4;
 pub const AIROHA_PPE_ATTR_APPLIED: u16 = 5;
 pub const AIROHA_PPE_ATTR_MISSED: u16 = 6;
 pub const AIROHA_PPE_ATTR_MATCHED: u16 = 7;
+pub const AIROHA_PPE_ATTR_HEALTH: u16 = 8;
+
+pub const AIROHA_PPE_WATERLINE_OK: u8 = 0;
+pub const AIROHA_PPE_WATERLINE_WARN: u8 = 1;
+pub const AIROHA_PPE_WATERLINE_CRIT: u8 = 2;
+
+#[allow(dead_code)]
+pub const AIROHA_PPE_HEALTH_F_FOE_STATS: u8 = 1 << 0;
+pub const AIROHA_PPE_HEALTH_F_DUAL_PPE: u8 = 1 << 1;
 
 #[allow(dead_code)]
 pub const AIROHA_PPE_RW_F_BIDIR: u16 = 1 << 0;
@@ -255,11 +265,121 @@ impl AirohaPpeReweightStats {
     }
 }
 
+/// Contract B (`996-18`): `struct airoha_ppe_health_stats` (exact 64 B).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AirohaPpeHealthStats {
+    pub sram_entries: u32,
+    pub total_entries: u32,
+    pub bnd_total: u32,
+    pub bnd_ipv4: u32,
+    pub bnd_ipv6: u32,
+    pub bnd_l2: u32,
+    pub sw_flows_total: u32,
+    pub sw_l2_flows: u32,
+    pub unb_pending: u32,
+    pub sram_util_permille: u32,
+    pub bind_rate: u16,
+    pub age_tcp_sec: u16,
+    pub age_udp_sec: u16,
+    pub waterline_state: u8,
+    pub flags: u8,
+    pub reserved: [u32; 4],
+}
+
+impl AirohaPpeHealthStats {
+    #[allow(dead_code)]
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut b = [0u8; 64];
+        b[0..4].copy_from_slice(&self.sram_entries.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.total_entries.to_ne_bytes());
+        b[8..12].copy_from_slice(&self.bnd_total.to_ne_bytes());
+        b[12..16].copy_from_slice(&self.bnd_ipv4.to_ne_bytes());
+        b[16..20].copy_from_slice(&self.bnd_ipv6.to_ne_bytes());
+        b[20..24].copy_from_slice(&self.bnd_l2.to_ne_bytes());
+        b[24..28].copy_from_slice(&self.sw_flows_total.to_ne_bytes());
+        b[28..32].copy_from_slice(&self.sw_l2_flows.to_ne_bytes());
+        b[32..36].copy_from_slice(&self.unb_pending.to_ne_bytes());
+        b[36..40].copy_from_slice(&self.sram_util_permille.to_ne_bytes());
+        b[40..42].copy_from_slice(&self.bind_rate.to_ne_bytes());
+        b[42..44].copy_from_slice(&self.age_tcp_sec.to_ne_bytes());
+        b[44..46].copy_from_slice(&self.age_udp_sec.to_ne_bytes());
+        b[46] = self.waterline_state;
+        b[47] = self.flags;
+        for i in 0..4 {
+            b[48 + i * 4..52 + i * 4].copy_from_slice(&self.reserved[i].to_ne_bytes());
+        }
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
+        if b.len() != 64 {
+            return Err(format!("invalid AirohaPpeHealthStats len: {} != 64", b.len()));
+        }
+        let sram_util_permille = u32::from_ne_bytes(b[36..40].try_into().unwrap());
+        if sram_util_permille > 1000 {
+            return Err(format!(
+                "invalid AirohaPpeHealthStats sram_util_permille: {sram_util_permille} > 1000"
+            ));
+        }
+        let waterline_state = b[46];
+        if waterline_state > AIROHA_PPE_WATERLINE_CRIT {
+            return Err(format!(
+                "invalid AirohaPpeHealthStats waterline_state: {waterline_state}"
+            ));
+        }
+        let mut reserved = [0u32; 4];
+        for i in 0..4 {
+            reserved[i] = u32::from_ne_bytes(b[48 + i * 4..52 + i * 4].try_into().unwrap());
+        }
+        Ok(Self {
+            sram_entries: u32::from_ne_bytes(b[0..4].try_into().unwrap()),
+            total_entries: u32::from_ne_bytes(b[4..8].try_into().unwrap()),
+            bnd_total: u32::from_ne_bytes(b[8..12].try_into().unwrap()),
+            bnd_ipv4: u32::from_ne_bytes(b[12..16].try_into().unwrap()),
+            bnd_ipv6: u32::from_ne_bytes(b[16..20].try_into().unwrap()),
+            bnd_l2: u32::from_ne_bytes(b[20..24].try_into().unwrap()),
+            sw_flows_total: u32::from_ne_bytes(b[24..28].try_into().unwrap()),
+            sw_l2_flows: u32::from_ne_bytes(b[28..32].try_into().unwrap()),
+            unb_pending: u32::from_ne_bytes(b[32..36].try_into().unwrap()),
+            sram_util_permille,
+            bind_rate: u16::from_ne_bytes(b[40..42].try_into().unwrap()),
+            age_tcp_sec: u16::from_ne_bytes(b[42..44].try_into().unwrap()),
+            age_udp_sec: u16::from_ne_bytes(b[44..46].try_into().unwrap()),
+            waterline_state,
+            flags: b[47],
+            reserved,
+        })
+    }
+
+    pub fn compute_waterline(bnd_total: u32, sram_entries: u32) -> (u32, u8) {
+        let util = if sram_entries == 0 {
+            0
+        } else {
+            (((bnd_total as u64) * 1000) / (sram_entries as u64)).min(1000) as u32
+        };
+        let state = if util >= 900 {
+            AIROHA_PPE_WATERLINE_CRIT
+        } else if util >= 800 {
+            AIROHA_PPE_WATERLINE_WARN
+        } else {
+            AIROHA_PPE_WATERLINE_OK
+        };
+        (util, state)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_dual_ppe_16k(&self) -> bool {
+        (self.flags & AIROHA_PPE_HEALTH_F_DUAL_PPE) != 0 && self.sram_entries >= 16_384
+    }
+}
+
 // Compile-time exact byte-size guards matching Contract B.
 const _: () = {
     assert!(size_of::<AirohaPpeReweightReq>() == 64);
     assert!(size_of::<AirohaPpeMigrateHostReq>() == 32);
     assert!(size_of::<AirohaPpeReweightStats>() == 48);
+    assert!(size_of::<AirohaPpeHealthStats>() == 64);
 };
 
 // --- Netlink Framing Helpers ---
@@ -325,7 +445,7 @@ pub fn encode_ppe_reweight_batch(
         }
         push_nla(&mut attrs, AIROHA_PPE_ATTR_FLOW_ENTRY, &req.to_bytes());
     }
-    // Kernel `992-60` sends a `genlmsg_reply` payload; omit `NLM_F_ACK` to avoid
+    // Kernel `996-02 / 996-06 / 996-18` sends a `genlmsg_reply` payload; omit `NLM_F_ACK` to avoid
     // queuing a second trailing `NLMSG_ERROR` ACK that would desync subsequent calls.
     Ok(build_genl_msg(
         family_id,
@@ -367,6 +487,18 @@ pub fn encode_ppe_get_stats(family_id: u16, seq: u32) -> Vec<u8> {
         NLM_F_REQUEST,
         seq,
         AIROHA_PPE_CMD_GET_STATS,
+        AIROHA_PPE_GENL_VERSION,
+        &[],
+    )
+}
+
+#[allow(dead_code)]
+pub fn encode_ppe_get_health(family_id: u16, seq: u32) -> Vec<u8> {
+    build_genl_msg(
+        family_id,
+        NLM_F_REQUEST,
+        seq,
+        AIROHA_PPE_CMD_GET_HEALTH,
         AIROHA_PPE_GENL_VERSION,
         &[],
     )
@@ -421,15 +553,26 @@ pub fn parse_nl_error(buf: &[u8]) -> Result<Option<i32>, String> {
     Ok(None)
 }
 
+fn genl_attr_slice<'a>(buf: &'a [u8], ctx: &str) -> Result<&'a [u8], String> {
+    if buf.len() < 20 {
+        return Err(format!("short {ctx} reply: {} < 20", buf.len()));
+    }
+    let nl_len = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+    if nl_len < 20 || nl_len > buf.len() {
+        return Err(format!(
+            "invalid {ctx} nlmsg_len: {nl_len} (buf len {})",
+            buf.len()
+        ));
+    }
+    Ok(&buf[20..nl_len])
+}
+
 pub fn parse_ctrl_family_id(buf: &[u8]) -> Result<u16, String> {
     if let Some(err) = parse_nl_error(buf)? {
         return Err(format!("genl CTRL_CMD_GETFAMILY error {err}"));
     }
-    if buf.len() < 20 {
-        return Err("short genl ctrl reply".to_string());
-    }
-    let nl_len = (u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize).min(buf.len());
-    for (ty, payload) in iter_nlas(&buf[20..nl_len]) {
+    let attrs = genl_attr_slice(buf, "genl ctrl")?;
+    for (ty, payload) in iter_nlas(attrs) {
         if ty == CTRL_ATTR_FAMILY_ID && payload.len() >= 2 {
             return Ok(u16::from_ne_bytes([payload[0], payload[1]]));
         }
@@ -447,12 +590,9 @@ pub fn parse_ppe_applied_missed(buf: &[u8]) -> Result<PpeBatchResult, String> {
         }
         return Err(format!("airoha_ppe genl error {code}"));
     }
-    if buf.len() < 20 {
-        return Err("short airoha_ppe reply".to_string());
-    }
-    let nl_len = (u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize).min(buf.len());
+    let attrs = genl_attr_slice(buf, "airoha_ppe")?;
     let mut res = PpeBatchResult::default();
-    for (ty, payload) in iter_nlas(&buf[20..nl_len]) {
+    for (ty, payload) in iter_nlas(attrs) {
         if ty == AIROHA_PPE_ATTR_APPLIED && payload.len() >= 4 {
             res.applied = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
         } else if ty == AIROHA_PPE_ATTR_MISSED && payload.len() >= 4 {
@@ -469,16 +609,102 @@ pub fn parse_ppe_stats_reply(buf: &[u8]) -> Result<AirohaPpeReweightStats, Strin
     if let Some(code) = parse_nl_error(buf)? {
         return Err(format!("airoha_ppe get_stats error {code}"));
     }
-    if buf.len() < 20 {
-        return Err("short airoha_ppe stats reply".to_string());
-    }
-    let nl_len = (u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize).min(buf.len());
-    for (ty, payload) in iter_nlas(&buf[20..nl_len]) {
-        if ty == AIROHA_PPE_ATTR_STATS && payload.len() >= 48 {
+    let attrs = genl_attr_slice(buf, "airoha_ppe stats")?;
+    for (ty, payload) in iter_nlas(attrs) {
+        if ty == AIROHA_PPE_ATTR_STATS {
             return AirohaPpeReweightStats::from_bytes(payload);
         }
     }
     Err("AIROHA_PPE_ATTR_STATS missing in reply".to_string())
+}
+
+pub fn parse_ppe_health_reply(buf: &[u8]) -> Result<AirohaPpeHealthStats, String> {
+    if let Some(code) = parse_nl_error(buf)? {
+        return Err(format!("airoha_ppe get_health error {code}"));
+    }
+    let attrs = genl_attr_slice(buf, "airoha_ppe health")?;
+    for (ty, payload) in iter_nlas(attrs) {
+        if ty == AIROHA_PPE_ATTR_HEALTH {
+            return AirohaPpeHealthStats::from_bytes(payload);
+        }
+    }
+    Err("AIROHA_PPE_ATTR_HEALTH missing in reply".to_string())
+}
+
+/// Summary returned by [`reweight_batch_resilient`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PpeBatchResilientResult {
+    pub applied: u32,
+    pub missed: u32,
+    pub failed: u32,
+    pub fallback_singles: u32,
+    pub chunks: u32,
+}
+
+fn is_rate_limited_err(err: &str) -> bool {
+    err.contains("rate-limited/backoff")
+}
+
+/// Returns true for kernel per-request validation/policy rejections where a
+/// single bad entry in a batch may be isolated via single-entry fallback
+/// without tripping global socket/family backoff.
+fn is_batch_entry_err(err: &str) -> bool {
+    matches!(
+        parse_nl_err_code(err),
+        Some(-22) | Some(-7) | Some(-13) | Some(-34)
+    )
+}
+
+/// Submit reweight requests in chunks of `AIROHA_PPE_MAX_REWEIGHT_BATCH` (32).
+/// If a chunk returns `Err` (non-backoff) or lacks `matched_present` (legacy
+/// kernel), fall back to submitting each request in that chunk individually so
+/// a single bad entry never drops healthy flows in the same batch.
+#[allow(dead_code)]
+pub fn reweight_batch_resilient(
+    backend: &mut dyn PpeControlBackend,
+    reqs: &[AirohaPpeReweightReq],
+) -> Result<PpeBatchResilientResult, String> {
+    let mut out = PpeBatchResilientResult::default();
+    if reqs.is_empty() {
+        return Ok(out);
+    }
+    for chunk in reqs.chunks(AIROHA_PPE_MAX_REWEIGHT_BATCH) {
+        out.chunks = out.chunks.saturating_add(1);
+        match backend.reweight_batch(chunk) {
+            Ok(res) if res.matched_present => {
+                out.applied = out.applied.saturating_add(res.applied);
+                out.missed = out.missed.saturating_add(res.missed);
+            }
+            Err(ref e) if is_rate_limited_err(e) => {
+                return Err(e.clone());
+            }
+            Ok(res) if chunk.len() == 1 => {
+                out.applied = out.applied.saturating_add(res.applied);
+                out.missed = out.missed.saturating_add(res.missed);
+            }
+            Err(_) if chunk.len() == 1 => {
+                out.failed = out.failed.saturating_add(1);
+            }
+            Ok(_) | Err(_) => {
+                for single in chunk {
+                    out.fallback_singles = out.fallback_singles.saturating_add(1);
+                    match backend.reweight_batch(std::slice::from_ref(single)) {
+                        Ok(sr) => {
+                            out.applied = out.applied.saturating_add(sr.applied);
+                            out.missed = out.missed.saturating_add(sr.missed);
+                        }
+                        Err(ref e) if is_rate_limited_err(e) => {
+                            return Err(e.clone());
+                        }
+                        Err(_) => {
+                            out.failed = out.failed.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 // --- PPE Control Backend Trait + Linux Implementation ---
@@ -488,6 +714,9 @@ pub trait PpeControlBackend {
     fn reweight_batch(&mut self, reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String>;
     fn migrate_host(&mut self, req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String>;
     fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String>;
+    fn get_health(&mut self) -> Result<AirohaPpeHealthStats, String> {
+        Err("airoha_ppe get_health unsupported".to_string())
+    }
 }
 
 /// Simple token bucket + error backoff protecting PPE Generic Netlink calls.
@@ -550,6 +779,7 @@ impl TokenBucket {
 pub struct PpeGenlBackend {
     sock: Option<xr_sys::NetlinkSocket>,
     family_id: Option<u16>,
+    health_unsupported: bool,
     seq: u32,
     limiter: TokenBucket,
 }
@@ -559,6 +789,7 @@ impl PpeGenlBackend {
         Self {
             sock: None,
             family_id: None,
+            health_unsupported: false,
             seq: 1,
             limiter: TokenBucket::new(64, 32),
         }
@@ -585,6 +816,7 @@ impl PpeGenlBackend {
             .map_err(|e| format!("genl getfamily recv: {e}"))?;
         let id = parse_ctrl_family_id(&rsp[..n])?;
         self.family_id = Some(id);
+        self.health_unsupported = false;
         Ok(id)
     }
 
@@ -618,9 +850,31 @@ impl PpeGenlBackend {
         let code = parse_nl_err_code(err);
         if matches!(code, Some(-2) | Some(-95)) || err.contains("family") {
             self.family_id = None;
+            self.health_unsupported = false;
         }
         let err_now = xr_sys::monotonic_ns().unwrap_or(fallback_now);
         self.limiter.record_err(err_now);
+    }
+
+    /// Record an error from `reweight_batch`: per-entry validation/policy
+    /// rejections (`-EINVAL`/`-E2BIG`/`-EACCES`/`-ERANGE`) do NOT trigger
+    /// global backoff so `reweight_batch_resilient`'s single-entry fallback is
+    /// not starved by its own preceding batch rejection.
+    fn note_reweight_err(&mut self, err: &str, fallback_now: u64) {
+        if !is_batch_entry_err(err) {
+            self.note_err(err, fallback_now);
+        }
+    }
+
+    /// Record an error from optional `get_health()`: `-EOPNOTSUPP` (-95) and
+    /// `-EINVAL` (-22) mark `health_unsupported` locally without clearing
+    /// `family_id` or poisoning the global QoS write-path backoff.
+    fn note_health_err(&mut self, err: &str, fallback_now: u64) {
+        if matches!(parse_nl_err_code(err), Some(-95) | Some(-22)) {
+            self.health_unsupported = true;
+            return;
+        }
+        self.note_err(err, fallback_now);
     }
 }
 
@@ -673,7 +927,7 @@ impl PpeControlBackend for PpeGenlBackend {
                 Ok(res)
             }
             Err(e) => {
-                self.note_err(&e, now);
+                self.note_reweight_err(&e, now);
                 Err(e)
             }
         }
@@ -730,6 +984,35 @@ impl PpeControlBackend for PpeGenlBackend {
             }
         }
     }
+
+    fn get_health(&mut self) -> Result<AirohaPpeHealthStats, String> {
+        if self.health_unsupported {
+            return Err("airoha_ppe get_health unsupported".to_string());
+        }
+        let now = xr_sys::monotonic_ns().unwrap_or(0);
+        if !self.limiter.try_acquire(now, 1) {
+            return Err("ppe genl rate-limited/backoff".to_string());
+        }
+        let fam = match self.ensure_ready() {
+            Ok(f) => f,
+            Err(e) => {
+                self.note_err(&e, now);
+                return Err(e);
+            }
+        };
+        self.seq = self.seq.wrapping_add(1);
+        let msg = encode_ppe_get_health(fam, self.seq);
+        match self.roundtrip(&msg).and_then(|r| parse_ppe_health_reply(&r)) {
+            Ok(health) => {
+                self.limiter.record_ok();
+                Ok(health)
+            }
+            Err(e) => {
+                self.note_health_err(&e, now);
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Deterministic mock PPE backend for host tests and dry-run self-test.
@@ -739,6 +1022,7 @@ pub struct MockPpeBackend {
     pub reweights: Vec<AirohaPpeReweightReq>,
     pub migrations: Vec<AirohaPpeMigrateHostReq>,
     pub stats: AirohaPpeReweightStats,
+    pub health: AirohaPpeHealthStats,
 }
 
 impl PpeControlBackend for MockPpeBackend {
@@ -768,6 +1052,10 @@ impl PpeControlBackend for MockPpeBackend {
 
     fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String> {
         Ok(self.stats)
+    }
+
+    fn get_health(&mut self) -> Result<AirohaPpeHealthStats, String> {
+        Ok(self.health)
     }
 }
 
@@ -1223,5 +1511,320 @@ mod tests {
         // Immediately calling get_stats() while backed off must be rate-limited without touching socket.
         let err = backend.get_stats().unwrap_err();
         assert!(err.contains("rate-limited/backoff"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn health_stats_64b_abi_offsets_roundtrip_and_validation() {
+        assert_eq!(size_of::<AirohaPpeHealthStats>(), 64);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, sram_entries), 0);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, total_entries), 4);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, bnd_total), 8);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, bnd_ipv4), 12);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, bnd_ipv6), 16);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, bnd_l2), 20);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, sw_flows_total), 24);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, sw_l2_flows), 28);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, unb_pending), 32);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, sram_util_permille), 36);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, bind_rate), 40);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, age_tcp_sec), 42);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, age_udp_sec), 44);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, waterline_state), 46);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, flags), 47);
+        assert_eq!(std::mem::offset_of!(AirohaPpeHealthStats, reserved), 48);
+
+        let h = AirohaPpeHealthStats {
+            sram_entries: 16_384,
+            total_entries: 32_768,
+            bnd_total: 13_108,
+            bnd_ipv4: 8_000,
+            bnd_ipv6: 4_000,
+            bnd_l2: 1_108,
+            sw_flows_total: 14_000,
+            sw_l2_flows: 1_200,
+            unb_pending: 800,
+            sram_util_permille: 800,
+            bind_rate: 5,
+            age_tcp_sec: 60,
+            age_udp_sec: 60,
+            waterline_state: AIROHA_PPE_WATERLINE_WARN,
+            flags: AIROHA_PPE_HEALTH_F_DUAL_PPE,
+            reserved: [0; 4],
+        };
+        let bytes = h.to_bytes();
+        assert_eq!(AirohaPpeHealthStats::from_bytes(&bytes).unwrap(), h);
+        assert!(h.is_dual_ppe_16k());
+
+        let mut single = h;
+        single.sram_entries = 8_192;
+        assert!(!single.is_dual_ppe_16k());
+
+        // Short slice and oversized (65B) slice rejected.
+        assert!(AirohaPpeHealthStats::from_bytes(&bytes[..63]).is_err());
+        let mut over = bytes.to_vec();
+        over.push(0);
+        assert!(AirohaPpeHealthStats::from_bytes(&over).is_err());
+
+        // sram_util_permille > 1000 rejected.
+        let mut bad_util = bytes;
+        bad_util[36..40].copy_from_slice(&1001u32.to_ne_bytes());
+        assert!(AirohaPpeHealthStats::from_bytes(&bad_util).is_err());
+
+        // Unknown waterline_state > 2 rejected.
+        let mut bad = bytes;
+        bad[46] = 3;
+        assert!(AirohaPpeHealthStats::from_bytes(&bad).is_err());
+
+        // Encode & decode GET_HEALTH Genl frame.
+        let req = encode_ppe_get_health(33, 9);
+        assert_eq!(u16::from_ne_bytes([req[4], req[5]]), 33);
+        assert_eq!(req[16], AIROHA_PPE_CMD_GET_HEALTH);
+
+        let mut attrs = Vec::new();
+        push_nla(&mut attrs, AIROHA_PPE_ATTR_HEALTH, &bytes);
+        let reply = build_genl_msg(33, 0, 9, AIROHA_PPE_CMD_GET_HEALTH, 1, &attrs);
+        assert_eq!(parse_ppe_health_reply(&reply).unwrap(), h);
+
+        // Truncated (63B) / oversized (65B) ATTR_HEALTH returns length error, not "missing".
+        let mut short_attrs = Vec::new();
+        push_nla(&mut short_attrs, AIROHA_PPE_ATTR_HEALTH, &bytes[..63]);
+        let short_reply = build_genl_msg(33, 0, 9, AIROHA_PPE_CMD_GET_HEALTH, 1, &short_attrs);
+        assert!(parse_ppe_health_reply(&short_reply).unwrap_err().contains("len: 63 != 64"));
+
+        let mut over_attrs = Vec::new();
+        push_nla(&mut over_attrs, AIROHA_PPE_ATTR_HEALTH, &over);
+        let over_reply = build_genl_msg(33, 0, 9, AIROHA_PPE_CMD_GET_HEALTH, 1, &over_attrs);
+        assert!(parse_ppe_health_reply(&over_reply).unwrap_err().contains("len: 65 != 64"));
+
+        // Malformed nlmsg_len < 20 must error cleanly instead of panicking in all 4 parsers.
+        let mut bad_nllen = reply.clone();
+        bad_nllen[0..4].copy_from_slice(&12u32.to_ne_bytes());
+        assert!(parse_ctrl_family_id(&bad_nllen).is_err());
+        assert!(parse_ppe_applied_missed(&bad_nllen).is_err());
+        assert!(parse_ppe_stats_reply(&bad_nllen).is_err());
+        assert!(parse_ppe_health_reply(&bad_nllen).is_err());
+
+        let missing = build_genl_msg(33, 0, 9, AIROHA_PPE_CMD_GET_HEALTH, 1, &[]);
+        assert!(parse_ppe_health_reply(&missing).is_err());
+        assert!(parse_ppe_health_reply(&build_nlmsg_error_pkt(-19)).unwrap_err().contains("-19"));
+    }
+
+    #[test]
+    fn health_waterline_boundaries_and_overflow_safety() {
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(0, 0), (0, AIROHA_PPE_WATERLINE_OK));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(100, 0), (0, AIROHA_PPE_WATERLINE_OK));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(0, 1000), (0, AIROHA_PPE_WATERLINE_OK));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(799, 1000), (799, AIROHA_PPE_WATERLINE_OK));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(800, 1000), (800, AIROHA_PPE_WATERLINE_WARN));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(899, 1000), (899, AIROHA_PPE_WATERLINE_WARN));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(900, 1000), (900, AIROHA_PPE_WATERLINE_CRIT));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(1000, 1000), (1000, AIROHA_PPE_WATERLINE_CRIT));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(5000, 1000), (1000, AIROHA_PPE_WATERLINE_CRIT));
+        assert_eq!(AirohaPpeHealthStats::compute_waterline(u32::MAX, 16_384), (1000, AIROHA_PPE_WATERLINE_CRIT));
+    }
+
+    #[test]
+    fn ppe_control_backend_default_get_health_and_genl_backoff() {
+        struct LegacyBackend;
+        impl PpeControlBackend for LegacyBackend {
+            fn reweight_batch(&mut self, _reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String> {
+                Ok(PpeBatchResult::default())
+            }
+            fn migrate_host(&mut self, _req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String> {
+                Ok(PpeBatchResult::default())
+            }
+            fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String> {
+                Ok(AirohaPpeReweightStats::default())
+            }
+        }
+        let mut legacy = LegacyBackend;
+        assert!(legacy.get_health().unwrap_err().contains("unsupported"));
+
+        // M3: Old kernel returning -EOPNOTSUPP or -EINVAL to optional get_health()
+        // marks health_unsupported locally WITHOUT clearing family_id or triggering
+        // global QoS write-path backoff.
+        let mut backend = PpeGenlBackend::new();
+        backend.family_id = Some(55);
+        let eopnotsupp = parse_ppe_health_reply(&build_nlmsg_error_pkt(-95)).unwrap_err();
+        backend.note_health_err(&eopnotsupp, 1_000_000_000);
+        assert_eq!(backend.family_id, Some(55));
+        assert!(backend.health_unsupported);
+        assert!(backend.limiter.try_acquire(1_000_000_000, 1));
+        assert!(backend.get_health().unwrap_err().contains("unsupported"));
+
+        // Real -ENOENT (family vanished) on get_health() still clears family_id & backs off.
+        backend.health_unsupported = false;
+        let enoent = parse_ppe_health_reply(&build_nlmsg_error_pkt(-2)).unwrap_err();
+        backend.note_health_err(&enoent, 1_000_000_000);
+        assert_eq!(backend.family_id, None);
+        assert!(!backend.limiter.try_acquire(1_000_000_000, 1));
+
+        // M1: Per-entry batch rejections (-EINVAL/-EACCES) must NOT trigger global
+        // backoff that starves reweight_batch_resilient's single-entry fallback.
+        let mut rw_backend = PpeGenlBackend::new();
+        rw_backend.family_id = Some(55);
+        let einval = parse_ppe_applied_missed(&build_nlmsg_error_pkt(-22)).unwrap_err();
+        rw_backend.note_reweight_err(&einval, 1_000_000_000);
+        assert_eq!(rw_backend.family_id, Some(55));
+        assert!(rw_backend.limiter.try_acquire(1_000_000_000, 1));
+
+        // True transport/family error (-ENOENT) still backs off.
+        rw_backend.note_reweight_err(&enoent, 1_000_000_000);
+        assert_eq!(rw_backend.family_id, None);
+        assert!(!rw_backend.limiter.try_acquire(1_000_000_000, 1));
+    }
+
+    #[test]
+    fn reweight_batch_resilient_chunks_and_falls_back_to_singles() {
+        // 1. Empty slice returns cleanly without calling backend.
+        let mut mock = MockPpeBackend::default();
+        let empty = reweight_batch_resilient(&mut mock, &[]).unwrap();
+        assert_eq!(empty, PpeBatchResilientResult::default());
+        assert!(mock.reweights.is_empty());
+
+        // 2. 70 entries split cleanly into 3 chunks (32, 32, 6).
+        let reqs: Vec<_> = (0..70u8)
+            .map(|i| AirohaPpeReweightReq {
+                family: AF_INET,
+                proto: 6,
+                qid: i % 8,
+                ..Default::default()
+            })
+            .collect();
+        let res = reweight_batch_resilient(&mut mock, &reqs).unwrap();
+        assert_eq!(
+            res,
+            PpeBatchResilientResult {
+                applied: 70,
+                missed: 0,
+                failed: 0,
+                fallback_singles: 0,
+                chunks: 3,
+            }
+        );
+        assert_eq!(mock.reweights.len(), 70);
+
+        // 3. Batch error falls back to singles and isolates bad entry (qid == 7).
+        struct FaultyBatchBackend {
+            calls: Vec<usize>,
+        }
+        impl PpeControlBackend for FaultyBatchBackend {
+            fn reweight_batch(&mut self, reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String> {
+                self.calls.push(reqs.len());
+                if reqs.iter().any(|r| r.qid == 7) {
+                    return Err("bad qid".to_string());
+                }
+                Ok(PpeBatchResult {
+                    applied: reqs.len() as u32,
+                    missed: 0,
+                    matched_mask: 0,
+                    matched_present: true,
+                })
+            }
+            fn migrate_host(&mut self, _req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String> {
+                Ok(PpeBatchResult::default())
+            }
+            fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String> {
+                Ok(AirohaPpeReweightStats::default())
+            }
+        }
+        let mut faulty = FaultyBatchBackend { calls: Vec::new() };
+        let mixed = [
+            AirohaPpeReweightReq { family: AF_INET, proto: 6, qid: 1, ..Default::default() },
+            AirohaPpeReweightReq { family: AF_INET, proto: 6, qid: 7, ..Default::default() },
+            AirohaPpeReweightReq { family: AF_INET, proto: 6, qid: 2, ..Default::default() },
+        ];
+        let fres = reweight_batch_resilient(&mut faulty, &mixed).unwrap();
+        assert_eq!(
+            fres,
+            PpeBatchResilientResult {
+                applied: 2,
+                missed: 0,
+                failed: 1,
+                fallback_singles: 3,
+                chunks: 1,
+            }
+        );
+        assert_eq!(faulty.calls, vec![3, 1, 1, 1]);
+
+        // 4. Legacy kernel (matched_present == false) falls back to singles.
+        struct LegacyMatchedBackend {
+            calls: Vec<usize>,
+        }
+        impl PpeControlBackend for LegacyMatchedBackend {
+            fn reweight_batch(&mut self, reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String> {
+                self.calls.push(reqs.len());
+                Ok(PpeBatchResult {
+                    applied: reqs.len() as u32,
+                    missed: 0,
+                    matched_mask: 0,
+                    matched_present: false,
+                })
+            }
+            fn migrate_host(&mut self, _req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String> {
+                Ok(PpeBatchResult::default())
+            }
+            fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String> {
+                Ok(AirohaPpeReweightStats::default())
+            }
+        }
+        let mut old = LegacyMatchedBackend { calls: Vec::new() };
+        let lres = reweight_batch_resilient(&mut old, &mixed[..2]).unwrap();
+        assert_eq!(
+            lres,
+            PpeBatchResilientResult {
+                applied: 2,
+                missed: 0,
+                failed: 0,
+                fallback_singles: 2,
+                chunks: 1,
+            }
+        );
+        assert_eq!(old.calls, vec![2, 1, 1]);
+
+        // 5. Boundary sizes: 1 (single failing entry must NOT be retried), 32, and 33.
+        let mut single_fail = FaultyBatchBackend { calls: Vec::new() };
+        let one_bad = [AirohaPpeReweightReq { family: AF_INET, proto: 6, qid: 7, ..Default::default() }];
+        let sres = reweight_batch_resilient(&mut single_fail, &one_bad).unwrap();
+        assert_eq!(
+            sres,
+            PpeBatchResilientResult {
+                applied: 0,
+                missed: 0,
+                failed: 1,
+                fallback_singles: 0,
+                chunks: 1,
+            }
+        );
+        assert_eq!(single_fail.calls, vec![1]);
+
+        let mut boundary_mock = MockPpeBackend::default();
+        let b32 = reweight_batch_resilient(&mut boundary_mock, &reqs[..32]).unwrap();
+        assert_eq!(b32.chunks, 1);
+        assert_eq!(b32.applied, 32);
+        let b33 = reweight_batch_resilient(&mut boundary_mock, &reqs[..33]).unwrap();
+        assert_eq!(b33.chunks, 2);
+        assert_eq!(b33.applied, 33);
+
+        // 6. Real rate-limit/backoff stops fan-out immediately without spamming singles.
+        struct BackoffBackend {
+            calls: usize,
+        }
+        impl PpeControlBackend for BackoffBackend {
+            fn reweight_batch(&mut self, _reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String> {
+                self.calls += 1;
+                Err("ppe genl rate-limited/backoff".to_string())
+            }
+            fn migrate_host(&mut self, _req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String> {
+                Ok(PpeBatchResult::default())
+            }
+            fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String> {
+                Ok(AirohaPpeReweightStats::default())
+            }
+        }
+        let mut bo = BackoffBackend { calls: 0 };
+        let bo_err = reweight_batch_resilient(&mut bo, &mixed);
+        assert!(bo_err.unwrap_err().contains("rate-limited/backoff"));
+        assert_eq!(bo.calls, 1);
     }
 }

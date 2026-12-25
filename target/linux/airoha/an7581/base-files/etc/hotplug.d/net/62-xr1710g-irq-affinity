@@ -1,0 +1,21 @@
+#!/bin/sh
+# Re-apply the AN7581 GICv3 IRQ affinity matrix on network/wireless hotplug
+# events (add/move). Delegates to `qdma-irq-affinity reapply` which performs a
+# non-blocking flock so concurrent events coalesce without deadlocking.
+
+case "$ACTION" in
+add|move) ;;
+*) exit 0 ;;
+esac
+
+DEV="${DEVICENAME:-$INTERFACE}"
+case "$DEV" in
+eth*|wan*|lan*|phy*|wlan*) ;;
+*) exit 0 ;;
+esac
+
+INIT_SCRIPT="${XR_IRQ_INIT:-/etc/init.d/qdma-irq-affinity}"
+[ -x "$INIT_SCRIPT" ] || exit 0
+
+"$INIT_SCRIPT" reapply
+exit 0

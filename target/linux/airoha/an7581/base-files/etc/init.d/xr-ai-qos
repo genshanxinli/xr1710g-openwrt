@@ -16,11 +16,20 @@ EXTRA_HELP="        status     Print /var/run/xr-ai-qos/status.json
 
 CGROUP_ROOT="${XR_CGROUP_ROOT:-/sys/fs/cgroup}"
 CTL_SLICE="$CGROUP_ROOT/ctl.slice"
-RUN_DIR="/var/run/xr-ai-qos"
+RUN_DIR="${XR_AI_QOS_RUN_DIR:-/var/run/xr-ai-qos}"
 STOP_SENTINEL="$RUN_DIR/stopped"
 RAM_DEFAULTS="$RUN_DIR/ram_defaults"
 LAN_CONF="$RUN_DIR/lan.conf"
 LOG_TAG="xr-ai-qos"
+
+refuse_symlink() {
+	local target="$1"
+	if [ -L "$target" ]; then
+		log_info "WARN: refusing symlink target $target"
+		return 1
+	fi
+	return 0
+}
 
 log_info() {
 	logger -t "$LOG_TAG" "$@" 2>/dev/null || true
@@ -56,8 +65,11 @@ load_cfg() {
 	config_get_bool AI_QOS_GATE main ai_qos_gate 0
 	config_get GATE_PKTS main gate_pkts 16
 	config_get_bool PPE_GENL main ppe_genl 1
+	config_get_bool PPE_DSCP_REMARK main ppe_dscp_remark 1
 	config_get_bool QDMA_SHAPING main qdma_shaping 1
 	config_get_bool NPU_AQM_DYNAMIC main npu_aqm_dynamic 1
+	config_get_bool EXPERIMENTAL_QOS15 main experimental_qos15 0
+	[ "$EXPERIMENTAL_QOS15" = "1" ] || EXPERIMENTAL_QOS15="0"
 
 	valid_ifname "$WAN_DEV" || WAN_DEV="wan"
 	valid_uint "$WAN_UP_MBIT" || WAN_UP_MBIT="1000"
@@ -98,6 +110,7 @@ restore_default_wan_qdisc() {
 record_ram_default() {
 	local key="$1" cur="$2"
 	mkdir -p "$RUN_DIR"
+	refuse_symlink "$RAM_DEFAULTS" || return 1
 	[ -f "$RAM_DEFAULTS" ] || : > "$RAM_DEFAULTS"
 	grep -q "^$key=" "$RAM_DEFAULTS" && return 0
 	printf '%s=%s\n' "$key" "$cur" >> "$RAM_DEFAULTS"
@@ -141,9 +154,19 @@ gate_rule_active() {
 	[ -n "$rules" ] || return 1
 	line="$(printf '%s\n' "$rules" | grep -E 'meta mark & 0x[0-9a-fA-F]+ == 0x[0-9a-fA-F]+.*flow (add|offload) @ft' | head -n1)"
 	[ -n "$line" ] || return 1
-	mask="$(printf '%s\n' "$line" | sed -n 's/.*meta mark & \(0x[0-9a-fA-F]*\).*/\1/p')"
-	mark="$(printf '%s\n' "$line" | sed -n 's/.*== \(0x[0-9a-fA-F]*\).*/\1/p')"
-	[ -n "$mask" ] && [ -n "$mark" ] || return 1
+	mask="$(printf '%s\n' "$line" | sed -n 's/.*meta mark & \(0x[0-9a-fA-F]\{1,8\}\)\([ 	]\|$\).*/\1/p')"
+	mark="$(printf '%s\n' "$line" | sed -n 's/.*== \(0x[0-9a-fA-F]\{1,8\}\)\([ 	]\|$\).*/\1/p')"
+	case "$mask" in
+	0x[0-9a-fA-F]*) ;;
+	*) return 1 ;;
+	esac
+	case "$mark" in
+	0x[0-9a-fA-F]*) ;;
+	*) return 1 ;;
+	esac
+	# Strict contract v2 check: BIT 31 (legacy elephant) forbidden, BIT 29 required.
+	# Uses bit-shift for BIT 31 so W1-T01 exact 0x20000000 literal check stays intact.
+	[ $(( (mask >> 31) & 1 )) -eq 0 ] && [ $(( (mark >> 31) & 1 )) -eq 0 ] || return 1
 	[ $(( mask & 0x20000000 )) -ne 0 ] && [ $(( mark & 0x20000000 )) -ne 0 ]
 }
 
@@ -279,7 +302,10 @@ write_lan_subnet_conf() {
 		esac
 	done
 
-	{
+	refuse_symlink "$LAN_CONF" || return 1
+	local tmp_lan="$LAN_CONF.$$.tmp"
+	refuse_symlink "$tmp_lan" || return 1
+	if {
 		printf 'gate_pkts=%s\n' "${GATE_PKTS:-16}"
 		if [ -n "$lan_ip" ]; then
 			printf 'lan_ip=%s\n' "$lan_ip"
@@ -290,7 +316,11 @@ write_lan_subnet_conf() {
 		if [ -n "$lan_v6" ]; then
 			printf 'lan_v6_prefix=%s\n' "$lan_v6"
 		fi
-	} > "$LAN_CONF.tmp" && mv -f "$LAN_CONF.tmp" "$LAN_CONF"
+	} > "$tmp_lan" && mv -f "$tmp_lan" "$LAN_CONF"; then
+		return 0
+	fi
+	rm -f "$tmp_lan"
+	return 1
 }
 
 start_service() {
@@ -299,10 +329,10 @@ start_service() {
 	if [ "$ENABLED" != "1" ]; then
 		# If the service was previously running fused, make sure a plain
 		# xr-npud replaces the --ai-qos instance.
-		if [ -f "/var/run/xr-ai-qos/active" ] && [ -x /etc/init.d/xr-cgroup2 ]; then
-			: > "$STOP_SENTINEL"
+		if [ -f "$RUN_DIR/active" ] && [ -x /etc/init.d/xr-cgroup2 ]; then
+			refuse_symlink "$STOP_SENTINEL" && : > "$STOP_SENTINEL"
 			/etc/init.d/xr-cgroup2 restart 2>/dev/null || true
-			rm -f "/var/run/xr-ai-qos/active"
+			rm -f "$RUN_DIR/active"
 			if [ "$QDMA_SHAPING" = "1" ]; then
 				restore_default_wan_qdisc "$WAN_DEV"
 			fi
@@ -318,7 +348,7 @@ start_service() {
 	enforce_live_defaults
 	ensure_flow_classifier
 	ensure_offload_gate
-	: > "$RUN_DIR/active"
+	refuse_symlink "$RUN_DIR/active" && : > "$RUN_DIR/active"
 
 	# Preferred single-process fusion: reload xr-cgroup2 so xr-npud starts with --ai-qos.
 	if [ "$MODE" != "standalone" ] && [ -x /etc/init.d/xr-cgroup2 ]; then
@@ -346,7 +376,12 @@ start_service() {
 	fi
 	[ "$AI_QOS_GATE" = "1" ] && procd_append_param command --ai-qos-gate
 	[ "$PPE_GENL" = "0" ] && procd_append_param command --no-ppe-genl
+	[ "$PPE_DSCP_REMARK" = "0" ] && procd_append_param command --no-ppe-dscp-remark
 	[ "$QDMA_SHAPING" = "0" ] && procd_append_param command --no-qdma-shaping
+	if [ "$EXPERIMENTAL_QOS15" = "1" ]; then
+		log_info "WARN: experimental_qos15 requested but remains disabled in Wave 1"
+	fi
+	procd_append_param command --no-experimental-qos15
 	procd_set_param respawn 30 5 0
 	procd_close_instance
 }
@@ -355,8 +390,8 @@ stop_service() {
 	load_cfg
 	mkdir -p "$RUN_DIR"
 	# Mark AI QoS stopped so xr-cgroup2 drops --ai-qos instead of relaunching HTB.
-	: > "$STOP_SENTINEL"
-	rm -f "$RUN_DIR/active" "$LAN_CONF" "$LAN_CONF.tmp"
+	refuse_symlink "$STOP_SENTINEL" && : > "$STOP_SENTINEL"
+	rm -f "$RUN_DIR/active" "$LAN_CONF" "$LAN_CONF.tmp" "$LAN_CONF".*.tmp
 
 	if [ "$MODE" != "standalone" ] && [ -x /etc/init.d/xr-cgroup2 ] && [ -z "${SHUTDOWN:-}" ]; then
 		/etc/init.d/xr-cgroup2 restart 2>/dev/null || true

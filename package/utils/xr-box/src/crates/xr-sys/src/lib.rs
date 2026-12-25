@@ -28,6 +28,20 @@ const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const ENOENT: i32 = 2;
 
+#[cfg(target_arch = "aarch64")]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+const LOCK_UN: i32 = 8;
+
+const EPOLL_CLOEXEC: i32 = 0o2000000;
+const EPOLL_CTL_ADD: i32 = 1;
+const EPOLLPRI: u32 = 0x002;
+const EPOLLERR: u32 = 0x008;
+
 const BPF_MAP_LOOKUP_ELEM: u32 = 1;
 const BPF_MAP_UPDATE_ELEM: u32 = 2;
 const BPF_MAP_DELETE_ELEM: u32 = 3;
@@ -55,8 +69,20 @@ struct TimeSpec { tv_sec: i64, tv_nsec: i64 }
 struct BpfAttrObj { pathname: u64, bpf_fd: u32, file_flags: u32 }
 #[repr(C)]
 struct BpfAttrMapElem { map_fd: u32, pad: u32, key: u64, value_or_next: u64, flags: u64 }
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent { events: u32, data: u64 }
+#[cfg(not(target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EpollEvent { events: u32, data: u64 }
 
 extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+    fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
     fn ioctl(fd: i32, request: usize, ...) -> i32;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn bind(fd: i32, addr: *const SockAddrNl, addrlen: u32) -> i32;
@@ -242,6 +268,107 @@ pub fn bpf_map_get_next_key(map: &BpfMapFd, key: Option<&[u8]>, next_key: &mut [
     }
 }
 
+/// RAII wrapper around an exclusive non-blocking `flock(2)` file lock.
+///
+/// Opens the lock file with `O_NOFOLLOW` (via `std::fs::OpenOptions`, which sets
+/// `O_CLOEXEC` on Linux) to prevent symlink following and descriptor leaks.
+pub struct FileLock {
+    file: std::fs::File,
+}
+
+impl FileLock {
+    pub fn try_lock_exclusive(path: &str) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        if path.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty lock path"));
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)?;
+        let lock = Self { file };
+        // SAFETY: `lock.file` owns a valid file descriptor for the duration of `flock`.
+        let rc = unsafe { flock(lock.file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(lock)
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `self.file` is exclusively owned; `File`'s drop closes the fd after `flock`.
+        unsafe {
+            let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+/// RAII wrapper around Linux `epoll(EPOLLPRI | EPOLLERR)` for cgroup v2 `memory.events`.
+pub struct MemoryEventsWatcher {
+    epfd: RawFd,
+    /// Kept alive so the watched `memory.events` fd stays registered for the watcher's lifetime.
+    _evfile: std::fs::File,
+}
+
+impl MemoryEventsWatcher {
+    pub fn open(path: &str) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        if path.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty memory.events path"));
+        }
+        let evfile = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)?;
+        // SAFETY: Fixed flag `EPOLL_CLOEXEC`.
+        let epfd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+        if epfd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let evfd = evfile.as_raw_fd();
+        let watcher = Self { epfd, _evfile: evfile };
+        let mut ev = EpollEvent { events: EPOLLPRI | EPOLLERR, data: evfd as u64 };
+        // SAFETY: `watcher.epfd` and `evfd` are valid descriptors; `ev` is valid.
+        let rc = unsafe { epoll_ctl(watcher.epfd, EPOLL_CTL_ADD, evfd, &mut ev) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(watcher)
+    }
+
+    /// Block up to `timeout_ms` waiting for `EPOLLPRI` or `EPOLLERR`.
+    /// Returns `Ok(true)` if an event fired, `Ok(false)` on timeout.
+    pub fn wait_event(&self, timeout_ms: i32) -> io::Result<bool> {
+        let mut ev = EpollEvent { events: 0, data: 0 };
+        retry_eintr(|| {
+            // SAFETY: `self.epfd` is valid and `ev` points to writable memory for 1 event.
+            let n = unsafe { epoll_wait(self.epfd, &mut ev, 1, timeout_ms) };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n > 0)
+            }
+        })
+    }
+}
+
+impl Drop for MemoryEventsWatcher {
+    fn drop(&mut self) {
+        // SAFETY: `self.epfd` is exclusively owned by this `MemoryEventsWatcher`; `evfile` closes automatically.
+        unsafe {
+            let _ = close(self.epfd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,9 +378,47 @@ mod tests {
         assert_eq!(size_of::<SockAddrNl>(), 12);
         assert_eq!(size_of::<BpfAttrObj>(), 16);
         assert_eq!(size_of::<BpfAttrMapElem>(), 32);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(size_of::<EpollEvent>(), 12);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(size_of::<EpollEvent>(), 16);
         assert!(monotonic_ns().unwrap() > 0);
         assert!(!term_requested());
         assert!(bpf_obj_get("").is_err());
         assert!(bpf_obj_get("/bad\0path").is_err());
+    }
+
+    #[test]
+    fn file_lock_exclusive_conflict_and_release() {
+        let path = std::env::temp_dir().join(format!("xr-sys-flock-{}.lock", std::process::id()));
+        let s = path.to_str().unwrap();
+        let _ = std::fs::remove_file(&path);
+        {
+            let _l1 = FileLock::try_lock_exclusive(s).expect("first lock succeeds");
+            let err = FileLock::try_lock_exclusive(s).err().expect("second lock must fail");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        }
+        let _l2 = FileLock::try_lock_exclusive(s).expect("lock succeeds after drop");
+        drop(_l2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn file_lock_rejects_symlink() {
+        let base = std::env::temp_dir().join(format!("xr-sys-flock-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("target.lock");
+        let link = base.join("link.lock");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(FileLock::try_lock_exclusive(link.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_events_watcher_rejects_empty_and_missing() {
+        assert!(MemoryEventsWatcher::open("").is_err());
+        assert!(MemoryEventsWatcher::open("/nonexistent/xr-sys-memory.events").is_err());
     }
 }

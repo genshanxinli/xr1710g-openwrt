@@ -168,6 +168,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut once = false;
     let mut desired_mib13 = MIB13_MAGIC_VAL | 0x0001_0019; // epoch=1, EN|STA_ECN|CLASSIC_ECN
     let mut blackbox_dir: Option<String> = None;
+    let mut mib13_lock_opt: Option<String> = std::env::var("XR_MIB13_LOCK").ok();
     let mut simulate_unhealthy = false;
     let mut mcast_group_id: u32 = 1;
 
@@ -238,6 +239,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         .clone(),
                 );
             }
+            "--mib13-lock" => {
+                i += 1;
+                mib13_lock_opt = Some(
+                    args.get(i)
+                        .ok_or("--mib13-lock requires path")?
+                        .clone(),
+                );
+            }
             "-h" | "--help" => {
                 println!(
                     "Usage: xr-box npud [--mock-transport] [--once] [--mib13 HEX] [--mcast-group-id N] [--blackbox-dir DIR] [--simulate-unhealthy] [--ai-qos [--ai-qos-dry-run] [--ai-qos-gate] [--wan-dev IF] [--wan-up-mbit N] [--wan-down-mbit N]]"
@@ -248,6 +257,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+
+    // Hold the MIB13 single-writer lock for the daemon lifetime on real devices
+    // or whenever an explicit lock path is provided (supports offline conflict tests).
+    let lock_target = match (&mib13_lock_opt, use_mock) {
+        (Some(p), _) => Some(p.as_str()),
+        (None, false) => Some(crate::ctl::DEFAULT_MIB13_LOCK_PATH),
+        (None, true) => None,
+    };
+    let _mib13_lock = if let Some(path) = lock_target {
+        let busy_msg = format!("EBUSY: MIB13 single-writer lock {path} is already held");
+        Some(crate::ctl::acquire_mib13_writer_lock(path, &busy_msg)?)
+    } else {
+        None
+    };
 
     let mut desired_mibs = BTreeMap::new();
     desired_mibs.insert(13, desired_mib13);
@@ -393,5 +416,23 @@ mod tests {
         let txt = fs::read_to_string(&status).unwrap();
         assert!(txt.contains("\"mib13\""));
         let _ = fs::remove_file(&status);
+    }
+
+    #[test]
+    fn npud_mib13_lock_conflict_returns_ebusy() {
+        let lock_path = std::env::temp_dir().join(format!("xr-npud-busy-{}.lock", std::process::id()));
+        let lock_str = lock_path.to_str().unwrap();
+        let _ = fs::remove_file(&lock_path);
+        let _held = xr_sys::FileLock::try_lock_exclusive(lock_str).unwrap();
+        let err = run(&[
+            "--mock-transport".into(),
+            "--once".into(),
+            "--mib13-lock".into(),
+            lock_str.into(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("EBUSY"), "got: {err}");
+        drop(_held);
+        let _ = fs::remove_file(&lock_path);
     }
 }

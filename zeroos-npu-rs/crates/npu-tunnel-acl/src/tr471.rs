@@ -37,6 +37,13 @@ pub const fn tr471_patch_word(off: u32, val: u16) -> u32 {
     0xC000_0000 | ((off & 0x3FFF) << 16) | (val.swap_bytes() as u32)
 }
 
+/// Default TR-471 template DMA address inside `DP_Arena` slot `S2` (`0x840C_0000..0x840D_FFFF`).
+pub const TR471_DEFAULT_TMPL_ADDR: u32 = 0x840C_0000;
+/// `DP_Arena` forbidden tail covering experimental `S4` (`0x0410_0000..0x0411_FFFF`)
+/// and permanent `0 B` guardband `S5` (`0x0412_0000..0x0413_FFFF`).
+pub const TR471_DP_ARENA_FORBIDDEN_OFF_START: u32 = 0x0410_0000;
+pub const TR471_DP_ARENA_FORBIDDEN_OFF_END: u32 = 0x0414_0000;
+
 /// NPU private DRAM low slice (firmware + 8x16 KiB stacks): offset `[0x0400_0000, 0x0404_0000)`.
 pub const TR471_NPU_PRIV_DRAM_LO_START: u32 = 0x0400_0000;
 pub const TR471_NPU_PRIV_DRAM_LO_END: u32 = 0x0404_0000;
@@ -45,33 +52,34 @@ pub const TR471_NPU_PRIV_DRAM_HI_START: u32 = crate::fasttab::FT_CMD_WIN_BASE & 
 pub const TR471_NPU_PRIV_DRAM_HI_END: u32 = 0x0420_0000;
 
 /// Validates TR-471 template DMA address and length:
-/// - 4-byte aligned, non-zero, within DRAM cached (`0x8000_0000..0xC000_0000`) or
-///   uncached (`0x4000_0000..0x8000_0000`) aperture without crossing the `0x8000_0000` boundary.
-/// - Rejects overlap with NPU private DRAM slices:
+/// - 4-byte aligned, non-zero, within hardware 29-bit DMA DRAM cached (`0x8000_0000..0xA000_0000`)
+///   or uncached (`0x4000_0000..0x6000_0000`) aperture matching `build_tx_frame()` (`& 0x1FFF_FFFF`).
+/// - Rejects overlap with NPU private DRAM slices and `DP_Arena` `S4/S5`:
 ///   - Firmware + 8x16 KiB stacks (`off 0x0400_0000..0x0404_0000`)
+///   - `DP_Arena` experimental `S4` + permanent guardband `S5` (`off 0x0410_0000..0x0414_0000`)
 ///   - `FT_CMD_WIN` + AOT slots + control pages + `.dram_bss` (`off 0x0414_0000..0x0420_0000`).
 #[inline]
 pub const fn tr471_tmpl_addr_ok(addr: u32, len: u32) -> bool {
     if addr == 0 || (addr & 3) != 0 || len == 0 {
         return false;
     }
-    if addr < 0x4000_0000 || addr >= 0xC000_0000 {
-        return false;
-    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    if addr < 0x8000_0000 {
-        if end > 0x8000_0000 {
-            return false;
-        }
-    } else if end > 0xC000_0000 {
+    let in_uncached = addr >= 0x4000_0000 && end <= 0x6000_0000;
+    let in_cached = addr >= 0x8000_0000 && end <= 0xA000_0000;
+    if !in_uncached && !in_cached {
         return false;
     }
-    let off = addr & 0x3FFF_FFFF;
+    // Match `build_tx_frame()` hardware Bridge egress DMA mask (`0x1FFF_FFFF`).
+    let off = addr & 0x1FFF_FFFF;
     let off_end = off + len;
     // Reject NPU private firmware/stacks [0x0400_0000, 0x0404_0000)
     if off < TR471_NPU_PRIV_DRAM_LO_END && off_end > TR471_NPU_PRIV_DRAM_LO_START {
+        return false;
+    }
+    // Reject DP_Arena S4 (SW_EXPERIMENTAL) + S5 (0 B guardband) [0x0410_0000, 0x0414_0000)
+    if off < TR471_DP_ARENA_FORBIDDEN_OFF_END && off_end > TR471_DP_ARENA_FORBIDDEN_OFF_START {
         return false;
     }
     // Reject NPU private FT_CMD_WIN/AOT/control/BSS [0x0414_0000, 0x0420_0000)
@@ -179,7 +187,7 @@ impl Tr471Config {
         burst: 4,
         test_id: 1,
         channel: 0,
-        tmpl_addr: 0x8410_0000,
+        tmpl_addr: TR471_DEFAULT_TMPL_ADDR,
         tmpl_len: 256,
         seq_off: 20,
         patch_cnt: 0,
@@ -952,20 +960,35 @@ mod tests {
 
     #[test]
     fn tr471_tmpl_addr_ok_excludes_ft_cmd_win_and_npu_private_dram() {
-        // Valid DRAM outside NPU private slices (DP_Arena 0x8410_0000, host DRAM 0x8420_0000 / 0x4500_0000).
-        assert!(tr471_tmpl_addr_ok(0x8410_0000, 256));
+        // Valid DRAM outside forbidden slices (DP_Arena S2 0x840C_0000, host DRAM 0x8420_0000 / 0x4500_0000).
+        assert!(tr471_tmpl_addr_ok(TR471_DEFAULT_TMPL_ADDR, 256));
+        assert!(tr471_tmpl_addr_ok(0x840F_FF00, 256)); // ends exactly at S4 start (0x8410_0000)
         assert!(tr471_tmpl_addr_ok(0x8420_0000, 256));
         assert!(tr471_tmpl_addr_ok(0x4500_0000, 256));
-        assert!(tr471_tmpl_addr_ok(0x8413_FF00, 256)); // ends exactly at 0x8414_0000
 
-        // Reject firmware/stacks [0x0400_0000, 0x0404_0000) and FT_CMD_WIN..BSS [0x0414_0000, 0x0420_0000).
+        // Reject firmware/stacks [0x0400_0000, 0x0404_0000), DP_Arena S4/S5 [0x0410_0000, 0x0414_0000),
+        // FT_CMD_WIN..BSS [0x0414_0000, 0x0420_0000), and 29-bit upper-nibble aliases (0x64xx / 0xA4xx).
         for bad in [
             0x4400_0000u32,
             0x8400_0000,
+            0x6400_0000, // 29-bit alias to firmware
+            0xA400_0000, // 29-bit alias to firmware
+            0x840F_FF80, // spills into S4 (0x8410_0000)
+            0x8410_0000, // S4 cached
+            0x4410_0000, // S4 uncached
+            0x6410_0000, // 29-bit alias to S4
+            0xA410_0000, // 29-bit alias to S4
+            0x8411_FF00, // S4 upper end
+            0x8412_0000, // S5 guardband cached
+            0x6412_0000, // 29-bit alias to S5
+            0xA412_0000, // 29-bit alias to S5
+            0x8413_FF00, // S5 guardband upper end
             0x4413_FF80, // spills into FT_CMD_WIN (0x4414_0000)
             0x8413_FF80, // spills into FT_CMD_WIN (0x8414_0000)
             0x4414_0000, // FT_CMD_WIN uncached
             0x8414_0000, // FT_CMD_WIN cached
+            0x6414_0000, // 29-bit alias to FT_CMD_WIN
+            0xA414_0000, // 29-bit alias to FT_CMD_WIN
             0x8417_FF00, // FT_CMD_WIN upper end
             0x8418_0000, // AOT slots
             0x841F_FF00, // .dram_bss upper end

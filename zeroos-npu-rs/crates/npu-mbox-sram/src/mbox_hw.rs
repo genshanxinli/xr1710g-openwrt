@@ -850,12 +850,22 @@ mod tests {
     impl HwMutexOps for MockMboxHal {
         type Guard<'a> = MockGuard<'a>;
         fn try_lock(&self, id: u8) -> Option<Self::Guard<'_>> {
+            if id >= 32 || id == MBOX_NOTIFY_MUTEX_ID {
+                return None;
+            }
             let bit = 1u32 << id;
             if (self.mutex_mask.get() & bit) != 0 {
                 return None;
             }
             self.mutex_mask.set(self.mutex_mask.get() | bit);
             Some(MockGuard { id, locked: &self.mutex_mask })
+        }
+        fn lock(&self, id: u8) -> Self::Guard<'_> {
+            assert!(
+                id < 32 && id != MBOX_NOTIFY_MUTEX_ID,
+                "MockMboxHal: invalid or banned HW_MUTEX id {id}"
+            );
+            self.try_lock(id).expect("MockMboxHal: HW_MUTEX already held")
         }
     }
 
@@ -990,13 +1000,14 @@ mod tests {
             Err(MboxNotifyError::PrevUnacked(q8_ctrl3))
         );
 
-        // The notify path must not acquire HW mutex 30 (Port-0 alias erratum).
-        let _held = hal.try_lock(MBOX_NOTIFY_MUTEX_ID).unwrap();
+        // The notify path must never acquire HW mutex 30 (Port-0 alias erratum),
+        // and slot 30 plus wraparound/OOB ids must be rejected without panicking.
+        assert!(hal.try_lock(MBOX_NOTIFY_MUTEX_ID).is_none());
+        assert!(hal.try_lock(62).is_none());
         assert_eq!(
             MboxHw::mbox_notify_try_mfunc(&hal, 0, 0),
             Err(MboxNotifyError::PrevUnacked(q8_ctrl3))
         );
-        drop(_held);
 
         // Level 2: mbox_notify_host timeout protection when host never ACKs
         assert_eq!(

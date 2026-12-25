@@ -1,27 +1,30 @@
 #!/bin/sh
 # xr1710g-wifi-plan-watchdog: Read-only C3 health monitor for XR1710G MT7996E Plan 2.
-# Strictly BusyBox sh compatible. Never writes Flash, never mutates UCI, never auto-reloads drivers.
+# Strictly POSIX / BusyBox ash compatible.
+# Never writes Flash, never mutates UCI, never auto-reloads drivers, never triggers active scans.
 
 set -eu
 
 MODE="once"
-INTERVAL=5
+INTERVAL=15
 STALL_MS_THRESH=500
 SW_TOKEN_PCT_THRESH=85
 HEALTH_FILE=""
 STATE_FILE=""
 USE_LOGGER=1
+MAX_CYCLES=0
 
 usage() {
 	cat <<'EOF'
 Usage: xr1710g-wifi-plan-watchdog [OPTIONS]
   --once                    Run a single health check (default; exit 0=OK, 2=ALERT, 1=ERR)
-  --watch                   Continuously monitor at --interval seconds
-  --interval <sec>          Polling interval for --watch (default: 5)
-  --stall-ms <ms>           Ring19/Ring9 stall threshold in ms (default: 500)
-  --sw-token-pct <pct>      Global SW token pool leak threshold in % (default: 85)
+  --watch                   Continuously monitor with 30s->120s->300s alert backoff
+  --interval <sec>          Healthy polling interval for --watch (default: 15)
+  --max-cycles <N>          Exit --watch after N cycles (0=infinite, default: 0)
+  --stall-ms <ms>           Ring19/Ring9/Ring21 stall threshold in ms (default: 500)
+  --sw-token-pct <pct>      Global SW token pool leak threshold in % (1..100, default: 85)
   --health-file <path>      Explicit plan2_health debugfs path (auto-discovered if omitted)
-  --state-file <path>       Optional state file for delta tracking across --once calls
+  --state-file <path>       Optional state file for delta/backoff tracking (tmpfs recommended)
   --no-logger               Do not invoke syslog logger (useful for offline tests)
   -h, --help                Show this help
 EOF
@@ -34,15 +37,41 @@ is_uint() {
 	esac
 }
 
-safe_uint() {
-	if is_uint "${1:-}"; then
-		printf '%s\n' "$1"
-	else
-		printf '%s\n' "${2:-0}"
+# Pure-shell integer parser: assigns result to _UINT_VAL with zero subshell fork.
+# Rejects non-digits and overly long strings (>15 digits) to avoid shell arithmetic overflow.
+_UINT_VAL=0
+parse_uint_or() {
+	_raw="${1:-}"
+	_def="${2:-0}"
+	case "$_raw" in
+		''|*[!0-9]*)
+			_UINT_VAL="$_def"
+			return 0
+			;;
+	esac
+	if [ "${#_raw}" -gt 15 ]; then
+		_UINT_VAL="$_def"
+		return 0
+	fi
+	# Strip leading zeros safely so shell arithmetic never treats values as octal.
+	while [ "${#_raw}" -gt 1 ]; do
+		case "$_raw" in
+			0*) _raw="${_raw#0}" ;;
+			*) break ;;
+		esac
+	done
+	_UINT_VAL="$_raw"
+}
+
+require_arg() {
+	if [ "$2" -lt 2 ]; then
+		echo "ERROR: option $1 requires an argument" >&2
+		usage >&2
+		exit 1
 	fi
 }
 
-while [ $# -gt 0 ]; do
+while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--once)
 			MODE="once"
@@ -53,23 +82,33 @@ while [ $# -gt 0 ]; do
 			shift
 			;;
 		--interval)
-			INTERVAL="${2:-}"
+			require_arg "$1" "$#"
+			INTERVAL="$2"
+			shift 2
+			;;
+		--max-cycles)
+			require_arg "$1" "$#"
+			MAX_CYCLES="$2"
 			shift 2
 			;;
 		--stall-ms)
-			STALL_MS_THRESH="${2:-}"
+			require_arg "$1" "$#"
+			STALL_MS_THRESH="$2"
 			shift 2
 			;;
 		--sw-token-pct)
-			SW_TOKEN_PCT_THRESH="${2:-}"
+			require_arg "$1" "$#"
+			SW_TOKEN_PCT_THRESH="$2"
 			shift 2
 			;;
 		--health-file)
-			HEALTH_FILE="${2:-}"
+			require_arg "$1" "$#"
+			HEALTH_FILE="$2"
 			shift 2
 			;;
 		--state-file)
-			STATE_FILE="${2:-}"
+			require_arg "$1" "$#"
+			STATE_FILE="$2"
 			shift 2
 			;;
 		--no-logger)
@@ -88,20 +127,33 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-if ! is_uint "$INTERVAL"; then
+if ! is_uint "$INTERVAL" || [ "${#INTERVAL}" -gt 9 ]; then
 	echo "ERROR: invalid --interval: $INTERVAL" >&2
 	exit 1
 fi
-if ! is_uint "$STALL_MS_THRESH"; then
+if ! is_uint "$MAX_CYCLES" || [ "${#MAX_CYCLES}" -gt 9 ]; then
+	echo "ERROR: invalid --max-cycles: $MAX_CYCLES" >&2
+	exit 1
+fi
+if ! is_uint "$STALL_MS_THRESH" || [ "${#STALL_MS_THRESH}" -gt 12 ]; then
 	echo "ERROR: invalid --stall-ms: $STALL_MS_THRESH" >&2
 	exit 1
 fi
-if ! is_uint "$SW_TOKEN_PCT_THRESH"; then
+if ! is_uint "$SW_TOKEN_PCT_THRESH" || [ "${#SW_TOKEN_PCT_THRESH}" -gt 3 ]; then
 	echo "ERROR: invalid --sw-token-pct: $SW_TOKEN_PCT_THRESH" >&2
 	exit 1
 fi
+parse_uint_or "$INTERVAL" 15; INTERVAL="$_UINT_VAL"
+parse_uint_or "$MAX_CYCLES" 0; MAX_CYCLES="$_UINT_VAL"
+parse_uint_or "$STALL_MS_THRESH" 500; STALL_MS_THRESH="$_UINT_VAL"
+parse_uint_or "$SW_TOKEN_PCT_THRESH" 85; SW_TOKEN_PCT_THRESH="$_UINT_VAL"
+
 if [ "$INTERVAL" -lt 1 ]; then
 	INTERVAL=1
+fi
+if [ "$SW_TOKEN_PCT_THRESH" -lt 1 ] || [ "$SW_TOKEN_PCT_THRESH" -gt 100 ]; then
+	echo "ERROR: --sw-token-pct must be between 1 and 100: $SW_TOKEN_PCT_THRESH" >&2
+	exit 1
 fi
 
 discover_health_file() {
@@ -124,8 +176,11 @@ discover_health_file() {
 log_alert() {
 	msg="$1"
 	if [ "$USE_LOGGER" -eq 1 ] && command -v logger >/dev/null 2>&1; then
-		logger -t xr1710g-wifi-plan-watchdog -p daemon.warn "$msg"
+		# logger is best-effort telemetry only: a logger failure must never
+		# change exit codes, skip the manual guide/state save, or abort --watch.
+		logger -t xr1710g-wifi-plan-watchdog -p daemon.warn "$msg" 2>/dev/null || true
 	fi
+	return 0
 }
 
 print_manual_plan1_guide() {
@@ -151,26 +206,140 @@ PREV_R18_CIDX=""
 PREV_R19_CIDX=""
 PREV_R9_CIDX=""
 PREV_R9_DIDX=""
+BACKOFF_STEP=0
+OK_STREAK=0
+GUIDE_PRINTED=0
+
+AER_COUNT=0
+BUS_HUNG_COUNT=0
+L1_SER_COUNT=0
+R18_CIDX=0
+R19_CIDX=0
+R9_CIDX=0
+R9_DIDX=0
+
+ensure_state_path_safe() {
+	_sfile="$1"
+	if [ -z "$_sfile" ]; then
+		return 1
+	fi
+	if [ -L "$_sfile" ]; then
+		echo "WARN: refusing symlink state file: $_sfile" >&2
+		return 1
+	fi
+	if [ -e "$_sfile" ] && [ ! -f "$_sfile" ]; then
+		echo "WARN: refusing non-regular state file: $_sfile" >&2
+		return 1
+	fi
+	case "$_sfile" in
+		*/*) _sdir="${_sfile%/*}" ;;
+		*) _sdir="." ;;
+	esac
+	[ -n "$_sdir" ] || _sdir="/"
+
+	if [ -L "$_sdir" ]; then
+		case "$_sdir" in
+			/var/run)
+				_resolved="$(readlink "$_sdir" 2>/dev/null || true)"
+				case "$_resolved" in
+					/tmp/run|../tmp/run|/run|../run|run)
+						if [ ! -d "$_sdir" ]; then
+							echo "WARN: state dir symlink target missing: $_sdir -> $_resolved" >&2
+							return 1
+						fi
+						;;
+					*)
+						_resolved_f="$(readlink -f "$_sdir" 2>/dev/null || true)"
+						case "$_resolved_f" in
+							/tmp/run|/run)
+								if [ ! -d "$_sdir" ]; then
+									echo "WARN: state dir symlink target missing: $_sdir" >&2
+									return 1
+								fi
+								;;
+							*)
+								echo "WARN: refusing unsafe state dir symlink: $_sdir -> ${_resolved:-unknown}" >&2
+								return 1
+								;;
+						esac
+						;;
+				esac
+				;;
+			*)
+				echo "WARN: refusing symlinked state dir: $_sdir" >&2
+				return 1
+				;;
+		esac
+	else
+		if [ ! -d "$_sdir" ]; then
+			if ! (umask 077 && mkdir -p "$_sdir" 2>/dev/null); then
+				echo "WARN: cannot create state dir: $_sdir" >&2
+				return 1
+			fi
+		fi
+		if [ ! -d "$_sdir" ] || [ -L "$_sdir" ]; then
+			echo "WARN: state dir is not a safe directory: $_sdir" >&2
+			return 1
+		fi
+	fi
+	return 0
+}
 
 load_state() {
-	if [ -n "$STATE_FILE" ] && [ -r "$STATE_FILE" ]; then
-		while IFS='=' read -r k v; do
-			case "$k" in
-				PREV_AER) is_uint "$v" && PREV_AER="$v" ;;
-				PREV_BUS_HUNG) is_uint "$v" && PREV_BUS_HUNG="$v" ;;
-				PREV_L1_SER) is_uint "$v" && PREV_L1_SER="$v" ;;
-				PREV_R18_CIDX) is_uint "$v" && PREV_R18_CIDX="$v" ;;
-				PREV_R19_CIDX) is_uint "$v" && PREV_R19_CIDX="$v" ;;
-				PREV_R9_CIDX) is_uint "$v" && PREV_R9_CIDX="$v" ;;
-				PREV_R9_DIDX) is_uint "$v" && PREV_R9_DIDX="$v" ;;
-			esac
-		done < "$STATE_FILE"
+	if [ -z "$STATE_FILE" ]; then
+		return 0
 	fi
+	if [ -L "$STATE_FILE" ]; then
+		echo "WARN: refusing to read symlink state file: $STATE_FILE" >&2
+		return 0
+	fi
+	if [ ! -f "$STATE_FILE" ] || [ ! -r "$STATE_FILE" ]; then
+		return 0
+	fi
+	while IFS='=' read -r k v || [ -n "$k" ]; do
+		case "$k" in
+			PREV_AER) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_AER="$_UINT_VAL"; } ;;
+			PREV_BUS_HUNG) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_BUS_HUNG="$_UINT_VAL"; } ;;
+			PREV_L1_SER) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_L1_SER="$_UINT_VAL"; } ;;
+			PREV_R18_CIDX) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_R18_CIDX="$_UINT_VAL"; } ;;
+			PREV_R19_CIDX) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_R19_CIDX="$_UINT_VAL"; } ;;
+			PREV_R9_CIDX) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_R9_CIDX="$_UINT_VAL"; } ;;
+			PREV_R9_DIDX) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_R9_DIDX="$_UINT_VAL"; } ;;
+			BACKOFF_STEP)
+				if is_uint "$v" && [ "${#v}" -le 2 ]; then
+					parse_uint_or "$v" 0
+					if [ "$_UINT_VAL" -gt 3 ]; then
+						BACKOFF_STEP=3
+					else
+						BACKOFF_STEP="$_UINT_VAL"
+					fi
+				fi
+				;;
+			OK_STREAK)
+				if is_uint "$v" && [ "${#v}" -le 4 ]; then
+					parse_uint_or "$v" 0
+					OK_STREAK="$_UINT_VAL"
+				fi
+				;;
+		esac
+	done < "$STATE_FILE"
 }
 
 save_state() {
-	if [ -n "$STATE_FILE" ]; then
-		cat > "$STATE_FILE" <<EOF
+	if [ -z "$STATE_FILE" ]; then
+		return 0
+	fi
+	if ! ensure_state_path_safe "$STATE_FILE"; then
+		return 1
+	fi
+	_tmp_file="${STATE_FILE}.tmp.$$"
+	if [ -L "$_tmp_file" ]; then
+		echo "WARN: refusing symlink temp state file: $_tmp_file" >&2
+		return 1
+	fi
+	if ! (
+		umask 077
+		cat > "$_tmp_file" <<EOF
 PREV_AER=$AER_COUNT
 PREV_BUS_HUNG=$BUS_HUNG_COUNT
 PREV_L1_SER=$L1_SER_COUNT
@@ -178,12 +347,58 @@ PREV_R18_CIDX=$R18_CIDX
 PREV_R19_CIDX=$R19_CIDX
 PREV_R9_CIDX=$R9_CIDX
 PREV_R9_DIDX=$R9_DIDX
+BACKOFF_STEP=$BACKOFF_STEP
+OK_STREAK=$OK_STREAK
 EOF
+	); then
+		rm -f "$_tmp_file" 2>/dev/null || true
+		echo "WARN: failed to write temp state file: $_tmp_file" >&2
+		return 1
+	fi
+	if [ -L "$_tmp_file" ] || [ -L "$STATE_FILE" ]; then
+		rm -f "$_tmp_file" 2>/dev/null || true
+		echo "WARN: refusing symlink swap for state file: $STATE_FILE" >&2
+		return 1
+	fi
+	if ! mv -f "$_tmp_file" "$STATE_FILE"; then
+		rm -f "$_tmp_file" 2>/dev/null || true
+		echo "WARN: failed to atomically replace state file: $STATE_FILE" >&2
+		return 1
+	fi
+	return 0
+}
+
+add_reason() {
+	if [ -z "$REASONS" ]; then
+		REASONS="$1"
+	else
+		REASONS="${REASONS},$1"
 	fi
 }
 
+backoff_sleep_for_step() {
+	case "$1" in
+		1) _BACKOFF_SLEEP=30 ;;
+		2) _BACKOFF_SLEEP=120 ;;
+		3) _BACKOFF_SLEEP=300 ;;
+		*) _BACKOFF_SLEEP="$INTERVAL" ;;
+	esac
+}
+
+do_sleep() {
+	_sec="$1"
+	if [ -n "${XR_WDOG_SLEEP_CMD:-}" ]; then
+		"$XR_WDOG_SLEEP_CMD" "$_sec"
+	else
+		sleep "$_sec"
+	fi
+}
+
+LAST_SNAPSHOT=""
+
 check_once() {
 	hfile="$1"
+	_emit_guide="${2:-1}"
 	if [ ! -r "$hfile" ]; then
 		echo "ERROR: cannot read health file: $hfile" >&2
 		return 1
@@ -206,7 +421,7 @@ check_once() {
 	R21_CIDX=0; R21_DIDX=0; R21_QUEUED=0; R21_STALL_MS=0
 	R9_CIDX=0;  R9_DIDX=0;  R9_QUEUED=0;  R9_STALL_MS=0; R9_DIDX_FROZEN_MS=0
 
-	while IFS= read -r line; do
+	while IFS= read -r line || [ -n "$line" ]; do
 		case "$line" in
 			ring\ *)
 				rname=""
@@ -214,12 +429,12 @@ check_once() {
 				for tok in $line; do
 					case "$tok" in
 						name=*) rname="${tok#name=}" ;;
-						cidx=*) rcidx="$(safe_uint "${tok#cidx=}" 0)" ;;
-						didx=*) rdidx="$(safe_uint "${tok#didx=}" 0)" ;;
-						host_queued=*) rqueued="$(safe_uint "${tok#host_queued=}" 0)" ;;
-						queued=*) rqueued="$(safe_uint "${tok#queued=}" 0)" ;;
-						stall_ms=*) rstall="$(safe_uint "${tok#stall_ms=}" 0)" ;;
-						didx_frozen_ms=*) rfrozen="$(safe_uint "${tok#didx_frozen_ms=}" 0)" ;;
+						cidx=*) parse_uint_or "${tok#cidx=}" 0; rcidx="$_UINT_VAL" ;;
+						didx=*) parse_uint_or "${tok#didx=}" 0; rdidx="$_UINT_VAL" ;;
+						host_queued=*) parse_uint_or "${tok#host_queued=}" 0; rqueued="$_UINT_VAL" ;;
+						queued=*) parse_uint_or "${tok#queued=}" 0; rqueued="$_UINT_VAL" ;;
+						stall_ms=*) parse_uint_or "${tok#stall_ms=}" 0; rstall="$_UINT_VAL" ;;
+						didx_frozen_ms=*) parse_uint_or "${tok#didx_frozen_ms=}" 0; rfrozen="$_UINT_VAL" ;;
 					esac
 				done
 				case "$rname" in
@@ -248,29 +463,22 @@ check_once() {
 				v="${line#*=}"
 				case "$k" in
 					plan) PLAN="$v" ;;
-					npu_active) NPU_ACTIVE="$(safe_uint "$v" 0)" ;;
-					hif2) HIF2="$(safe_uint "$v" 0)" ;;
-					bus_hung) BUS_HUNG="$(safe_uint "$v" 0)" ;;
-					aer_reset_pending) AER_PENDING="$(safe_uint "$v" 0)" ;;
-					aer_count) AER_COUNT="$(safe_uint "$v" 0)" ;;
-					bus_hung_count) BUS_HUNG_COUNT="$(safe_uint "$v" 0)" ;;
-					l1_ser_count) L1_SER_COUNT="$(safe_uint "$v" 0)" ;;
-					sw_token_used|sw_token_count) SW_TOKEN_USED="$(safe_uint "$v" 0)" ;;
-					sw_token_pool_size|sw_token_size) SW_TOKEN_POOL_SIZE="$(safe_uint "$v" 0)" ;;
-					sw_token_start|hw_token_start) SW_TOKEN_START="$(safe_uint "$v" 0)" ;;
+					npu_active) parse_uint_or "$v" 0; NPU_ACTIVE="$_UINT_VAL" ;;
+					hif2) parse_uint_or "$v" 0; HIF2="$_UINT_VAL" ;;
+					bus_hung) parse_uint_or "$v" 0; BUS_HUNG="$_UINT_VAL" ;;
+					aer_reset_pending) parse_uint_or "$v" 0; AER_PENDING="$_UINT_VAL" ;;
+					aer_count) parse_uint_or "$v" 0; AER_COUNT="$_UINT_VAL" ;;
+					bus_hung_count) parse_uint_or "$v" 0; BUS_HUNG_COUNT="$_UINT_VAL" ;;
+					l1_ser_count) parse_uint_or "$v" 0; L1_SER_COUNT="$_UINT_VAL" ;;
+					sw_token_used|sw_token_count) parse_uint_or "$v" 0; SW_TOKEN_USED="$_UINT_VAL" ;;
+					sw_token_pool_size|sw_token_size) parse_uint_or "$v" 0; SW_TOKEN_POOL_SIZE="$_UINT_VAL" ;;
+					sw_token_start|hw_token_start) parse_uint_or "$v" 0; SW_TOKEN_START="$_UINT_VAL" ;;
 				esac
 				;;
 		esac
 	done < "$hfile"
 
 	REASONS=""
-	add_reason() {
-		if [ -z "$REASONS" ]; then
-			REASONS="$1"
-		else
-			REASONS="${REASONS},$1"
-		fi
-	}
 
 	# Criterion 1: 5G NPU TX1 (Ring 19 in Plan 2 / Ring 21 in Plan 1) CIDX/DIDX stall > threshold ms
 	if [ "$R19_STALL_MS" -gt "$STALL_MS_THRESH" ]; then
@@ -296,7 +504,7 @@ check_once() {
 		if [ "$tx_active" -eq 1 ]; then
 			add_reason "RING9_TXFREE_DIDX_FROZEN(${R9_DIDX_FROZEN_MS}ms>${STALL_MS_THRESH}ms,cidx=${R9_CIDX},didx=${R9_DIDX})"
 		fi
-	elif [ -n "$PREV_R9_CIDX" ] && [ -n "$PREV_R9_DIDX" ]; then
+	elif [ -n "$PREV_R9_CIDX" ] && [ -n "$PREV_R9_DIDX" ] && [ -n "$PREV_R18_CIDX" ] && [ -n "$PREV_R19_CIDX" ]; then
 		if [ "$R9_CIDX" -eq "$PREV_R9_CIDX" ] && [ "$R9_DIDX" -eq "$PREV_R9_DIDX" ]; then
 			if [ "$R18_CIDX" -ne "$PREV_R18_CIDX" ] || [ "$R19_CIDX" -ne "$PREV_R19_CIDX" ]; then
 				add_reason "RING9_TXFREE_FROZEN_UNDER_TX(r9_cidx=${R9_CIDX},r9_didx=${R9_DIDX})"
@@ -304,7 +512,7 @@ check_once() {
 		fi
 	fi
 
-	# Criterion 3: Global SW token pool leak / saturation (tokens starting at sw_token_start)
+	# Criterion 3: Global SW token pool leak / saturation (exact integer floor: 13926->84%, 13927->85%)
 	SW_TOKEN_PCT=0
 	if [ "$SW_TOKEN_POOL_SIZE" -gt 0 ]; then
 		SW_TOKEN_PCT=$(( (SW_TOKEN_USED * 100) / SW_TOKEN_POOL_SIZE ))
@@ -313,7 +521,7 @@ check_once() {
 		fi
 	fi
 
-	# Criterion 4: PCIe AER / CmpltTO / bus_hung active or incrementing
+	# Criterion 4: PCIe AER / CmpltTO / bus_hung active, incrementing, or historical nonzero (WDOG-06)
 	if [ "$BUS_HUNG" -ne 0 ] || [ "$AER_PENDING" -ne 0 ]; then
 		add_reason "PCIE_BUS_HUNG_OR_AER_PENDING(bus_hung=${BUS_HUNG},aer_pending=${AER_PENDING})"
 	fi
@@ -322,14 +530,28 @@ check_once() {
 			add_reason "PCIE_AER_INCREMENTED(${PREV_AER}->${AER_COUNT})"
 		fi
 	elif [ "$AER_COUNT" -gt 0 ]; then
-		add_reason "PCIE_AER_NONZERO(aer_count=${AER_COUNT})"
+		add_reason "PCIE_AER_HISTORICAL_NONZERO(aer_count=${AER_COUNT})"
 	fi
 	if [ -n "$PREV_BUS_HUNG" ]; then
 		if [ "$BUS_HUNG_COUNT" -gt "$PREV_BUS_HUNG" ]; then
 			add_reason "PCIE_BUS_HUNG_INCREMENTED(${PREV_BUS_HUNG}->${BUS_HUNG_COUNT})"
 		fi
 	elif [ "$BUS_HUNG_COUNT" -gt 0 ]; then
-		add_reason "PCIE_BUS_HUNG_NONZERO(bus_hung_count=${BUS_HUNG_COUNT})"
+		add_reason "PCIE_BUS_HUNG_HISTORICAL_NONZERO(bus_hung_count=${BUS_HUNG_COUNT})"
+	fi
+
+	# Criterion 5: L1 SER recovery counter increment or historical nonzero (WDOG-04)
+	if [ -n "$PREV_L1_SER" ]; then
+		if [ "$L1_SER_COUNT" -gt "$PREV_L1_SER" ]; then
+			add_reason "L1_SER_INCREMENTED(${PREV_L1_SER}->${L1_SER_COUNT})"
+		fi
+	elif [ "$L1_SER_COUNT" -gt 0 ]; then
+		add_reason "L1_SER_HISTORICAL_NONZERO(l1_ser_count=${L1_SER_COUNT})"
+	fi
+
+	# Criterion 6: 2.4G Host DMA Ring 21 stall detection (distinct from NPU Ring 18/19, WDOG-05)
+	if [ "$R21_STALL_MS" -gt "$STALL_MS_THRESH" ]; then
+		add_reason "RING21_2G_HOST_DMA_STALL(${R21_STALL_MS}ms>${STALL_MS_THRESH}ms,cidx=${R21_CIDX},didx=${R21_DIDX})"
 	fi
 
 	PREV_AER="$AER_COUNT"
@@ -339,13 +561,17 @@ check_once() {
 	PREV_R19_CIDX="$R19_CIDX"
 	PREV_R9_CIDX="$R9_CIDX"
 	PREV_R9_DIDX="$R9_DIDX"
-	save_state
+
+	LAST_SNAPSHOT="plan=${PLAN} npu=${NPU_ACTIVE} hif2=${HIF2} r18_stall_ms=${R18_STALL_MS} r19_stall_ms=${R19_STALL_MS} r21_stall_ms=${R21_STALL_MS} r9_stall_ms=${R9_STALL_MS} r9_didx_frozen_ms=${R9_DIDX_FROZEN_MS} sw_tokens=${SW_TOKEN_USED}/${SW_TOKEN_POOL_SIZE}(${SW_TOKEN_PCT}%) aer=${AER_COUNT} bus_hung=${BUS_HUNG_COUNT} l1_ser=${L1_SER_COUNT}"
 
 	if [ -n "$REASONS" ]; then
 		summary="STATUS=ALERT plan=${PLAN} npu=${NPU_ACTIVE} reasons=${REASONS}"
 		printf '%s\n' "$summary"
 		log_alert "$summary"
-		print_manual_plan1_guide
+		if [ "$_emit_guide" -eq 1 ]; then
+			print_manual_plan1_guide
+		fi
+		save_state || true
 		return 2
 	fi
 
@@ -353,6 +579,7 @@ check_once() {
 		"$PLAN" "$NPU_ACTIVE" "$R18_STALL_MS" "$R19_STALL_MS" "$R21_STALL_MS" "$R9_STALL_MS" "$R9_DIDX_FROZEN_MS" \
 		"$SW_TOKEN_USED" "$SW_TOKEN_POOL_SIZE" "$SW_TOKEN_PCT" \
 		"$AER_COUNT" "$BUS_HUNG_COUNT" "$L1_SER_COUNT"
+	save_state || true
 	return 0
 }
 
@@ -364,19 +591,70 @@ if [ "$MODE" = "once" ]; then
 		echo "ERROR: mt7996 plan2_health debugfs node not found" >&2
 		exit 1
 	fi
-	check_once "$HFILE"
+	check_once "$HFILE" 1
 	exit $?
 fi
 
 HFILE=""
+CYCLE=0
+_BACKOFF_SLEEP="$INTERVAL"
 while true; do
+	CYCLE=$((CYCLE + 1))
 	if [ -z "$HFILE" ] || [ ! -r "$HFILE" ]; then
 		HFILE="$(discover_health_file || true)"
 	fi
 	if [ -n "$HFILE" ]; then
-		check_once "$HFILE" || true
+		_rc=0
+		check_once "$HFILE" 0 || _rc=$?
+		if [ "$_rc" -eq 2 ]; then
+			OK_STREAK=0
+			if [ "$BACKOFF_STEP" -eq 0 ]; then
+				BACKOFF_STEP=1
+				backoff_sleep_for_step "$BACKOFF_STEP"
+				log_alert "BACKOFF_STATE=ALERT_L1 step=1 sleep=${_BACKOFF_SLEEP}s"
+			elif [ "$BACKOFF_STEP" -eq 1 ]; then
+				BACKOFF_STEP=2
+				backoff_sleep_for_step "$BACKOFF_STEP"
+				printf 'SNAPSHOT %s\n' "$LAST_SNAPSHOT"
+				log_alert "BACKOFF_STATE=ALERT_L2 step=2 sleep=${_BACKOFF_SLEEP}s ${LAST_SNAPSHOT}"
+			else
+				BACKOFF_STEP=3
+				backoff_sleep_for_step "$BACKOFF_STEP"
+				if [ "$GUIDE_PRINTED" -eq 0 ]; then
+					print_manual_plan1_guide
+					GUIDE_PRINTED=1
+				fi
+				log_alert "BACKOFF_STATE=ALERT_L3 step=3 sleep=${_BACKOFF_SLEEP}s"
+			fi
+		elif [ "$_rc" -eq 0 ]; then
+			if [ "$BACKOFF_STEP" -gt 0 ]; then
+				OK_STREAK=$((OK_STREAK + 1))
+				if [ "$OK_STREAK" -ge 3 ]; then
+					BACKOFF_STEP=0
+					OK_STREAK=0
+					GUIDE_PRINTED=0
+					_BACKOFF_SLEEP="$INTERVAL"
+					printf 'BACKOFF_STATE=HEALTHY step=0 ok_streak=0 sleep=%ss\n' "$_BACKOFF_SLEEP"
+				else
+					backoff_sleep_for_step "$BACKOFF_STEP"
+					printf 'BACKOFF_STATE=RECOVERING step=%s ok_streak=%s/3 sleep=%ss\n' "$BACKOFF_STEP" "$OK_STREAK" "$_BACKOFF_SLEEP"
+				fi
+			else
+				OK_STREAK=0
+				GUIDE_PRINTED=0
+				_BACKOFF_SLEEP="$INTERVAL"
+			fi
+		else
+			backoff_sleep_for_step "$BACKOFF_STEP"
+		fi
+		save_state || true
 	else
 		echo "WARN: waiting for mt7996 plan2_health debugfs node" >&2
+		backoff_sleep_for_step "$BACKOFF_STEP"
 	fi
-	sleep "$INTERVAL"
+
+	do_sleep "$_BACKOFF_SLEEP"
+	if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLE" -ge "$MAX_CYCLES" ]; then
+		break
+	fi
 done

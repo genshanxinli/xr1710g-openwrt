@@ -48,6 +48,32 @@
  */
 #define XR_AI_QOS_READY_MARK		0x20000000U
 
+/*
+ * Silicon Ceiling Wave 1 (W1-03 / CANON-069): skb->mark 32-bit orthogonal
+ * contract v2.  Single source of truth shared across TC-BPF, kernel patch
+ * 996-11, firewall4 patches 004/005, xr-box, and xr-ai-qos init scripts.
+ *
+ *   BIT 31     (0x80000000U): XR_SKB_MARK_ELEPHANT_LEGACY   (default off)
+ *   BIT 30     (0x40000000U): XR_SKB_MARK_DAE_OFFLOAD       (dae direct-bypass)
+ *   BIT 29     (0x20000000U): XR_SKB_MARK_AI_QOS_READY      (AI QoS delay-gate)
+ *   BIT 24..28 (0x1F000000U): XR_SKB_MARK_V2_EXT_MASK       (reserved v2 ext)
+ *     BIT 28   (0x10000000U): XR_SKB_MARK_V2_EXT_SOE        (reserved, unused)
+ *     BIT 27   (0x08000000U): XR_SKB_MARK_V2_EXT_SANDBOX    (reserved, unused)
+ *   BIT 16..23 (0x00FF0000U): XR_SKB_MARK_POLICY_ROUTE_MASK (policy routing)
+ *   BIT 0..15  (0x0000FFFFU): XR_SKB_MARK_LOCAL_FREE_MASK   (local fwmark free)
+ */
+#define XR_SKB_MARK_AI_QOS_READY	0x20000000U	/* BIT 29 */
+#define XR_SKB_MARK_DAE_OFFLOAD		0x40000000U	/* BIT 30 */
+#define XR_SKB_MARK_ELEPHANT_LEGACY	0x80000000U	/* BIT 31 */
+#define XR_SKB_MARK_GATE_STRIP_MASK	0x60000000U	/* BIT 29 | BIT 30 (996-11) */
+#define XR_SKB_MARK_DAE_CONFLICT_MASK	0xA0000000U	/* BIT 29 | BIT 31 (fw4/xr-box) */
+#define XR_SKB_MARK_ACTIVE_MASK		0xE0000000U	/* BIT 29..31 */
+#define XR_SKB_MARK_V2_EXT_SOE		0x10000000U	/* BIT 28 (reserved) */
+#define XR_SKB_MARK_V2_EXT_SANDBOX	0x08000000U	/* BIT 27 (reserved) */
+#define XR_SKB_MARK_V2_EXT_MASK		0x1F000000U	/* BIT 24..28 */
+#define XR_SKB_MARK_POLICY_ROUTE_MASK	0x00FF0000U	/* BIT 16..23 */
+#define XR_SKB_MARK_LOCAL_FREE_MASK	0x0000FFFFU	/* BIT 0..15 */
+
 /* 6-class WRR4-aligned traffic classes (Proxy/Video NEVER enter SP Q4..Q7) */
 #define XR_AIQOS_CLS_REALTIME		0U	/* Q7 SP,  DSCP 46 (EF)   */
 #define XR_AIQOS_CLS_CONTROL		1U	/* Q6 SP,  DSCP 34 (AF41) */
@@ -255,5 +281,46 @@ _Static_assert(sizeof(struct xr_host_stats) == 64,
 	       "xr_host_stats must be 64 bytes");
 _Static_assert(sizeof(struct xr_flow_metrics) == 64,
 	       "xr_flow_metrics must be 64 bytes");
+
+/* Compile-time skb->mark 32-bit orthogonal contract v2 assertions (W1-03) */
+_Static_assert(XR_AI_QOS_READY_MARK == XR_SKB_MARK_AI_QOS_READY,
+	       "XR_AI_QOS_READY_MARK must match XR_SKB_MARK_AI_QOS_READY");
+_Static_assert((XR_SKB_MARK_AI_QOS_READY & XR_SKB_MARK_DAE_OFFLOAD) == 0U,
+	       "AI_QOS_READY and DAE_OFFLOAD mark bits must be disjoint");
+_Static_assert((XR_SKB_MARK_AI_QOS_READY & XR_SKB_MARK_ELEPHANT_LEGACY) == 0U,
+	       "AI_QOS_READY and ELEPHANT_LEGACY mark bits must be disjoint");
+_Static_assert((XR_SKB_MARK_DAE_OFFLOAD & XR_SKB_MARK_ELEPHANT_LEGACY) == 0U,
+	       "DAE_OFFLOAD and ELEPHANT_LEGACY mark bits must be disjoint");
+_Static_assert((XR_SKB_MARK_ACTIVE_MASK & XR_SKB_MARK_V2_EXT_MASK) == 0U,
+	       "ACTIVE and V2_EXT mark bands must be disjoint");
+_Static_assert((XR_SKB_MARK_ACTIVE_MASK & XR_SKB_MARK_POLICY_ROUTE_MASK) == 0U,
+	       "ACTIVE and POLICY_ROUTE mark bands must be disjoint");
+_Static_assert((XR_SKB_MARK_ACTIVE_MASK & XR_SKB_MARK_LOCAL_FREE_MASK) == 0U,
+	       "ACTIVE and LOCAL_FREE mark bands must be disjoint");
+_Static_assert((XR_SKB_MARK_V2_EXT_MASK & XR_SKB_MARK_POLICY_ROUTE_MASK) == 0U,
+	       "V2_EXT and POLICY_ROUTE mark bands must be disjoint");
+_Static_assert((XR_SKB_MARK_V2_EXT_MASK & XR_SKB_MARK_LOCAL_FREE_MASK) == 0U,
+	       "V2_EXT and LOCAL_FREE mark bands must be disjoint");
+_Static_assert((XR_SKB_MARK_POLICY_ROUTE_MASK & XR_SKB_MARK_LOCAL_FREE_MASK) == 0U,
+	       "POLICY_ROUTE and LOCAL_FREE mark bands must be disjoint");
+_Static_assert((XR_SKB_MARK_ACTIVE_MASK | XR_SKB_MARK_V2_EXT_MASK |
+		XR_SKB_MARK_POLICY_ROUTE_MASK | XR_SKB_MARK_LOCAL_FREE_MASK) ==
+	       0xFFFFFFFFU,
+	       "skb->mark v2 bands must partition all 32 bits with no gaps");
+_Static_assert(XR_SKB_MARK_ACTIVE_MASK ==
+	       (XR_SKB_MARK_AI_QOS_READY | XR_SKB_MARK_DAE_OFFLOAD |
+		XR_SKB_MARK_ELEPHANT_LEGACY),
+	       "ACTIVE_MASK must equal union of AI_QOS, DAE, and ELEPHANT bits");
+_Static_assert(XR_SKB_MARK_GATE_STRIP_MASK ==
+	       (XR_SKB_MARK_AI_QOS_READY | XR_SKB_MARK_DAE_OFFLOAD),
+	       "GATE_STRIP_MASK must equal AI_QOS | DAE (aligned with 996-11)");
+_Static_assert(XR_SKB_MARK_DAE_CONFLICT_MASK ==
+	       (XR_SKB_MARK_AI_QOS_READY | XR_SKB_MARK_ELEPHANT_LEGACY),
+	       "DAE_CONFLICT_MASK must equal AI_QOS | ELEPHANT (aligned with fw4/005)");
+_Static_assert((XR_SKB_MARK_V2_EXT_SOE & XR_SKB_MARK_V2_EXT_SANDBOX) == 0U,
+	       "V2_EXT_SOE and V2_EXT_SANDBOX reserved bits must be disjoint");
+_Static_assert(((XR_SKB_MARK_V2_EXT_SOE | XR_SKB_MARK_V2_EXT_SANDBOX) &
+		~XR_SKB_MARK_V2_EXT_MASK) == 0U,
+	       "V2_EXT reserved bits must reside within XR_SKB_MARK_V2_EXT_MASK");
 
 #endif /* _XR1710G_FLOW_EVENT_H */

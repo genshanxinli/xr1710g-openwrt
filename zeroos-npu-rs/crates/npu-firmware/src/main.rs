@@ -55,8 +55,29 @@ const NPU_CTRL_READY_MAGIC: u32 = 0xC712_D00E;
 const NPU_SCU_RSTCTRL1: u32 = 0x1EC1_1834;
 const NPU_SCU_RST_ALL: u32 = 0x1000_1788;
 const NPU_THREAD_ENABLE: u32 = 0x1EC0_0F00;
-const TDMA_RING0_BASE: u32 = 0x8410_0000;
-const TDMA_RING1_BASE: u32 = 0x8411_0000;
+const TDMA_RING0_BASE: u32 = 0x840E_0000;
+const TDMA_RING1_BASE: u32 = 0x840F_0000;
+const TDMA_RING_BYTES: u32 = 0x8000;
+
+// Compile-time S305-F06 / R5-M01 closure: keep TDMA_RING0/1 inside S3 and TR-471 template
+// inside S2, strictly disjoint from experimental S4 and permanent 0 B guardband S5.
+const _: () = {
+    use npu_supervisor::dp_arena::{
+        DP_ARENA_S2_BASE, DP_ARENA_S2_SIZE, DP_ARENA_S3_BASE, DP_ARENA_S3_SIZE, DP_ARENA_S4_BASE,
+        DP_ARENA_S5_BASE,
+    };
+    const TR471_TMPL: u32 = npu_tunnel_acl::tr471::TR471_DEFAULT_TMPL_ADDR;
+    assert!(TDMA_RING0_BASE >= DP_ARENA_S3_BASE);
+    assert!(TDMA_RING0_BASE + TDMA_RING_BYTES <= DP_ARENA_S3_BASE + DP_ARENA_S3_SIZE);
+    assert!(TDMA_RING1_BASE >= DP_ARENA_S3_BASE);
+    assert!(TDMA_RING1_BASE + TDMA_RING_BYTES <= DP_ARENA_S3_BASE + DP_ARENA_S3_SIZE);
+    assert!(TDMA_RING0_BASE + TDMA_RING_BYTES <= TDMA_RING1_BASE);
+    assert!(TDMA_RING1_BASE + TDMA_RING_BYTES <= DP_ARENA_S4_BASE);
+    assert!(TDMA_RING1_BASE + TDMA_RING_BYTES <= DP_ARENA_S5_BASE);
+    assert!(TR471_TMPL >= DP_ARENA_S2_BASE);
+    assert!(TR471_TMPL + 256 <= DP_ARENA_S2_BASE + DP_ARENA_S2_SIZE);
+    assert!(TR471_TMPL + 256 <= DP_ARENA_S4_BASE);
+};
 const FRAG_TIMEOUT_TICKS: u32 = 800_000_000;
 const OPERATOR_FAULT_THRESHOLD: u32 = 3;
 
@@ -86,9 +107,20 @@ pub struct NpuBootData {
     pub timer_reload_reg: [u32; 4],
 }
 
+const NPU_FW_MAGIC: u32 = 0x5A4F_5334; // "ZOS4"
+const NPU_ABI_VERSION: u32 = 2;
+
 const _: () = {
+    use npu_supervisor::dp_arena::{
+        DP_ARENA_MAX_ACTIVE_BYTES, DP_ARENA_S0_SIZE, DP_ARENA_S1_SIZE,
+    };
     assert!(core::mem::offset_of!(NpuBootData, fw_magic) == 4);
     assert!(core::mem::offset_of!(NpuBootData, abi_version) == 12);
+    assert!(NPU_FW_MAGIC == 0x5A4F_5334);
+    assert!(NPU_ABI_VERSION == 2);
+    assert!(DP_ARENA_S0_SIZE + DP_ARENA_S1_SIZE == 512 * 1024);
+    assert!(DP_ARENA_S0_SIZE + DP_ARENA_S1_SIZE <= DP_ARENA_MAX_ACTIVE_BYTES);
+    assert!(BUFFER_SRAM_USED_BYTES <= 480 * 1024);
 };
 
 #[used]
@@ -96,9 +128,9 @@ const _: () = {
 #[link_section = ".data.npu_boot"]
 pub static mut NPU_BOOT_DATA: NpuBootData = NpuBootData {
     npu_max_frame_size: 1500,
-    fw_magic: 0x5A4F_5334, // "ZOS4"
+    fw_magic: NPU_FW_MAGIC,
     build_mode: BUILD_MODE_ID,
-    abi_version: 2,
+    abi_version: NPU_ABI_VERSION,
     timer_irq_map: [18, 19, 20, 21],
     timer_clr_bit: [16, 17, 18, 21],
     timer_bit_map: [0, 1, 2, 5],
@@ -1021,8 +1053,30 @@ fn init_maybe_tlm(dst: &mut core::mem::MaybeUninit<npu_supervisor::tlm::TlmRing>
 
 #[inline(never)]
 fn init_maybe_dp_arena(dst: &mut core::mem::MaybeUninit<npu_supervisor::dp_arena::DpArena>) {
-    // Fail-closed: no production datapath consumer calls `DpArena::reserve()` yet.
-    dst.write(npu_supervisor::dp_arena::DpArena::new_fail_closed());
+    // S305-F02 closure: consumer is wired via `sync_dp_arena_resident_slots()` on Hart 6,
+    // while booting fail-closed (`v2_enabled = false`, `s4_experimental_enabled = false`)
+    // until Host negotiates a valid `MIB30` (`0x5632_0001`).
+    dst.write(npu_supervisor::dp_arena::DpArena::new(false));
+}
+
+/// Synchronize resident `DP_Arena` slots (`S0` core telemetry/MIB13 + `S1` MAINLINE flow state
+/// = 512 KiB) with Host `MIB30` negotiation state.
+///
+/// Cold-path only (Hart 6): zero allocation, zero panic, O(1) steady state, never enables `S4`
+/// and never touches permanent `0 B` guardband `S5`.
+#[inline(never)]
+fn sync_dp_arena_resident_slots(arena: &mut npu_supervisor::dp_arena::DpArena) {
+    use npu_supervisor::dp_arena::DpArenaSlot;
+
+    if !arena.v2_enabled {
+        return;
+    }
+    if !arena.slot_active(DpArenaSlot::S0) {
+        let _ = arena.reserve_slot(DpArenaSlot::S0, 6);
+    }
+    if !arena.slot_active(DpArenaSlot::S1) {
+        let _ = arena.reserve_slot(DpArenaSlot::S1, 6);
+    }
 }
 
 // `Tr471Engine::new()` non-zero (byte_offset, u32_value) pairs on zeroed DRAM.
@@ -1035,7 +1089,7 @@ const TR471_NONZERO_WORDS: [(usize, u32); 15] = [
     (0x910, 0x2710),     // cfg.rate_pps = 10_000
     (0x918, 4),          // cfg.burst = 4
     (0x91C, 1),          // cfg.test_id = 1
-    (0x924, 0x8410_0000),// cfg.tmpl_addr
+    (0x924, npu_tunnel_acl::tr471::TR471_DEFAULT_TMPL_ADDR), // cfg.tmpl_addr (S2)
     (0x928, 0x100),      // cfg.tmpl_len = 256
     (0x92C, 0x14),       // cfg.seq_off = 20
     (0x944, 0x64),       // cfg.timeout_ms = 100
@@ -2302,6 +2356,7 @@ fn run_hart6_governance(
         }
         let is_bypass = unsafe {
             let _ = (*rt).dp_arena.poll_mib30(&hal);
+            sync_dp_arena_resident_slots(&mut (*rt).dp_arena);
             match (*rt)
                 .operator
                 .poll_tick(&hal, &hal, &hal, &mut (*rt).tlm, &mut *sandbox)
@@ -2794,23 +2849,56 @@ mod tests {
     }
 
     #[test]
-    fn idle_backoff_is_bounded_and_dp_arena_is_fail_closed() {
+    fn idle_backoff_is_bounded_and_dp_arena_resident_slots_sync() {
+        use npu_supervisor::dp_arena::{DpArena, DpArenaErr, DpArenaSlot};
+
         // Verify shift-only exponential idle backoff clamps cleanly.
         assert_eq!(idle_backoff_step(8_000, 64_000), 16_000);
         assert_eq!(idle_backoff_step(32_000, 64_000), 64_000);
         assert_eq!(idle_backoff_step(64_000, 64_000), 64_000);
         assert_eq!(idle_backoff_step(0xC000_0000, 128_000), 128_000);
 
-        // Verify firmware's fail-closed DpArena refuses activation while still negotiating Q8_COALESCE.
+        // Cold boot: consumer_wired=true, v2_enabled=false, s4_experimental_enabled=false.
         let mmio = MockDmaMmio::new(0);
-        mmio.write32(regs::NPU_MIB_V2_EXT, 0x5632_0003);
-        let mut arena = npu_supervisor::dp_arena::DpArena::new_fail_closed();
-        assert!(!arena.poll_mib30(&mmio));
+        let mut arena = DpArena::new(false);
+        assert!(arena.consumer_wired);
         assert!(!arena.v2_enabled);
+        assert!(!arena.s4_experimental_enabled);
+        sync_dp_arena_resident_slots(&mut arena);
+        assert_eq!(arena.active_slot_bytes(), 0);
+        assert_eq!(arena.reserve(1, 6, 64), Err(DpArenaErr::AbiV2Disabled));
+
+        // Valid MIB30 (0x5632_0003 = DP_ARENA_EN | Q8_COALESCE_EN) mounts S0+S1=512 KiB.
+        mmio.write32(regs::NPU_MIB_V2_EXT, 0x5632_0003);
+        assert!(arena.poll_mib30(&mmio));
+        assert!(arena.v2_enabled);
         assert!(arena.q8_coalesce_negotiated);
-        assert_eq!(
-            arena.reserve(1, 0, 64),
-            Err(npu_supervisor::dp_arena::DpArenaErr::AbiV2Disabled)
-        );
+        sync_dp_arena_resident_slots(&mut arena);
+        assert_eq!(arena.active_slot_bytes(), 512 * 1024);
+        assert!(arena.slot_active(DpArenaSlot::S0));
+        assert!(arena.slot_active(DpArenaSlot::S1));
+        assert!(!arena.slot_active(DpArenaSlot::S2));
+        assert!(!arena.slot_active(DpArenaSlot::S3));
+        assert!(!arena.slot_active(DpArenaSlot::S4));
+        assert!(!arena.slot_active(DpArenaSlot::S5));
+        assert!(!arena.s4_experimental_enabled);
+
+        // Idempotent on repeated sync ticks.
+        sync_dp_arena_resident_slots(&mut arena);
+        assert_eq!(arena.active_slot_bytes(), 512 * 1024);
+
+        // Clearing MIB30 revokes v2 and drops all resident slots back to 0 B.
+        mmio.write32(regs::NPU_MIB_V2_EXT, 0);
+        assert!(!arena.poll_mib30(&mmio));
+        sync_dp_arena_resident_slots(&mut arena);
+        assert!(!arena.v2_enabled);
+        assert_eq!(arena.active_slot_bytes(), 0);
+
+        // Malformed MIB30 increments mib30_rejects and stays fail-closed at 0 B.
+        mmio.write32(regs::NPU_MIB_V2_EXT, 0xDEAD_BEEF);
+        assert!(!arena.poll_mib30(&mmio));
+        assert_eq!(arena.mib30_rejects, 1);
+        sync_dp_arena_resident_slots(&mut arena);
+        assert_eq!(arena.active_slot_bytes(), 0);
     }
 }

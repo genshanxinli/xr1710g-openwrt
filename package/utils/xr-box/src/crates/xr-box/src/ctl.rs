@@ -12,10 +12,32 @@ use crate::common::{normalize_cidr, parse_u32};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
 
 const RO_DEBUGFS_NODES: &[&str] = &["telemetry", "hist", "tr471", "selfheal", "emlsr", "ndbg"];
+pub const DEFAULT_MIB13_LOCK_PATH: &str = "/run/xr-mib13.lock";
+
+pub(crate) fn acquire_mib13_writer_lock(
+    lock_path: &str,
+    busy_msg: &str,
+) -> Result<xr_sys::FileLock, String> {
+    if let Some(parent) = Path::new(lock_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    match xr_sys::FileLock::try_lock_exclusive(lock_path) {
+        Ok(lock) => Ok(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(busy_msg.to_string()),
+        Err(e) => Err(format!("acquire MIB13 lock {lock_path}: {e}")),
+    }
+}
+
+const CTL_MIB13_BUSY_MSG: &str =
+    "EBUSY: MIB13 single-writer lock held by xr-npud; stop xr-npud or route via npud";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut debugfs = std::env::var("NPU_MOONSHOT_DEBUGFS")
         .unwrap_or_else(|_| "/sys/kernel/debug".to_string());
+    let mut mib13_lock = std::env::var("XR_MIB13_LOCK")
+        .unwrap_or_else(|_| DEFAULT_MIB13_LOCK_PATH.to_string());
     let mut dry_run = false;
     let mut use_mock = false;
     let mut i = 0;
@@ -26,6 +48,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 debugfs = args
                     .get(i)
                     .ok_or_else(|| "--debugfs requires a path".to_string())?
+                    .clone();
+            }
+            "--mib13-lock" => {
+                i += 1;
+                mib13_lock = args
+                    .get(i)
+                    .ok_or_else(|| "--mib13-lock requires a path".to_string())?
                     .clone();
             }
             "--dry-run" => dry_run = true,
@@ -87,8 +116,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        "mib" => cmd_mib(&mut *transport, &rest[1..], dry_run),
-        "aqm" => cmd_aqm(&mut *transport, &rest[1..], dry_run),
+        "mib" => cmd_mib(&mut *transport, &rest[1..], dry_run, &mib13_lock),
+        "aqm" => cmd_aqm(&mut *transport, &rest[1..], dry_run, &mib13_lock),
         "ft" => cmd_ft(&mut *transport, &rest[1..], dry_run),
         "msg" => {
             let func_id = parse_u32(rest.get(1).ok_or("msg requires <func_id> [hex_payload]")?)?;
@@ -140,7 +169,12 @@ fn cmd_tr471(debugfs: &str, args: &[String], dry_run: bool) -> Result<(), String
     }
 }
 
-fn cmd_mib(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> Result<(), String> {
+fn cmd_mib(
+    transport: &mut dyn NpuTransport,
+    args: &[String],
+    dry_run: bool,
+    mib13_lock: &str,
+) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("get") => {
             let idx = parse_u32(args.get(1).ok_or("mib get requires <idx>")?)?;
@@ -155,6 +189,11 @@ fn cmd_mib(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> 
                 println!("dry-run: set MIB{idx}=0x{val:08X}");
                 return Ok(());
             }
+            let _guard = if idx == 13 {
+                Some(acquire_mib13_writer_lock(mib13_lock, CTL_MIB13_BUSY_MSG)?)
+            } else {
+                None
+            };
             transport.set_mib(idx, val)?;
             println!("MIB{idx}<=0x{val:08X}");
             Ok(())
@@ -205,7 +244,12 @@ pub fn encode_aqm_flags(epoch: u8, names: &[String]) -> Result<u32, String> {
     encode_mib13(epoch, bits).map_err(|e| e.to_string())
 }
 
-fn cmd_aqm(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> Result<(), String> {
+fn cmd_aqm(
+    transport: &mut dyn NpuTransport,
+    args: &[String],
+    dry_run: bool,
+    mib13_lock: &str,
+) -> Result<(), String> {
     match args.first().map(|s| s.as_str()).unwrap_or("status") {
         "status" => {
             let v = transport.get_mib(13)?;
@@ -213,13 +257,17 @@ fn cmd_aqm(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> 
             Ok(())
         }
         "set" => {
-            let cur = transport.get_mib(13)?;
-            let next_epoch = decode_mib13_epoch(cur).wrapping_add(1);
-            let val = encode_aqm_flags(next_epoch, &args[1..])?;
             if dry_run {
+                let cur = transport.get_mib(13)?;
+                let next_epoch = decode_mib13_epoch(cur).wrapping_add(1);
+                let val = encode_aqm_flags(next_epoch, &args[1..])?;
                 println!("dry-run: set MIB13=0x{val:08X} (epoch={next_epoch})");
                 return Ok(());
             }
+            let _guard = acquire_mib13_writer_lock(mib13_lock, CTL_MIB13_BUSY_MSG)?;
+            let cur = transport.get_mib(13)?;
+            let next_epoch = decode_mib13_epoch(cur).wrapping_add(1);
+            let val = encode_aqm_flags(next_epoch, &args[1..])?;
             transport.set_mib(13, val)?;
             let readback = transport.get_mib(13)?;
             if readback != val {
@@ -522,12 +570,44 @@ mod tests {
             vec!["en", "bridge-l4s", "sta-drop", "sta-ecn", "classic-ecn", "debug"]
         );
 
+        let lock_path = std::env::temp_dir().join(format!("xr-ctl-aqm-{}.lock", std::process::id()));
+        let lock_str = lock_path.to_str().unwrap();
         let mut mock = MockTransport::new();
         let before_epoch = decode_mib13_epoch(mock.get_mib(13).unwrap());
-        cmd_aqm(&mut mock, &["set".into(), "en".into(), "sta-ecn".into()], false).unwrap();
+        cmd_aqm(&mut mock, &["set".into(), "en".into(), "sta-ecn".into()], false, lock_str).unwrap();
         let after = mock.get_mib(13).unwrap();
         assert_eq!(decode_mib13_epoch(after), before_epoch.wrapping_add(1));
         assert_eq!(decode_aqm_flags(after), vec!["en", "sta-ecn"]);
+        let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn mib13_single_writer_lock_rejects_bypass_with_ebusy() {
+        let lock_path = std::env::temp_dir().join(format!("xr-ctl-busy-{}.lock", std::process::id()));
+        let lock_str = lock_path.to_str().unwrap();
+        let _ = fs::remove_file(&lock_path);
+        let _held = xr_sys::FileLock::try_lock_exclusive(lock_str).unwrap();
+        let mut mock = MockTransport::new();
+        let orig = mock.get_mib(13).unwrap();
+
+        let err_aqm = cmd_aqm(&mut mock, &["set".into(), "en".into()], false, lock_str).unwrap_err();
+        assert!(err_aqm.contains("EBUSY"), "got: {err_aqm}");
+        assert_eq!(mock.get_mib(13).unwrap(), orig);
+
+        let err_mib = cmd_mib(
+            &mut mock,
+            &["set".into(), "13".into(), "0xA5090001".into()],
+            false,
+            lock_str,
+        )
+        .unwrap_err();
+        assert!(err_mib.contains("EBUSY"), "got: {err_mib}");
+        assert_eq!(mock.get_mib(13).unwrap(), orig);
+
+        // dry-run remains allowed without taking the writer lock.
+        assert!(cmd_aqm(&mut mock, &["set".into(), "en".into()], true, lock_str).is_ok());
+        drop(_held);
+        let _ = fs::remove_file(&lock_path);
     }
 
     #[test]
@@ -541,11 +621,14 @@ mod tests {
         assert!(!without_bridge.contains("unlinked"));
         assert!(without_bridge.contains("flags=en,sta-ecn"));
 
+        let lock_path = std::env::temp_dir().join(format!("xr-ctl-mib30-{}.lock", std::process::id()));
+        let lock_str = lock_path.to_str().unwrap();
         let mut mock = MockTransport::new();
         assert!(cmd_mib(
             &mut mock,
             &["get".to_string(), "30".to_string()],
-            false
+            false,
+            lock_str
         )
         .is_err());
         let mut mock_v2 = MockTransport::with_abi_v2();
@@ -553,7 +636,8 @@ mod tests {
         assert!(cmd_mib(
             &mut mock_v2,
             &["set".to_string(), "30".to_string(), "0x56320003".to_string()],
-            false
+            false,
+            lock_str
         )
         .is_ok());
         assert_eq!(mock_v2.get_mib(30).unwrap(), 0x5632_0003);

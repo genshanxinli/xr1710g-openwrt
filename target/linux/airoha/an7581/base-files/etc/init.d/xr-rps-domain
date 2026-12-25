@@ -5,7 +5,10 @@
 
 START=27
 USE_PROCD=1
+EXTRA_COMMANDS="reapply"
+EXTRA_HELP="	reapply	Non-blocking serialized RPS domain reapply (used by hotplug)"
 SYS_NET="${XR_RPS_SYS_NET:-/sys/class/net}"
+LOCK_FILE="${XR_RPS_LOCK:-/var/run/xr-rps-domain.lock}"
 LOG_TAG="xr-rps-domain"
 
 log_info() {
@@ -90,19 +93,127 @@ apply_rps_domains() {
 	fi
 }
 
+ensure_lock_path() {
+	local lock_dir resolved resolved_f
+
+	if [ -z "$LOCK_FILE" ]; then
+		log_info "refusing empty lock path"
+		return 1
+	fi
+	case "$LOCK_FILE" in
+	*/*) lock_dir="${LOCK_FILE%/*}" ;;
+	*) lock_dir="." ;;
+	esac
+	[ -n "$lock_dir" ] || lock_dir="/"
+	if [ -L "$lock_dir" ]; then
+		case "$lock_dir" in
+		/var/run)
+			resolved="$(readlink "$lock_dir" 2>/dev/null || true)"
+			case "$resolved" in
+			/tmp/run|../tmp/run|/run|../run|run)
+				[ -d "$lock_dir" ] || {
+					log_info "lock dir symlink target missing: $lock_dir -> $resolved"
+					return 1
+				}
+				;;
+			*)
+				resolved_f="$(readlink -f "$lock_dir" 2>/dev/null || true)"
+				case "$resolved_f" in
+				/tmp/run|/run)
+					[ -d "$lock_dir" ] || {
+						log_info "lock dir symlink target missing: $lock_dir"
+						return 1
+					}
+					;;
+				*)
+					log_info "refusing unsafe lock dir symlink: $lock_dir -> ${resolved:-unknown}"
+					return 1
+					;;
+				esac
+				;;
+			esac
+			;;
+		*)
+			log_info "refusing symlinked lock dir: $lock_dir"
+			return 1
+			;;
+		esac
+	else
+		[ -d "$lock_dir" ] || mkdir -p "$lock_dir" 2>/dev/null || {
+			log_info "cannot create lock dir: $lock_dir"
+			return 1
+		}
+		[ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || {
+			log_info "lock dir is not a safe directory: $lock_dir"
+			return 1
+		}
+	fi
+	if [ -L "$LOCK_FILE" ]; then
+		log_info "refusing symlink lock file: $LOCK_FILE"
+		return 1
+	fi
+	if [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; then
+		log_info "refusing non-regular lock file: $LOCK_FILE"
+		return 1
+	fi
+	return 0
+}
+
+apply_rps_domains_locked() {
+	local mode="${1:-try}" max_wait retry_sleep attempt
+
+	if ! command -v flock >/dev/null 2>&1; then
+		log_info "flock not found, skipping apply"
+		return 1
+	fi
+
+	ensure_lock_path || return 1
+
+	(
+		umask 077
+		[ -L "$LOCK_FILE" ] && exit 1
+		exec 9>>"$LOCK_FILE" || exit 1
+		case "$mode" in
+		wait)
+			max_wait="${XR_RPS_LOCK_RETRIES:-50}"
+			case "$max_wait" in
+			''|*[!0-9]*|0) max_wait=50 ;;
+			esac
+			retry_sleep="${XR_RPS_LOCK_RETRY_SLEEP:-0.1}"
+			attempt=0
+			while ! flock -n 9; do
+				attempt=$((attempt + 1))
+				if [ "$attempt" -ge "$max_wait" ]; then
+					log_info "lock busy after ${max_wait} attempts, skipping apply"
+					exit 1
+				fi
+				sleep "$retry_sleep" 2>/dev/null || sleep 1
+			done
+			;;
+		*)
+			flock -n 9 || exit 0
+			;;
+		esac
+		apply_rps_domains
+	)
+}
+
 schedule_reapply() {
 	[ "${XR_RPS_NO_BACKGROUND:-0}" = "1" ] && return 0
 	(
-		sleep 2
-		exec 9>"${XR_RPS_LOCK:-/var/run/xr-rps-domain.lock}"
-		flock -n 9 || exit 0
-		apply_rps_domains
+		sleep "${XR_RPS_DELAY:-2}"
+		apply_rps_domains_locked try
 	) </dev/null >/dev/null 2>&1 &
+}
+
+reapply() {
+	board_supported || return 0
+	apply_rps_domains_locked try
 }
 
 start_service() {
 	board_supported || return 0
-	apply_rps_domains
+	apply_rps_domains_locked wait || return 1
 	schedule_reapply
 }
 

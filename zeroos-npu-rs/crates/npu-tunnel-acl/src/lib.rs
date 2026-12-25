@@ -308,6 +308,16 @@ mod tests {
             0x3E80_0000,
             0x8400_0000,
             0x4400_0000,
+            0x840F_FF80,
+            0x8410_0000,
+            0x4410_0000,
+            0x6410_0000,
+            0xA410_0000,
+            0x8411_FF00,
+            0x8412_0000,
+            0x6412_0000,
+            0xA412_0000,
+            0x8413_FF00,
             0x8418_0000,
             0x441A_4000,
             0xBFFF_FF80,
@@ -331,7 +341,7 @@ mod tests {
         hal2.write32(base + 0x054, 2);   // burst
         hal2.write32(base + 0x058, 42);  // test_id
         hal2.write32(base + 0x05C, 2);   // channel=2
-        hal2.write32(base + 0x060, 0x8410_0000); // valid DP Arena template
+        hal2.write32(base + 0x060, crate::tr471::TR471_DEFAULT_TMPL_ADDR); // valid DP_Arena S2 template
         hal2.write32(base + 0x064, 256); // tmpl_len
         hal2.write32(base + 0x068, 20);  // seq_off
         hal2.write32(base + 0x080, 100); // timeout_ms
@@ -351,7 +361,7 @@ mod tests {
         let sent_ok = tr2.poll_bridge_egress(&hal2);
         assert_eq!(sent_ok, 2);
         let eg_base = regs::BRIDGE_CH_EGRESS_BASE + 2 * 32;
-        assert_eq!(hal2.read32(eg_base + 0x00), 0x8410_0000 & 0x1FFF_FFFF);
+        assert_eq!(hal2.read32(eg_base + 0x00), crate::tr471::TR471_DEFAULT_TMPL_ADDR & 0x1FFF_FFFF);
         assert_eq!(hal2.read32(eg_base + 0x04), 128 << 16);
         assert_eq!(
             hal2.read32(eg_base + 0x08),

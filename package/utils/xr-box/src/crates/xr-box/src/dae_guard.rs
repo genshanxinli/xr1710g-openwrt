@@ -851,13 +851,22 @@ mod tests {
     use std::path::Path;
 
     fn write_exe(path: &Path, body: &str) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EXE: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
-        fs::write(path, body).unwrap();
-        let mut perm = fs::metadata(path).unwrap().permissions();
+        let seq = NEXT_EXE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let mut f = fs::File::create(&tmp_path).unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        let mut perm = f.metadata().unwrap().permissions();
         perm.set_mode(0o755);
-        fs::set_permissions(path, perm).unwrap();
+        f.set_permissions(perm).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        fs::rename(&tmp_path, path).unwrap();
     }
 
     fn build_fixture(tmp: &Path) {
@@ -899,19 +908,21 @@ mod tests {
                 "#!/bin/sh\nSTATE=\"{state_s}\"\n[ \"$1\" = \"-q\" ] && shift\ncmd=\"$1\"; shift\ncase \"$cmd\" in\nget)\n  key=\"$1\"\n  awk -v k=\"$key\" 'BEGIN {{ FS=\"=\" }} $1 == k {{ sub(/^[^=]*=/, \"\"); print; found=1; exit }} END {{ exit !found }}' \"$STATE\"\n  ;;\nset)\n  kv=\"$1\"; key=\"${{kv%%=*}}\"; val=\"${{kv#*=}}\"\n  awk -v k=\"$key\" -v v=\"$val\" 'BEGIN {{ FS=\"=\" }} $1 == k {{ next }} {{ print }} END {{ print k \"=\" v }}' \"$STATE\" > \"$STATE.tmp\"\n  mv \"$STATE.tmp\" \"$STATE\"\n  ;;\ncommit) exit 0 ;;\n*) exit 1 ;;\nesac\n"
             ),
         );
+        let marker = tmp.to_string_lossy().into_owned();
         write_exe(
             &tmp.join("usr/sbin/conntrack"),
-            "#!/bin/sh\nprintf '%s\\n' \"conntrack $*\" >> \"$TMPDIR_MARKER/conntrack.log\"\nexit 0\n",
+            &format!("#!/bin/sh\nprintf '%s\\n' \"conntrack $*\" >> \"{marker}/conntrack.log\"\nexit 0\n"),
         );
         write_exe(
             &tmp.join("etc/init.d/firewall"),
-            "#!/bin/sh\nprintf '%s\\n' \"firewall $*\" >> \"$TMPDIR_MARKER/firewall.log\"\nexit 0\n",
+            &format!("#!/bin/sh\nprintf '%s\\n' \"firewall $*\" >> \"{marker}/firewall.log\"\nexit 0\n"),
         );
         state_s
     }
 
     #[test]
     fn dae_guard_check_offline_sysroot() {
+        let _exec_guard = crate::hotplug::tests::lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-dae-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         build_fixture(&tmp);
@@ -986,6 +997,7 @@ mod tests {
 
     #[test]
     fn dae_guard_uses_correct_ppe_debugfs_path() {
+        let _exec_guard = crate::hotplug::tests::lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-dae-ppe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         build_fixture(&tmp);
@@ -999,6 +1011,7 @@ mod tests {
 
     #[test]
     fn dae_guard_fails_when_dae_is_not_running() {
+        let _exec_guard = crate::hotplug::tests::lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-dae-pid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         build_fixture(&tmp);
@@ -1045,6 +1058,7 @@ mod tests {
 
     #[test]
     fn enable_default_then_check_strict_passes_and_l2_persists() {
+        let _exec_guard = crate::hotplug::tests::lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-dae-e2e-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let state = build_stateful_fixture(&tmp);
@@ -1090,12 +1104,11 @@ mod tests {
 
     #[test]
     fn hotplug_dae_reload_flushes_conntrack_and_reloads_firewall() {
+        let _exec_guard = crate::hotplug::tests::lock_exec();
         let tmp = std::env::temp_dir().join(format!("xr-dae-reload-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let _ = build_stateful_fixture(&tmp);
         let sr = tmp.to_str().unwrap().to_string();
-        let marker = tmp.to_string_lossy().into_owned();
-        std::env::set_var("TMPDIR_MARKER", &marker);
         run(&[
             "hotplug".into(),
             "--sysroot".into(),
@@ -1112,7 +1125,6 @@ mod tests {
         let fw = fs::read_to_string(tmp.join("firewall.log")).unwrap();
         assert!(ct.contains("conntrack -F"));
         assert!(fw.contains("firewall reload"));
-        std::env::remove_var("TMPDIR_MARKER");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

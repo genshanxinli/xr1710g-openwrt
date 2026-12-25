@@ -103,6 +103,20 @@ static void test_abi_contract_c(void)
 	assert(sizeof(struct xr_flow_metrics) == 64);
 	assert(offsetof(struct xr_host_stats, last_seen_ns) == 48);
 	assert(XR_AI_QOS_READY_MARK == 0x20000000U);
+	assert(XR_SKB_MARK_AI_QOS_READY == XR_AI_QOS_READY_MARK);
+	assert(XR_SKB_MARK_DAE_OFFLOAD == 0x40000000U);
+	assert(XR_SKB_MARK_ELEPHANT_LEGACY == 0x80000000U);
+	assert(XR_SKB_MARK_GATE_STRIP_MASK == 0x60000000U);
+	assert(XR_SKB_MARK_DAE_CONFLICT_MASK == 0xA0000000U);
+	assert(XR_SKB_MARK_ACTIVE_MASK == 0xE0000000U);
+	assert(XR_SKB_MARK_V2_EXT_SOE == 0x10000000U);
+	assert(XR_SKB_MARK_V2_EXT_SANDBOX == 0x08000000U);
+	assert(XR_SKB_MARK_V2_EXT_MASK == 0x1F000000U);
+	assert(XR_SKB_MARK_POLICY_ROUTE_MASK == 0x00FF0000U);
+	assert(XR_SKB_MARK_LOCAL_FREE_MASK == 0x0000FFFFU);
+	assert((XR_SKB_MARK_ACTIVE_MASK | XR_SKB_MARK_V2_EXT_MASK |
+		XR_SKB_MARK_POLICY_ROUTE_MASK | XR_SKB_MARK_LOCAL_FREE_MASK) ==
+	       0xFFFFFFFFU);
 
 	/* Canonical 6-class WRR4 DSCP mapping */
 	assert(xr_class_to_dscp(XR_AIQOS_CLS_REALTIME) == 46);

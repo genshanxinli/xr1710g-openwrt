@@ -1,0 +1,227 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: ppe: add Genl health snapshot and aging waterline
+Origin: local, xr1710g wave-1 w1-t08
+
+Add read-only Generic Netlink command AIROHA_PPE_CMD_GET_HEALTH (4) with
+AIROHA_PPE_ATTR_HEALTH (8) carrying a fixed 64-byte naturally aligned
+struct airoha_ppe_health_stats snapshot over the "airoha_ppe" family.
+
+Expose the shared single-source-of-truth helper
+airoha_ppe_fill_health_stats() for both Genl and /sys/kernel/debug/ppe/summary,
+appending two backward-compatible read-only lines (sram_util_permille and
+waterline_state) while preserving all existing fields and order.
+
+Compute SRAM utilization permille using overflow- and divide-by-zero-safe
+64-bit arithmetic (div_u64) with independent waterline thresholds
+(ok < 800, warn 800..899, crit >= 900) and report read-only clamped
+ppe_bind_rate, ppe_bnd_age_tcp, ppe_bnd_age_udp, foe_stats_enabled, and
+dual-PPE 16K capacity status. Zero hot-path overhead, zero new locks,
+zero MMIO writes, and full 16,384 SRAM FOE capacity preserved.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -1130,6 +1130,7 @@
+ 	AIROHA_PPE_CMD_REWEIGHT_BATCH,
+ 	AIROHA_PPE_CMD_MIGRATE_HOST,
+ 	AIROHA_PPE_CMD_GET_STATS,
++	AIROHA_PPE_CMD_GET_HEALTH,
+ 	__AIROHA_PPE_CMD_MAX,
+ };
+ 
+@@ -1142,6 +1143,7 @@
+ 	AIROHA_PPE_ATTR_APPLIED,
+ 	AIROHA_PPE_ATTR_MISSED,
+ 	AIROHA_PPE_ATTR_MATCHED,
++	AIROHA_PPE_ATTR_HEALTH,
+ 	__AIROHA_PPE_ATTR_MAX,
+ };
+ #define AIROHA_PPE_ATTR_MAX		(__AIROHA_PPE_ATTR_MAX - 1)
+@@ -1190,6 +1192,36 @@
+ };
+ static_assert(sizeof(struct airoha_ppe_reweight_stats) == 48);
+ 
++#define AIROHA_PPE_WATERLINE_OK		0
++#define AIROHA_PPE_WATERLINE_WARN	1
++#define AIROHA_PPE_WATERLINE_CRIT	2
++
++#define AIROHA_PPE_HEALTH_F_FOE_STATS	(1U << 0)
++#define AIROHA_PPE_HEALTH_F_DUAL_PPE	(1U << 1)
++
++struct airoha_ppe_health_stats {
++	__u32 sram_entries;
++	__u32 total_entries;
++	__u32 bnd_total;
++	__u32 bnd_ipv4;
++	__u32 bnd_ipv6;
++	__u32 bnd_l2;
++	__u32 sw_flows_total;
++	__u32 sw_l2_flows;
++	__u32 unb_pending;
++	__u32 sram_util_permille;
++	__u16 bind_rate;
++	__u16 age_tcp_sec;
++	__u16 age_udp_sec;
++	__u8 waterline_state;
++	__u8 flags;
++	__u32 reserved[4];
++};
++static_assert(sizeof(struct airoha_ppe_health_stats) == 64);
++
++void airoha_ppe_fill_health_stats(struct airoha_ppe *ppe,
++				  struct airoha_ppe_health_stats *out);
++
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+ #else
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -7,6 +7,7 @@
+ #include <linux/if_pppox.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
++#include <linux/math64.h>
+ #include <linux/notifier.h>
+ #include <linux/of_platform.h>
+ #include <linux/moduleparam.h>
+@@ -4426,6 +4427,8 @@
+ 	[AIROHA_PPE_ATTR_APPLIED] = { .type = NLA_U32 },
+ 	[AIROHA_PPE_ATTR_MISSED] = { .type = NLA_U32 },
+ 	[AIROHA_PPE_ATTR_MATCHED] = { .type = NLA_U32 },
++	[AIROHA_PPE_ATTR_HEALTH] =
++		NLA_POLICY_EXACT_LEN(sizeof(struct airoha_ppe_health_stats)),
+ };
+ 
+ static struct genl_family airoha_ppe_genl_family;
+@@ -4813,6 +4816,95 @@
+ 	return genlmsg_reply(msg, info);
+ }
+ 
++void airoha_ppe_fill_health_stats(struct airoha_ppe *ppe,
++				  struct airoha_ppe_health_stats *out)
++{
++	struct airoha_eth *eth = ppe->eth;
++	int sw_total = max(atomic_read(&eth->flow_table.nelems), 0);
++	int sw_l2 = max(atomic_read(&ppe->l2_flows.nelems), 0);
++	int bnd_total = max(atomic_read(&ppe->bnd_total), 0);
++	int bnd_ipv4 = max(atomic_read(&ppe->bnd_ipv4), 0);
++	int bnd_ipv6 = max(atomic_read(&ppe->bnd_ipv6), 0);
++	int bnd_l2 = max(atomic_read(&ppe->bnd_l2), 0);
++	int sw_l3 = max(sw_total - sw_l2, 0);
++	int unb_pending = max(sw_l3 - (bnd_ipv4 + bnd_ipv6), 0);
++	u32 sram_entries = airoha_ppe_get_total_sram_num_entries(ppe);
++	u32 util_permille = 0;
++	u8 waterline = AIROHA_PPE_WATERLINE_OK;
++	u8 flags = 0;
++
++	memset(out, 0, sizeof(*out));
++	if (sram_entries)
++		util_permille = (u32)min_t(u64,
++					   div_u64((u64)bnd_total * 1000ULL,
++						   sram_entries),
++					   1000ULL);
++	if (util_permille >= 900)
++		waterline = AIROHA_PPE_WATERLINE_CRIT;
++	else if (util_permille >= 800)
++		waterline = AIROHA_PPE_WATERLINE_WARN;
++
++	if (READ_ONCE(ppe->foe_stats_enabled))
++		flags |= AIROHA_PPE_HEALTH_F_FOE_STATS;
++	if (sram_entries > PPE_SRAM_NUM_ENTRIES ||
++	    (eth->soc && eth->soc->num_ppe > 1))
++		flags |= AIROHA_PPE_HEALTH_F_DUAL_PPE;
++
++	out->sram_entries = sram_entries;
++	out->total_entries = airoha_ppe_get_total_num_entries(ppe);
++	out->bnd_total = (u32)bnd_total;
++	out->bnd_ipv4 = (u32)bnd_ipv4;
++	out->bnd_ipv6 = (u32)bnd_ipv6;
++	out->bnd_l2 = (u32)bnd_l2;
++	out->sw_flows_total = (u32)sw_total;
++	out->sw_l2_flows = (u32)sw_l2;
++	out->unb_pending = (u32)unb_pending;
++	out->sram_util_permille = util_permille;
++	out->bind_rate = (u16)clamp(READ_ONCE(ppe_bind_rate), 1U, 0xffffU);
++	out->age_tcp_sec = (u16)clamp(READ_ONCE(ppe_bnd_age_tcp), 1U, 0x7fffU);
++	out->age_udp_sec = (u16)clamp(READ_ONCE(ppe_bnd_age_udp), 1U, 0x7fffU);
++	out->waterline_state = waterline;
++	out->flags = flags;
++}
++
++static int airoha_ppe_genl_get_health(struct sk_buff *skb,
++				      struct genl_info *info)
++{
++	struct airoha_ppe_health_stats health;
++	struct airoha_ppe *ppe;
++	struct sk_buff *msg;
++	void *hdr;
++
++	mutex_lock(&flow_offload_mutex);
++	ppe = airoha_ppe_genl_inst;
++	if (airoha_ppe_genl_unavailable(ppe)) {
++		mutex_unlock(&flow_offload_mutex);
++		return -ENODEV;
++	}
++
++	airoha_ppe_fill_health_stats(ppe, &health);
++	mutex_unlock(&flow_offload_mutex);
++
++	msg = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
++	if (!msg)
++		return -ENOMEM;
++
++	hdr = genlmsg_put_reply(msg, info, &airoha_ppe_genl_family, 0,
++				AIROHA_PPE_CMD_GET_HEALTH);
++	if (!hdr) {
++		nlmsg_free(msg);
++		return -EMSGSIZE;
++	}
++
++	if (nla_put(msg, AIROHA_PPE_ATTR_HEALTH, sizeof(health), &health)) {
++		nlmsg_free(msg);
++		return -EMSGSIZE;
++	}
++
++	genlmsg_end(msg, hdr);
++	return genlmsg_reply(msg, info);
++}
++
+ static const struct genl_small_ops airoha_ppe_genl_ops[] = {
+ 	{
+ 		.cmd = AIROHA_PPE_CMD_REWEIGHT_BATCH,
+@@ -4828,6 +4920,10 @@
+ 		.cmd = AIROHA_PPE_CMD_GET_STATS,
+ 		.doit = airoha_ppe_genl_get_stats,
+ 	},
++	{
++		.cmd = AIROHA_PPE_CMD_GET_HEALTH,
++		.doit = airoha_ppe_genl_get_health,
++	},
+ };
+ 
+ static struct genl_family airoha_ppe_genl_family = {
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -207,6 +207,9 @@
+ 	int bnd_l2 = max(atomic_read(&ppe->bnd_l2), 0);
+ 	int sw_l3 = max(sw_total - sw_l2, 0);
+ 	int unb_pending = max(sw_l3 - (bnd_ipv4 + bnd_ipv6), 0);
++	struct airoha_ppe_health_stats health;
++
++	airoha_ppe_fill_health_stats(ppe, &health);
+ 
+ 	seq_printf(m, "sram_entries: %u\n",
+ 		   airoha_ppe_get_total_sram_num_entries(ppe));
+@@ -242,6 +245,11 @@
+ 	seq_printf(m, "hint_stale: %lld\n", (long long)atomic64_read(&ppe->hint_stale));
+ 	seq_printf(m, "hint_miss: %lld\n", (long long)atomic64_read(&ppe->hint_miss));
+ 	seq_printf(m, "hint_collision: %lld\n", (long long)atomic64_read(&ppe->hint_collision));
++	seq_printf(m, "sram_util_permille: %u\n", health.sram_util_permille);
++	seq_printf(m, "waterline_state: %s\n",
++		   health.waterline_state == AIROHA_PPE_WATERLINE_CRIT ? "crit" :
++		   health.waterline_state == AIROHA_PPE_WATERLINE_WARN ? "warn" :
++		   "ok");
+ 
+ 	return 0;
+ }

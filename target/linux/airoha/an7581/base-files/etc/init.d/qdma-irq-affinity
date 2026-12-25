@@ -1,57 +1,128 @@
 #!/bin/sh /etc/rc.common
 
-# Pin QDMA bank0 IRQs to dedicated CPUs and spread remaining QDMA/Wi-Fi/NPU IRQs.
-# Also pins the W0-08 FE/PDMA error IRQ radar lines (airoha_eth.fe_err,
-# airoha_eth.pdma) to CPU0 deterministically, matching kernel patch 996-17.
+# Pin AN7581 GICv3 IRQs to an orthogonal 4x Cortex-A53 matrix (GRILL-10 A):
+#   CPU0: management, low-speed, self-heal, QDMA0 RX bank0, NPU MBOX + 8x WDT,
+#         W0-08 FE/PDMA error radar lines (airoha_eth.fe_err, airoha_eth.pdma)
+#   CPU1: wired QDMA1 main domain (eth.4 RX, eth.5 TX bank1) + mt76-npu.0
+#   CPU2: 1fc00000.pcie (parent SPI 39 / mt7996e 6G+5G MSI) exclusively
+#   CPU3: 1fc40000.pcie (2.4G), mt76-npu.1, airoha-soe, and (mainline) eth.1/.3/.7
+#
+# Pairs with xr-rps-domain (wired rps_cpus=3 / wireless rps_cpus=c) and 992-42
+# cacheline alignment to eliminate cross-half L2 ping-pong on the 512 KiB L2.
 START=39
+EXTRA_COMMANDS="reapply status"
+EXTRA_HELP="	reapply	Non-blocking serialized IRQ affinity reapply (used by hotplug)
+	status	Read-only snapshot of online CPUs and matched IRQ affinities"
 
 QDMA_IRQ_NAME="${QDMA_IRQ_NAME:-airoha_eth}"
-OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-airoha_eth.fe_err airoha_eth.pdma mt76-npu mt7996e-hif mt7996e airoha-soe 1fc00000.pcie 1fc40000.pcie}"
+OTHER_IRQ_NAMES="${OTHER_IRQ_NAMES:-airoha_eth.fe_err airoha_eth.pdma airoha-npu-mbox airoha-npu-wdt airoha_wdt 1fbf0100.watchdog 1efbd000.thermal-sensor mt7530 pinctrl 1faa1000.rng ttyS0 mt76-npu mt7996e-hif mt7996e airoha-soe 1fc00000.pcie 1fc40000.pcie}"
+XR_IRQ_PROFILE="${XR_IRQ_PROFILE:-mainline}"
 CPU_ONLINE_FILE="${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
 PROC_INTERRUPTS="${PROC_INTERRUPTS:-/proc/interrupts}"
 SYS_PCI_DEVICES="${SYS_PCI_DEVICES:-/sys/bus/pci/devices}"
 IRQ_ROOT="${IRQ_ROOT:-/proc/irq}"
+LOCK_FILE="${XR_IRQ_LOCK_FILE:-/var/run/qdma-irq-affinity.lock}"
 LOG_TAG="qdma-irq-affinity"
 
 log() {
-	logger -t "$LOG_TAG" "$@" 2>/dev/null
+	logger -t "$LOG_TAG" "$@" 2>/dev/null || true
+}
+
+normalize_profile() {
+	case "$XR_IRQ_PROFILE" in
+	mainline|vpn-edge)
+		printf '%s' "$XR_IRQ_PROFILE"
+		;;
+	*)
+		log "unknown XR_IRQ_PROFILE '$XR_IRQ_PROFILE'; falling back to mainline"
+		printf '%s' "mainline"
+		;;
+	esac
 }
 
 online_cpu_list() {
-	tr ',' ' ' < "$CPU_ONLINE_FILE" 2>/dev/null | \
-	tr ' ' '\n' | \
-	while read -r range; do
-		case "$range" in
+	local raw tok start end c seen out
+
+	[ -r "$CPU_ONLINE_FILE" ] || return 0
+	raw=$(tr ',' ' ' < "$CPU_ONLINE_FILE" 2>/dev/null | tr '\t\r\n' '   ')
+	seen=" "
+	out=""
+	for tok in $raw; do
+		case "$tok" in
 		*-*)
-			start=${range%-*}
-			end=${range#*-}
-			while [ "$start" -le "$end" ]; do
-				echo "$start"
-				start=$((start + 1))
+			start=${tok%-*}
+			end=${tok#*-}
+			case "$start" in ''|*[!0-9]*) continue ;; esac
+			case "$end" in ''|*[!0-9]*) continue ;; esac
+			[ "$start" -le "$end" ] || continue
+			[ "$end" -le 31 ] || end=31
+			c=$start
+			while [ "$c" -le "$end" ]; do
+				case "$seen" in
+				*" $c "*) ;;
+				*)
+					seen="${seen}${c} "
+					out="${out} ${c}"
+					;;
+				esac
+				c=$((c + 1))
 			done
 			;;
-		'') ;;
-		*) echo "$range" ;;
+		''|*[!0-9]*)
+			continue
+			;;
+		*)
+			[ "$tok" -le 31 ] || continue
+			case "$seen" in
+			*" $tok "*) ;;
+			*)
+				seen="${seen}${tok} "
+				out="${out} ${tok}"
+				;;
+			esac
+			;;
 		esac
 	done
+	printf '%s' "${out# }"
 }
 
-qdma_bank0() {
-	local idx="$1"
-
-	case "$idx" in
-	''|*[!0-9]*) return 1 ;;
+cpu_is_online() {
+	case " $CPU_LIST " in
+	*" $1 "*) return 0 ;;
+	*) return 1 ;;
 	esac
+}
 
-	[ $((idx % 4)) -eq 0 ] || return 1
-	echo $((idx / 4))
+resolve_phys_cpu() {
+	local c
+	for c in "$@"; do
+		if cpu_is_online "$c"; then
+			printf '%s' "$c"
+			return 0
+		fi
+	done
+	return 1
+}
+
+build_fallback_cpus() {
+	local c non2=""
+	for c in $CPU_LIST; do
+		if [ "$c" -ne 2 ]; then
+			non2="${non2} ${c}"
+		fi
+	done
+	if [ -n "$non2" ]; then
+		printf '%s' "${non2# }"
+	else
+		printf '%s' "$CPU_LIST"
+	fi
 }
 
 msi_function() {
 	local dir
 
 	for dir in "$SYS_PCI_DEVICES"/*/msi_irqs; do
-		[ -e "$dir/$1" ] && { echo "${dir%/msi_irqs}"; return 0; }
+		[ -e "$dir/$1" ] && { printf '%s\n' "${dir%/msi_irqs}"; return 0; }
 	done
 	return 1
 }
@@ -98,9 +169,9 @@ unmovable_msi_functions() {
 		[ "$irq" != "*" ] || continue
 		[ -e "$IRQ_ROOT/$irq/smp_affinity" ] || continue
 		# Read-only classification: PCIe MSI domains with a resolvable parent
-		# host SPI (kernel patch 992-35) must pin the parent IRQ, never the
-		# child MSI IRQ, and probing must not write smp_affinity.
-		parent_pcie_irq "$dev" >/dev/null 2>&1 && echo "$dev"
+		# host SPI (kernel patch 992-35, LPIS=0 no ITS) must pin the parent
+		# IRQ, never the child MSI IRQ, and probing must not write smp_affinity.
+		parent_pcie_irq "$dev" >/dev/null 2>&1 && printf '%s\n' "$dev"
 	done
 }
 
@@ -118,7 +189,18 @@ norm_mask() {
 }
 
 pin_irq() {
-	local irq="$1" cpu="$2" mask want cur dev parent_irq err
+	local irq="$1" cpu="$2" mask want cur dev parent_irq err aff
+
+	case "$cpu" in
+	''|*[!0-9]*)
+		log "irq $irq: refusing invalid cpu '$cpu'"
+		return 0
+		;;
+	esac
+	if [ "$cpu" -gt 31 ]; then
+		log "irq $irq: refusing out-of-range cpu '$cpu'"
+		return 0
+	fi
 
 	mask=$(printf '%08x' "$((1 << cpu))")
 	want=$(printf '%x' "$((1 << cpu))")
@@ -129,9 +211,10 @@ pin_irq() {
 		*" $dev "*)
 			parent_irq=$(parent_pcie_irq "$dev") || parent_irq=""
 			if [ -n "$parent_irq" ] && [ -e "$IRQ_ROOT/$parent_irq/smp_affinity" ]; then
-				cur=$(cat "$IRQ_ROOT/$parent_irq/smp_affinity" 2>/dev/null)
+				aff="$IRQ_ROOT/$parent_irq/smp_affinity"
+				cur=$(cat "$aff" 2>/dev/null)
 				[ "$(norm_mask "$cur")" = "$want" ] && return 0
-				if err=$(echo "$mask" 2>&1 > "$IRQ_ROOT/$parent_irq/smp_affinity"); then
+				if err=$(printf '%s\n' "$mask" 2>&1 > "$aff"); then
 					log "irq $parent_irq (parent PCIe host of ${dev##*/}) pinned to cpu$cpu"
 					return 0
 				fi
@@ -144,10 +227,12 @@ pin_irq() {
 		esac
 	fi
 
-	cur=$(cat "$IRQ_ROOT/$irq/smp_affinity" 2>/dev/null)
+	aff="$IRQ_ROOT/$irq/smp_affinity"
+	[ -e "$aff" ] || return 0
+	cur=$(cat "$aff" 2>/dev/null)
 	[ "$(norm_mask "$cur")" = "$want" ] && return 0
 
-	if err=$(echo "$mask" 2>&1 > "$IRQ_ROOT/$irq/smp_affinity"); then
+	if err=$(printf '%s\n' "$mask" 2>&1 > "$aff"); then
 		log "irq $irq pinned to cpu$cpu"
 		return 0
 	fi
@@ -165,17 +250,40 @@ matching_irqs() {
 				cand[i + 1] = o[i]
 			ncand = n + 1
 		}
+		function boundary_ok(line, pos, len, before, after) {
+			if (pos > 1) {
+				before = substr(line, pos - 1, 1)
+				if (before ~ /[a-z0-9_-]/)
+					return 0
+			}
+			if (pos + len <= length(line)) {
+				after = substr(line, pos + len, 1)
+				if (after !~ /[0-9.\t ,;:)\/]/)
+					return 0
+			}
+			return 1
+		}
 		/^[ \t]*[0-9]+:/ {
 			line = tolower($0)
 			name = ""
 			p = 0
 			for (i = 1; i <= ncand; i++) {
-				pos = index(line, tolower(cand[i]))
-				if (!pos)
-					continue
-				if (length(cand[i]) > length(name)) {
-					name = cand[i]
-					p = pos
+				cn = tolower(cand[i])
+				clen = length(cn)
+				start = 1
+				while (start <= length(line)) {
+					off = index(substr(line, start), cn)
+					if (!off)
+						break
+					pos = start + off - 1
+					if (boundary_ok(line, pos, clen)) {
+						if (clen > length(name)) {
+							name = cand[i]
+							p = pos
+						}
+						break
+					}
+					start = pos + 1
 				}
 			}
 			if (name == "")
@@ -199,102 +307,150 @@ matching_irqs() {
 	' "$PROC_INTERRUPTS" 2>/dev/null
 }
 
-cpu_at() {
-	echo "$CPU_LIST" | cut -d' ' -f$(($1 + 1))
-}
-
 deterministic_cpu() {
-	local irq="$1" name="$2" suffix="$3" ncpu="$4" dev devname
+	local irq="$1" name="$2" suffix="$3" dev devname
 
 	case "$name" in
-	airoha_eth.fe_err|airoha_eth.pdma)
-		[ "$ncpu" -ge 1 ] && { cpu_at 0; return 0; }
+	airoha_eth.fe_err|airoha_eth.pdma|airoha-npu-mbox|airoha-npu-wdt|airoha_wdt|1fbf0100.watchdog|1efbd000.thermal-sensor|mt7530|pinctrl|1faa1000.rng|ttyS0)
+		resolve_phys_cpu 0 1 3 2
+		return $?
 		;;
 	mt76-npu)
 		case "${suffix#.}" in
-		0) [ "$ncpu" -ge 2 ] && { cpu_at 1; return 0; } ;;
-		1) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
+		0) resolve_phys_cpu 1 0 3 2; return $? ;;
+		1) resolve_phys_cpu 3 1 0 2; return $? ;;
 		esac
 		;;
-	airoha-soe)
-		[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
+	airoha-soe|1fc40000.pcie)
+		resolve_phys_cpu 3 1 0 2
+		return $?
 		;;
 	1fc00000.pcie)
-		[ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; }
-		;;
-	1fc40000.pcie)
-		[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
+		resolve_phys_cpu 2 3 1 0
+		return $?
 		;;
 	mt7996e|mt7996e-hif)
 		dev=$(msi_function "$irq") || dev=""
 		devname=${dev##*/}
 		case "$devname" in
 		0001:*) return 2 ;;
-		0000:*) [ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; } ;;
-		0002:*) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
+		0000:*) resolve_phys_cpu 2 3 1 0; return $? ;;
+		0002:*) resolve_phys_cpu 3 1 0 2; return $? ;;
 		*)
 			if [ "$name" = "mt7996e" ]; then
-				[ "$ncpu" -ge 3 ] && { cpu_at 2; return 0; }
+				resolve_phys_cpu 2 3 1 0
 			else
-				[ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; }
+				resolve_phys_cpu 3 1 0 2
 			fi
+			return $?
 			;;
 		esac
 		;;
 	airoha_eth)
 		case "${suffix#.}" in
-		1) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
-		2) [ "$ncpu" -ge 1 ] && { cpu_at 0; return 0; } ;;
-		3) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
-		5) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
-		6) [ "$ncpu" -ge 1 ] && { cpu_at 0; return 0; } ;;
-		7) [ "$ncpu" -ge 4 ] && { cpu_at 3; return 0; } ;;
+		0|2|6) resolve_phys_cpu 0 1 3 2; return $? ;;
+		4|5) resolve_phys_cpu 1 0 3 2; return $? ;;
+		1|3|7)
+			if [ "$ACTIVE_PROFILE" = "vpn-edge" ]; then
+				resolve_phys_cpu 1 0 3 2
+			else
+				resolve_phys_cpu 3 1 0 2
+			fi
+			return $?
+			;;
 		esac
 		;;
 	esac
 	return 1
 }
 
-main() {
-	local ncpu irq name suffix qdma cpu rc extra=0 first_shared=2
-	local idx slot irqs fallback_idxs fallback_count fallback_pos
+ensure_lock_path() {
+	local lock_dir resolved resolved_f
 
-	CPU_LIST=$(online_cpu_list | tr '\n' ' ')
-	ncpu=$(echo "$CPU_LIST" | wc -w)
-	[ "$ncpu" -gt 0 ] || return 0
-	[ "$ncpu" -lt "$first_shared" ] && first_shared=$ncpu
+	if [ -z "$LOCK_FILE" ]; then
+		log "refusing empty lock path"
+		return 1
+	fi
+	case "$LOCK_FILE" in
+	*/*) lock_dir="${LOCK_FILE%/*}" ;;
+	*) lock_dir="." ;;
+	esac
+	[ -n "$lock_dir" ] || lock_dir="/"
+	if [ -L "$lock_dir" ]; then
+		case "$lock_dir" in
+		/var/run)
+			resolved="$(readlink "$lock_dir" 2>/dev/null || true)"
+			case "$resolved" in
+			/tmp/run|../tmp/run|/run|../run|run)
+				[ -d "$lock_dir" ] || {
+					log "lock dir symlink target missing: $lock_dir -> $resolved"
+					return 1
+				}
+				;;
+			*)
+				resolved_f="$(readlink -f "$lock_dir" 2>/dev/null || true)"
+				case "$resolved_f" in
+				/tmp/run|/run)
+					[ -d "$lock_dir" ] || {
+						log "lock dir symlink target missing: $lock_dir"
+						return 1
+					}
+					;;
+				*)
+					log "refusing unsafe lock dir symlink: $lock_dir -> ${resolved:-unknown}"
+					return 1
+					;;
+				esac
+				;;
+			esac
+			;;
+		*)
+			log "refusing symlinked lock dir: $lock_dir"
+			return 1
+			;;
+		esac
+	else
+		[ -d "$lock_dir" ] || mkdir -p "$lock_dir" 2>/dev/null || {
+			log "cannot create lock dir: $lock_dir"
+			return 1
+		}
+		[ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || {
+			log "lock dir is not a safe directory: $lock_dir"
+			return 1
+		}
+	fi
+	if [ -L "$LOCK_FILE" ]; then
+		log "refusing symlink lock file: $LOCK_FILE"
+		return 1
+	fi
+	if [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; then
+		log "refusing non-regular lock file: $LOCK_FILE"
+		return 1
+	fi
+	return 0
+}
+
+apply_matrix() {
+	local irq name suffix cpu rc extra=0
+	local irqs fallback_cpus fallback_count fallback_pos
+
+	ACTIVE_PROFILE=$(normalize_profile)
+	CPU_LIST=$(online_cpu_list)
+	[ -n "$CPU_LIST" ] || return 0
 
 	NO_AFFINITY_MSI="$(unmovable_msi_functions | tr '\n' ' ')"
 	irqs="$(matching_irqs 2>/dev/null)" || return 0
 	[ -n "$irqs" ] || return 0
 
-	echo "$irqs" | while read -r irq name suffix; do
-		[ "$name" = "$QDMA_IRQ_NAME" ] || continue
-		qdma=$(qdma_bank0 "${suffix#.}")
-		[ -n "$qdma" ] || continue
-		[ "$qdma" -lt "$first_shared" ] || continue
-		pin_irq "$irq" "$(cpu_at "$qdma")"
-	done
+	# Physical CPUID based fallback pool: exclude physical CPU2 whenever any
+	# other physical CPU is online (fixes CPU2-offline idx confusion).
+	fallback_cpus=$(build_fallback_cpus)
+	fallback_count=$(echo "$fallback_cpus" | wc -w)
+	[ "$fallback_count" -gt 0 ] || return 0
 
-	# Mirror Agent 5 `irq.rs`: CPU2 is reserved exclusively for
-	# `1fc00000.pcie`; exclude it from the round-robin fallback whenever at
-	# least three CPUs are online so unmatched IRQs never land on CPU2.
-	fallback_idxs=""
-	idx=0
-	while [ "$idx" -lt "$ncpu" ]; do
-		if [ "$ncpu" -lt 3 ] || [ "$idx" -ne 2 ]; then
-			fallback_idxs="$fallback_idxs $idx"
-		fi
-		idx=$((idx + 1))
-	done
-	fallback_idxs=${fallback_idxs# }
-	fallback_count=$(echo "$fallback_idxs" | wc -w)
-	echo "$irqs" | while read -r irq name suffix; do
-		if [ "$name" = "$QDMA_IRQ_NAME" ]; then
-			qdma=$(qdma_bank0 "${suffix#.}")
-			[ -n "$qdma" ] && [ "$qdma" -lt "$first_shared" ] && continue
-		fi
-		if cpu=$(deterministic_cpu "$irq" "$name" "$suffix" "$ncpu"); then
+	printf '%s\n' "$irqs" | while read -r irq name suffix; do
+		[ -n "$irq" ] || continue
+		if cpu=$(deterministic_cpu "$irq" "$name" "$suffix"); then
 			pin_irq "$irq" "$cpu"
 			continue
 		else
@@ -302,13 +458,84 @@ main() {
 			[ "$rc" -eq 2 ] && continue
 		fi
 		fallback_pos=$((extra % fallback_count))
-		slot=$(echo "$fallback_idxs" | cut -d' ' -f$((fallback_pos + 1)))
-		cpu=$(cpu_at "$slot")
+		cpu=$(echo "$fallback_cpus" | cut -d' ' -f$((fallback_pos + 1)))
 		pin_irq "$irq" "$cpu"
 		extra=$((extra + 1))
 	done
 }
 
+run_locked() {
+	local mode="${1:-try}" max_wait retry_sleep attempt
+
+	if ! command -v flock >/dev/null 2>&1; then
+		log "flock not found, skipping apply"
+		return 1
+	fi
+
+	ensure_lock_path || return 1
+
+	(
+		umask 077
+		[ -L "$LOCK_FILE" ] && exit 1
+		exec 9>>"$LOCK_FILE" || exit 1
+		case "$mode" in
+		wait)
+			max_wait="${XR_IRQ_LOCK_RETRIES:-50}"
+			case "$max_wait" in
+			''|*[!0-9]*|0) max_wait=50 ;;
+			esac
+			retry_sleep="${XR_IRQ_LOCK_RETRY_SLEEP:-0.1}"
+			attempt=0
+			while ! flock -n 9; do
+				attempt=$((attempt + 1))
+				if [ "$attempt" -ge "$max_wait" ]; then
+					log "lock busy after ${max_wait} attempts, skipping apply"
+					exit 1
+				fi
+				sleep "$retry_sleep" 2>/dev/null || sleep 1
+			done
+			;;
+		*)
+			if ! flock -n 9; then
+				log "lock busy, coalescing reapply"
+				exit 0
+			fi
+			;;
+		esac
+		apply_matrix
+	)
+}
+
 start() {
-	main
+	run_locked wait
+}
+
+restart() {
+	run_locked wait
+}
+
+reapply() {
+	run_locked try
+}
+
+status() {
+	local irq name suffix cur irqs fallback_cpus
+
+	ACTIVE_PROFILE=$(normalize_profile)
+	CPU_LIST=$(online_cpu_list)
+	fallback_cpus=$(build_fallback_cpus)
+	printf 'profile=%s\n' "$ACTIVE_PROFILE"
+	printf 'online_cpus=%s\n' "${CPU_LIST:-none}"
+	printf 'fallback_cpus=%s\n' "${fallback_cpus:-none}"
+	irqs="$(matching_irqs 2>/dev/null)" || return 0
+	[ -n "$irqs" ] || return 0
+	printf '%s\n' "$irqs" | while read -r irq name suffix; do
+		[ -n "$irq" ] || continue
+		if [ -r "$IRQ_ROOT/$irq/smp_affinity" ]; then
+			cur=$(cat "$IRQ_ROOT/$irq/smp_affinity" 2>/dev/null)
+		else
+			cur="unreadable"
+		fi
+		printf 'irq=%s name=%s%s smp_affinity=%s\n' "$irq" "$name" "$suffix" "$cur"
+	done
 }

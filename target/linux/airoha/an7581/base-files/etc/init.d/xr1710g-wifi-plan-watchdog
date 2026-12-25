@@ -1,0 +1,128 @@
+#!/bin/sh /etc/rc.common
+# Read-only procd service for XR1710G MT7996E Plan 2 SW token & ring health watchdog.
+# Strictly POSIX / BusyBox ash compatible.
+# Zero Flash writes, zero UCI mutations, zero driver reloads, zero active scans.
+
+START=96
+STOP=10
+USE_PROCD=1
+# USE_PROCD=1 registers the `status` command in rc.common; rc.common's status()
+# dispatches to status_service() when defined, so we implement status_service()
+# instead of a bare status() (which rc.common would overwrite).
+EXTRA_COMMANDS="check"
+EXTRA_HELP="	check	Run a single read-only health check (--once --no-logger)"
+
+PROG="${XR_WDOG_BIN:-/usr/sbin/xr1710g-wifi-plan-watchdog}"
+RUN_DIR="${XR_WDOG_RUN_DIR:-/var/run/xr1710g-wifi-plan-watchdog}"
+STATE_FILE="${RUN_DIR}/state"
+BOARD_NAME_FILE="${XR_BOARD_NAME_FILE:-/tmp/sysinfo/board_name}"
+INTERVAL=15
+
+board_is_xr1710g() {
+	_bname=""
+	if [ -r "$BOARD_NAME_FILE" ]; then
+		IFS= read -r _bname < "$BOARD_NAME_FILE" || true
+	elif command -v board_name >/dev/null 2>&1; then
+		_bname="$(board_name 2>/dev/null || true)"
+	fi
+	case "$_bname" in
+		*xr1710g*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+ensure_run_dir_safe() {
+	_parent="${RUN_DIR%/*}"
+	[ -n "$_parent" ] || _parent="/"
+	if [ -L "$_parent" ]; then
+		case "$_parent" in
+			/var/run)
+				_resolved="$(readlink "$_parent" 2>/dev/null || true)"
+				case "$_resolved" in
+					/tmp/run|../tmp/run|/run|../run|run)
+						[ -d "$_parent" ] || return 1
+						;;
+					*)
+						_resolved_f="$(readlink -f "$_parent" 2>/dev/null || true)"
+						case "$_resolved_f" in
+							/tmp/run|/run) [ -d "$_parent" ] || return 1 ;;
+							*) return 1 ;;
+						esac
+						;;
+				esac
+				;;
+			*)
+				return 1
+				;;
+		esac
+	fi
+	if [ -L "$RUN_DIR" ]; then
+		echo "WARN: refusing symlinked runtime dir: $RUN_DIR" >&2
+		return 1
+	fi
+	if [ ! -d "$RUN_DIR" ]; then
+		if ! (umask 077 && mkdir -p "$RUN_DIR"); then
+			echo "WARN: cannot create runtime dir: $RUN_DIR" >&2
+			return 1
+		fi
+	fi
+	if [ ! -d "$RUN_DIR" ] || [ -L "$RUN_DIR" ]; then
+		echo "WARN: runtime dir is not a safe directory: $RUN_DIR" >&2
+		return 1
+	fi
+	chmod 0700 "$RUN_DIR" 2>/dev/null || true
+	if [ -L "$STATE_FILE" ]; then
+		echo "WARN: refusing symlinked state file: $STATE_FILE" >&2
+		return 1
+	fi
+	return 0
+}
+
+start_service() {
+	if ! board_is_xr1710g; then
+		return 0
+	fi
+	if [ ! -x "$PROG" ]; then
+		echo "WARN: watchdog binary not executable: $PROG" >&2
+		return 0
+	fi
+	if ! ensure_run_dir_safe; then
+		return 1
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG" --watch --interval "$INTERVAL" --state-file "$STATE_FILE"
+	procd_set_param respawn 3600 10 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+check() {
+	if ! board_is_xr1710g; then
+		return 0
+	fi
+	if [ ! -x "$PROG" ]; then
+		echo "ERROR: watchdog binary not executable: $PROG" >&2
+		return 1
+	fi
+	"$PROG" --once --no-logger
+}
+
+# Invoked by rc.common's `status` command (procd branch) when USE_PROCD=1.
+# Prints the read-only tmpfs state file (BACKOFF_STEP/OK_STREAK/last sample).
+status_service() {
+	if ! board_is_xr1710g; then
+		return 0
+	fi
+	if [ -L "$STATE_FILE" ]; then
+		echo "WARN: refusing symlinked state file: $STATE_FILE" >&2
+		return 1
+	fi
+	if [ -r "$STATE_FILE" ]; then
+		cat "$STATE_FILE"
+		return 0
+	fi
+	echo "STATE=EMPTY file=$STATE_FILE"
+	return 0
+}

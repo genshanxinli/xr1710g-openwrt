@@ -36,8 +36,8 @@ use crate::netlink_qos::{
     AirohaPpeMigrateHostReq, AirohaPpeReweightReq, MockPpeBackend, MockQdmaBackend,
     PpeControlBackend, PpeGenlBackend, QdmaNetlinkBackend, QdmaShaperBackend,
     AIROHA_PPE_MAX_REWEIGHT_BATCH, AIROHA_PPE_RW_F_BIDIR, AIROHA_PPE_RW_F_INCLUDE_PENDING,
-    AIROHA_PPE_RW_F_SET_CHAN, HTB_ISOLATION_FIRST_CHAN, HTB_ISOLATION_LAST_CHAN,
-    HTB_MAIN_WAN_CHAN, PPE_EGRESS_WAN_QDMA1,
+    AIROHA_PPE_RW_F_SET_CHAN, AIROHA_PPE_RW_F_SET_DSCP, HTB_ISOLATION_FIRST_CHAN,
+    HTB_ISOLATION_LAST_CHAN, HTB_MAIN_WAN_CHAN, PPE_EGRESS_WAN_QDMA1,
 };
 use crate::npud::{execute_policy_tx, PolicyPlan, TxOutcome};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
@@ -48,6 +48,18 @@ pub const MIB13_AQM_NORMAL: u32 = MIB13_MAGIC_VAL | 0x0001_0019; // epoch=1, EN|
 pub const MIB13_AQM_CONGESTED: u32 = MIB13_MAGIC_VAL | 0x0001_001D; // epoch=1, +STA_DROP
 pub const AQM_COOLDOWN_NS: u64 = 10_000_000_000; // 10 s anti-oscillation
 
+// skb->mark 32-bit orthogonal contract v2 (aligned with W1-03 / xr1710g_flow_event.h).
+pub const XR_AI_QOS_READY_MARK: u32 = 0x2000_0000; // BIT 29 (sole AI QoS mark bit)
+const XR_DAE_OFFLOAD_MARK: u32 = 0x4000_0000; // BIT 30 (dae direct-bypass)
+const XR_LEGACY_ELEPHANT_MARK: u32 = 0x8000_0000; // BIT 31 (legacy elephant, default off)
+
+const _: () = {
+    assert!((XR_AI_QOS_READY_MARK & XR_DAE_OFFLOAD_MARK) == 0);
+    assert!((XR_AI_QOS_READY_MARK & XR_LEGACY_ELEPHANT_MARK) == 0);
+    assert!((XR_DAE_OFFLOAD_MARK & XR_LEGACY_ELEPHANT_MARK) == 0);
+    assert!((XR_AI_QOS_READY_MARK | XR_DAE_OFFLOAD_MARK) == 0x6000_0000);
+};
+
 #[derive(Debug, Clone)]
 pub struct AiQosConfig {
     pub dry_run: bool,
@@ -56,6 +68,8 @@ pub struct AiQosConfig {
     pub wan_down_mbit: u32,
     pub ai_qos_gate: bool,
     pub ppe_genl: bool,
+    pub ppe_dscp_remark: bool,
+    pub experimental_qos15: bool,
     pub qdma_shaping: bool,
     pub npu_aqm_dynamic: bool,
     pub tree_conf_path: PathBuf,
@@ -79,6 +93,8 @@ impl Default for AiQosConfig {
             wan_down_mbit: 2500,
             ai_qos_gate: false,
             ppe_genl: true,
+            ppe_dscp_remark: true,
+            experimental_qos15: false,
             qdma_shaping: true,
             npu_aqm_dynamic: true,
             tree_conf_path: PathBuf::from(DEFAULT_TREE_CONF_PATH),
@@ -180,6 +196,8 @@ pub struct AiQosTickSummary {
     pub ppe_reweights: u64,
     pub ppe_migrations: u64,
     pub qdma_updates: u64,
+    pub ppe_dscp_remark: bool,
+    pub experimental_qos15: bool,
     pub mib13: u32,
     pub aqm_congested: bool,
     pub fe_drops: u64,
@@ -194,7 +212,7 @@ pub struct AiQosController {
     pub engine: MicroMlEngine,
     hosts: BTreeMap<XrHostKey, TrackedHost>,
     used_chans: BTreeMap<u8, XrHostKey>,
-    reweighted_flows: BTreeMap<XrFlowTupleKey, (u8, u8, u64)>,
+    reweighted_flows: BTreeMap<XrFlowTupleKey, (u8, u8, u8, u64)>,
     reweight_miss_until: BTreeMap<XrFlowTupleKey, u64>,
     pub tick_count: u64,
     pub ppe_reweights: u64,
@@ -890,7 +908,7 @@ impl AiQosController {
             // that never creates a PPE entry) only backs off itself and cannot
             // starve other flows from being cached as reweighted.
             let mut batch: Vec<AirohaPpeReweightReq> = Vec::new();
-            let mut pending_marks: Vec<(XrFlowTupleKey, u8, u8)> = Vec::new();
+            let mut pending_marks: Vec<(XrFlowTupleKey, u8, u8, u8)> = Vec::new();
             let mut sent = 0usize;
             for flow in flows {
                 if sent >= AIROHA_PPE_MAX_REWEIGHT_BATCH {
@@ -903,7 +921,11 @@ impl AiQosController {
                 }
                 let cls = TrafficClass::from_id(flow.cls_id).unwrap_or(TrafficClass::DefaultMixed);
                 let qid = cls.qid();
-                let dscp = if flow.cls_dscp <= 63 { flow.cls_dscp } else { cls.dscp() };
+                let dscp = if flow.cls_dscp <= 63 {
+                    flow.cls_dscp
+                } else {
+                    cls.dscp().min(63)
+                };
                 let s_host = XrHostKey { family: flow.key.family, pad: [0; 3], ip: flow.key.saddr };
                 let d_host = XrHostKey { family: flow.key.family, pad: [0; 3], ip: flow.key.daddr };
                 let isolated_ch = self
@@ -912,14 +934,20 @@ impl AiQosController {
                     .and_then(|h| h.isolated_chan)
                     .or_else(|| self.hosts.get(&d_host).and_then(|h| h.isolated_chan));
                 let target_ch = isolated_ch.unwrap_or(0);
-                if let Some(&(prev_qid, prev_ch, _)) = self.reweighted_flows.get(&flow.key) {
-                    if prev_qid == qid && prev_ch == target_ch {
+                // Kernel 996-02 Guardrail 4 / 996-07 preserve lower 2 ECN bits when F_SET_DSCP is set.
+                let set_dscp = !self.cfg.dry_run && self.cfg.ppe_dscp_remark && dscp <= 63;
+                let cached_dscp = if set_dscp { dscp } else { 0xff };
+                if let Some(&(prev_qid, prev_ch, prev_dscp, _)) = self.reweighted_flows.get(&flow.key) {
+                    if prev_qid == qid && prev_ch == target_ch && prev_dscp == cached_dscp {
                         continue;
                     }
                 }
                 let mut flags = AIROHA_PPE_RW_F_BIDIR | AIROHA_PPE_RW_F_INCLUDE_PENDING;
                 if target_ch != 0 {
                     flags |= AIROHA_PPE_RW_F_SET_CHAN;
+                }
+                if set_dscp {
+                    flags |= AIROHA_PPE_RW_F_SET_DSCP;
                 }
                 batch.push(AirohaPpeReweightReq {
                     family: flow.key.family,
@@ -936,19 +964,19 @@ impl AiQosController {
                     daddr: flow.key.daddr,
                     reserved1: [0; 4],
                 });
-                pending_marks.push((flow.key, qid, target_ch));
+                pending_marks.push((flow.key, qid, target_ch, cached_dscp));
                 sent += 1;
             }
             if !batch.is_empty() {
                 // `pending_marks` is aligned 1:1 with `batch` (one request per
                 // flow).  Consume them pairwise so every flow gets its own
                 // applied/missed verdict.
-                let marked: Vec<(AirohaPpeReweightReq, XrFlowTupleKey, u8, u8)> = batch
+                let marked: Vec<(AirohaPpeReweightReq, XrFlowTupleKey, u8, u8, u8)> = batch
                     .into_iter()
                     .enumerate()
                     .map(|(i, req)| {
-                        let (k, q, ch) = pending_marks[i];
-                        (req, k, q, ch)
+                        let (k, q, ch, d) = pending_marks[i];
+                        (req, k, q, ch, d)
                     })
                     .collect();
                 // One batched Genl request per tick (<= 32 entries) instead of
@@ -961,7 +989,8 @@ impl AiQosController {
                 // 5 ticks so it cannot crowd out other flows.  Kernels without
                 // the MATCHED attribute return mask 0: fall back to per-flow
                 // submission only in that case.
-                let reqs: Vec<AirohaPpeReweightReq> = marked.iter().map(|(r, _, _, _)| *r).collect();
+                let reqs: Vec<AirohaPpeReweightReq> =
+                    marked.iter().map(|(r, _, _, _, _)| *r).collect();
                 match ppe.reweight_batch(&reqs) {
                     Ok(res) if res.matched_present => {
                         // Current kernel always sends AIROHA_PPE_ATTR_MATCHED,
@@ -970,10 +999,11 @@ impl AiQosController {
                         // off without re-submitting them one by one.
                         self.ppe_reweights =
                             self.ppe_reweights.saturating_add(res.applied as u64);
-                        for (i, (_req, k, q, ch)) in marked.iter().enumerate() {
+                        for (i, (_req, k, q, ch, d)) in marked.iter().enumerate() {
                             let matched = (res.matched_mask & (1u32 << i)) != 0;
                             if matched {
-                                self.reweighted_flows.insert(*k, (*q, *ch, self.tick_count));
+                                self.reweighted_flows
+                                    .insert(*k, (*q, *ch, *d, self.tick_count));
                                 self.reweight_miss_until.remove(k);
                             } else {
                                 self.reweight_miss_until
@@ -987,14 +1017,14 @@ impl AiQosController {
                         // per flow to keep each verdict attributable (cost is
                         // bounded by the 32-entry batch and only applies to
                         // older kernels).
-                        for (req, k, q, ch) in marked {
+                        for (req, k, q, ch, d) in marked {
                             match ppe.reweight_batch(std::slice::from_ref(&req)) {
                                 Ok(r) => {
                                     self.ppe_reweights =
                                         self.ppe_reweights.saturating_add(r.applied as u64);
                                     if r.applied > 0 || r.matched_mask != 0 {
                                         self.reweighted_flows
-                                            .insert(k, (q, ch, self.tick_count));
+                                            .insert(k, (q, ch, d, self.tick_count));
                                         self.reweight_miss_until.remove(&k);
                                     } else {
                                         self.reweight_miss_until
@@ -1009,7 +1039,7 @@ impl AiQosController {
                         }
                     }
                     Err(_) => {
-                        for (_req, k, _q, _ch) in &marked {
+                        for (_req, k, _q, _ch, _d) in &marked {
                             self.reweight_miss_until
                                 .insert(*k, self.tick_count.saturating_add(2));
                         }
@@ -1018,7 +1048,7 @@ impl AiQosController {
             }
             if self.reweighted_flows.len() > 2048 {
                 let cutoff = self.tick_count.saturating_sub(120);
-                self.reweighted_flows.retain(|_, (_, _, t)| *t >= cutoff);
+                self.reweighted_flows.retain(|_, (_, _, _, t)| *t >= cutoff);
             }
             if self.reweight_miss_until.len() > 2048 {
                 let now_tick = self.tick_count;
@@ -1060,6 +1090,8 @@ impl AiQosController {
             ppe_reweights: self.ppe_reweights,
             ppe_migrations: self.ppe_migrations,
             qdma_updates: self.qdma_updates,
+            ppe_dscp_remark: self.cfg.ppe_dscp_remark,
+            experimental_qos15: self.cfg.experimental_qos15,
             mib13: self.aqm.current_mib13,
             aqm_congested: self.aqm.congested,
             fe_drops,
@@ -1088,14 +1120,46 @@ impl AiQosController {
             self.htb_ready = false;
         }
     }
+
+    /// Fail-open shutdown that also restores `MIB13_AQM_NORMAL` when live AQM
+    /// exited in congested state (errors are ignored so shutdown never blocks).
+    pub fn shutdown_with_npu(
+        &mut self,
+        maps: &mut dyn BpfMapsBackend,
+        qdma: &mut dyn QdmaShaperBackend,
+        npu: &mut dyn NpuTransport,
+    ) {
+        self.shutdown(maps, qdma);
+        if !self.cfg.dry_run && self.cfg.npu_aqm_dynamic && self.aqm.congested {
+            let mut desired_mibs = BTreeMap::new();
+            desired_mibs.insert(13, MIB13_AQM_NORMAL);
+            let plan = PolicyPlan { desired_mibs };
+            if matches!(
+                execute_policy_tx(npu, &plan),
+                Ok(TxOutcome::Committed { .. } | TxOutcome::NoChange)
+            ) {
+                self.aqm.congested = false;
+                self.aqm.current_mib13 = MIB13_AQM_NORMAL;
+            }
+        }
+    }
 }
 
-/// Atomic status.json write (`write .tmp` -> `rename`) so readers never observe partial JSON.
+/// Atomic status.json write (`write .<name>.<pid>.tmp` -> `rename`) so readers
+/// never observe partial JSON, refusing symlink targets.
 pub fn write_status_json_atomic(
     path: &Path,
     s: &AiQosTickSummary,
     isolated: &BTreeMap<u8, XrHostKey>,
 ) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write status json through symlink {}",
+                path.display()
+            ));
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -1104,7 +1168,7 @@ pub fn write_status_json_atomic(
         .map(|(ch, k)| format!("{{\"chan\":{ch},\"ip\":\"{}\"}}", k.display_ip()))
         .collect();
     let body = format!(
-        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }}\n}}\n",
+        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"mark_bit\": \"0x{:08x}\",\n  \"ppe_dscp_remark\": {},\n  \"experimental_qos15\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }}\n}}\n",
         s.tick,
         s.heartbeat_ns,
         s.active_hosts,
@@ -1113,6 +1177,9 @@ pub fn write_status_json_atomic(
         s.ppe_reweights,
         s.ppe_migrations,
         s.qdma_updates,
+        XR_AI_QOS_READY_MARK,
+        s.ppe_dscp_remark,
+        s.experimental_qos15,
         s.mib13,
         s.aqm_congested,
         s.fe_drops,
@@ -1124,9 +1191,28 @@ pub fn write_status_json_atomic(
         s.metrics.rb_emitted,
         s.metrics.rb_drops,
     );
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("status.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write status json temp through symlink {}",
+                tmp.display()
+            ));
+        }
+    }
+    if let Err(e) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), path.display()));
+    }
+    Ok(())
 }
 
 struct TmpDirGuard(PathBuf);
@@ -1312,11 +1398,12 @@ struct ShutdownGuard<'a> {
     ctrl: &'a mut AiQosController,
     maps: &'a mut dyn BpfMapsBackend,
     qdma: &'a mut dyn QdmaShaperBackend,
+    npu: &'a mut dyn NpuTransport,
 }
 
 impl Drop for ShutdownGuard<'_> {
     fn drop(&mut self) {
-        self.ctrl.shutdown(self.maps, self.qdma);
+        self.ctrl.shutdown_with_npu(self.maps, self.qdma, self.npu);
     }
 }
 
@@ -1354,6 +1441,7 @@ pub fn run_daemon_with_transport(
         ctrl: &mut ctrl,
         maps: &mut *maps,
         qdma: &mut *qdma,
+        npu,
     };
 
     let limit = max_ticks.unwrap_or(u64::MAX);
@@ -1363,7 +1451,10 @@ pub fn run_daemon_with_transport(
             break;
         }
         let now = xr_sys::monotonic_ns().unwrap_or(0);
-        if let Err(e) = guard.ctrl.tick(now, guard.maps, &mut *ppe, guard.qdma, npu) {
+        if let Err(e) = guard
+            .ctrl
+            .tick(now, guard.maps, &mut *ppe, guard.qdma, guard.npu)
+        {
             loop_res = Err(e);
             break;
         }
@@ -1396,6 +1487,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--mock-transport" => use_mock = true,
             "--ai-qos-gate" | "--gate" => cfg.ai_qos_gate = true,
             "--no-ppe-genl" => cfg.ppe_genl = false,
+            "--ppe-dscp-remark" => cfg.ppe_dscp_remark = true,
+            "--no-ppe-dscp-remark" => cfg.ppe_dscp_remark = false,
+            "--no-experimental-qos15" => cfg.experimental_qos15 = false,
             "--no-qdma-shaping" => cfg.qdma_shaping = false,
             "--no-npu-aqm" => cfg.npu_aqm_dynamic = false,
             "--wan-dev" | "--wan" => {
@@ -1428,7 +1522,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xr-box ai-qos <daemon|status|replay FILE|self-test> [--dry-run|--live] [--mock-transport] [--wan-dev IF] [--wan-up-mbit N] [--wan-down-mbit N] [--ai-qos-gate] [--tree-conf PATH] [--status-file PATH] [--ticks N]"
+                    "Usage: xr-box ai-qos <daemon|status|replay FILE|self-test> [--dry-run|--live] [--mock-transport] [--wan-dev IF] [--wan-up-mbit N] [--wan-down-mbit N] [--ai-qos-gate] [--ppe-dscp-remark|--no-ppe-dscp-remark] [--no-experimental-qos15] [--tree-conf PATH] [--status-file PATH] [--ticks N]"
                 );
                 return Ok(());
             }
@@ -1475,6 +1569,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()))
+    }
 
     #[test]
     fn ai_qos_self_test_end_to_end_passes() {
@@ -1913,7 +2014,7 @@ mod tests {
         assert!(!unix_socket_is_listening_in_proc(&prefix_or_suffix, sock));
 
         // Symlinked parent directory (OpenWrt /var/run -> /tmp/run style) matches canonical path.
-        let tmp = std::env::temp_dir().join(format!("xr-aiqos-procsock-{}", std::process::id()));
+        let tmp = unique_test_dir("xr-aiqos-procsock");
         let _ = fs::remove_dir_all(&tmp);
         let real_dir = tmp.join("real");
         let link_dir = tmp.join("link");
@@ -1934,8 +2035,11 @@ mod tests {
     #[test]
     fn suppress_ringbuf_flag_tracks_flowsense_socket_and_clears_on_shutdown() {
         use std::os::unix::net::UnixListener;
+        // Serialize the bind/drop//proc/net/unix window against fork->exec fd
+        // inheritance in sibling tests (CLOEXEC only applies at execve).
+        let _exec_guard = crate::hotplug::tests::lock_exec();
 
-        let tmp = std::env::temp_dir().join(format!("xr-aiqos-rbsup-{}", std::process::id()));
+        let tmp = unique_test_dir("xr-aiqos-rbsup");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let _guard = TmpDirGuard(tmp.clone());
@@ -1996,7 +2100,7 @@ mod tests {
 
     #[test]
     fn wifi_congestion_triggers_on_cdm4_oq_or_npu_tx_full_or_token_pressure_and_recovers_after_cooldown() {
-        let tmp = std::env::temp_dir().join(format!("xr-aiqos-signals-{}", std::process::id()));
+        let tmp = unique_test_dir("xr-aiqos-signals");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let _guard = TmpDirGuard(tmp.clone());
@@ -2106,7 +2210,7 @@ mod tests {
 
     #[test]
     fn missing_debugfs_files_degrade_gracefully_without_panic_or_false_positive() {
-        let tmp = std::env::temp_dir().join(format!("xr-aiqos-missing-{}", std::process::id()));
+        let tmp = unique_test_dir("xr-aiqos-missing");
         let _ = fs::remove_dir_all(&tmp);
         let _guard = TmpDirGuard(tmp.clone());
         let mut cfg = AiQosConfig::default();
@@ -2133,5 +2237,207 @@ mod tests {
         }
         assert!(ctrl.last_fe_drops.is_none());
         assert_eq!(ctrl.last_npu_drop_slots, [None; 3]);
+    }
+
+    #[test]
+    fn skb_mark_v2_contract_and_experimental_qos15_default_off() {
+        assert_eq!(XR_AI_QOS_READY_MARK, 0x2000_0000);
+        assert_eq!(XR_DAE_OFFLOAD_MARK, 0x4000_0000);
+        assert_eq!(XR_LEGACY_ELEPHANT_MARK, 0x8000_0000);
+        assert_eq!(XR_AI_QOS_READY_MARK & XR_DAE_OFFLOAD_MARK, 0);
+        assert_eq!(XR_AI_QOS_READY_MARK & XR_LEGACY_ELEPHANT_MARK, 0);
+        assert_eq!(XR_DAE_OFFLOAD_MARK & XR_LEGACY_ELEPHANT_MARK, 0);
+        assert_eq!(XR_AI_QOS_READY_MARK | XR_DAE_OFFLOAD_MARK, 0x6000_0000);
+
+        let cfg = AiQosConfig::default();
+        assert!(cfg.dry_run);
+        assert!(cfg.ppe_dscp_remark);
+        assert!(!cfg.experimental_qos15);
+    }
+
+    #[test]
+    fn ppe_dscp_remark_sets_flag_only_in_live_mode_and_retriggers_on_dscp_change() {
+        let tmp = unique_test_dir("xr-aiqos-dscp-live");
+        let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.ppe_dscp_remark = true;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        cfg.fe_stats_path = tmp.join("missing-fe");
+        cfg.npu_telemetry_path = tmp.join("missing-tel");
+        cfg.mt76_token_info_path = tmp.join("missing-tok");
+
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = MockPpeBackend::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        let flow_key = XrFlowTupleKey {
+            family: crate::bpf_maps::AF_INET,
+            proto: 17,
+            pad: 0,
+            saddr: XrHostKey::from_ipv4_octets([192, 168, 1, 50]).ip,
+            daddr: XrHostKey::from_ipv4_octets([8, 8, 8, 8]).ip,
+            sport: 50000u16.to_be(),
+            dport: 443u16.to_be(),
+            ..Default::default()
+        };
+        maps.classified_flows.push(XrClassifiedFlow {
+            key: flow_key,
+            cls_id: TrafficClass::InteractiveProxy as u8,
+            cls_dscp: 26, // AF31
+            last_seen_ns: 1_000_000_000,
+        });
+
+        // Tick 1: initial push sets AIROHA_PPE_RW_F_SET_DSCP and dscp=26 (<= 63).
+        let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ppe.reweights.len(), 1);
+        assert_ne!(ppe.reweights[0].flags & AIROHA_PPE_RW_F_SET_DSCP, 0);
+        assert_eq!(ppe.reweights[0].dscp, 26);
+
+        // Tick 2: steady state with identical qid/chan/dscp must NOT re-push.
+        let _ = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ppe.reweights.len(), 1);
+
+        // Tick 3: DSCP changes (same class/qid, out-of-range >63 clamped via class dscp).
+        maps.classified_flows[0].cls_dscp = 18;
+        let _ = ctrl.tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ppe.reweights.len(), 2);
+        assert_ne!(ppe.reweights[1].flags & AIROHA_PPE_RW_F_SET_DSCP, 0);
+        assert_eq!(ppe.reweights[1].dscp, 18);
+
+        // Tick 4: steady state again with dscp=18 -> no redundant push.
+        let _ = ctrl.tick(4_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ppe.reweights.len(), 2);
+
+        // Tick 5: out-of-range cls_dscp (>63) falls back to valid 6-bit class DSCP (<=63).
+        maps.classified_flows[0].cls_dscp = 255;
+        let _ = ctrl.tick(5_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ppe.reweights.len(), 3);
+        assert_eq!(ppe.reweights[2].dscp, TrafficClass::InteractiveProxy.dscp());
+        assert!(ppe.reweights[2].dscp <= 63);
+    }
+
+    #[test]
+    fn ppe_dscp_remark_suppressed_when_dry_run_or_disabled() {
+        let tmp = unique_test_dir("xr-aiqos-dscp-off");
+        let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
+
+        for (label, dry_run, remark) in [("dry_run", true, true), ("disabled", false, false)] {
+            let mut cfg = AiQosConfig::default();
+            cfg.dry_run = dry_run;
+            cfg.ppe_dscp_remark = remark;
+            cfg.status_path = tmp.join(format!("status-{label}.json"));
+            cfg.flowsense_sock_path = tmp.join("flow.sock");
+            cfg.fe_stats_path = tmp.join("missing-fe");
+            cfg.npu_telemetry_path = tmp.join("missing-tel");
+            cfg.mt76_token_info_path = tmp.join("missing-tok");
+
+            let mut ctrl = AiQosController::new(cfg).unwrap();
+            let mut maps = MockBpfMaps::default();
+            let mut ppe = MockPpeBackend::default();
+            let mut qdma = MockQdmaBackend::default();
+            let mut npu = MockTransport::new();
+            maps.classified_flows.push(XrClassifiedFlow {
+                key: XrFlowTupleKey {
+                    family: crate::bpf_maps::AF_INET,
+                    proto: 6,
+                    pad: 0,
+                    saddr: XrHostKey::from_ipv4_octets([192, 168, 1, 60]).ip,
+                    daddr: XrHostKey::from_ipv4_octets([1, 1, 1, 1]).ip,
+                    sport: 50001u16.to_be(),
+                    dport: 443u16.to_be(),
+                    ..Default::default()
+                },
+                cls_id: TrafficClass::InteractiveProxy as u8,
+                cls_dscp: 26,
+                last_seen_ns: 1_000_000_000,
+            });
+            let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+            assert_eq!(ppe.reweights.len(), 1, "{label}");
+            assert_eq!(
+                ppe.reweights[0].flags & AIROHA_PPE_RW_F_SET_DSCP,
+                0,
+                "{label}: F_SET_DSCP must remain cleared"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_with_npu_restores_mib13_normal_and_clears_bpf_flags() {
+        let tmp = unique_test_dir("xr-aiqos-shutdown-npu");
+        let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.npu_aqm_dynamic = true;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        cfg.fe_stats_path = tmp.join("missing-fe");
+        cfg.npu_telemetry_path = tmp.join("missing-tel");
+        cfg.mt76_token_info_path = tmp.join("missing-tok");
+
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+        npu.set_mib(13, MIB13_AQM_CONGESTED).unwrap();
+        ctrl.aqm.congested = true;
+        ctrl.aqm.current_mib13 = MIB13_AQM_CONGESTED;
+        ctrl.bpf_cfg.flags = XR_AIQOS_F_ENABLE_DSCP | XR_AIQOS_F_ENABLE_GATE;
+        maps.cfg = ctrl.bpf_cfg;
+
+        {
+            let _guard_sd = ShutdownGuard {
+                ctrl: &mut ctrl,
+                maps: &mut maps,
+                qdma: &mut qdma,
+                npu: &mut npu,
+            };
+        }
+
+        assert_eq!(maps.cfg.flags, 0);
+        assert_eq!(maps.cfg.heartbeat_ns, 0);
+        assert_eq!(npu.get_mib(13).unwrap(), MIB13_AQM_NORMAL);
+        assert!(!ctrl.aqm.congested);
+        assert_eq!(ctrl.aqm.current_mib13, MIB13_AQM_NORMAL);
+    }
+
+    #[test]
+    fn write_status_json_atomic_refuses_symlink_and_emits_v2_fields() {
+        let tmp = unique_test_dir("xr-aiqos-status-sym");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let target = tmp.join("victim.txt");
+        fs::write(&target, b"preserve-me").unwrap();
+        let link = tmp.join("status.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let summary = AiQosTickSummary {
+            tick: 1,
+            ppe_dscp_remark: true,
+            experimental_qos15: false,
+            mib13: MIB13_AQM_NORMAL,
+            ..Default::default()
+        };
+        let isolated = BTreeMap::new();
+        assert!(write_status_json_atomic(&link, &summary, &isolated).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "preserve-me");
+
+        // Regular path writes atomically with contract v2 fields.
+        let regular = tmp.join("status-ok.json");
+        write_status_json_atomic(&regular, &summary, &isolated).unwrap();
+        let body = fs::read_to_string(&regular).unwrap();
+        assert!(body.contains("\"mark_bit\": \"0x20000000\""));
+        assert!(body.contains("\"ppe_dscp_remark\": true"));
+        assert!(body.contains("\"experimental_qos15\": false"));
     }
 }
