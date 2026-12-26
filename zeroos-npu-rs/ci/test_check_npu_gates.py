@@ -1630,6 +1630,95 @@ class TestLinuxKernelDirAndC11FailureCollection(unittest.TestCase):
             self.assertIn("[GATE C11]", errs[0])
             self.assertIn("airoha_offload.h", errs[0])
 
+    def test_print_size_table_includes_nputx0_per_hart_table(self) -> None:
+        import contextlib
+        import io
+
+        def make_report(mode: str, per_hart: dict[str, dict[str, int]], union_b: int, union_f: int) -> gates.ModeReport:
+            return gates.ModeReport(
+                mode=mode,
+                text_size=70000 if mode == "nputx1" else 62000,
+                text_hot_size=1300 if mode == "nputx1" else 1100,
+                rodata_size=1500,
+                data_size=104,
+                bss_size=2048,
+                dram_bss_size=76912,
+                image_end=0x84012000,
+                stack7=0x84032000,
+                bss_end=0x3E900880,
+                rv32_bin_size=71500,
+                data_bin_size=104,
+                rv32_sha256="a" * 64 if mode == "nputx1" else "b" * 64,
+                data_sha256="c" * 64 if mode == "nputx1" else "d" * 64,
+                rv32a_count=0,
+                panic_fmt_count=0,
+                hot_divrem_count=0,
+                all_divrem_count=12,
+                dp_arena_headroom=56000,
+                wave9_per_hart=per_hart,
+                wave9_union_bytes=union_b,
+                wave9_union_funcs=union_f,
+            )
+
+        r1 = make_report(
+            "nputx1",
+            {
+                "H1": {"funcs": 18, "bytes": 3376, "per_batch_bytes": 3376, "full_reachable_bytes": 4700, "span": 7100, "budget": 6144},
+                "H3_hot": {"funcs": 21, "bytes": 3760, "per_batch_bytes": 3760, "full_reachable_bytes": 8200, "span": 4600, "budget": 4096},
+                "H4_hot": {"funcs": 8, "bytes": 1282, "per_batch_bytes": 1282, "full_reachable_bytes": 2098, "span": 2474, "budget": 2560},
+            },
+            union_b=10400,
+            union_f=52,
+        )
+        r0 = make_report(
+            "nputx0",
+            {
+                "H1": {"funcs": 18, "bytes": 3376, "per_batch_bytes": 3376, "full_reachable_bytes": 4700, "span": 6900, "budget": 6144},
+                "H3_hot": {"funcs": 21, "bytes": 3640, "per_batch_bytes": 3640, "full_reachable_bytes": 6700, "span": 4400, "budget": 4096},
+                "H4_hot": {"funcs": 8, "bytes": 1282, "per_batch_bytes": 1282, "full_reachable_bytes": 2098, "span": 2236, "budget": 2560},
+            },
+            union_b=6420,
+            union_f=34,
+        )
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gates.print_size_table(r1, r0)
+        out = buf.getvalue()
+        self.assertIn("=== Wave 9 Per-Hart Private 8 KiB L1 I-Cache Trend (nputx1) ===", out)
+        self.assertIn("=== Wave 9 Per-Hart Private 8 KiB L1 I-Cache Trend (nputx0) ===", out)
+        self.assertIn("3,640", out)
+        self.assertIn("6,420", out)
+        self.assertEqual(out.count("UNION"), 2)
+
+    def test_strict_wave5_cg_marked_deprecated_in_help_and_runtime(self) -> None:
+        import contextlib
+        import io
+        import subprocess
+        from unittest import mock
+
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "check_npu_gates.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("--strict-wave5-cg", proc.stdout)
+        self.assertIn("DEPRECATED", proc.stdout)
+        self.assertIn("--strict-wave9-m4", proc.stdout)
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["check_npu_gates.py", "--strict-wave5-cg", "--skip-m5-abi"]),
+            mock.patch.object(gates, "check_variant", side_effect=[(None, [], []), (None, [], [])]),
+            mock.patch.object(gates, "check_tcb_and_safety", return_value=[]),
+            mock.patch.object(gates, "run_c11_abi_crosscheck", return_value=[]),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = gates.main()
+        self.assertEqual(rc, 0)
+        self.assertIn("[DEPRECATED] --strict-wave5-cg", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

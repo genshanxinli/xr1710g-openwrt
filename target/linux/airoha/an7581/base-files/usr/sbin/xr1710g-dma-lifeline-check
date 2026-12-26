@@ -1,43 +1,66 @@
 #!/bin/sh
-# Read-only populated-zone buddy fragmentation and watermark checker.
-# Part of W0-07 (CANON-017) low-memory (<0xc0000000) DMA lifeline.
-# On XR1710G (Linux 7.4, no dma-ranges) ZONE_DMA is the only populated zone
-# (0x80000000-0xffffffff); ZONE_DMA32 and ZONE_NORMAL are empty. Zones are
-# therefore selected from what /proc/zoneinfo reports as populated instead
-# of assuming DMA32/Normal exist.
-# Strictly read-only on /proc/*; never writes drop_caches or flash.
+# Read-only populated-zone buddy fragmentation, watermark, CANON-023 GDMA/EMI
+# policy, and CANON-039 APB Timer0-2 (150.000 MHz) drift checker.
+# Part of W0-07 (CANON-017) + W2-T08 (CANON-023 / CANON-039).
+# Strictly read-only on /proc/*, /sys/*, /etc/config/xr_exp; refuses symlinks;
+# never writes drop_caches, MMIO, or flash.
 
 BUDDYINFO="${XR_PROC_BUDDYINFO:-/proc/buddyinfo}"
 ZONEINFO="${XR_PROC_ZONEINFO:-/proc/zoneinfo}"
 VMSTAT="${XR_PROC_VMSTAT:-/proc/vmstat}"
+PROC_CMDLINE="${XR_PROC_CMDLINE:-/proc/cmdline}"
+EXP_CONF="${XR_EXP_CONF:-/etc/config/xr_exp}"
+SILICON_PROBE_STATUS="${XR_SILICON_PROBE_STATUS:-/sys/kernel/debug/xr1710g_silicon_probe/status}"
+CLOCKSOURCE_DIR="${XR_CLOCKSOURCE_DIR:-/sys/devices/system/clocksource/clocksource0}"
+CHRONY_TRACKING_FILE="${XR_CHRONY_TRACKING_FILE:-}"
 OUT_JSON="${XR_DMA_OUT_JSON:-}"
+
 MODE="text"
+DO_LIFELINE=0
+DO_GDMA=0
+DO_TIMER=0
+EXPLICIT_SECTION=0
 
 usage() {
 	cat <<'EOF'
-Usage: xr1710g-dma-lifeline-check [--json] [--out <path>] [--help]
+Usage: xr1710g-dma-lifeline-check [--json] [--out <path>] [--gdma-policy] [--timer-drift] [--lifeline] [--all] [--help|-h]
 
-Read-only inspection of the populated low-memory zone's /proc/buddyinfo
-(order>=4 contiguous blocks), /proc/zoneinfo free/low/high/present/managed
-watermarks, and /proc/vmstat allocstall_<zone> counters.
-
-Zone selection adapts to the running kernel: populated zones are those with
-present/managed > 0 (or nr_free_pages stats) in /proc/zoneinfo. ZONE_DMA is
-preferred when populated (the only populated zone on XR1710G); ZONE_DMA32 is
-used only if ZONE_DMA is not populated. ZONE_NORMAL watermarks are checked
-only when ZONE_NORMAL is populated.
+Read-only inspection of:
+  (default / --lifeline) W0-07 populated low-memory zone /proc/buddyinfo,
+                         /proc/zoneinfo watermarks, and /proc/vmstat allocstall
+  --gdma-policy          CANON-023 GDMA ch4..7 hard-partition, EMI yield,
+                         4 default-OFF experimental sub-items, CANON-117 guard,
+                         and optional silicon-probe gdma_status (+0x204).
+                         UCI (xr_exp.dma.*) <-> cmdline/canonical mapping:
+                           arena_snap     <-> xr_exp.gdma_arena_snap
+                           gdma_dmaengine <-> xr_exp.gdma_dmaengine
+                           zram_precopy   <-> xr_exp.gdma_zram_precopy
+                           emi_arb        <-> xr_exp.dma_emi_arb
+                           ch7_crash_dump <-> xr_exp.ch7_crash_dump
+                         (cmdline overrides UCI; bare/empty cmdline arg fails closed)
+  --timer-drift          CANON-039 APB Timer0-2 (150.000 MHz) static S4-04
+                         baseline, clocksource0/current_clocksource, and
+                         optional chrony tracking drift (<=50 ppm; Fail-Open)
+  --all                  Run lifeline + --gdma-policy + --timer-drift together
 
 Environment overrides (for offline tests):
-  XR_PROC_BUDDYINFO  Path to buddyinfo (default: /proc/buddyinfo)
-  XR_PROC_ZONEINFO   Path to zoneinfo (default: /proc/zoneinfo)
-  XR_PROC_VMSTAT     Path to vmstat (default: /proc/vmstat)
-  XR_DMA_OUT_JSON    Optional atomic JSON output file path
+  XR_PROC_BUDDYINFO        Path to buddyinfo (default: /proc/buddyinfo)
+  XR_PROC_ZONEINFO         Path to zoneinfo (default: /proc/zoneinfo)
+  XR_PROC_VMSTAT           Path to vmstat (default: /proc/vmstat)
+  XR_PROC_CMDLINE          Path to cmdline (default: /proc/cmdline)
+  XR_EXP_CONF              Path to xr_exp UCI file (default: /etc/config/xr_exp)
+  XR_UCI_BIN               Path to uci binary (optional)
+  XR_SILICON_PROBE_STATUS  Path to debugfs silicon probe status
+  XR_CLOCKSOURCE_DIR       Path to clocksource0 dir
+  XR_CHRONY_TRACKING_FILE  Path to captured chronyc tracking output
+  XR_CHRONYC_BIN           Path to chronyc binary (optional)
+  XR_DMA_OUT_JSON          Optional atomic JSON output file path
 
 Exit codes:
-  0   OK (populated low zone free > low and order>=4 blocks >= 16; if
-      ZONE_NORMAL is populated, its free > low as well)
-  10  WARN (watermark breach, fragmentation, or missing required metrics)
-  2   USAGE (invalid arguments or output write failure)
+  0   OK
+  10  WARN (watermark/frag/missing metrics, policy violation, gdma_status fault,
+            clocksource mismatch, or chrony drift >50 ppm)
+  2   USAGE (invalid arguments, symlink refusal, or output write failure)
 EOF
 }
 
@@ -55,6 +78,28 @@ while [ "$#" -gt 0 ]; do
 		OUT_JSON="$2"
 		shift 2
 		;;
+	--gdma-policy)
+		DO_GDMA=1
+		EXPLICIT_SECTION=1
+		shift
+		;;
+	--timer-drift)
+		DO_TIMER=1
+		EXPLICIT_SECTION=1
+		shift
+		;;
+	--lifeline)
+		DO_LIFELINE=1
+		EXPLICIT_SECTION=1
+		shift
+		;;
+	--all)
+		DO_LIFELINE=1
+		DO_GDMA=1
+		DO_TIMER=1
+		EXPLICIT_SECTION=1
+		shift
+		;;
 	--help|-h)
 		usage
 		exit 0
@@ -67,6 +112,54 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 
+if [ "$EXPLICIT_SECTION" -eq 0 ]; then
+	DO_LIFELINE=1
+fi
+
+reject_if_symlink() {
+	if [ -n "$1" ] && [ -L "$1" ]; then
+		printf 'ERROR: refusing to %s through symlink: %s\n' "${2:-read}" "$1" >&2
+		exit 2
+	fi
+}
+
+status="OK"
+reasons=""
+rc=0
+
+add_reason() {
+	case ",${reasons}," in
+	*",$1,"*) return 0 ;;
+	esac
+	if [ -z "$reasons" ]; then
+		reasons="$1"
+	else
+		reasons="${reasons},$1"
+	fi
+}
+
+mark_warn() {
+	status="WARN"
+	rc=10
+	add_reason "$1"
+}
+
+sanitize_flag_val() {
+	raw="$1"
+	if [ -z "$raw" ]; then
+		printf '0'
+		return 0
+	fi
+	clean="$(printf '%s' "$raw" | tr -cd 'A-Za-z0-9_.-')"
+	if [ -z "$clean" ]; then
+		# Non-empty raw value with only disallowed punctuation fails closed
+		printf 'invalid'
+	else
+		printf '%s' "$clean"
+	fi
+}
+
+# --- Section 1: W0-07 DMA Lifeline ---
 lowzone="none"
 lowzone_populated=0
 low_free=-1
@@ -80,218 +173,560 @@ normal_low=-1
 normal_high=-1
 normal_managed=-1
 normal_present=-1
-
-if [ -f "$ZONEINFO" ] && [ -r "$ZONEINFO" ]; then
-	zone_parsed="$(awk '
-		BEGIN {
-			zone = ""
-			n = split("DMA DMA32 Normal", znames, " ")
-			for (k = 1; k <= n; k++) {
-				z = znames[k]
-				seen[z] = 0; free[z] = -1; low[z] = -1; high[z] = -1
-				present[z] = -1; managed[z] = -1; stats[z] = 0
-				pop[z] = 0
-			}
-		}
-		$1 == "Node" && $3 == "zone" {
-			if ($2 == "0," && ($4 == "DMA" || $4 == "DMA32" || $4 == "Normal")) {
-				zone = $4
-				seen[zone] = 1
-			} else {
-				zone = ""
-			}
-			next
-		}
-		zone == "" { next }
-		$1 == "pages" && $2 == "free" && NF >= 3 && $3 ~ /^[0-9]+$/ { free[zone] = $3 + 0; next }
-		$1 == "low" && NF >= 2 && $2 ~ /^[0-9]+$/ { low[zone] = $2 + 0; next }
-		$1 == "high" && NF >= 2 && $2 ~ /^[0-9]+$/ { high[zone] = $2 + 0; next }
-		$1 == "present" && NF >= 2 && $2 ~ /^[0-9]+$/ { present[zone] = $2 + 0; next }
-		$1 == "managed" && NF >= 2 && $2 ~ /^[0-9]+$/ { managed[zone] = $2 + 0; next }
-		$1 == "nr_free_pages" && NF >= 2 && $2 ~ /^[0-9]+$/ { stats[zone] = 1; next }
-		END {
-			for (k = 1; k <= n; k++) {
-				z = znames[k]
-				if (seen[z] && (present[z] > 0 || managed[z] > 0 || stats[z]))
-					pop[z] = 1
-			}
-			if (pop["DMA"]) lz = "DMA"
-			else if (pop["DMA32"]) lz = "DMA32"
-			else lz = "none"
-			if (lz != "none") {
-				lp = 1
-				lf = free[lz]; ll = low[lz]; lh = high[lz]
-				lm = managed[lz]; lpr = present[lz]
-			} else {
-				lp = 0; lf = -1; ll = -1; lh = -1; lm = -1; lpr = -1
-			}
-			printf "%s %d %d %d %d %d %d %d %d %d %d %d %d\n",
-				lz, lp, lf, ll, lh, lm, lpr,
-				pop["Normal"], free["Normal"], low["Normal"],
-				high["Normal"], managed["Normal"], present["Normal"]
-		}
-	' < "$ZONEINFO")"
-	if [ -n "$zone_parsed" ]; then
-		set -- $zone_parsed
-		lowzone="${1:-none}"
-		lowzone_populated="${2:-0}"
-		low_free="${3:--1}"
-		low_low="${4:--1}"
-		low_high="${5:--1}"
-		low_managed="${6:--1}"
-		low_present="${7:--1}"
-		normal_populated="${8:-0}"
-		normal_free="${9:--1}"
-		normal_low="${10:--1}"
-		normal_high="${11:--1}"
-		normal_managed="${12:--1}"
-		normal_present="${13:--1}"
-	fi
-fi
-
 order_ge4_blocks=-1
 order_ge4_kib=-1
-if [ "$lowzone" != "none" ] && [ -f "$BUDDYINFO" ] && [ -r "$BUDDYINFO" ]; then
-	buddy_parsed="$(awk -v zone="$lowzone" '
-		BEGIN { found = 0 }
-		$1 == "Node" && $2 == "0," && $3 == "zone" && $4 == zone {
-			found = 1
-			if (NF < 9) {
-				printf "-1 -1\n"
-				exit 0
+low_allocstall=-1
+normal_allocstall=-1
+
+if [ "$DO_LIFELINE" -eq 1 ]; then
+	reject_if_symlink "$ZONEINFO"
+	reject_if_symlink "$BUDDYINFO"
+	reject_if_symlink "$VMSTAT"
+
+	if [ -f "$ZONEINFO" ] && [ -r "$ZONEINFO" ]; then
+		zone_parsed="$(LC_ALL=C awk '
+			BEGIN {
+				zone = ""
+				n = split("DMA DMA32 Normal", znames, " ")
+				for (k = 1; k <= n; k++) {
+					z = znames[k]
+					seen[z] = 0; free[z] = -1; low[z] = -1; high[z] = -1
+					present[z] = -1; managed[z] = -1; stats[z] = 0
+					pop[z] = 0
+				}
 			}
-			blocks = 0
-			kib = 0
-			# order 0 is field $5; order 4..N start at field $9
-			for (i = 5; i <= NF; i++) {
-				if ($i !~ /^[0-9]+$/) {
+			$1 == "Node" && $3 == "zone" {
+				if ($2 == "0," && ($4 == "DMA" || $4 == "DMA32" || $4 == "Normal")) {
+					zone = $4
+					seen[zone] = 1
+				} else {
+					zone = ""
+				}
+				next
+			}
+			zone == "" { next }
+			$1 == "pages" && $2 == "free" && NF >= 3 && $3 ~ /^[0-9]+$/ { free[zone] = $3 + 0; next }
+			$1 == "low" && NF >= 2 && $2 ~ /^[0-9]+$/ { low[zone] = $2 + 0; next }
+			$1 == "high" && NF >= 2 && $2 ~ /^[0-9]+$/ { high[zone] = $2 + 0; next }
+			$1 == "present" && NF >= 2 && $2 ~ /^[0-9]+$/ { present[zone] = $2 + 0; next }
+			$1 == "managed" && NF >= 2 && $2 ~ /^[0-9]+$/ { managed[zone] = $2 + 0; next }
+			$1 == "nr_free_pages" && NF >= 2 && $2 ~ /^[0-9]+$/ { stats[zone] = 1; next }
+			END {
+				for (k = 1; k <= n; k++) {
+					z = znames[k]
+					if (seen[z] && (present[z] > 0 || managed[z] > 0 || stats[z]))
+						pop[z] = 1
+				}
+				if (pop["DMA"]) lz = "DMA"
+				else if (pop["DMA32"]) lz = "DMA32"
+				else lz = "none"
+				if (lz != "none") {
+					lp = 1
+					lf = free[lz]; ll = low[lz]; lh = high[lz]
+					lm = managed[lz]; lpr = present[lz]
+				} else {
+					lp = 0; lf = -1; ll = -1; lh = -1; lm = -1; lpr = -1
+				}
+				printf "%s %d %d %d %d %d %d %d %d %d %d %d %d\n",
+					lz, lp, lf, ll, lh, lm, lpr,
+					pop["Normal"], free["Normal"], low["Normal"],
+					high["Normal"], managed["Normal"], present["Normal"]
+			}
+		' < "$ZONEINFO")"
+		if [ -n "$zone_parsed" ]; then
+			set -- $zone_parsed
+			lowzone="${1:-none}"
+			lowzone_populated="${2:-0}"
+			low_free="${3:--1}"
+			low_low="${4:--1}"
+			low_high="${5:--1}"
+			low_managed="${6:--1}"
+			low_present="${7:--1}"
+			normal_populated="${8:-0}"
+			normal_free="${9:--1}"
+			normal_low="${10:--1}"
+			normal_high="${11:--1}"
+			normal_managed="${12:--1}"
+			normal_present="${13:--1}"
+		fi
+	fi
+
+	if [ "$lowzone" != "none" ] && [ -f "$BUDDYINFO" ] && [ -r "$BUDDYINFO" ]; then
+		buddy_parsed="$(LC_ALL=C awk -v zone="$lowzone" '
+			BEGIN { found = 0 }
+			$1 == "Node" && $2 == "0," && $3 == "zone" && $4 == zone {
+				found = 1
+				if (NF < 9) {
 					printf "-1 -1\n"
 					exit 0
 				}
-				order = i - 5
-				val = $i + 0
-				if (order >= 4) {
-					blocks += val
-					kib += val * (4 * (2 ^ order))
+				blocks = 0
+				kib = 0
+				# order 0 is field $5; order 4..N start at field $9
+				for (i = 5; i <= NF; i++) {
+					if ($i !~ /^[0-9]+$/) {
+						printf "-1 -1\n"
+						exit 0
+					}
+					order = i - 5
+					val = $i + 0
+					if (order >= 4) {
+						blocks += val
+						kib += val * (4 * (2 ^ order))
+					}
+				}
+				printf "%d %d\n", blocks, kib
+				exit 0
+			}
+			END {
+				if (!found)
+					print "-1 -1"
+			}
+		' < "$BUDDYINFO")"
+		if [ -n "$buddy_parsed" ]; then
+			set -- $buddy_parsed
+			order_ge4_blocks="${1:--1}"
+			order_ge4_kib="${2:--1}"
+		fi
+	fi
+
+	vm_dma=-1
+	vm_dma32=-1
+	vm_normal=-1
+	if [ -f "$VMSTAT" ] && [ -r "$VMSTAT" ]; then
+		vmstat_parsed="$(LC_ALL=C awk '
+			BEGIN { d = -1; d32 = -1; n = -1 }
+			$1 == "allocstall_dma" && NF >= 2 && $2 ~ /^[0-9]+$/ { d = $2 + 0 }
+			$1 == "allocstall_dma32" && NF >= 2 && $2 ~ /^[0-9]+$/ { d32 = $2 + 0 }
+			$1 == "allocstall_normal" && NF >= 2 && $2 ~ /^[0-9]+$/ { n = $2 + 0 }
+			d >= 0 && d32 >= 0 && n >= 0 { exit 0 }
+			END { printf "%d %d %d\n", d, d32, n }
+		' < "$VMSTAT")"
+		if [ -n "$vmstat_parsed" ]; then
+			set -- $vmstat_parsed
+			vm_dma="${1:--1}"
+			vm_dma32="${2:--1}"
+			vm_normal="${3:--1}"
+		fi
+	fi
+
+	case "$lowzone" in
+	DMA) low_allocstall="$vm_dma" ;;
+	DMA32) low_allocstall="$vm_dma32" ;;
+	*) low_allocstall=-1 ;;
+	esac
+	normal_allocstall="$vm_normal"
+
+	missing=0
+	if [ "$lowzone_populated" -ne 1 ] || [ "$order_ge4_blocks" -lt 0 ] || \
+	   [ "$low_free" -lt 0 ] || [ "$low_low" -lt 0 ]; then
+		missing=1
+	fi
+	if [ "$normal_populated" -eq 1 ] && \
+	   { [ "$normal_free" -lt 0 ] || [ "$normal_low" -lt 0 ]; }; then
+		missing=1
+	fi
+
+	if [ "$missing" -eq 1 ]; then
+		mark_warn "missing_metrics"
+	fi
+	if [ "$lowzone_populated" -eq 1 ] && [ "$low_free" -ge 0 ] && \
+	   [ "$low_low" -ge 0 ] && [ "$low_free" -le "$low_low" ]; then
+		mark_warn "lowzone_free_le_low"
+	fi
+	if [ "$lowzone_populated" -eq 1 ] && [ "$order_ge4_blocks" -ge 0 ] && \
+	   [ "$order_ge4_blocks" -lt 16 ]; then
+		mark_warn "lowzone_order_ge4_low"
+	fi
+	if [ "$normal_populated" -eq 1 ] && [ "$normal_free" -ge 0 ] && \
+	   [ "$normal_low" -ge 0 ] && [ "$normal_free" -le "$normal_low" ]; then
+		mark_warn "normal_free_le_low"
+	fi
+fi
+
+# --- Section 2: CANON-023 GDMA Policy & EMI Guard ---
+gdma_arena_snap="0"
+gdma_dmaengine="0"
+gdma_zram_precopy="0"
+dma_emi_arb="0"
+ch7_crash_dump="0"
+gdma_probe_state="unavailable"
+gdma_status_val="unavailable"
+gdma_uci_source="none"
+
+# Parse all 5 xr_exp.dma options in a single POSIX awk pass (no \x27, quote-aware).
+read_uci_file_all() {
+	file_path="$1"
+	LC_ALL=C awk -v sq="'" '
+		function strip_outer_quotes(s,    c, idx) {
+			gsub(/^[ \t]+|[ \t]+$/, "", s)
+			c = substr(s, 1, 1)
+			if (c == sq || c == "\"") {
+				s = substr(s, 2)
+				idx = index(s, c)
+				if (idx > 0) {
+					s = substr(s, 1, idx - 1)
+				}
+				gsub(/^[ \t]+|[ \t]+$/, "", s)
+				return s
+			}
+			sub(/#.*$/, "", s)
+			gsub(/^[ \t]+|[ \t]+$/, "", s)
+			return s
+		}
+		function sanitize_val(raw,    v) {
+			if (raw == "") return "0"
+			v = raw
+			gsub(/[^A-Za-z0-9_.-]/, "", v)
+			return (v == "" ? "invalid" : v)
+		}
+		BEGIN {
+			in_dma = 0
+			vals["arena_snap"] = "0"
+			vals["gdma_dmaengine"] = "0"
+			vals["zram_precopy"] = "0"
+			vals["emi_arb"] = "0"
+			vals["ch7_crash_dump"] = "0"
+		}
+		{
+			line = $0
+			gsub(/^[ \t]+|[ \t]+$/, "", line)
+			if (line == "" || substr(line, 1, 1) == "#") next
+			if (line ~ /^config[ \t]+/) {
+				sub(/^config[ \t]+/, "", line)
+				sub(/#.*$/, "", line)
+				n = split(line, f, /[ \t]+/)
+				c_type = strip_outer_quotes(f[1])
+				c_name = (n >= 2 ? strip_outer_quotes(f[2]) : "")
+				in_dma = (c_type == "dma" && (c_name == "dma" || c_name == ""))
+				next
+			}
+			if (in_dma && line ~ /^option[ \t]+/) {
+				sub(/^option[ \t]+/, "", line)
+				k = line
+				sub(/[ \t].*$/, "", k)
+				k = strip_outer_quotes(k)
+				if (k in vals) {
+					rest = line
+					sub(/^[^ \t]+[ \t]*/, "", rest)
+					vals[k] = sanitize_val(strip_outer_quotes(rest))
 				}
 			}
-			printf "%d %d\n", blocks, kib
-			exit 0
 		}
 		END {
-			if (!found)
-				print "-1 -1"
+			printf "%s %s %s %s %s\n",
+				vals["arena_snap"], vals["gdma_dmaengine"],
+				vals["zram_precopy"], vals["emi_arb"], vals["ch7_crash_dump"]
 		}
-	' < "$BUDDYINFO")"
-	if [ -n "$buddy_parsed" ]; then
-		set -- $buddy_parsed
-		order_ge4_blocks="${1:--1}"
-		order_ge4_kib="${2:--1}"
-	fi
-fi
-
-vm_dma=-1
-vm_dma32=-1
-vm_normal=-1
-if [ -f "$VMSTAT" ] && [ -r "$VMSTAT" ]; then
-	vmstat_parsed="$(awk '
-		BEGIN { d = -1; d32 = -1; n = -1 }
-		$1 == "allocstall_dma" && NF >= 2 && $2 ~ /^[0-9]+$/ { d = $2 + 0; next }
-		$1 == "allocstall_dma32" && NF >= 2 && $2 ~ /^[0-9]+$/ { d32 = $2 + 0; next }
-		$1 == "allocstall_normal" && NF >= 2 && $2 ~ /^[0-9]+$/ { n = $2 + 0; next }
-		END { printf "%d %d %d\n", d, d32, n }
-	' < "$VMSTAT")"
-	if [ -n "$vmstat_parsed" ]; then
-		set -- $vmstat_parsed
-		vm_dma="${1:--1}"
-		vm_dma32="${2:--1}"
-		vm_normal="${3:--1}"
-	fi
-fi
-
-case "$lowzone" in
-DMA) low_allocstall="$vm_dma" ;;
-DMA32) low_allocstall="$vm_dma32" ;;
-*) low_allocstall=-1 ;;
-esac
-normal_allocstall="$vm_normal"
-
-status="OK"
-reasons=""
-rc=0
-missing=0
-
-add_reason() {
-	if [ -z "$reasons" ]; then
-		reasons="$1"
-	else
-		reasons="${reasons},$1"
-	fi
+	' < "$file_path"
 }
 
-if [ "$lowzone_populated" -ne 1 ] || [ "$order_ge4_blocks" -lt 0 ] || \
-   [ "$low_free" -lt 0 ] || [ "$low_low" -lt 0 ]; then
-	missing=1
-fi
-if [ "$normal_populated" -eq 1 ] && \
-   { [ "$normal_free" -lt 0 ] || [ "$normal_low" -lt 0 ]; }; then
-	missing=1
+check_gdma_flag() {
+	flag_name="$1"
+	flag_val="$2"
+	is_canon117="$3"
+	if [ -n "$flag_val" ] && [ "$flag_val" != "0" ]; then
+		if [ "$is_canon117" = "1" ]; then
+			mark_warn "canon117_refuted_enabled"
+		else
+			mark_warn "exp_subitem_enabled:${flag_name}"
+		fi
+		return 1
+	fi
+	return 0
+}
+
+if [ "$DO_GDMA" -eq 1 ]; then
+	reject_if_symlink "$PROC_CMDLINE"
+	reject_if_symlink "$EXP_CONF"
+	reject_if_symlink "$SILICON_PROBE_STATUS"
+
+	# 1) Read UCI / etc/config/xr_exp
+	uci_bin=""
+	if [ -n "${XR_UCI_BIN:-}" ]; then
+		reject_if_symlink "$XR_UCI_BIN"
+		if [ -x "$XR_UCI_BIN" ]; then
+			uci_bin="$XR_UCI_BIN"
+		fi
+	elif [ -z "${XR_EXP_CONF+x}" ]; then
+		uci_candidate="$(command -v uci 2>/dev/null || true)"
+		if [ -n "$uci_candidate" ] && [ -x "$uci_candidate" ]; then
+			uci_bin="$uci_candidate"
+		fi
+	fi
+
+	if [ -n "$uci_bin" ] && "$uci_bin" -q get xr_exp.dma >/dev/null 2>&1; then
+		gdma_uci_source="uci"
+		gdma_arena_snap="$(sanitize_flag_val "$("$uci_bin" -q get xr_exp.dma.arena_snap 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)")"
+		gdma_dmaengine="$(sanitize_flag_val "$("$uci_bin" -q get xr_exp.dma.gdma_dmaengine 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)")"
+		gdma_zram_precopy="$(sanitize_flag_val "$("$uci_bin" -q get xr_exp.dma.zram_precopy 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)")"
+		dma_emi_arb="$(sanitize_flag_val "$("$uci_bin" -q get xr_exp.dma.emi_arb 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)")"
+		ch7_crash_dump="$(sanitize_flag_val "$("$uci_bin" -q get xr_exp.dma.ch7_crash_dump 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)")"
+	elif [ -f "$EXP_CONF" ] && [ -r "$EXP_CONF" ]; then
+		gdma_uci_source="file"
+		uci_parsed="$(read_uci_file_all "$EXP_CONF")"
+		if [ -n "$uci_parsed" ]; then
+			set -- $uci_parsed
+			gdma_arena_snap="${1:-0}"
+			gdma_dmaengine="${2:-0}"
+			gdma_zram_precopy="${3:-0}"
+			dma_emi_arb="${4:-0}"
+			ch7_crash_dump="${5:-0}"
+		fi
+	else
+		gdma_uci_source="none"
+	fi
+
+	# 2) Read /proc/cmdline overrides (last occurrence wins; overrides UCI including =0)
+	if [ -f "$PROC_CMDLINE" ] && [ -r "$PROC_CMDLINE" ]; then
+		cmd_hits="$(LC_ALL=C awk '
+			{
+				for (i = 1; i <= NF; i++) {
+					tok = $i
+					eq = index(tok, "=")
+					if (eq > 0) {
+						k = substr(tok, 1, eq - 1)
+						v = substr(tok, eq + 1)
+					} else {
+						k = tok
+						v = "1"
+					}
+					if (k == "xr_exp.gdma_ch7_crash_dump") {
+						k = "xr_exp.ch7_crash_dump"
+					}
+					if (k == "xr_exp.gdma_arena_snap" ||
+					    k == "xr_exp.gdma_dmaengine" ||
+					    k == "xr_exp.gdma_zram_precopy" ||
+					    k == "xr_exp.dma_emi_arb" ||
+					    k == "xr_exp.ch7_crash_dump") {
+						gsub(/[^A-Za-z0-9_.-]/, "", v)
+						if (v == "") v = "1"
+						seen[k] = v
+					}
+				}
+			}
+			END {
+				n = split("xr_exp.gdma_arena_snap xr_exp.gdma_dmaengine xr_exp.gdma_zram_precopy xr_exp.dma_emi_arb xr_exp.ch7_crash_dump", order, " ")
+				for (i = 1; i <= n; i++) {
+					k = order[i]
+					if (k in seen) {
+						print k "=" seen[k]
+					}
+				}
+			}
+		' < "$PROC_CMDLINE")"
+		for hit in $cmd_hits; do
+			k="${hit%%=*}"
+			v="${hit#*=}"
+			case "$k" in
+			xr_exp.gdma_arena_snap) gdma_arena_snap="$v" ;;
+			xr_exp.gdma_dmaengine) gdma_dmaengine="$v" ;;
+			xr_exp.gdma_zram_precopy) gdma_zram_precopy="$v" ;;
+			xr_exp.dma_emi_arb) dma_emi_arb="$v" ;;
+			xr_exp.ch7_crash_dump) ch7_crash_dump="$v" ;;
+			esac
+		done
+	fi
+
+	# Evaluate merged UCI + cmdline policy once in deterministic order
+	check_gdma_flag "xr_exp.gdma_arena_snap" "$gdma_arena_snap" "0" || true
+	check_gdma_flag "xr_exp.gdma_dmaengine" "$gdma_dmaengine" "0" || true
+	check_gdma_flag "xr_exp.gdma_zram_precopy" "$gdma_zram_precopy" "0" || true
+	check_gdma_flag "xr_exp.dma_emi_arb" "$dma_emi_arb" "0" || true
+	check_gdma_flag "ch7_crash_dump" "$ch7_crash_dump" "1" || true
+
+	# 3) Optional silicon probe status (+0x204 gdma_status); Fail-Open if missing
+	if [ -f "$SILICON_PROBE_STATUS" ] && [ -r "$SILICON_PROBE_STATUS" ]; then
+		probe_parsed="$(LC_ALL=C awk '
+			$2 == "gdma_status" && ($1 == "+0x204" || $1 == "+0x00204" || $1 == "+0x0204") {
+				if ($3 == "fault") {
+					print "fault fault"
+					found = 1
+					exit 0
+				}
+				if ($3 == "read" && $4 ~ /^0[xX][0-9a-fA-F]{1,8}$/) {
+					raw = tolower($4)
+					hex = substr(raw, 3)
+					if (raw == "0xffffffff") {
+						print "bus_float " raw
+					} else if (hex ~ /^0+$/) {
+						print "ok " raw
+					} else {
+						last_nib = substr(hex, length(hex), 1)
+						if (last_nib != "0") {
+							print "ch0_3_stuck " raw
+						} else {
+							print "nonzero " raw
+						}
+					}
+					found = 1
+					exit 0
+				}
+			}
+			END { if (!found) print "unavailable unavailable" }
+		' < "$SILICON_PROBE_STATUS")"
+		if [ -n "$probe_parsed" ]; then
+			set -- $probe_parsed
+			gdma_probe_state="${1:-unavailable}"
+			gdma_status_val="${2:-unavailable}"
+		fi
+		case "$gdma_probe_state" in
+		ok|unavailable) ;;
+		fault) mark_warn "gdma_status_fault" ;;
+		bus_float) mark_warn "gdma_status_bus_float" ;;
+		ch0_3_stuck) mark_warn "gdma_ch0_3_stuck" ;;
+		nonzero) mark_warn "gdma_status_nonzero" ;;
+		esac
+	fi
 fi
 
-if [ "$missing" -eq 1 ]; then
-	status="WARN"
-	add_reason "missing_metrics"
-	rc=10
-fi
+# --- Section 3: CANON-039 APB Timer0-2 (150.000 MHz) Drift Audit ---
+current_clocksource="unavailable"
+chrony_state="unavailable"
+chrony_freq_ppm="unavailable"
+chrony_skew_ppm="unavailable"
+chrony_last_offset="unavailable"
 
-if [ "$lowzone_populated" -eq 1 ] && [ "$low_free" -ge 0 ] && \
-   [ "$low_low" -ge 0 ] && [ "$low_free" -le "$low_low" ]; then
-	status="WARN"
-	add_reason "lowzone_free_le_low"
-	rc=10
-fi
+if [ "$DO_TIMER" -eq 1 ]; then
+	reject_if_symlink "$CLOCKSOURCE_DIR"
+	cs_file="${CLOCKSOURCE_DIR}/current_clocksource"
+	reject_if_symlink "$cs_file"
 
-if [ "$lowzone_populated" -eq 1 ] && [ "$order_ge4_blocks" -ge 0 ] && \
-   [ "$order_ge4_blocks" -lt 16 ]; then
-	status="WARN"
-	add_reason "lowzone_order_ge4_low"
-	rc=10
-fi
+	if [ -f "$cs_file" ] && [ -r "$cs_file" ]; then
+		IFS= read -r cs_line < "$cs_file" || cs_line=""
+		current_clocksource="$(printf '%s' "$cs_line" | tr -cd 'A-Za-z0-9_.-')"
+		if [ -z "$current_clocksource" ]; then
+			current_clocksource="unavailable"
+			mark_warn "clocksource_missing"
+		elif [ "$current_clocksource" != "arch_sys_counter" ]; then
+			mark_warn "clocksource_unexpected"
+		fi
+	else
+		mark_warn "clocksource_missing"
+	fi
 
-if [ "$normal_populated" -eq 1 ] && [ "$normal_free" -ge 0 ] && \
-   [ "$normal_low" -ge 0 ] && [ "$normal_free" -le "$normal_low" ]; then
-	status="WARN"
-	add_reason "normal_free_le_low"
-	rc=10
+	# Optional chrony tracking (Fail-Open if missing or daemon unreachable)
+	chrony_raw=""
+	if [ -n "${XR_CHRONY_TRACKING_FILE+x}" ]; then
+		if [ -n "$CHRONY_TRACKING_FILE" ]; then
+			reject_if_symlink "$CHRONY_TRACKING_FILE"
+			if [ -f "$CHRONY_TRACKING_FILE" ] && [ -r "$CHRONY_TRACKING_FILE" ]; then
+				chrony_raw="$(cat "$CHRONY_TRACKING_FILE" 2>/dev/null || true)"
+			fi
+		fi
+	elif [ -n "${XR_CHRONYC_BIN:-}" ]; then
+		reject_if_symlink "$XR_CHRONYC_BIN"
+		if [ -x "$XR_CHRONYC_BIN" ]; then
+			chrony_raw="$(LC_ALL=C "$XR_CHRONYC_BIN" tracking 2>/dev/null || true)"
+		fi
+	else
+		chronyc_cmd="$(command -v chronyc 2>/dev/null || true)"
+		if [ -n "$chronyc_cmd" ] && [ -x "$chronyc_cmd" ]; then
+			chrony_raw="$(LC_ALL=C "$chronyc_cmd" tracking 2>/dev/null || true)"
+		fi
+	fi
+
+	if [ -n "$chrony_raw" ]; then
+		chrony_parsed="$(printf '%s\n' "$chrony_raw" | LC_ALL=C awk '
+			function exceeds_50_ppm(s,    v, parts, n, ip, fp) {
+				gsub(/^[+-]/, "", s)
+				if (s ~ /[eE]/) {
+					v = s + 0
+					if (v < 0) v = -v
+					return (v > 50.0 ? 1 : 0)
+				}
+				n = split(s, parts, ".")
+				ip = parts[1] + 0
+				if (ip > 50) return 1
+				if (ip < 50) return 0
+				fp = (n >= 2 ? parts[2] : "")
+				return (fp ~ /[1-9]/ ? 1 : 0)
+			}
+			BEGIN {
+				freq = "unavailable"; skew = "unavailable"; last_off = "unavailable"
+				exceeded = 0; seen = 0
+			}
+			/^[ \t]*(Frequency|Skew)[ \t]*:/ {
+				is_freq = ($0 ~ /^[ \t]*Frequency[ \t]*:/)
+				line = $0
+				sub(/^[^:]*:[ \t]*/, "", line)
+				split(line, a, /[ \t]+/)
+				if (a[1] ~ /^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) {
+					if (is_freq) freq = a[1]; else skew = a[1]
+					seen = 1
+					if (exceeds_50_ppm(a[1])) exceeded = 1
+				}
+				next
+			}
+			/^[ \t]*Last offset[ \t]*:/ {
+				line = $0
+				sub(/^[^:]*:[ \t]*/, "", line)
+				split(line, a, /[ \t]+/)
+				if (a[1] ~ /^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) {
+					last_off = a[1]
+				}
+				next
+			}
+			END {
+				if (!seen) {
+					print "unavailable unavailable unavailable unavailable"
+				} else if (exceeded) {
+					print "warn " freq " " skew " " last_off
+				} else {
+					print "ok " freq " " skew " " last_off
+				}
+			}
+		')"
+		if [ -n "$chrony_parsed" ]; then
+			set -- $chrony_parsed
+			chrony_state="${1:-unavailable}"
+			chrony_freq_ppm="${2:-unavailable}"
+			chrony_skew_ppm="${3:-unavailable}"
+			chrony_last_offset="${4:-unavailable}"
+		fi
+		if [ "$chrony_state" = "warn" ]; then
+			mark_warn "timer_drift_ppm_exceeded"
+		fi
+	fi
 fi
 
 if [ -z "$reasons" ]; then
 	reasons="ok"
 fi
 
-if [ "$lowzone_populated" -eq 1 ]; then
-	low_pop_json="true"
-else
-	low_pop_json="false"
-fi
-if [ "$normal_populated" -eq 1 ]; then
-	normal_pop_json="true"
-else
-	normal_pop_json="false"
+# --- Build JSON & Text Payloads (direct string interpolation, zero extra subshells) ---
+json_body="\"schema\":2,\"status\":\"${status}\",\"reasons\":\"${reasons}\""
+text_body="status=${status} reasons=${reasons}"
+
+if [ "$DO_LIFELINE" -eq 1 ]; then
+	if [ "$lowzone_populated" -eq 1 ]; then
+		low_pop_json="true"
+	else
+		low_pop_json="false"
+	fi
+	if [ "$normal_populated" -eq 1 ]; then
+		normal_pop_json="true"
+	else
+		normal_pop_json="false"
+	fi
+	json_body="${json_body},\"lowzone\":\"${lowzone}\",\"lowzone_populated\":${low_pop_json},\"low\":{\"order_ge4_blocks\":${order_ge4_blocks},\"order_ge4_kib\":${order_ge4_kib},\"free\":${low_free},\"low\":${low_low},\"high\":${low_high},\"allocstall\":${low_allocstall}},\"normal\":{\"populated\":${normal_pop_json},\"free\":${normal_free},\"low\":${normal_low},\"high\":${normal_high},\"allocstall\":${normal_allocstall}}"
+	text_body="${text_body} lowzone=${lowzone} lowzone_populated=${lowzone_populated} order_ge4_blocks=${order_ge4_blocks} order_ge4_kib=${order_ge4_kib} lowzone_free=${low_free} lowzone_low=${low_low} lowzone_high=${low_high} lowzone_allocstall=${low_allocstall} normal_populated=${normal_populated} normal_free=${normal_free} normal_low=${normal_low} normal_high=${normal_high} normal_allocstall=${normal_allocstall}"
 fi
 
-json_payload="$(printf '{"schema":2,"status":"%s","reasons":"%s","lowzone":"%s","lowzone_populated":%s,"low":{"order_ge4_blocks":%d,"order_ge4_kib":%d,"free":%d,"low":%d,"high":%d,"allocstall":%d},"normal":{"populated":%s,"free":%d,"low":%d,"high":%d,"allocstall":%d}}\n' \
-	"$status" "$reasons" "$lowzone" "$low_pop_json" \
-	"$order_ge4_blocks" "$order_ge4_kib" \
-	"$low_free" "$low_low" "$low_high" "$low_allocstall" \
-	"$normal_pop_json" \
-	"$normal_free" "$normal_low" "$normal_high" "$normal_allocstall")"
+if [ "$DO_GDMA" -eq 1 ]; then
+	json_body="${json_body},\"gdma_policy\":{\"cpu_neon_yield_min_bytes\":4096,\"lowzone_dma_delta_bytes\":0,\"canon117_status\":\"refuted\",\"w1c_status_reg\":\"0x1fb30204\",\"hw_mutex_banned_slot\":30,\"uci_source\":\"${gdma_uci_source}\",\"probe\":\"${gdma_probe_state}\",\"gdma_status\":\"${gdma_status_val}\",\"exp_subitems\":{\"gdma_arena_snap\":\"${gdma_arena_snap}\",\"gdma_dmaengine\":\"${gdma_dmaengine}\",\"gdma_zram_precopy\":\"${gdma_zram_precopy}\",\"dma_emi_arb\":\"${dma_emi_arb}\",\"ch7_crash_dump\":\"${ch7_crash_dump}\"}}"
+	text_body="${text_body} cpu_neon_yield_min_bytes=4096 lowzone_dma_delta_bytes=0 canon117_status=refuted w1c_status_reg=0x1fb30204 hw_mutex_banned_slot=30 uci_source=${gdma_uci_source} probe=${gdma_probe_state} gdma_status=${gdma_status_val} exp_gdma_arena_snap=${gdma_arena_snap} exp_gdma_dmaengine=${gdma_dmaengine} exp_gdma_zram_precopy=${gdma_zram_precopy} exp_dma_emi_arb=${dma_emi_arb} exp_ch7_crash_dump=${ch7_crash_dump}"
+fi
+
+if [ "$DO_TIMER" -eq 1 ]; then
+	json_body="${json_body},\"timer_drift\":{\"current_clocksource\":\"${current_clocksource}\",\"apb_timer_nominal_hz\":150000000,\"apb_timer_s404_t1_hz\":149951188,\"apb_timer_s404_ratio\":0.999242,\"timer3_owner\":\"airoha_wdt\",\"rtl8261be_hw_phc\":false,\"chrony\":\"${chrony_state}\",\"chrony_freq_ppm\":\"${chrony_freq_ppm}\",\"chrony_skew_ppm\":\"${chrony_skew_ppm}\",\"chrony_last_offset\":\"${chrony_last_offset}\"}"
+	text_body="${text_body} current_clocksource=${current_clocksource} apb_timer_nominal_hz=150000000 apb_timer_s404_t1_hz=149951188 apb_timer_s404_ratio=0.999242 timer3_owner=airoha_wdt rtl8261be_hw_phc=false chrony=${chrony_state} chrony_freq_ppm=${chrony_freq_ppm} chrony_skew_ppm=${chrony_skew_ppm} chrony_last_offset=${chrony_last_offset}"
+fi
+
+json_payload="{${json_body}}"
 
 if [ -n "$OUT_JSON" ]; then
-	if [ -L "$OUT_JSON" ]; then
-		printf 'ERROR: refusing to write through symlink: %s\n' "$OUT_JSON" >&2
-		exit 2
-	fi
+	reject_if_symlink "$OUT_JSON" "write"
 	if [ -d "$OUT_JSON" ]; then
 		printf 'ERROR: refusing to write to directory: %s\n' "$OUT_JSON" >&2
 		exit 2
@@ -300,24 +735,22 @@ if [ -n "$OUT_JSON" ]; then
 		printf 'ERROR: failed to write output JSON: %s\n' "$OUT_JSON" >&2
 		exit 2
 	}
+	trap 'rm -f "$tmp_out"' EXIT INT TERM
 	if ! (umask 022 && printf '%s\n' "$json_payload" > "$tmp_out") || \
 	   ! chmod 0644 "$tmp_out" || \
 	   ! mv -f "$tmp_out" "$OUT_JSON"; then
 		rm -f "$tmp_out"
+		trap - EXIT INT TERM
 		printf 'ERROR: failed to write output JSON: %s\n' "$OUT_JSON" >&2
 		exit 2
 	fi
+	trap - EXIT INT TERM
 fi
 
 if [ "$MODE" = "json" ]; then
 	printf '%s\n' "$json_payload"
 else
-	printf 'status=%s reasons=%s lowzone=%s lowzone_populated=%d order_ge4_blocks=%d order_ge4_kib=%d lowzone_free=%d lowzone_low=%d lowzone_high=%d lowzone_allocstall=%d normal_populated=%d normal_free=%d normal_low=%d normal_high=%d normal_allocstall=%d\n' \
-		"$status" "$reasons" "$lowzone" "$lowzone_populated" \
-		"$order_ge4_blocks" "$order_ge4_kib" \
-		"$low_free" "$low_low" "$low_high" "$low_allocstall" \
-		"$normal_populated" \
-		"$normal_free" "$normal_low" "$normal_high" "$normal_allocstall"
+	printf '%s\n' "$text_body"
 fi
 
 exit "$rc"

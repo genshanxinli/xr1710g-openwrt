@@ -5,7 +5,8 @@
 //!    `CMD_MIGRATE_HOST`, `CMD_GET_STATS`, `CMD_GET_HEALTH`, token-bucket rate limiter & backoff.
 //!    ZERO ASCII debugfs!
 //! 2. `QdmaNetlinkBackend`: One-time `tc` HTB tree initialization (`offload default 2`,
-//!    main `1:2` + pre-created isolation pool `1:10..=1:24`, never `sh -c`), followed by
+//!    main `1:2` [prio 1] + TCP ACK SP fast lane `1:3` [prio 0] + pre-created
+//!    21-slot isolation pool `1:10..=1:30` [prio 2], never `sh -c`), followed by
 //!    ZERO-`fork` runtime CIR/PIR/quantum updates via pure Rust `NETLINK_ROUTE` `RTM_NEWTCLASS`.
 
 use std::fs;
@@ -81,9 +82,173 @@ const TCA_HTB_CEIL64: u16 = 7;
 
 pub const HTB_MAJOR: u16 = 1;
 pub const HTB_MAIN_WAN_CHAN: u8 = 2;
+/// Dedicated TCP ACK / interactive control Strict-Priority fast lane (prio 0).
+pub const HTB_ACK_SP_CHAN: u8 = 3;
+/// Hardware QDMA QoS channel ceiling (`AIROHA_NUM_QOS_CHANNELS` in `airoha_eth.c:6504`).
+pub const QDMA_HW_QOS_CHANNELS: u8 = 32;
+/// Hardware `REG_EGRESS_RATE_METER_CFG` window (`2047 us * 31 = 63.457 ms`, `airoha_eth.c:3479`).
+pub const QDMA_RATE_METER_WINDOW_US: u32 = 63_457;
 pub const HTB_ISOLATION_FIRST_CHAN: u8 = 10;
-pub const HTB_ISOLATION_LAST_CHAN: u8 = 24;
+/// 21-slot per-host isolation pool (`1:10..=1:30`, strictly `< QDMA_HW_QOS_CHANNELS`).
+pub const HTB_ISOLATION_LAST_CHAN: u8 = 30;
+pub const HTB_ISOLATION_POOL_SIZE: usize =
+    (HTB_ISOLATION_LAST_CHAN - HTB_ISOLATION_FIRST_CHAN + 1) as usize;
+pub const HTB_PRIO_ACK_SP: u32 = 0;
+pub const HTB_PRIO_MAIN_WAN: u32 = 1;
+pub const HTB_PRIO_ISOLATION: u32 = 2;
 pub const HTB_10G_QUANTUM_BYTES: u32 = 65_536;
+
+const BYTES_PER_SEC_PER_MBIT: u64 = 125_000;
+const TRTCM_MIN_WAN_UP_MBIT: u32 = 10;
+const TRTCM_MAX_WAN_UP_MBIT: u32 = 10_000;
+const TRTCM_MIN_BURST_BYTES: u32 = 65_536;
+const TRTCM_MAX_BURST_BYTES: u32 = 4 * 1024 * 1024;
+const TRTCM_MIN_QUANTUM_BYTES: u32 = 16_384;
+
+/// Compile-time 32-channel QDMA HTB & TRTCM hardware invariant guards.
+const _: () = {
+    assert!(QDMA_HW_QOS_CHANNELS == 32);
+    assert!(QDMA_RATE_METER_WINDOW_US == 2_047 * 31);
+    assert!(HTB_MAIN_WAN_CHAN == 2);
+    assert!(HTB_ACK_SP_CHAN == 3);
+    assert!(HTB_ACK_SP_CHAN != HTB_MAIN_WAN_CHAN);
+    assert!(HTB_ISOLATION_FIRST_CHAN > HTB_ACK_SP_CHAN);
+    assert!(HTB_ISOLATION_FIRST_CHAN <= HTB_ISOLATION_LAST_CHAN);
+    assert!(HTB_ISOLATION_LAST_CHAN < QDMA_HW_QOS_CHANNELS);
+    assert!(HTB_ISOLATION_POOL_SIZE == 21);
+    assert!(HTB_PRIO_ACK_SP < HTB_PRIO_MAIN_WAN);
+    assert!(HTB_PRIO_MAIN_WAN < HTB_PRIO_ISOLATION);
+};
+
+/// Deterministic HTB priority for each QDMA hardware QoS channel.
+pub const fn htb_channel_prio(chan: u8) -> u32 {
+    match chan {
+        HTB_ACK_SP_CHAN => HTB_PRIO_ACK_SP,
+        HTB_MAIN_WAN_CHAN => HTB_PRIO_MAIN_WAN,
+        _ => HTB_PRIO_ISOLATION,
+    }
+}
+
+/// Pure-integer Egress TRTCM dual-queue budget aligned to `REG_EGRESS_RATE_METER_CFG`
+/// (`63.457 ms` window) and `GLB_TRTCM` (`fast_tick = 25 us, slow_ratio = 40`).
+///
+/// All `*_bps` fields are in bytes per second (`1 Mbps = 125_000 B/s`), matching
+/// `encode_rtm_newtclass_htb()` and Linux `TCA_HTB_RATE64` / `TCA_HTB_CEIL64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrtcmDualQueueBudget {
+    pub effective_wan_up_mbit: u32,
+    pub link_ceil_bps: u64,
+    pub ack_sp_cir_bps: u64,
+    pub ack_sp_pir_bps: u64,
+    pub main_cir_bps: u64,
+    pub main_pir_bps: u64,
+    pub per_host_cir_bps: u64,
+    pub per_host_pir_bps: u64,
+    pub burst_bytes: u32,
+    pub cburst_bytes: u32,
+    pub quantum_bytes: u32,
+    pub rate_meter_window_us: u32,
+}
+
+impl TrtcmDualQueueBudget {
+    pub const fn ack_sp_cir_mbit(&self) -> u32 {
+        (self.ack_sp_cir_bps / BYTES_PER_SEC_PER_MBIT) as u32
+    }
+
+    pub const fn ack_sp_pir_mbit(&self) -> u32 {
+        (self.ack_sp_pir_bps / BYTES_PER_SEC_PER_MBIT) as u32
+    }
+
+    pub const fn main_cir_mbit(&self) -> u32 {
+        (self.main_cir_bps / BYTES_PER_SEC_PER_MBIT) as u32
+    }
+
+    pub const fn main_pir_mbit(&self) -> u32 {
+        (self.main_pir_bps / BYTES_PER_SEC_PER_MBIT) as u32
+    }
+
+    pub const fn per_host_cir_mbit(&self) -> u32 {
+        (self.per_host_cir_bps / BYTES_PER_SEC_PER_MBIT) as u32
+    }
+
+    pub const fn per_host_pir_mbit(&self) -> u32 {
+        (self.per_host_pir_bps / BYTES_PER_SEC_PER_MBIT) as u32
+    }
+}
+
+/// Deterministically compute the TRTCM dual-queue budget (TCP ACK SP `1:3`,
+/// default main `1:2`, and per-host isolation pool `1:10..=1:30`) using pure
+/// integer arithmetic.
+///
+/// Hard invariants guaranteed for all inputs `(wan_up_mbit, isolated_hosts)`:
+/// - `0 < ack_sp_cir_bps <= ack_sp_pir_bps <= link_ceil_bps`
+/// - `0 < main_cir_bps <= main_pir_bps <= link_ceil_bps`
+/// - `0 < per_host_cir_bps <= per_host_pir_bps <= link_ceil_bps`
+/// - `ack_sp_cir_bps + main_cir_bps <= link_ceil_bps`
+pub fn compute_trtcm_dual_queue_budget(
+    wan_up_mbit: u32,
+    isolated_hosts: usize,
+) -> TrtcmDualQueueBudget {
+    let effective_up = wan_up_mbit.clamp(TRTCM_MIN_WAN_UP_MBIT, TRTCM_MAX_WAN_UP_MBIT);
+    let link_ceil_bps = (effective_up as u64) * BYTES_PER_SEC_PER_MBIT;
+
+    // Reserve >= 5% of uplink for TCP ACK SP fast lane, clamped to [2, 50] Mbps.
+    // PIR ceiling is min(20% of uplink, 200 Mbps), always >= CIR and <= link ceiling.
+    let ack_sp_cir_mbit = (effective_up / 20).clamp(2, 50).min(effective_up / 2);
+    let ack_sp_pir_mbit = (effective_up / 5)
+        .min(200)
+        .max(ack_sp_cir_mbit)
+        .min(effective_up);
+
+    let rem_mbit = effective_up.saturating_sub(ack_sp_cir_mbit).max(1);
+    let main_cir_mbit = if isolated_hosts == 0 {
+        rem_mbit
+    } else {
+        // Under active isolation, reserve 30% of remaining CIR for the isolation
+        // pool while keeping >= 70% guaranteed for interactive/default main traffic.
+        let iso_reserve = (rem_mbit * 3 / 10).max(1).min(rem_mbit.saturating_sub(1));
+        rem_mbit.saturating_sub(iso_reserve).max(1)
+    };
+    let main_pir_mbit = effective_up;
+
+    let active_iso = isolated_hosts.clamp(1, HTB_ISOLATION_POOL_SIZE) as u32;
+    let per_host_cir_mbit = (rem_mbit / (active_iso + 2))
+        .max(1)
+        .min(effective_up);
+    let per_host_pir_mbit = ((effective_up * 7) / 10)
+        .max(per_host_cir_mbit)
+        .min(effective_up);
+
+    // Scale token-bucket burst to the 63.457 ms hardware rate-meter window,
+    // clamped to [64 KiB, 4 MiB] to prevent sub-MTU starvation or 10G bloat.
+    let window_bytes = ((link_ceil_bps as u128) * (QDMA_RATE_METER_WINDOW_US as u128)) / 1_000_000;
+    let burst_bytes = window_bytes.clamp(
+        TRTCM_MIN_BURST_BYTES as u128,
+        TRTCM_MAX_BURST_BYTES as u128,
+    ) as u32;
+    let cburst_bytes = burst_bytes;
+
+    let quantum_bytes = if effective_up >= 1_000 {
+        HTB_10G_QUANTUM_BYTES
+    } else {
+        (effective_up.saturating_mul(64)).clamp(TRTCM_MIN_QUANTUM_BYTES, HTB_10G_QUANTUM_BYTES)
+    };
+
+    TrtcmDualQueueBudget {
+        effective_wan_up_mbit: effective_up,
+        link_ceil_bps,
+        ack_sp_cir_bps: (ack_sp_cir_mbit as u64) * BYTES_PER_SEC_PER_MBIT,
+        ack_sp_pir_bps: (ack_sp_pir_mbit as u64) * BYTES_PER_SEC_PER_MBIT,
+        main_cir_bps: (main_cir_mbit as u64) * BYTES_PER_SEC_PER_MBIT,
+        main_pir_bps: (main_pir_mbit as u64) * BYTES_PER_SEC_PER_MBIT,
+        per_host_cir_bps: (per_host_cir_mbit as u64) * BYTES_PER_SEC_PER_MBIT,
+        per_host_pir_bps: (per_host_pir_mbit as u64) * BYTES_PER_SEC_PER_MBIT,
+        burst_bytes,
+        cburst_bytes,
+        quantum_bytes,
+        rate_meter_window_us: QDMA_RATE_METER_WINDOW_US,
+    }
+}
 
 /// Contract B: `struct airoha_ppe_reweight_req` (exact 64 B).
 #[repr(C)]
@@ -1156,6 +1321,7 @@ pub struct QdmaNetlinkBackend {
     ifindex: Option<i32>,
     sock: Option<xr_sys::NetlinkSocket>,
     seq: u32,
+    quantum_bytes: u32,
     initialized: bool,
 }
 
@@ -1169,6 +1335,7 @@ impl QdmaNetlinkBackend {
             ifindex: None,
             sock: None,
             seq: 1,
+            quantum_bytes: HTB_10G_QUANTUM_BYTES,
             initialized: false,
         })
     }
@@ -1198,8 +1365,19 @@ impl QdmaNetlinkBackend {
 
 impl QdmaShaperBackend for QdmaNetlinkBackend {
     fn init_htb_tree(&mut self, wan_up_mbit: u32) -> Result<(), String> {
-        let rate = format!("{}mbit", wan_up_mbit.max(10));
-        let q = HTB_10G_QUANTUM_BYTES.to_string();
+        let budget = compute_trtcm_dual_queue_budget(wan_up_mbit, 0);
+        self.quantum_bytes = budget.quantum_bytes;
+        let full_rate = format!("{}mbit", budget.effective_wan_up_mbit);
+        let main_cir = format!("{}mbit", budget.main_cir_mbit());
+        let main_pir = format!("{}mbit", budget.main_pir_mbit());
+        let ack_cir = format!("{}mbit", budget.ack_sp_cir_mbit());
+        let ack_pir = format!("{}mbit", budget.ack_sp_pir_mbit());
+        let q = budget.quantum_bytes.to_string();
+        let prio_ack = HTB_PRIO_ACK_SP.to_string();
+        let prio_main = HTB_PRIO_MAIN_WAN.to_string();
+        let prio_iso = HTB_PRIO_ISOLATION.to_string();
+        let main_cid = format!("1:{HTB_MAIN_WAN_CHAN:x}");
+        let ack_cid = format!("1:{HTB_ACK_SP_CHAN:x}");
         // One-time pre-creation (direct `Command::new("tc")`, NEVER `sh -c`):
         // Must pass `offload` (avoids 986 rejection) and `default 2` (aligned to WAN ch 2).
         if self.run_tc(&[
@@ -1214,20 +1392,30 @@ impl QdmaShaperBackend for QdmaNetlinkBackend {
         }
         // Mark initialized immediately so any partial class setup error triggers teardown via Drop.
         self.initialized = true;
+        // 1:2 — Default main WAN channel (prio 1).
         if let Err(e) = self.run_tc(&[
-            "class", "replace", "dev", &self.wan_dev, "parent", "1:", "classid", "1:2", "htb",
-            "rate", &rate, "ceil", &rate, "quantum", &q,
+            "class", "replace", "dev", &self.wan_dev, "parent", "1:", "classid", &main_cid, "htb",
+            "rate", &main_cir, "ceil", &main_pir, "prio", &prio_main, "quantum", &q,
         ]) {
             let _ = self.teardown();
             return Err(e);
         }
+        // 1:3 — Dedicated TCP ACK / interactive control Strict-Priority fast lane (prio 0).
+        if let Err(e) = self.run_tc(&[
+            "class", "replace", "dev", &self.wan_dev, "parent", "1:", "classid", &ack_cid, "htb",
+            "rate", &ack_cir, "ceil", &ack_pir, "prio", &prio_ack, "quantum", &q,
+        ]) {
+            let _ = self.teardown();
+            return Err(e);
+        }
+        // 1:a..=1:1e (ch 10..=30) — 21-slot per-host isolation pool (prio 2).
         for ch in HTB_ISOLATION_FIRST_CHAN..=HTB_ISOLATION_LAST_CHAN {
-            // Linux `tc` parses classid minor numbers in hexadecimal (`1:a`..`1:18` = ch 10..=24),
+            // Linux `tc` parses classid minor numbers in hexadecimal (`1:a`..`1:1e` = ch 10..=30),
             // matching binary `handle = (HTB_MAJOR << 16) | ch` in `encode_rtm_newtclass_htb()`.
             let cid = format!("1:{ch:x}");
             if let Err(e) = self.run_tc(&[
                 "class", "replace", "dev", &self.wan_dev, "parent", "1:", "classid", &cid, "htb",
-                "rate", &rate, "ceil", &rate, "quantum", &q,
+                "rate", &full_rate, "ceil", &full_rate, "prio", &prio_iso, "quantum", &q,
             ]) {
                 let _ = self.teardown();
                 return Err(e);
@@ -1252,8 +1440,8 @@ impl QdmaShaperBackend for QdmaNetlinkBackend {
             chan,
             cir_mbit,
             pir_mbit,
-            HTB_10G_QUANTUM_BYTES,
-            0,
+            self.quantum_bytes,
+            htb_channel_prio(chan),
         )?;
         let sock = self.sock.as_ref().unwrap();
         sock.send_msg(&msg).map_err(|e| format!("rtnetlink send: {e}"))?;
@@ -1310,19 +1498,37 @@ impl Drop for QdmaNetlinkBackend {
 #[derive(Debug, Default)]
 pub struct MockQdmaBackend {
     pub initialized_mbit: Option<u32>,
+    pub init_budget: Option<TrtcmDualQueueBudget>,
+    pub last_quantum_bytes: u32,
     pub updates: Vec<(u8, u32, u32)>,
     pub torn_down: bool,
 }
 
 impl QdmaShaperBackend for MockQdmaBackend {
     fn init_htb_tree(&mut self, wan_up_mbit: u32) -> Result<(), String> {
+        let budget = compute_trtcm_dual_queue_budget(wan_up_mbit, 0);
         self.initialized_mbit = Some(wan_up_mbit);
+        self.init_budget = Some(budget);
+        self.last_quantum_bytes = budget.quantum_bytes;
         Ok(())
     }
 
     fn update_channel_rate(&mut self, chan: u8, cir_mbit: u32, pir_mbit: u32) -> Result<(), String> {
+        let quantum = if self.last_quantum_bytes > 0 {
+            self.last_quantum_bytes
+        } else {
+            HTB_10G_QUANTUM_BYTES
+        };
         // Exercise the real NETLINK_ROUTE encoder even in mock mode to verify zero encoding bugs.
-        let _ = encode_rtm_newtclass_htb(1, 2, chan, cir_mbit, pir_mbit, HTB_10G_QUANTUM_BYTES, 0)?;
+        let _ = encode_rtm_newtclass_htb(
+            1,
+            2,
+            chan,
+            cir_mbit,
+            pir_mbit,
+            quantum,
+            htb_channel_prio(chan),
+        )?;
         self.updates.push((chan, cir_mbit, pir_mbit));
         Ok(())
     }
@@ -1451,7 +1657,7 @@ mod tests {
         assert_eq!(flags, NLM_F_REQUEST | NLM_F_ACK);
         // tcmsg handle = 1:c -> 0x0001_000c (ch 12), parent = 1:0 -> 0x0001_0000.
         assert_eq!(format!("1:{HTB_ISOLATION_FIRST_CHAN:x}"), "1:a");
-        assert_eq!(format!("1:{HTB_ISOLATION_LAST_CHAN:x}"), "1:18");
+        assert_eq!(format!("1:{HTB_ISOLATION_LAST_CHAN:x}"), "1:1e");
         assert_eq!(i32::from_ne_bytes(msg[20..24].try_into().unwrap()), 3);
         assert_eq!(u32::from_ne_bytes(msg[24..28].try_into().unwrap()), 0x0001_000C);
         assert_eq!(u32::from_ne_bytes(msg[28..32].try_into().unwrap()), 0x0001_0000);
@@ -1826,5 +2032,139 @@ mod tests {
         let bo_err = reweight_batch_resilient(&mut bo, &mixed);
         assert!(bo_err.unwrap_err().contains("rate-limited/backoff"));
         assert_eq!(bo.calls, 1);
+    }
+
+    #[test]
+    fn trtcm_dual_queue_budget_invariants_across_all_link_rates() {
+        let rates = [0u32, 1, 10, 100, 1_000, 2_500, 10_000, 50_000, u32::MAX];
+        let iso_counts = [0usize, 1, 5, 21, 64, 1_000, usize::MAX];
+
+        for &mbit in &rates {
+            for &iso in &iso_counts {
+                let b = compute_trtcm_dual_queue_budget(mbit, iso);
+                assert_eq!(b.rate_meter_window_us, QDMA_RATE_METER_WINDOW_US);
+                assert!(b.link_ceil_bps > 0);
+                // Hard invariants: 0 < cir <= pir <= link_ceil_bps for every class.
+                assert!(b.ack_sp_cir_bps > 0 && b.ack_sp_cir_bps <= b.ack_sp_pir_bps);
+                assert!(b.ack_sp_pir_bps <= b.link_ceil_bps);
+                assert!(b.main_cir_bps > 0 && b.main_cir_bps <= b.main_pir_bps);
+                assert!(b.main_pir_bps <= b.link_ceil_bps);
+                assert!(b.per_host_cir_bps > 0 && b.per_host_cir_bps <= b.per_host_pir_bps);
+                assert!(b.per_host_pir_bps <= b.link_ceil_bps);
+                assert!(b.ack_sp_cir_bps + b.main_cir_bps <= b.link_ceil_bps);
+                // Burst & quantum bounds.
+                assert!(b.burst_bytes >= TRTCM_MIN_BURST_BYTES);
+                assert!(b.burst_bytes <= TRTCM_MAX_BURST_BYTES);
+                assert!(b.cburst_bytes >= b.burst_bytes);
+                assert!(b.quantum_bytes >= TRTCM_MIN_QUANTUM_BYTES);
+                assert!(b.quantum_bytes <= HTB_10G_QUANTUM_BYTES);
+                // ACK SP CIR clamped to [2 Mbps, 50 Mbps], PIR <= 200 Mbps.
+                assert!(b.ack_sp_cir_mbit() >= 2 && b.ack_sp_cir_mbit() <= 50);
+                assert!(b.ack_sp_pir_mbit() <= 200);
+            }
+        }
+
+        // Exact anchor points for 100 Mbps, 1 Gbps, 2.5 Gbps, 10 Gbps.
+        let b100 = compute_trtcm_dual_queue_budget(100, 0);
+        assert_eq!(b100.ack_sp_cir_mbit(), 5);
+        assert_eq!(b100.ack_sp_pir_mbit(), 20);
+        assert_eq!(b100.main_cir_mbit(), 95);
+        assert_eq!(b100.main_pir_mbit(), 100);
+
+        let b1000 = compute_trtcm_dual_queue_budget(1_000, 0);
+        assert_eq!(b1000.ack_sp_cir_mbit(), 50);
+        assert_eq!(b1000.ack_sp_pir_mbit(), 200);
+        assert_eq!(b1000.main_cir_mbit(), 950);
+        assert_eq!(b1000.quantum_bytes, HTB_10G_QUANTUM_BYTES);
+
+        let b10g = compute_trtcm_dual_queue_budget(10_000, 21);
+        assert_eq!(b10g.ack_sp_cir_mbit(), 50);
+        assert_eq!(b10g.ack_sp_pir_mbit(), 200);
+        assert_eq!(b10g.burst_bytes, TRTCM_MAX_BURST_BYTES);
+        assert_eq!(b10g.quantum_bytes, HTB_10G_QUANTUM_BYTES);
+    }
+
+    #[test]
+    fn htb_32ch_boundaries_prio_and_migrate_host_full_pool_range() {
+        assert_eq!(HTB_ISOLATION_POOL_SIZE, 21);
+        assert_eq!(htb_channel_prio(HTB_ACK_SP_CHAN), HTB_PRIO_ACK_SP);
+        assert_eq!(htb_channel_prio(HTB_MAIN_WAN_CHAN), HTB_PRIO_MAIN_WAN);
+        assert_eq!(htb_channel_prio(HTB_ISOLATION_FIRST_CHAN), HTB_PRIO_ISOLATION);
+        assert_eq!(htb_channel_prio(HTB_ISOLATION_LAST_CHAN), HTB_PRIO_ISOLATION);
+
+        // Reject invalid channels 0 and >= 32 in RTM_NEWTCLASS.
+        assert!(encode_rtm_newtclass_htb(1, 2, 0, 100, 1000, HTB_10G_QUANTUM_BYTES, 0).is_err());
+        assert!(encode_rtm_newtclass_htb(1, 2, 32, 100, 1000, HTB_10G_QUANTUM_BYTES, 0).is_err());
+
+        // Verify prio + handle bytes for ACK SP (1:3), main (1:2), and last isolation (1:1e).
+        for (chan, want_handle, want_prio) in [
+            (HTB_ACK_SP_CHAN, 0x0001_0003u32, HTB_PRIO_ACK_SP),
+            (HTB_MAIN_WAN_CHAN, 0x0001_0002u32, HTB_PRIO_MAIN_WAN),
+            (HTB_ISOLATION_LAST_CHAN, 0x0001_001Eu32, HTB_PRIO_ISOLATION),
+        ] {
+            let msg = encode_rtm_newtclass_htb(
+                9,
+                4,
+                chan,
+                50,
+                200,
+                HTB_10G_QUANTUM_BYTES,
+                htb_channel_prio(chan),
+            )
+            .unwrap();
+            assert_eq!(u32::from_ne_bytes(msg[24..28].try_into().unwrap()), want_handle);
+            let top = iter_nlas(&msg[36..]);
+            let (_, opts) = top.iter().find(|(t, _)| *t == TCA_OPTIONS).unwrap();
+            let sub = iter_nlas(opts);
+            let (_, parms) = sub.iter().find(|(t, _)| *t == TCA_HTB_PARMS).unwrap();
+            assert_eq!(parms.len(), 44);
+            let encoded_prio = u32::from_ne_bytes(parms[40..44].try_into().unwrap());
+            assert_eq!(encoded_prio, want_prio);
+        }
+
+        // Verify CMD_MIGRATE_HOST wire encode/decode across full 1:10..=1:30 pool + 1:2 return.
+        let host = XrHostKey::from_ipv4_octets([192, 168, 1, 200]);
+        for ch in std::iter::once(HTB_MAIN_WAN_CHAN)
+            .chain(HTB_ISOLATION_FIRST_CHAN..=HTB_ISOLATION_LAST_CHAN)
+        {
+            let req = AirohaPpeMigrateHostReq::for_host(&host, ch, PPE_EGRESS_WAN_QDMA1, 64);
+            let msg = encode_ppe_migrate_host(33, ch as u32, &req).unwrap();
+            assert_eq!(msg[16], AIROHA_PPE_CMD_MIGRATE_HOST);
+            let nlas = iter_nlas(&msg[20..]);
+            let (_, payload) = nlas
+                .iter()
+                .find(|(t, _)| *t == AIROHA_PPE_ATTR_HOST_REQ)
+                .unwrap();
+            let decoded = AirohaPpeMigrateHostReq::from_bytes(payload).unwrap();
+            assert_eq!(decoded, req);
+            assert_eq!(decoded.target_chan, ch);
+        }
+        // Channel >= 32 must be rejected.
+        let bad = AirohaPpeMigrateHostReq::for_host(&host, 32, PPE_EGRESS_WAN_QDMA1, 64);
+        assert!(encode_ppe_migrate_host(33, 99, &bad).is_err());
+
+        // Sub-1G quantum consistency: init_htb_tree(100) and runtime update_channel_rate()
+        // must preserve budget.quantum_bytes (16_384 B) without reverting to 65_536 B.
+        let mut mock_sub1g = MockQdmaBackend::default();
+        mock_sub1g.init_htb_tree(100).unwrap();
+        assert_eq!(mock_sub1g.last_quantum_bytes, TRTCM_MIN_QUANTUM_BYTES);
+        mock_sub1g.update_channel_rate(HTB_ACK_SP_CHAN, 5, 20).unwrap();
+        assert_eq!(mock_sub1g.last_quantum_bytes, TRTCM_MIN_QUANTUM_BYTES);
+        let msg_sub1g = encode_rtm_newtclass_htb(
+            10,
+            4,
+            HTB_ACK_SP_CHAN,
+            5,
+            20,
+            mock_sub1g.last_quantum_bytes,
+            htb_channel_prio(HTB_ACK_SP_CHAN),
+        )
+        .unwrap();
+        let top_sub = iter_nlas(&msg_sub1g[36..]);
+        let (_, opts_sub) = top_sub.iter().find(|(t, _)| *t == TCA_OPTIONS).unwrap();
+        let sub_sub = iter_nlas(opts_sub);
+        let (_, parms_sub) = sub_sub.iter().find(|(t, _)| *t == TCA_HTB_PARMS).unwrap();
+        let encoded_quantum = u32::from_ne_bytes(parms_sub[32..36].try_into().unwrap());
+        assert_eq!(encoded_quantum, TRTCM_MIN_QUANTUM_BYTES);
     }
 }

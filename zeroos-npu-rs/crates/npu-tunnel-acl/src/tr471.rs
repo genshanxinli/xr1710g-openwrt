@@ -39,10 +39,36 @@ pub const fn tr471_patch_word(off: u32, val: u16) -> u32 {
 
 /// Default TR-471 template DMA address inside `DP_Arena` slot `S2` (`0x840C_0000..0x840D_FFFF`).
 pub const TR471_DEFAULT_TMPL_ADDR: u32 = 0x840C_0000;
+/// `PROFILE-LAB-BENCH` transient `DP_Arena` slots (`S2 + S3 = 256 KiB`, offset `0x80000..0xBFFFF`).
+/// Strictly excludes experimental `S4` (`0x8410_0000`) and permanent `0 B` guardband `S5` (`0x8412_0000`).
+pub const TR471_BENCH_ARENA_S2_BASE: u32 = 0x840C_0000;
+pub const TR471_BENCH_ARENA_S2_SIZE: u32 = 128 * 1024;
+pub const TR471_BENCH_ARENA_S3_BASE: u32 = 0x840E_0000;
+pub const TR471_BENCH_ARENA_S3_SIZE: u32 = 128 * 1024;
+pub const TR471_BENCH_ARENA_TOTAL_SIZE: u32 = 256 * 1024;
+
+/// Dual experimental sub-feature default-OFF gates (`CANON-022`):
+/// - `IDEA-QOS-22` (`xr_exp.qos_tr471_aux=0`): auxiliary QoS queue injection disabled by default.
+/// - `IDEA-NPU-21` (`xr_exp.npu_tr471_gdma=0`): GDMA offload disabled by default (never touches `ch0..3`).
+pub const TR471_EXP_QOS_AUX_DEFAULT: bool = false;
+pub const TR471_EXP_GDMA_DEFAULT: bool = false;
+
 /// `DP_Arena` forbidden tail covering experimental `S4` (`0x0410_0000..0x0411_FFFF`)
 /// and permanent `0 B` guardband `S5` (`0x0412_0000..0x0413_FFFF`).
 pub const TR471_DP_ARENA_FORBIDDEN_OFF_START: u32 = 0x0410_0000;
 pub const TR471_DP_ARENA_FORBIDDEN_OFF_END: u32 = 0x0414_0000;
+
+const _: () = {
+    assert!(TR471_BENCH_ARENA_S2_BASE == 0x840C_0000);
+    assert!(TR471_BENCH_ARENA_S2_BASE + TR471_BENCH_ARENA_S2_SIZE == TR471_BENCH_ARENA_S3_BASE);
+    assert!(TR471_BENCH_ARENA_S2_SIZE + TR471_BENCH_ARENA_S3_SIZE == TR471_BENCH_ARENA_TOTAL_SIZE);
+    assert!(
+        ((TR471_BENCH_ARENA_S3_BASE + TR471_BENCH_ARENA_S3_SIZE) & 0x1FFF_FFFF)
+            == TR471_DP_ARENA_FORBIDDEN_OFF_START
+    );
+    assert!(!TR471_EXP_QOS_AUX_DEFAULT);
+    assert!(!TR471_EXP_GDMA_DEFAULT);
+};
 
 /// NPU private DRAM low slice (firmware + 8x16 KiB stacks): offset `[0x0400_0000, 0x0404_0000)`.
 pub const TR471_NPU_PRIV_DRAM_LO_START: u32 = 0x0400_0000;
@@ -154,6 +180,8 @@ pub enum Tr471Err {
     UserAbort = 0x41,
     ClockChanged = 0x42,
     DrainTimeout = 0x43,
+    ExperimentalDisabled = 0x44,
+    ZeroVerifyFailed = 0x45,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -256,6 +284,10 @@ pub struct Tr471Engine {
     rt_has_rtt: bool,
     rt_last_rtt_us: u32,
     rt_sum_us: u64,
+    /// `IDEA-QOS-22` (`xr_exp.qos_tr471_aux=0`): auxiliary QoS injection gate (default OFF).
+    exp_qos_aux_enabled: bool,
+    /// `IDEA-NPU-21` (`xr_exp.npu_tr471_gdma=0`): GDMA offload gate (default OFF).
+    exp_gdma_enabled: bool,
 }
 
 impl Tr471Engine {
@@ -300,7 +332,128 @@ impl Tr471Engine {
             rt_has_rtt: false,
             rt_last_rtt_us: 0,
             rt_sum_us: 0,
+            exp_qos_aux_enabled: TR471_EXP_QOS_AUX_DEFAULT,
+            exp_gdma_enabled: TR471_EXP_GDMA_DEFAULT,
         }
+    }
+
+    /// Returns whether `IDEA-QOS-22` auxiliary QoS injection is opted-in (cold-boot default `false`).
+    #[inline]
+    pub const fn exp_qos_aux_enabled(&self) -> bool {
+        self.exp_qos_aux_enabled
+    }
+
+    /// Returns whether `IDEA-NPU-21` GDMA offload is opted-in (cold-boot default `false`).
+    #[inline]
+    pub const fn exp_gdma_enabled(&self) -> bool {
+        self.exp_gdma_enabled
+    }
+
+    /// Explicitly toggle `IDEA-QOS-22` auxiliary QoS injection opt-in gate.
+    #[inline]
+    pub fn set_exp_qos_aux_enabled(&mut self, enabled: bool) {
+        self.exp_qos_aux_enabled = enabled;
+    }
+
+    /// Explicitly toggle `IDEA-NPU-21` GDMA offload opt-in gate.
+    #[inline]
+    pub fn set_exp_gdma_enabled(&mut self, enabled: bool) {
+        self.exp_gdma_enabled = enabled;
+    }
+
+    /// Fail-closed gate for `IDEA-QOS-22` auxiliary QoS queue injection.
+    /// Rejects with `ExperimentalDisabled` unless explicitly opted-in, preserving `MAINLINE` queues.
+    #[inline]
+    pub const fn request_qos_aux_inject(&self) -> Result<(), Tr471Err> {
+        if self.exp_qos_aux_enabled {
+            Ok(())
+        } else {
+            Err(Tr471Err::ExperimentalDisabled)
+        }
+    }
+
+    /// Fail-closed gate for `IDEA-NPU-21` GDMA transfer offload.
+    /// Rejects with `ExperimentalDisabled` unless explicitly opted-in, never touching `GDMA ch0..3`.
+    #[inline]
+    pub const fn request_gdma_offload(&self) -> Result<(), Tr471Err> {
+        if self.exp_gdma_enabled {
+            Ok(())
+        } else {
+            Err(Tr471Err::ExperimentalDisabled)
+        }
+    }
+
+    /// `PROFILE-LAB-BENCH` 4-step exit & zeroing primitive (`CANON-022`, Hart 7 only):
+    /// 1. Verify `hal.hart_id() == 7`, `state ∈ {Idle, Done, Error}`, and `rt_outstanding == 0`;
+    /// 2. Reset engine state/results/experimental gates to `Idle` (seqlock `pub_begin`/`pub_end`),
+    ///    clean+invalidate cached alias, and zero `S2` (`128 KiB`) [+ `S3` (`128 KiB`) if `zero_s3`]
+    ///    via uncached DRAM alias (`phys - 0x4000_0000`), strictly excluding `S4`/`S5`;
+    /// 3. Execute `hal.dcache_inv_range(phys, len)` and `hal.fence_rw()`;
+    /// 4. Read back every word to verify all zeros; on any non-zero word, publish
+    ///    `Tr471Err::ZeroVerifyFailed` / `Tr471State::Error` and return `Err`.
+    pub fn exit_and_zero_bench<H: MmioOps + CacheOps + HartInfo>(
+        &mut self,
+        hal: &H,
+        zero_s3: bool,
+    ) -> Result<(), Tr471Err> {
+        if hal.hart_id() != 7 {
+            return Err(Tr471Err::BadState);
+        }
+        let can_exit = matches!(
+            self.state,
+            Tr471State::Idle | Tr471State::Done | Tr471State::Error
+        ) && self.rt_outstanding == 0;
+        if !can_exit {
+            return Err(Tr471Err::ClearBusy);
+        }
+
+        // Step 2a: Reset local results and experimental gates (do NOT publish Idle until
+        // hardware zeroing and full-word readback verification both succeed — zero TOCTOU).
+        self.reset_results();
+        self.exp_qos_aux_enabled = TR471_EXP_QOS_AUX_DEFAULT;
+        self.exp_gdma_enabled = TR471_EXP_GDMA_DEFAULT;
+
+        // Step 2b: Zero S2 (128 KiB) [and S3 (128 KiB) when zero_s3=true] via uncached alias.
+        let phys = TR471_BENCH_ARENA_S2_BASE;
+        let len = if zero_s3 {
+            TR471_BENCH_ARENA_TOTAL_SIZE
+        } else {
+            TR471_BENCH_ARENA_S2_SIZE
+        };
+        let uncached = phys - regs::NPU_ADDR_MASK;
+
+        hal.dcache_wb_inv_range(phys, len);
+        hal.fence_rw();
+        let mut off = 0u32;
+        while off < len {
+            hal.write32(uncached + off, 0);
+            off += 4;
+        }
+
+        // Step 3: Invalidate D-cache over the zeroed physical range and fence.
+        hal.dcache_inv_range(phys, len);
+        hal.fence_rw();
+
+        // Step 4: Full-word readback verification (fail-closed on any sticky non-zero word).
+        off = 0;
+        while off < len {
+            if hal.read32(uncached + off) != 0 {
+                self.pub_begin(hal);
+                self.error = Tr471Err::ZeroVerifyFailed;
+                self.state = Tr471State::Error;
+                self.pub_end(hal);
+                return Err(Tr471Err::ZeroVerifyFailed);
+            }
+            off += 4;
+        }
+
+        // Publish clean Idle state only after all 4 zeroing & verification steps have succeeded.
+        self.pub_begin(hal);
+        self.error = Tr471Err::None;
+        self.state = Tr471State::Idle;
+        self.pub_end(hal);
+
+        Ok(())
     }
 
     /// Initialize TR-471 control page header at `TR471_BASE` (Hart 7 only).
@@ -995,5 +1148,130 @@ mod tests {
         ] {
             assert!(!tr471_tmpl_addr_ok(bad, 256), "must reject {bad:#010x}");
         }
+    }
+
+    #[test]
+    fn canon022_experimental_gates_default_off_and_exit_four_step_zero_bench() {
+        extern crate std;
+        use core::cell::{Cell, RefCell};
+        use std::collections::BTreeMap;
+
+        struct BenchHal {
+            hart: Cell<u8>,
+            mem: RefCell<BTreeMap<u32, u32>>,
+            inv_calls: Cell<u32>,
+            fence_calls: Cell<u32>,
+            stuck_addr: Cell<Option<u32>>,
+        }
+
+        impl BenchHal {
+            fn new(hart: u8) -> Self {
+                Self {
+                    hart: Cell::new(hart),
+                    mem: RefCell::new(BTreeMap::new()),
+                    inv_calls: Cell::new(0),
+                    fence_calls: Cell::new(0),
+                    stuck_addr: Cell::new(None),
+                }
+            }
+        }
+
+        impl MmioOps for BenchHal {
+            fn read32(&self, addr: u32) -> u32 {
+                if self.stuck_addr.get() == Some(addr) {
+                    return 0xBAD0_0001;
+                }
+                *self.mem.borrow().get(&addr).unwrap_or(&0)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.mem.borrow_mut().insert(addr, val);
+            }
+        }
+
+        impl CacheOps for BenchHal {
+            fn fence_rw(&self) {
+                self.fence_calls.set(self.fence_calls.get() + 1);
+            }
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+            fn dcache_inv_range(&self, _addr: u32, _len: u32) {
+                self.inv_calls.set(self.inv_calls.get() + 1);
+            }
+            fn dcache_wb_inv_range(&self, _addr: u32, _len: u32) {}
+        }
+
+        impl HartInfo for BenchHal {
+            fn hart_id(&self) -> u8 {
+                self.hart.get()
+            }
+        }
+
+        let mut eng = Tr471Engine::new();
+        // Dual experimental gates must default OFF (fail-closed)
+        assert!(!eng.exp_qos_aux_enabled());
+        assert!(!eng.exp_gdma_enabled());
+        assert_eq!(eng.request_qos_aux_inject(), Err(Tr471Err::ExperimentalDisabled));
+        assert_eq!(eng.request_gdma_offload(), Err(Tr471Err::ExperimentalDisabled));
+
+        eng.set_exp_qos_aux_enabled(true);
+        eng.set_exp_gdma_enabled(true);
+        assert_eq!(eng.request_qos_aux_inject(), Ok(()));
+        assert_eq!(eng.request_gdma_offload(), Ok(()));
+
+        // Non-Hart 7 rejected with BadState
+        let hal_h6 = BenchHal::new(6);
+        assert_eq!(eng.exit_and_zero_bench(&hal_h6, true), Err(Tr471Err::BadState));
+
+        // Running state or outstanding frames rejected with ClearBusy
+        let hal_h7 = BenchHal::new(7);
+        eng.state = Tr471State::Running;
+        assert_eq!(eng.exit_and_zero_bench(&hal_h7, true), Err(Tr471Err::ClearBusy));
+        eng.state = Tr471State::Done;
+        eng.rt_outstanding = 1;
+        assert_eq!(eng.exit_and_zero_bench(&hal_h7, true), Err(Tr471Err::ClearBusy));
+        eng.rt_outstanding = 0;
+
+        // Seed dirty words in S2, S3, and sentinel words in S4/S5 (must NEVER be touched!)
+        let s2_uncached = TR471_BENCH_ARENA_S2_BASE - regs::NPU_ADDR_MASK;
+        let s3_uncached = TR471_BENCH_ARENA_S3_BASE - regs::NPU_ADDR_MASK;
+        let s4_uncached = 0x8410_0000u32 - regs::NPU_ADDR_MASK;
+        let s5_uncached = 0x8412_0000u32 - regs::NPU_ADDR_MASK;
+        hal_h7.write32(s2_uncached, 0xAAAA_5555);
+        hal_h7.write32(s2_uncached + TR471_BENCH_ARENA_S2_SIZE - 4, 0x1234_5678);
+        hal_h7.write32(s3_uncached, 0xCAFE_BABE);
+        hal_h7.write32(s4_uncached, 0x5454_5454);
+        hal_h7.write32(s5_uncached, 0x5555_5555);
+
+        // S2-only exit zeroing: zeroes S2, leaves S3/S4/S5 untouched, resets experimental gates to OFF
+        eng.exit_and_zero_bench(&hal_h7, false).unwrap();
+        assert_eq!(eng.state, Tr471State::Idle);
+        assert_eq!(eng.error, Tr471Err::None);
+        assert!(!eng.exp_qos_aux_enabled());
+        assert!(!eng.exp_gdma_enabled());
+        assert_eq!(hal_h7.read32(s2_uncached), 0);
+        assert_eq!(hal_h7.read32(s2_uncached + TR471_BENCH_ARENA_S2_SIZE - 4), 0);
+        assert_eq!(hal_h7.read32(s3_uncached), 0xCAFE_BABE);
+        assert_eq!(hal_h7.read32(s4_uncached), 0x5454_5454);
+        assert_eq!(hal_h7.read32(s5_uncached), 0x5555_5555);
+        assert!(hal_h7.inv_calls.get() >= 1);
+        assert!(hal_h7.fence_calls.get() >= 2);
+
+        // S2+S3 full bench exit zeroing: zeroes both S2 & S3, still never touches S4/S5
+        hal_h7.write32(s2_uncached + 64, 0xDEAD_BEEF);
+        hal_h7.write32(s3_uncached + TR471_BENCH_ARENA_S3_SIZE - 4, 0xFEED_FACE);
+        eng.exit_and_zero_bench(&hal_h7, true).unwrap();
+        assert_eq!(hal_h7.read32(s2_uncached + 64), 0);
+        assert_eq!(hal_h7.read32(s3_uncached), 0);
+        assert_eq!(hal_h7.read32(s3_uncached + TR471_BENCH_ARENA_S3_SIZE - 4), 0);
+        assert_eq!(hal_h7.read32(s4_uncached), 0x5454_5454);
+        assert_eq!(hal_h7.read32(s5_uncached), 0x5555_5555);
+
+        // Readback non-zero fault detection -> returns ZeroVerifyFailed and transitions to Error
+        hal_h7.stuck_addr.set(Some(s2_uncached + 128));
+        assert_eq!(
+            eng.exit_and_zero_bench(&hal_h7, false),
+            Err(Tr471Err::ZeroVerifyFailed)
+        );
+        assert_eq!(eng.state, Tr471State::Error);
+        assert_eq!(eng.error, Tr471Err::ZeroVerifyFailed);
     }
 }

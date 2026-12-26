@@ -3,7 +3,17 @@ config cpufreq 'global'
 	# Live silicon characterization on fixed-Vcore (~0.94V) Gemtek XR1710G:
 	#   1350000 kHz (+150 MHz): sustained 4-core bit-exact PASS (45-47 C)
 	#   1400000 kHz (+200 MHz): 1-core PASS; 3/4-core load can trigger Vcore
-	#   droop timing errors depending on silicon bin. Raise max_freq to
-	#   1400000 only after stress-testing your unit.
+	#   droop timing errors (REJ-CANON-003). Clamped to 1350000 kHz unless
+	#   exp_allow_1400 is explicitly set to '1' for single-unit bench testing.
 	option boost '1'
 	option max_freq '1350000'
+	option exp_allow_1400 '0'
+
+	# Optional governor override:
+	#   '' (empty/unset) -> keep kernel default 'performance' (PROFILE-MAINLINE-24X7)
+	#   'schedutil'      -> dynamic 500-1350 MHz thermal-power scaling (PROFILE-ULTRA-IDLE)
+	# option governor 'schedutil'
+
+	# schedutil rate_limit_us (clamped 500..20000 us; default 1000 us matches
+	# AN7581 transition_latency = 1 ms from PRB-L0-02).
+	option schedutil_rate_limit_us '1000'

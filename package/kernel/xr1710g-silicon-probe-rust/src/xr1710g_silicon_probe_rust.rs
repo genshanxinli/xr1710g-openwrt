@@ -21,6 +21,7 @@ mod policy {
         pub(crate) name: &'static str,
         pub(crate) base: u64,
         pub(crate) window: u32,
+        /// Whether this block is enabled for default probing without `allow_raw=1`.
         pub(crate) confirmed: bool,
         pub(crate) evidence: &'static str,
         pub(crate) regs: &'static [ProbeReg],
@@ -62,18 +63,23 @@ mod policy {
         ProbeReg { name: "soe_window1", offset: 0x100 },
     ];
 
+    pub(crate) const GDMA_BASE: u64 = 0x1fb3_0000;
+    pub(crate) const GDMA_CH0_3_LOCKED_END: u32 = 0x040;
+
     const HSDMA_REGS: &[ProbeReg] = &[
-        ProbeReg { name: "hsdma_ctrl", offset: 0x000 },
-        ProbeReg { name: "hsdma_status", offset: 0x004 },
-        ProbeReg { name: "hsdma_debug0", offset: 0x010 },
-        ProbeReg { name: "hsdma_window1", offset: 0x100 },
+        ProbeReg { name: "glo_cfg", offset: 0x004 },
+        ProbeReg { name: "int_status", offset: 0x008 },
+        ProbeReg { name: "int_mask", offset: 0x00c },
     ];
 
     const GDMA_REGS: &[ProbeReg] = &[
-        ProbeReg { name: "gdma_ctrl", offset: 0x000 },
-        ProbeReg { name: "gdma_status", offset: 0x004 },
-        ProbeReg { name: "gdma_debug0", offset: 0x010 },
-        ProbeReg { name: "gdma_window1", offset: 0x100 },
+        ProbeReg { name: "ch4_src", offset: 0x040 },
+        ProbeReg { name: "ch4_dst", offset: 0x044 },
+        ProbeReg { name: "ch4_len", offset: 0x048 },
+        ProbeReg { name: "ch5_len", offset: 0x058 },
+        ProbeReg { name: "ch6_len", offset: 0x068 },
+        ProbeReg { name: "ch7_len", offset: 0x078 },
+        ProbeReg { name: "gdma_status", offset: 0x204 },
     ];
 
     pub(crate) const BLOCKS: &[ProbeBlock] = &[
@@ -82,23 +88,23 @@ mod policy {
             base: 0x1fbf_a000,
             window: 0x200,
             confirmed: true,
-            evidence: "candidate: base from the XR-38 bench note, no datasheet confirmation",
+            evidence: "XR-38 bench-verified default probe window (SOE 0x1fbf_a000)",
             regs: SOE_REGS,
         },
         ProbeBlock {
             name: "HSDMA",
-            base: 0x1fbf_b000,
+            base: 0x1fa0_1a00,
             window: 0x200,
             confirmed: false,
-            evidence: "candidate: unverified window in the 0x1fbf_xxxx peripheral block",
+            evidence: "Stage 4 S4-04/S4-05 observed: HSDMA 0x1fa0_1a00 (GLO_CFG +0x004 = 0x40000050); opt-in behind allow_raw=1",
             regs: HSDMA_REGS,
         },
         ProbeBlock {
             name: "GDMA",
-            base: 0x1fbf_c000,
-            window: 0x200,
-            confirmed: false,
-            evidence: "candidate: unverified window in the 0x1fbf_xxxx peripheral block",
+            base: 0x1fb3_0000,
+            window: 0x210,
+            confirmed: true,
+            evidence: "Stage 4 S4-04/S4-05 verified: GDMA 0x1fb3_0000, GDMA_STATUS +0x204 = 0x00000000 (ch0..3 NPU-locked, ch4..7 partitioned)",
             regs: GDMA_REGS,
         },
     ];
@@ -119,6 +125,27 @@ mod policy {
             i += 1;
         }
     };
+
+    // Compile-time CANON-023 proof: GDMA probe offsets never touch NPU-locked
+    // ch0..3 control registers [0x000..0x040).
+    const _: () = {
+        let mut gdma_found = false;
+        let mut i = 0;
+        while i < BLOCKS.len() {
+            let b = &BLOCKS[i];
+            if b.base == GDMA_BASE {
+                gdma_found = true;
+                assert!(b.confirmed);
+                let mut j = 0;
+                while j < b.regs.len() {
+                    assert!(b.regs[j].offset >= GDMA_CH0_3_LOCKED_END);
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        assert!(gdma_found);
+    };
 }
 
 /// Minimal audited TCB wrapper around short-lived `ioremap` + `copy_from_kernel_nofault`.
@@ -129,7 +156,7 @@ struct ReadOnlyWindow {
 
 impl ReadOnlyWindow {
     fn map(base: u64, window: u32) -> Option<Self> {
-        if policy::block_denied(base, window) {
+        if window == 0 || policy::block_denied(base, window) {
             return None;
         }
         // SAFETY: `base..base+window` passed HL-07 deny-list; mapping is unmapped in Drop.
@@ -183,7 +210,7 @@ impl Writer for ProbeStatus {
             writeln!(f, "  evidence: {}", blk.evidence)?;
 
             if !blk.confirmed && !allow_raw {
-                writeln!(f, "  skipped: unconfirmed candidate window (insmod with allow_raw=1 to probe)\n")?;
+                writeln!(f, "  skipped: opt-in/experimental window (insmod with allow_raw=1 to probe)\n")?;
                 continue;
             }
             if policy::block_denied(blk.base, blk.window) {
@@ -200,10 +227,6 @@ impl Writer for ProbeStatus {
                         faulted += 1;
                         writeln!(f, "  +{:#05x} {:18} fault ({})", reg.offset, reg.name, e)?;
                     }
-                    Ok(0) => {
-                        ok += 1;
-                        writeln!(f, "  +{:#05x} {:18} read 0x00000000", reg.offset, reg.name)?;
-                    }
                     Ok(u32::MAX) => {
                         ok += 1;
                         writeln!(f, "  +{:#05x} {:18} read 0xffffffff (bus float / unimplemented)", reg.offset, reg.name)?;
@@ -217,7 +240,10 @@ impl Writer for ProbeStatus {
             writeln!(f)?;
         }
 
-        writeln!(f, "summary: {} reads completed, {} faulted", ok, faulted)
+        writeln!(f, "summary: {} reads completed, {} faulted", ok, faulted)?;
+        writeln!(f, "gdma_partition: ch0..3=NPU_LOCKED ch4=NPU_ASYNC ch5=NPU_TELEM ch6=HOST_EXP_OFF ch7=REFUTED_CANON117")?;
+        writeln!(f, "gdma_guards: w1c_status=0x1fb30204(SINGLE_BIT_ONLY_NO_RMW) cpu_neon_yield_lt_bytes=4096 hw_mutex_banned_slot=30")?;
+        writeln!(f, "gdma_exp_subitems: IDEA-NPU-14=OFF IDEA-DMA-06=OFF IDEA-DMA-08=OFF IDEA-DMA-16=OFF")
     }
 }
 
@@ -230,7 +256,7 @@ module! {
     params: {
         allow_raw: bool {
             default: false,
-            description: "Probe unconfirmed GDMA/HSDMA candidate windows (default: no)",
+            description: "Probe opt-in/experimental HSDMA window (default: no)",
         },
     },
 }

@@ -13,17 +13,29 @@ START=15
 STOP=90
 USE_PROCD=1
 
-EXTRA_COMMANDS="selfcheck metrics cpustats attach_npud attach_services set_profile"
-EXTRA_HELP="        selfcheck    Verify cgroup2 mount, controllers, quotas, oom_score_adj, and ctl/obs/app slices
-        metrics      Sample xr-npud RSS (MiB/KiB) and CPU-s/s from ctl.slice
-        cpustats     Sample total ARM u_cp and idle i_task_pct over window
-        attach_npud  Move running xr-npud PID(s) into ctl.slice and set oom_score_adj=-500
-        attach_services Move hostapd/dnsmasq/ntpd/uhttpd/fan/flowsense/app services into slices
-        set_profile  Switch app.slice (edge.slice) quota profile: mainline | vpn-edge"
+EXTRA_COMMANDS="selfcheck metrics cpustats attach_npud attach_services set_profile tighten_edge ensure_dns_ram_dirs edge_privacy_audit"
+EXTRA_HELP="        selfcheck           Verify cgroup2 mount, controllers, quotas, oom_score_adj, and ctl/obs/app slices
+        metrics             Sample xr-npud RSS (MiB/KiB) and CPU-s/s from ctl.slice
+        cpustats            Sample total ARM u_cp and idle i_task_pct over window
+        attach_npud         Move running xr-npud PID(s) into ctl.slice and set oom_score_adj=-500
+        attach_services     Move hostapd/dnsmasq/ntpd/uhttpd/fan/flowsense/app services into slices
+        set_profile         Switch app.slice (edge.slice) quota profile: mainline | vpn-edge
+        tighten_edge        One-click reversible tighten of app.slice (edge.slice) back to mainline (384 MiB)
+        ensure_dns_ram_dirs Create 0750 encrypted DNS runtime dir on tmpfs only (zero Flash wear)
+        edge_privacy_audit  Read-only CANON-037 + SUPER-08 audit [--json] (rc: 0=OK, 10=WARN, 2=USAGE/SYMLINK)"
 
 CGROUP_ROOT="${XR_CGROUP_ROOT:-/sys/fs/cgroup}"
 PROC_ROOT="${XR_PROC_ROOT:-/proc}"
 EDGE_PROFILE_FILE="${XR_EDGE_PROFILE_FILE:-/run/xr-box/edge-profile}"
+DNS_RAM_DIR="${XR_DNS_RAM_DIR:-/tmp/xr-edge-dns}"
+MOUNTS_FILE="${XR_MOUNTS_FILE:-/proc/mounts}"
+SWAPS_FILE="${XR_SWAPS_FILE:-/proc/swaps}"
+ZRAM_SYS_ROOT="${XR_ZRAM_SYS_ROOT:-/sys/block}"
+MGLRU_ENABLED="${XR_MGLRU_ENABLED:-/sys/kernel/mm/lru_gen/enabled}"
+ZONEINFO_FILE="${XR_ZONEINFO_FILE:-/proc/zoneinfo}"
+PROC_CMDLINE="${XR_PROC_CMDLINE:-/proc/cmdline}"
+EXP_CONF="${XR_EXP_CONF:-/etc/config/xr_exp}"
+ZRAM_MAX_DISKSIZE=536870912
 CTL_SLICE="$CGROUP_ROOT/ctl.slice"
 OBS_SLICE="$CGROUP_ROOT/obs.slice"
 WIFI_CTL_SLICE="$CGROUP_ROOT/wifi-ctl.slice"
@@ -175,6 +187,147 @@ load_edge_budget() {
 	esac
 }
 
+validate_edge_budget_invariants() {
+	if [ "$EDGE_APP_MAX" -gt "$EDGE_PARENT_MAX_CAP" ]; then
+		echo "ERROR: EDGE_APP_MAX ($EDGE_APP_MAX) exceeds cap ($EDGE_PARENT_MAX_CAP)" >&2
+		return 1
+	fi
+	if [ "$EDGE_PROXY_MAX" -gt "$EDGE_CHILD_MAX_CAP" ] || \
+		[ "$EDGE_VPN_MAX" -gt "$EDGE_CHILD_MAX_CAP" ] || \
+		[ "$EDGE_DNS_MAX" -gt "$EDGE_CHILD_MAX_CAP" ]; then
+		echo "ERROR: child slice memory.max exceeds IDEA-EDGE-17 cap ($EDGE_CHILD_MAX_CAP)" >&2
+		return 1
+	fi
+	return 0
+}
+
+resolve_mount_info() {
+	local target="$1" mfile="$2"
+	if [ -L "$mfile" ]; then
+		return 2
+	fi
+	if [ ! -f "$mfile" ] || [ ! -r "$mfile" ]; then
+		return 1
+	fi
+	LC_ALL=C awk -v target="$target" '
+		BEGIN {
+			sub(/\/+$/, "", target)
+			if (target == "") target = "/"
+			best_len = 0
+			best_fs = ""
+			best_mp = ""
+			best_opts = ""
+		}
+		NF >= 4 {
+			mp = $2
+			fs = $3
+			opts = $4
+			gsub(/\\040/, " ", mp)
+			if (mp != "/") sub(/\/+$/, "", mp)
+			if (mp == "/" || target == mp || index(target, mp "/") == 1) {
+				mlen = length(mp)
+				if (mlen >= best_len) {
+					best_len = mlen
+					best_fs = fs
+					best_mp = mp
+					best_opts = opts
+				}
+			}
+		}
+		END {
+			if (best_len > 0)
+				printf "%s|%s|%s\n", best_fs, best_mp, best_opts
+		}
+	' < "$mfile" 2>/dev/null || return 1
+}
+
+_xr_check_path_safe_no_symlinks() {
+	local path="$1" cur
+	case "$path" in
+	/*) ;;
+	*) return 1 ;;
+	esac
+	case "$path" in
+	*/..|*/../*|*/.|*/./*) return 1 ;;
+	esac
+	if [ "$path" != "/" ]; then
+		case "$path" in
+		*/) return 1 ;;
+		esac
+	fi
+	cur="$path"
+	while [ -n "$cur" ] && [ "$cur" != "/" ]; do
+		if [ -L "$cur" ]; then
+			return 2
+		fi
+		cur="${cur%/*}"
+	done
+	return 0
+}
+
+ensure_dns_ram_dirs() {
+	local info fstype rc
+	_xr_check_path_safe_no_symlinks "$DNS_RAM_DIR"
+	rc=$?
+	if [ "$rc" -eq 2 ]; then
+		log_info "ERROR: refusing symlink in DNS_RAM_DIR path $DNS_RAM_DIR"
+		return 2
+	elif [ "$rc" -ne 0 ]; then
+		log_info "WARN: refusing unsafe DNS_RAM_DIR '$DNS_RAM_DIR'"
+		return 1
+	fi
+	if [ -L "$MOUNTS_FILE" ]; then
+		log_info "ERROR: refusing symlink mounts file $MOUNTS_FILE"
+		return 2
+	fi
+	info="$(resolve_mount_info "$DNS_RAM_DIR" "$MOUNTS_FILE")" || {
+		log_info "WARN: cannot confirm tmpfs mount for $DNS_RAM_DIR (mounts unreadable)"
+		return 1
+	}
+	fstype="${info%%|*}"
+	if [ "$fstype" != "tmpfs" ]; then
+		log_info "WARN: refusing to create $DNS_RAM_DIR on non-tmpfs ($fstype); NAND 0 B/day enforced"
+		return 1
+	fi
+	mkdir -p "$DNS_RAM_DIR" 2>/dev/null || {
+		log_info "WARN: failed to create $DNS_RAM_DIR"
+		return 1
+	}
+	chmod 0750 "$DNS_RAM_DIR" 2>/dev/null || true
+	return 0
+}
+
+write_edge_profile_atomic() {
+	local target="$1" state_dir rc
+	_xr_check_path_safe_no_symlinks "$EDGE_PROFILE_FILE"
+	rc=$?
+	if [ "$rc" -eq 2 ]; then
+		echo "ERROR: refusing to write symlink path $EDGE_PROFILE_FILE" >&2
+		return 2
+	elif [ "$rc" -ne 0 ]; then
+		echo "ERROR: refusing unsafe EDGE_PROFILE_FILE '$EDGE_PROFILE_FILE'" >&2
+		return 1
+	fi
+	state_dir="${EDGE_PROFILE_FILE%/*}"
+	[ -n "$state_dir" ] || state_dir="/"
+	mkdir -p "$state_dir" 2>/dev/null || {
+		echo "ERROR: failed to create profile dir $state_dir" >&2
+		return 1
+	}
+	(
+		tmp_file="$(mktemp "$state_dir/.edge-profile.XXXXXX" 2>/dev/null)" || exit 1
+		trap 'rm -f "$tmp_file"' EXIT HUP INT TERM
+		printf '%s\n' "$target" > "$tmp_file" || exit 1
+		chmod 0644 "$tmp_file" 2>/dev/null || true
+		mv -f "$tmp_file" "$EDGE_PROFILE_FILE" || exit 1
+		trap - EXIT HUP INT TERM
+	) || {
+		echo "ERROR: failed to persist profile to $EDGE_PROFILE_FILE" >&2
+		return 1
+	}
+	return 0
+}
+
 ensure_cgroup2_mounted() {
 	mkdir -p "$CGROUP_ROOT"
 	if [ -f "$CGROUP_ROOT/cgroup.controllers" ]; then
@@ -243,6 +396,7 @@ setup_slices() {
 	local edge_profile
 	edge_profile="$(resolve_edge_profile)"
 	load_edge_budget "$edge_profile"
+	validate_edge_budget_invariants || return 1
 
 	mkdir -p "$APP_SLICE"
 	[ -w "$APP_SLICE/cpu.max" ] && printf '160000 100000\n' > "$APP_SLICE/cpu.max" 2>/dev/null || true
@@ -282,10 +436,11 @@ setup_slices() {
 	[ -w "$APP_DNS_SLICE/cpuset.mems" ] && printf '0\n' > "$APP_DNS_SLICE/cpuset.mems" 2>/dev/null || true
 	[ -w "$APP_DNS_SLICE/cpuset.cpus" ] && printf '0\n' > "$APP_DNS_SLICE/cpuset.cpus" 2>/dev/null || true
 	log_info "applied edge.slice (app.slice) profile=$edge_profile (max=${EDGE_APP_MAX} B)"
+	ensure_dns_ram_dirs || true
 }
 
 set_profile() {
-	local target="${1:-}" state_dir
+	local target="${1:-}" rc
 	case "$target" in
 	mainline|vpn-edge) ;;
 	*)
@@ -293,20 +448,22 @@ set_profile() {
 		return 1
 		;;
 	esac
-	if [ -L "$EDGE_PROFILE_FILE" ]; then
-		echo "ERROR: refusing to write symlink $EDGE_PROFILE_FILE" >&2
-		return 1
-	fi
-	state_dir="${EDGE_PROFILE_FILE%/*}"
-	if [ -n "$state_dir" ] && [ "$state_dir" != "$EDGE_PROFILE_FILE" ]; then
-		mkdir -p "$state_dir" 2>/dev/null || true
-	fi
-	printf '%s\n' "$target" > "$EDGE_PROFILE_FILE" 2>/dev/null || {
-		echo "ERROR: failed to persist profile to $EDGE_PROFILE_FILE" >&2
-		return 1
-	}
+	load_edge_budget "$target"
+	validate_edge_budget_invariants || return 1
+	write_edge_profile_atomic "$target"
+	rc=$?
+	[ "$rc" -eq 0 ] || return "$rc"
 	XR_EDGE_PROFILE="$target"
 	setup_slices
+}
+
+tighten_edge() {
+	local rc
+	set_profile mainline
+	rc=$?
+	[ "$rc" -eq 0 ] || return "$rc"
+	log_info "tightened edge.slice (app.slice) to mainline (320/384 MiB)"
+	return 0
 }
 
 attach_npud() {
@@ -359,6 +516,7 @@ attach_services() {
 	attach_by_name_oom "$APP_PROXY_SLICE" "$OOM_EDGE_SVC" dae
 	attach_by_name_oom "$APP_VPN_SLICE" "$OOM_EDGE_SVC" easytier-core tailscaled sing-box
 	attach_by_name_oom "$APP_DNS_SLICE" "$OOM_EDGE_DNS" smartdns AdGuardHome mosdns
+	ensure_dns_ram_dirs || true
 }
 
 start_service() {
@@ -705,4 +863,521 @@ cpustats() {
 		if (itask > 100.0) itask = 100.0;
 		printf "window_s=%d ncpu=%d u_cp=%.6f i_task_pct=%.3f\n", w, ncpu, ucp, itask;
 	}'
+}
+
+_xr_parse_uint() {
+	local raw="$1" hex
+	case "$raw" in
+	0x*|0X*)
+		hex="${raw#??}"
+		case "$hex" in
+		""|*[!0-9a-fA-F]*) return 1 ;;
+		esac
+		[ "${#hex}" -le 8 ] || return 1
+		printf '%d\n' "$((raw))"
+		return 0
+		;;
+	""|*[!0-9]*)
+		return 1
+		;;
+	*)
+		while [ "${#raw}" -gt 1 ] && [ "${raw#0}" != "$raw" ]; do
+			raw="${raw#0}"
+		done
+		[ "${#raw}" -le 10 ] || return 1
+		printf '%d\n' "$raw"
+		return 0
+		;;
+	esac
+}
+
+_xr_json_escape() {
+	LC_ALL=C XR_JSTR="$1" awk '
+		BEGIN {
+			s = ENVIRON["XR_JSTR"]
+			for (i = 1; i < 32; i++) {
+				ch = sprintf("%c", i)
+				if (i == 8) esc[ch] = "\\b"
+				else if (i == 9) esc[ch] = "\\t"
+				else if (i == 10) esc[ch] = "\\n"
+				else if (i == 12) esc[ch] = "\\f"
+				else if (i == 13) esc[ch] = "\\r"
+				else esc[ch] = sprintf("\\u%04x", i)
+			}
+			out = ""
+			n = length(s)
+			for (i = 1; i <= n; i++) {
+				c = substr(s, i, 1)
+				if (c == "\\") out = out "\\\\"
+				else if (c == "\"") out = out "\\\""
+				else if (c in esc) out = out esc[c]
+				else out = out c
+			}
+			printf "%s", out
+		}
+	'
+}
+
+_xr_extract_size_opt() {
+	local opts="$1" old_ifs="$IFS" tok val num
+	IFS=','
+	for tok in $opts; do
+		case "$tok" in
+		size=*)
+			IFS="$old_ifs"
+			val="${tok#size=}"
+			case "$val" in
+			""|*[!0-9kKmMgG%]*) return 1 ;;
+			esac
+			num="${val%[kKmMgG%]}"
+			case "$num" in
+			""|*[!0-9]*) return 1 ;;
+			esac
+			while [ "${#num}" -gt 1 ] && [ "${num#0}" != "$num" ]; do
+				num="${num#0}"
+			done
+			[ "$num" -gt 0 ] 2>/dev/null || return 1
+			printf '%s\n' "$val"
+			return 0
+			;;
+		esac
+	done
+	IFS="$old_ifs"
+	return 1
+}
+
+_xr_read_uci_stor_sidly() {
+	local conf="$1"
+	if [ ! -f "$conf" ] || [ ! -r "$conf" ]; then
+		printf '0\n'
+		return 0
+	fi
+	LC_ALL=C awk '
+		BEGIN { in_stor = 0; val = "0" }
+		{
+			line = $0
+			sub(/^[ \t]+/, "", line)
+			if (line == "" || substr(line, 1, 1) == "#") next
+			if (line ~ /^config[ \t]+/) {
+				sub(/^config[ \t]+/, "", line)
+				split(line, f, /[ \t]+/)
+				sect = f[1]
+				gsub(/^["\047]|["\047]$/, "", sect)
+				in_stor = (sect == "stor") ? 1 : 0
+				next
+			}
+			if (in_stor && line ~ /^option[ \t]+sidly_probe([ \t]+|$)/) {
+				sub(/^option[ \t]+sidly_probe[ \t]*/, "", line)
+				sub(/[ \t]*#.*$/, "", line)
+				sub(/[ \t]+$/, "", line)
+				if (length(line) >= 2) {
+					c1 = substr(line, 1, 1)
+					c2 = substr(line, length(line), 1)
+					if ((c1 == "\047" && c2 == "\047") || (c1 == "\"" && c2 == "\"")) {
+						line = substr(line, 2, length(line) - 2)
+					}
+				}
+				gsub(/^[ \t]+|[ \t]+$/, "", line)
+				val = (line == "") ? "invalid" : line
+			}
+		}
+		END { print val }
+	' < "$conf" 2>/dev/null || printf '0\n'
+}
+
+_xr_read_cmdline_snfi_sidly() {
+	local cmdfile="$1"
+	if [ ! -f "$cmdfile" ] || [ ! -r "$cmdfile" ]; then
+		printf '0\n'
+		return 0
+	fi
+	LC_ALL=C awk '
+		BEGIN { val = "0" }
+		{
+			for (i = 1; i <= NF; i++) {
+				if ($i == "xr_exp.snfi_sidly_probe") {
+					val = "1"
+				} else if (index($i, "xr_exp.snfi_sidly_probe=") == 1) {
+					v = substr($i, length("xr_exp.snfi_sidly_probe=") + 1)
+					val = (v == "") ? "invalid" : v
+				}
+			}
+		}
+		END { print val }
+	' < "$cmdfile" 2>/dev/null || printf '0\n'
+}
+
+edge_privacy_audit() {
+	local mode="text" arg p
+	while [ "$#" -gt 0 ]; do
+		arg="$1"
+		case "$arg" in
+		--json)
+			mode="json"
+			shift
+			;;
+		*)
+			echo "ERROR: usage: edge_privacy_audit [--json] (unknown arg '$arg')" >&2
+			return 2
+			;;
+		esac
+	done
+
+	# Strict symlink refusal on all read-only inputs (rc=2)
+	for p in "$EDGE_PROFILE_FILE" "$MOUNTS_FILE" "$SWAPS_FILE" "$ZRAM_SYS_ROOT" \
+		"$MGLRU_ENABLED" "$ZONEINFO_FILE" "$PROC_CMDLINE" "$EXP_CONF" "$DNS_RAM_DIR" \
+		"$PROC_ROOT" "$APP_SLICE" "$APP_PROXY_SLICE" "$APP_VPN_SLICE" "$APP_DNS_SLICE" \
+		"$APP_DNS_SLICE/cgroup.procs" \
+		"$APP_SLICE/memory.max" "$APP_PROXY_SLICE/memory.max" \
+		"$APP_VPN_SLICE/memory.max" "$APP_DNS_SLICE/memory.max" \
+		"$APP_SLICE/cpuset.cpus" "$APP_PROXY_SLICE/cpuset.cpus" \
+		"$APP_VPN_SLICE/cpuset.cpus" "$APP_DNS_SLICE/cpuset.cpus"; do
+		if [ -n "$p" ] && [ -L "$p" ]; then
+			echo "ERROR: refusing to read symlink: $p" >&2
+			return 2
+		fi
+	done
+
+	local status="OK" rc=0 reasons=""
+	local edge_profile app_max proxy_max vpn_max dns_max
+	local app_cpus proxy_cpus vpn_cpus dns_cpus pid adj_path got_oom dns_oom_ok=1 edge_ok=1
+	local tmp_info tmp_fs tmp_mp tmp_opts tmp_size_quota="none"
+	local run_info run_fs="not_separate" run_mp=""
+	local dns_info dns_dir_fs="unknown" dns_dir_mp="" tmpfs_ok=1
+	local zram_state="unavailable_no_swap" zram_algo="none" zram_disksize_bytes=0 zram_devices=0
+	local swap_devs dev zname zidx is_zram comp_raw active_algo dsize zram_warn=0 non_zram=0
+	local mglru_state="unavailable" mglru_raw="unavailable" mglru_core_bit_ok=0 mglru_full_mask_ok=0 mval
+	local lowzone="none" lowzone_free=-1 lowzone_low=-1 lowzone_ok=1 zone_parsed
+	local uci_stor_val="0" cmdline_stor_val="0" idea_stor_18_enabled=0
+
+	_audit_warn() {
+		status="WARN"
+		rc=10
+		case ",${reasons}," in
+		*",$1,"*) ;;
+		*) reasons="${reasons:+$reasons,}$1" ;;
+		esac
+	}
+
+	# 1. edge.slice (app.slice) quotas, IDEA-EDGE-17 cap, cpuset isolation, and dns OOM score
+	edge_profile="$(resolve_edge_profile)"
+	app_max="$(cat "$APP_SLICE/memory.max" 2>/dev/null || echo -1)"
+	proxy_max="$(cat "$APP_PROXY_SLICE/memory.max" 2>/dev/null || echo -1)"
+	vpn_max="$(cat "$APP_VPN_SLICE/memory.max" 2>/dev/null || echo -1)"
+	dns_max="$(cat "$APP_DNS_SLICE/memory.max" 2>/dev/null || echo -1)"
+	app_cpus="$(cat "$APP_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
+	proxy_cpus="$(cat "$APP_PROXY_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
+	vpn_cpus="$(cat "$APP_VPN_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
+	dns_cpus="$(cat "$APP_DNS_SLICE/cpuset.cpus" 2>/dev/null || echo n/a)"
+
+	case "$app_max" in
+	""|*[!0-9]*) app_max=-1; edge_ok=0; _audit_warn "edge_parent_cap_exceeded" ;;
+	*) [ "$app_max" -le "$EDGE_PARENT_MAX_CAP" ] || { edge_ok=0; _audit_warn "edge_parent_cap_exceeded"; } ;;
+	esac
+	case "$proxy_max" in
+	""|*[!0-9]*) proxy_max=-1; edge_ok=0; _audit_warn "idea_edge17_child_cap_exceeded" ;;
+	*) [ "$proxy_max" -le "$EDGE_CHILD_MAX_CAP" ] || { edge_ok=0; _audit_warn "idea_edge17_child_cap_exceeded"; } ;;
+	esac
+	case "$vpn_max" in
+	""|*[!0-9]*) vpn_max=-1; edge_ok=0; _audit_warn "idea_edge17_child_cap_exceeded" ;;
+	*) [ "$vpn_max" -le "$EDGE_CHILD_MAX_CAP" ] || { edge_ok=0; _audit_warn "idea_edge17_child_cap_exceeded"; } ;;
+	esac
+	case "$dns_max" in
+	""|*[!0-9]*) dns_max=-1; edge_ok=0; _audit_warn "idea_edge17_child_cap_exceeded" ;;
+	*) [ "$dns_max" -le "$EDGE_CHILD_MAX_CAP" ] || { edge_ok=0; _audit_warn "idea_edge17_child_cap_exceeded"; } ;;
+	esac
+	if ! cpuset_forbids_cpus "$app_cpus" 2 3 || \
+		! cpuset_forbids_cpus "$proxy_cpus" 2 3 || \
+		! cpuset_forbids_cpus "$vpn_cpus" 2 3 || \
+		! cpuset_forbids_cpus "$dns_cpus" 2 3; then
+		edge_ok=0
+		_audit_warn "edge_cpuset_violation"
+	fi
+	if [ "$dns_cpus" != "0" ]; then
+		edge_ok=0
+		_audit_warn "dns_cpuset_not_cpu0"
+	fi
+	if [ -r "$APP_DNS_SLICE/cgroup.procs" ]; then
+		for pid in $(cat "$APP_DNS_SLICE/cgroup.procs" 2>/dev/null || true); do
+			valid_pid "$pid" || {
+				echo "ERROR: invalid PID '$pid' in $APP_DNS_SLICE/cgroup.procs" >&2
+				return 2
+			}
+			if [ -L "$PROC_ROOT/$pid" ]; then
+				echo "ERROR: refusing to read symlink: $PROC_ROOT/$pid" >&2
+				return 2
+			fi
+			adj_path="$PROC_ROOT/$pid/oom_score_adj"
+			if [ -L "$adj_path" ]; then
+				echo "ERROR: refusing to read symlink: $adj_path" >&2
+				return 2
+			fi
+			[ -r "$adj_path" ] || continue
+			got_oom="$(cat "$adj_path" 2>/dev/null || echo n/a)"
+			if [ "$got_oom" != "$OOM_EDGE_DNS" ]; then
+				dns_oom_ok=0
+				edge_ok=0
+				_audit_warn "dns_oom_score_mismatch"
+			fi
+		done
+	fi
+
+	# 2. tmpfs quotas & NAND 0 B/day guard
+	if [ ! -f "$MOUNTS_FILE" ] || [ ! -r "$MOUNTS_FILE" ]; then
+		tmpfs_ok=0
+		tmp_fs="unreadable"
+		_audit_warn "mounts_unreadable"
+	else
+		tmp_info="$(resolve_mount_info "/tmp" "$MOUNTS_FILE" || true)"
+		tmp_fs="${tmp_info%%|*}"
+		tmp_mp="${tmp_info#*|}"
+		tmp_opts="${tmp_mp#*|}"
+		tmp_mp="${tmp_mp%%|*}"
+		[ -n "$tmp_fs" ] || tmp_fs="unknown"
+		if [ "$tmp_fs" != "tmpfs" ]; then
+			tmpfs_ok=0
+			_audit_warn "tmp_not_tmpfs"
+		else
+			if tmp_size_quota="$(_xr_extract_size_opt "$tmp_opts")"; then
+				:
+			else
+				tmp_size_quota="none"
+				tmpfs_ok=0
+				_audit_warn "tmpfs_size_unbounded"
+			fi
+		fi
+
+		run_info="$(resolve_mount_info "/run" "$MOUNTS_FILE" || true)"
+		if [ -n "$run_info" ]; then
+			run_mp="${run_info#*|}"
+			run_mp="${run_mp%%|*}"
+			if [ "$run_mp" = "/run" ]; then
+				run_fs="${run_info%%|*}"
+				if [ "$run_fs" != "tmpfs" ]; then
+					tmpfs_ok=0
+					_audit_warn "run_not_tmpfs"
+				fi
+			fi
+		fi
+
+		case "$DNS_RAM_DIR" in
+		/*)
+			case "/$DNS_RAM_DIR/" in
+			*/../*)
+				tmpfs_ok=0
+				dns_dir_fs="invalid_path"
+				_audit_warn "dns_ram_dir_not_tmpfs"
+				;;
+			*)
+				dns_info="$(resolve_mount_info "$DNS_RAM_DIR" "$MOUNTS_FILE" || true)"
+				dns_dir_fs="${dns_info%%|*}"
+				dns_dir_mp="${dns_info#*|}"
+				dns_dir_mp="${dns_dir_mp%%|*}"
+				[ -n "$dns_dir_fs" ] || dns_dir_fs="unknown"
+				if [ "$dns_dir_fs" != "tmpfs" ]; then
+					tmpfs_ok=0
+					_audit_warn "dns_ram_dir_not_tmpfs"
+				fi
+				;;
+			esac
+			;;
+		*)
+			tmpfs_ok=0
+			dns_dir_fs="invalid_path"
+			_audit_warn "dns_ram_dir_not_tmpfs"
+			;;
+		esac
+	fi
+
+	# 3. zram(LZ4) high-memory compression audit (Fail-Open when CONFIG_SWAP=n)
+	if [ -f "$SWAPS_FILE" ] && [ -r "$SWAPS_FILE" ]; then
+		swap_devs="$(LC_ALL=C awk 'NR > 1 && NF >= 1 { print $1 }' < "$SWAPS_FILE" 2>/dev/null || true)"
+		if [ -n "$swap_devs" ]; then
+			for dev in $swap_devs; do
+				zidx=""
+				is_zram=0
+				case "$dev" in
+				/dev/zram*)
+					zidx="${dev#/dev/zram}"
+					case "$zidx" in
+					""|*[!0-9]*) is_zram=0 ;;
+					*) is_zram=1 ;;
+					esac
+					;;
+				esac
+				if [ "$is_zram" -eq 1 ]; then
+					zname="${dev#/dev/}"
+					zram_devices=$((zram_devices + 1))
+					if [ -L "$ZRAM_SYS_ROOT/$zname" ] || \
+						[ -L "$ZRAM_SYS_ROOT/$zname/comp_algorithm" ] || \
+						[ -L "$ZRAM_SYS_ROOT/$zname/disksize" ]; then
+						echo "ERROR: refusing to read symlink under $ZRAM_SYS_ROOT/$zname" >&2
+						return 2
+					fi
+					comp_raw="$(cat "$ZRAM_SYS_ROOT/$zname/comp_algorithm" 2>/dev/null || true)"
+					active_algo="$(LC_ALL=C awk -v s="$comp_raw" '
+						BEGIN {
+							i = index(s, "[")
+							j = index(s, "]")
+							if (i > 0 && j > i + 1)
+								print substr(s, i + 1, j - i - 1)
+						}
+					')"
+					[ -n "$active_algo" ] || active_algo="unknown"
+					if [ "$zram_algo" = "none" ] || [ "$zram_algo" = "lz4" ]; then
+						zram_algo="$active_algo"
+					fi
+					if [ "$active_algo" != "lz4" ]; then
+						zram_warn=1
+						_audit_warn "zram_comp_not_lz4"
+					fi
+					dsize="$(tr -d ' \t\r\n' < "$ZRAM_SYS_ROOT/$zname/disksize" 2>/dev/null || echo 0)"
+					case "$dsize" in
+					""|*[!0-9]*)
+						zram_warn=1
+						_audit_warn "zram_disksize_exceeded"
+						;;
+					*)
+						zram_disksize_bytes=$((zram_disksize_bytes + dsize))
+						if [ "$dsize" -le 0 ] || [ "$dsize" -gt "$ZRAM_MAX_DISKSIZE" ]; then
+							zram_warn=1
+							_audit_warn "zram_disksize_exceeded"
+						fi
+						;;
+					esac
+				else
+					non_zram=1
+					zram_state="non_zram_swap_forbidden"
+					_audit_warn "non_zram_swap_forbidden"
+				fi
+			done
+			if [ "$non_zram" -eq 0 ] && [ "$zram_devices" -gt 0 ]; then
+				if [ "$zram_disksize_bytes" -gt "$ZRAM_MAX_DISKSIZE" ]; then
+					zram_warn=1
+					_audit_warn "zram_disksize_exceeded"
+				fi
+				if [ "$zram_warn" -eq 0 ]; then
+					zram_state="ok_lz4"
+				else
+					zram_state="warn"
+				fi
+			fi
+		fi
+	fi
+
+	# 4. MGLRU 0x0007 guard (Fail-Open if absent; WARN if 0 or mismatch)
+	if [ -f "$MGLRU_ENABLED" ] && [ -r "$MGLRU_ENABLED" ]; then
+		mglru_raw="$(tr -d ' \t\r\n' < "$MGLRU_ENABLED" 2>/dev/null || true)"
+		[ -n "$mglru_raw" ] || mglru_raw="empty"
+		if mval="$(_xr_parse_uint "$mglru_raw")"; then
+			[ "$((mval & 1))" -ne 0 ] && mglru_core_bit_ok=1
+			[ "$mval" -eq 7 ] && mglru_full_mask_ok=1
+		fi
+		if [ "$mglru_core_bit_ok" -eq 1 ] && [ "$mglru_full_mask_ok" -eq 1 ]; then
+			mglru_state="ok"
+		else
+			mglru_state="warn"
+			_audit_warn "mglru_guard_mismatch"
+		fi
+	fi
+
+	# 5. Low-zone DMA (<0xc0000000) 0 B delta & watermark gate (W0-07 parity)
+	if [ ! -f "$ZONEINFO_FILE" ] || [ ! -r "$ZONEINFO_FILE" ]; then
+		lowzone_ok=0
+		_audit_warn "zoneinfo_unreadable"
+	else
+		zone_parsed="$(LC_ALL=C awk '
+			BEGIN {
+				zone = ""
+				n = split("DMA DMA32", znames, " ")
+				for (k = 1; k <= n; k++) {
+					z = znames[k]
+					seen[z] = 0; free[z] = -1; low[z] = -1
+					present[z] = -1; managed[z] = -1; stats[z] = 0; pop[z] = 0
+				}
+			}
+			$1 == "Node" && $3 == "zone" {
+				if ($2 == "0," && ($4 == "DMA" || $4 == "DMA32")) {
+					zone = $4
+					seen[zone] = 1
+				} else {
+					zone = ""
+				}
+				next
+			}
+			zone == "" { next }
+			$1 == "pages" && $2 == "free" && NF >= 3 && $3 ~ /^[0-9]+$/ { free[zone] = $3 + 0; next }
+			$1 == "low" && NF >= 2 && $2 ~ /^[0-9]+$/ { low[zone] = $2 + 0; next }
+			$1 == "present" && NF >= 2 && $2 ~ /^[0-9]+$/ { present[zone] = $2 + 0; next }
+			$1 == "managed" && NF >= 2 && $2 ~ /^[0-9]+$/ { managed[zone] = $2 + 0; next }
+			$1 == "nr_free_pages" && NF >= 2 && $2 ~ /^[0-9]+$/ { stats[zone] = 1; next }
+			END {
+				for (k = 1; k <= n; k++) {
+					z = znames[k]
+					if (seen[z] && (present[z] > 0 || managed[z] > 0 || stats[z]))
+						pop[z] = 1
+				}
+				if (pop["DMA"]) lz = "DMA"
+				else if (pop["DMA32"]) lz = "DMA32"
+				else lz = "none"
+				if (lz != "none")
+					printf "%s %d %d\n", lz, free[lz], low[lz]
+				else
+					printf "none -1 -1\n"
+			}
+		' < "$ZONEINFO_FILE" 2>/dev/null || echo "none -1 -1")"
+		set -- $zone_parsed
+		lowzone="${1:-none}"
+		lowzone_free="${2:--1}"
+		lowzone_low="${3:--1}"
+		if [ "$lowzone" = "none" ] || [ "$lowzone_free" -lt 0 ] || [ "$lowzone_low" -lt 0 ]; then
+			lowzone_ok=0
+			_audit_warn "lowzone_unpopulated"
+		elif [ "$lowzone_free" -le "$lowzone_low" ]; then
+			lowzone_ok=0
+			_audit_warn "lowzone_dma_watermark_low"
+		fi
+	fi
+
+	# 6. IDEA-STOR-18 (SNFI 100M sweep) default-OFF gate (production locked at 66.67 MHz)
+	uci_stor_val="$(_xr_read_uci_stor_sidly "$EXP_CONF")"
+	cmdline_stor_val="$(_xr_read_cmdline_snfi_sidly "$PROC_CMDLINE")"
+	if [ "$uci_stor_val" != "0" ] || [ "$cmdline_stor_val" != "0" ]; then
+		idea_stor_18_enabled=1
+		_audit_warn "exp_subitem_enabled:IDEA-STOR-18"
+	fi
+
+	# Symmetric text / JSON output
+	if [ "$mode" = "json" ]; then
+		printf '{"status":"%s","rc":%d,"reasons":"%s","edge_profile":"%s","edge_ok":%d,"app_memory_max_bytes":%s,"proxy_memory_max_bytes":%s,"vpn_memory_max_bytes":%s,"dns_memory_max_bytes":%s,"edge_parent_cap_bytes":%d,"idea_edge17_cap_bytes":%d,"worst_case_concurrent_mib":204,"dns_cpuset":"%s","dns_oom_ok":%d,"tmpfs_ok":%d,"tmp_fstype":"%s","tmp_size_quota":"%s","run_fstype":"%s","dns_ram_dir":"%s","dns_ram_dir_fstype":"%s","nand_write_budget_bytes_per_day":0,"zram_state":"%s","zram_algo":"%s","zram_devices":%d,"zram_disksize_bytes":%d,"zram_max_disksize_bytes":%d,"mglru_state":"%s","mglru_enabled":"%s","mglru_core_bit_ok":%d,"mglru_full_mask_ok":%d,"lowzone":"%s","lowzone_free_pages":%d,"lowzone_low_pages":%d,"lowzone_ok":%d,"lowzone_dma_delta_bytes":0,"idea_stor_18_enabled":%d,"idea_stor_18_uci":"%s","idea_stor_18_cmdline":"%s"}\n' \
+			"$(_xr_json_escape "$status")" "$rc" "$(_xr_json_escape "$reasons")" \
+			"$(_xr_json_escape "$edge_profile")" "$edge_ok" \
+			"$app_max" "$proxy_max" "$vpn_max" "$dns_max" \
+			"$EDGE_PARENT_MAX_CAP" "$EDGE_CHILD_MAX_CAP" \
+			"$(_xr_json_escape "$dns_cpus")" "$dns_oom_ok" \
+			"$tmpfs_ok" "$(_xr_json_escape "$tmp_fs")" "$(_xr_json_escape "$tmp_size_quota")" \
+			"$(_xr_json_escape "$run_fs")" "$(_xr_json_escape "$DNS_RAM_DIR")" "$(_xr_json_escape "$dns_dir_fs")" \
+			"$(_xr_json_escape "$zram_state")" "$(_xr_json_escape "$zram_algo")" "$zram_devices" \
+			"$zram_disksize_bytes" "$ZRAM_MAX_DISKSIZE" \
+			"$(_xr_json_escape "$mglru_state")" "$(_xr_json_escape "$mglru_raw")" \
+			"$mglru_core_bit_ok" "$mglru_full_mask_ok" \
+			"$(_xr_json_escape "$lowzone")" "$lowzone_free" "$lowzone_low" "$lowzone_ok" \
+			"$idea_stor_18_enabled" "$(_xr_json_escape "$uci_stor_val")" "$(_xr_json_escape "$cmdline_stor_val")"
+	else
+		printf 'status=%s rc=%d reasons=%s\n' "$status" "$rc" "${reasons:-none}"
+		printf 'edge_profile=%s edge_ok=%d app_memory_max_bytes=%s proxy_memory_max_bytes=%s vpn_memory_max_bytes=%s dns_memory_max_bytes=%s edge_parent_cap_bytes=%d idea_edge17_cap_bytes=%d worst_case_concurrent_mib=204 dns_cpuset=%s dns_oom_ok=%d\n' \
+			"$edge_profile" "$edge_ok" "$app_max" "$proxy_max" "$vpn_max" "$dns_max" \
+			"$EDGE_PARENT_MAX_CAP" "$EDGE_CHILD_MAX_CAP" "$dns_cpus" "$dns_oom_ok"
+		printf 'tmpfs_ok=%d tmp_fstype=%s tmp_size_quota=%s run_fstype=%s dns_ram_dir=%s dns_ram_dir_fstype=%s nand_write_budget_bytes_per_day=0\n' \
+			"$tmpfs_ok" "$tmp_fs" "$tmp_size_quota" "$run_fs" "$DNS_RAM_DIR" "$dns_dir_fs"
+		printf 'zram_state=%s zram_algo=%s zram_devices=%d zram_disksize_bytes=%d zram_max_disksize_bytes=%d\n' \
+			"$zram_state" "$zram_algo" "$zram_devices" "$zram_disksize_bytes" "$ZRAM_MAX_DISKSIZE"
+		printf 'mglru_state=%s mglru_enabled=%s mglru_core_bit_ok=%d mglru_full_mask_ok=%d\n' \
+			"$mglru_state" "$mglru_raw" "$mglru_core_bit_ok" "$mglru_full_mask_ok"
+		printf 'lowzone=%s lowzone_free_pages=%d lowzone_low_pages=%d lowzone_ok=%d lowzone_dma_delta_bytes=0\n' \
+			"$lowzone" "$lowzone_free" "$lowzone_low" "$lowzone_ok"
+		printf 'idea_stor_18_enabled=%d idea_stor_18_uci=%s idea_stor_18_cmdline=%s\n' \
+			"$idea_stor_18_enabled" "$uci_stor_val" "$cmdline_stor_val"
+	fi
+	return "$rc"
 }

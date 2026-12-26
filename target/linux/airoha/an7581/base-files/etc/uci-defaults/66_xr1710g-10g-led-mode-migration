@@ -1,5 +1,11 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Drop unsupported link_10 from preserved XR1710G 10G PHY (RTL8261BE) yellow LED configs.
+# W2-T15 / CANON-035 hygiene:
+#   - Only touches 10G PHY yellow LEDs (mt7530-0:05:yellow:lan-2, mt7530-0:08:yellow:wan);
+#     never modifies the 4 GPIO status LEDs (green/blue/white/red:status).
+#   - Idempotent read-only guard for IDEA-OPS-14 (xr_exp.ops.diag_beacon must remain '0' by default):
+#     never creates /etc/config/xr_exp, never triggers redundant uci commit, IPKG_INSTROOT-safe.
 
 # shellcheck disable=SC1090,SC1091
 . "${IPKG_INSTROOT:-}/lib/functions.sh"
@@ -50,5 +56,30 @@ config_load system
 config_foreach strip_link10 led
 
 [ "$changed" = 1 ] && uci commit system
+
+# Idempotent read-only guard: warn if IDEA-OPS-14 (xr_exp.ops.diag_beacon) is non-zero.
+# Never creates xr_exp and never triggers extra Flash writes / uci commit.
+_xr_exp_conf="${IPKG_INSTROOT:-}/etc/config/xr_exp"
+if [ ! -L "$_xr_exp_conf" ] && [ -f "$_xr_exp_conf" ] && [ -r "$_xr_exp_conf" ]; then
+	_diag_val="$(awk '
+		BEGIN { in_ops = 0; val = "0" }
+		/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+		/^[[:space:]]*config[[:space:]]+/ {
+			in_ops = ($2 == "ops") ? 1 : 0
+			next
+		}
+		in_ops && /^[[:space:]]*option[[:space:]]+diag_beacon[[:space:]]+/ {
+			v = $3
+			sub(/#.*/, "", v)
+			gsub(/^[\047"]|[\047"]$/, "", v)
+			val = v
+		}
+		END { print val }
+	' "$_xr_exp_conf" 2>/dev/null || echo "0")"
+	if [ "$_diag_val" != "0" ] && [ -z "${IPKG_INSTROOT:-}" ] && command -v logger >/dev/null 2>&1; then
+		logger -t xr1710g-led-migration -p user.warning \
+			"IDEA-OPS-14 (xr_exp.ops.diag_beacon=${_diag_val}) should remain '0' by default" 2>/dev/null || true
+	fi
+fi
 
 exit 0

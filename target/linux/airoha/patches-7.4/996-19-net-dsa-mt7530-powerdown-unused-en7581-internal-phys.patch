@@ -1,0 +1,149 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: dsa: mt7530: power down unused EN7581 internal GPHYs via BMCR_PDOWN
+Origin: local, xr1710g wave-2 w2-t02 (CANON-005)
+
+On Airoha EN7581 boards such as Gemtek XR1710G, only a subset of the
+four internal switch GPHYs (gsw_port1..4 -> internal PHY addresses
+9..12) are wired and enabled in Device Tree. mt7988_setup() resets
+the switch PHYs and disables unused ports via mt7530_port_disable(),
+leaving unpopulated internal GPHY analog front-ends powered up.
+
+After mt7531_setup_common() completes on ID_EN7581, iterate internal
+GPHY ports 1..4 and, for any port where dsa_is_unused_port(ds, port)
+is true AND the corresponding MDIO child node at addr (8 + port) is
+not available in Device Tree, set BMCR_PDOWN (clearing BMCR_RESET)
+in MII_BMCR via priv->info->phy_read_c22/phy_write_c22.
+
+Safety and board-agnostic guarantees:
+- Restricted strictly to priv->id == ID_EN7581 and phy_addr in [9, 12]
+  (checked via BUILD_BUG_ON and runtime range guard), never touching
+  external PHYs (e.g. RTL8261BE at addr 5/8) or enabled internal ports.
+- Fail-open on MDIO read/write errors (logs dev_warn and continues) so
+  DSA switch initialization is never aborted.
+- Fully reversible if a board enables the port in DT (dsa_is_unused_port
+  returns false and phylib genphy_resume clears BMCR_PDOWN).
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -3,6 +3,7 @@
+  * Mediatek MT7530 DSA Switch driver
+  * Copyright (C) 2017 Sean Wang <sean.wang@mediatek.com>
+  */
++#include <linux/build_bug.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_bridge.h>
+ #include <linux/delay.h>
+@@ -3431,9 +3432,95 @@ static int mt753x_setup_tc(struct dsa_switch *ds, int port,
+ 	}
+ }
+ 
++#define EN7581_INTERNAL_GPHY_PORT_MIN	1
++#define EN7581_INTERNAL_GPHY_PORT_MAX	4
++#define EN7581_INTERNAL_GPHY_ADDR_BASE	8
++
++static bool en7581_mdio_phy_is_available(struct device_node *mdio_np,
++					 int phy_addr)
++{
++	struct device_node *child;
++
++	if (!mdio_np || !of_device_is_available(mdio_np))
++		return false;
++
++	for_each_available_child_of_node(mdio_np, child) {
++		u32 reg;
++
++		if (!of_property_read_u32(child, "reg", &reg) &&
++		    reg == (u32)phy_addr) {
++			of_node_put(child);
++			return true;
++		}
++	}
++
++	return false;
++}
++
++static void en7581_powerdown_unused_internal_phys(struct dsa_switch *ds)
++{
++	struct mt7530_priv *priv = ds->priv;
++	struct device_node *mdio_np;
++	int port;
++
++	BUILD_BUG_ON(EN7581_INTERNAL_GPHY_ADDR_BASE +
++		     EN7581_INTERNAL_GPHY_PORT_MIN != 9);
++	BUILD_BUG_ON(EN7581_INTERNAL_GPHY_ADDR_BASE +
++		     EN7581_INTERNAL_GPHY_PORT_MAX != 12);
++
++	if (!priv->info || !priv->info->phy_read_c22 ||
++	    !priv->info->phy_write_c22)
++		return;
++
++	mdio_np = of_get_child_by_name(priv->dev->of_node, "mdio");
++
++	for (port = EN7581_INTERNAL_GPHY_PORT_MIN;
++	     port <= EN7581_INTERNAL_GPHY_PORT_MAX && port < ds->num_ports;
++	     port++) {
++		int phy_addr, val, ret;
++
++		if (!dsa_is_unused_port(ds, port))
++			continue;
++
++		phy_addr = EN7581_INTERNAL_GPHY_ADDR_BASE + port;
++		if (phy_addr < 9 || phy_addr > 12)
++			continue;
++
++		if (en7581_mdio_phy_is_available(mdio_np, phy_addr))
++			continue;
++
++		val = priv->info->phy_read_c22(priv, phy_addr, MII_BMCR);
++		if (val < 0) {
++			dev_warn(priv->dev,
++				 "failed to read BMCR for unused internal GPHY port %d (addr %d): %d\n",
++				 port, phy_addr, val);
++			continue;
++		}
++
++		if (val & BMCR_PDOWN)
++			continue;
++
++		ret = priv->info->phy_write_c22(priv, phy_addr, MII_BMCR,
++						(u16)((val & ~BMCR_RESET) | BMCR_PDOWN));
++		if (ret < 0) {
++			dev_warn(priv->dev,
++				 "failed to power down unused internal GPHY port %d (addr %d): %d\n",
++				 port, phy_addr, ret);
++			continue;
++		}
++
++		dev_info(priv->dev,
++			 "powered down unused internal GPHY port %d (addr %d)\n",
++			 port, phy_addr);
++	}
++
++	of_node_put(mdio_np);
++}
++
+ static int mt7988_setup(struct dsa_switch *ds)
+ {
+ 	struct mt7530_priv *priv = ds->priv;
++	int ret;
+ 
+ 	/* Reset the switch */
+ 	reset_control_assert(priv->rstc);
+@@ -3454,7 +3541,14 @@ static int mt7988_setup(struct dsa_switch *ds)
+ 	/* Reset the switch PHYs */
+ 	regmap_write(priv->regmap, MT7530_SYS_CTRL, SYS_CTRL_PHY_RST);
+ 
+-	return mt7531_setup_common(ds);
++	ret = mt7531_setup_common(ds);
++	if (ret)
++		return ret;
++
++	if (priv->id == ID_EN7581)
++		en7581_powerdown_unused_internal_phys(ds);
++
++	return 0;
+ }
+ 
+ static const struct dsa_switch_ops mt7530_switch_ops = {

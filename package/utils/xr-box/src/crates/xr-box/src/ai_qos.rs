@@ -4,9 +4,11 @@
 //! - Feeds the kernel TC-BPF delay-gate watchdog (`xr_aiqos_cfg.heartbeat_ns`) at 1 Hz
 //! - Uploads compiled 64-node fixed-point trees into `xr_model_nodes`
 //! - Detects `heavy_bulker` LAN hosts from `xr_host_stats_map` + FE/NPU telemetry
-//! - Assigns isolated WAN HTB channels (`1:10..=1:24`) via `xr_host_chan_map`,
-//!   migrates existing wired WAN flows via Generic Netlink `"airoha_ppe"` (`992-60`),
-//!   and adjusts CIR/PIR via pure-Rust `NETLINK_ROUTE` (`RTM_NEWTCLASS`, 0 `fork("tc")`)
+//! - Assigns isolated WAN HTB channels (`1:10..=1:30`, 21-slot pool inside 32-ch QDMA)
+//!   via `xr_host_chan_map`, maintains `1:3` TCP ACK SP fast lane + `1:2` main TRTCM
+//!   dual-queue budgets, migrates existing wired WAN flows via Generic Netlink
+//!   `"airoha_ppe"` (`992-60`), and adjusts CIR/PIR via pure-Rust `NETLINK_ROUTE`
+//!   (`RTM_NEWTCLASS`, 0 `fork("tc")`)
 //! - Dynamically toggles NPU Wi-Fi AQM (`MIB13` `0xA501_0019 <-> 0xA501_001D`) with
 //!   transactional health-probe rollback and 10 s anti-oscillation cooldown
 //! - Atomically writes `/var/run/xr-ai-qos/status.json` every 2 s.
@@ -33,11 +35,12 @@ use crate::micro_ml::{
     DEFAULT_TREE_CONF_PATH,
 };
 use crate::netlink_qos::{
-    AirohaPpeMigrateHostReq, AirohaPpeReweightReq, MockPpeBackend, MockQdmaBackend,
-    PpeControlBackend, PpeGenlBackend, QdmaNetlinkBackend, QdmaShaperBackend,
-    AIROHA_PPE_MAX_REWEIGHT_BATCH, AIROHA_PPE_RW_F_BIDIR, AIROHA_PPE_RW_F_INCLUDE_PENDING,
-    AIROHA_PPE_RW_F_SET_CHAN, AIROHA_PPE_RW_F_SET_DSCP, HTB_ISOLATION_FIRST_CHAN,
-    HTB_ISOLATION_LAST_CHAN, HTB_MAIN_WAN_CHAN, PPE_EGRESS_WAN_QDMA1,
+    compute_trtcm_dual_queue_budget, AirohaPpeMigrateHostReq, AirohaPpeReweightReq,
+    MockPpeBackend, MockQdmaBackend, PpeControlBackend, PpeGenlBackend, QdmaNetlinkBackend,
+    QdmaShaperBackend, AIROHA_PPE_MAX_REWEIGHT_BATCH, AIROHA_PPE_RW_F_BIDIR,
+    AIROHA_PPE_RW_F_INCLUDE_PENDING, AIROHA_PPE_RW_F_SET_CHAN, AIROHA_PPE_RW_F_SET_DSCP,
+    HTB_ACK_SP_CHAN, HTB_ISOLATION_FIRST_CHAN, HTB_ISOLATION_LAST_CHAN, HTB_ISOLATION_POOL_SIZE,
+    HTB_MAIN_WAN_CHAN, PPE_EGRESS_WAN_QDMA1,
 };
 use crate::npud::{execute_policy_tx, PolicyPlan, TxOutcome};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
@@ -76,6 +79,7 @@ pub struct AiQosConfig {
     pub status_path: PathBuf,
     pub flowsense_sock_path: PathBuf,
     pub fe_stats_path: PathBuf,
+    pub fe_err_radar_path: PathBuf,
     pub npu_telemetry_path: PathBuf,
     pub mt76_token_info_path: PathBuf,
     pub bulker_bytes_per_sec: u64,
@@ -101,6 +105,7 @@ impl Default for AiQosConfig {
             status_path: PathBuf::from(STATUS_JSON_PATH),
             flowsense_sock_path: PathBuf::from(FLOWSENSE_SOCK_PATH),
             fe_stats_path: PathBuf::from("/sys/kernel/debug/fe/stats"),
+            fe_err_radar_path: PathBuf::from("/sys/kernel/debug/fe/fe_err_radar"),
             npu_telemetry_path: PathBuf::from("/sys/kernel/debug/airoha_npu/telemetry"),
             mt76_token_info_path: PathBuf::from("/sys/kernel/debug/ieee80211/phy0/mt76/token_info"),
             bulker_bytes_per_sec: 12_500_000, // 100 Mbps sustained bulk per LAN host
@@ -183,6 +188,8 @@ impl NpuAqmBackend {
 struct TrackedHost {
     prev_bytes: u64,
     prev_ns: u64,
+    last_bps: u64,
+    last_active_tick: u64,
     isolated_chan: Option<u8>,
     quiet_ticks: u32,
 }
@@ -201,6 +208,9 @@ pub struct AiQosTickSummary {
     pub mib13: u32,
     pub aqm_congested: bool,
     pub fe_drops: u64,
+    pub fe_err_radar_events: u64,
+    pub trtcm_ack_sp_cir_mbit: u32,
+    pub trtcm_main_cir_mbit: u32,
     pub metrics: XrFlowMetrics,
 }
 
@@ -219,10 +229,14 @@ pub struct AiQosController {
     pub ppe_migrations: u64,
     pub qdma_updates: u64,
     pub last_fe_drops: Option<u64>,
+    pub last_fe_err_radar_total: Option<u64>,
+    pub fe_err_radar_events: u64,
     /// Per-slot baselines for NPU telemetry `rro_drop[2]` (tx_ring_full),
     /// `rro_drop[9]` (txdone_fwd_drops), and `rro_drop[12]` (host_out_full).
     pub last_npu_drop_slots: [Option<u64>; 3],
     pub last_status_write_tick: u64,
+    last_ack_sp_rate: Option<(u32, u32)>,
+    last_main_rate: Option<(u32, u32)>,
     model_uploaded: bool,
     htb_ready: bool,
     last_map_gen: u64,
@@ -607,6 +621,31 @@ fn parse_mt76_token_count(text: &str) -> u64 {
     0
 }
 
+/// Parse `/sys/kernel/debug/fe/fe_err_radar` (`996-17`, SPI 49/64) and sum
+/// `total_count=<N>` across `airoha_eth.fe_err` and `airoha_eth.pdma`.
+fn parse_fe_err_radar_total(text: &str) -> Option<u64> {
+    let mut matched = false;
+    let mut total = 0u64;
+    for line in text.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        if name != "airoha_eth.fe_err" && name != "airoha_eth.pdma" {
+            continue;
+        }
+        for tok in tokens {
+            if let Some(val) = tok.strip_prefix("total_count=") {
+                if let Ok(n) = val.parse::<u64>() {
+                    total = total.saturating_add(n);
+                    matched = true;
+                }
+            }
+        }
+    }
+    matched.then_some(total)
+}
+
 impl AiQosController {
     pub fn new(cfg: AiQosConfig) -> Result<Self, String> {
         let nodes = load_or_builtin_forest(&cfg.tree_conf_path)?;
@@ -655,8 +694,12 @@ impl AiQosController {
             ppe_migrations: 0,
             qdma_updates: 0,
             last_fe_drops: None,
+            last_fe_err_radar_total: None,
+            fe_err_radar_events: 0,
             last_npu_drop_slots: [None; 3],
             last_status_write_tick: 0,
+            last_ack_sp_rate: None,
+            last_main_rate: None,
             model_uploaded: false,
             htb_ready: false,
             last_map_gen: 0,
@@ -685,11 +728,65 @@ impl AiQosController {
         self.used_chans.remove(&ch);
     }
 
+    /// Deterministic LRU/lightest-load eviction when all 21 isolation slots
+    /// (`1:10..=1:30`) are occupied. Prefers the host with the highest
+    /// `quiet_ticks`, breaking ties by lowest `last_bps`, then oldest
+    /// `last_active_tick`, then smallest channel number.
+    ///
+    /// Evicts only if the victim is already quieting (`quiet_ticks > 0`) or
+    /// carries strictly less traffic than `incoming_bps`, preventing slot
+    /// thrashing when all 21 active bulkers are heavier than the newcomer.
+    fn pick_eviction_victim(&self, incoming_bps: u64) -> Option<(u8, XrHostKey)> {
+        let mut best: Option<(u8, XrHostKey, u32, u64, u64)> = None;
+        for (&ch, &key) in &self.used_chans {
+            let (quiet, bps, active_tick) = self
+                .hosts
+                .get(&key)
+                .map(|h| (h.quiet_ticks, h.last_bps, h.last_active_tick))
+                .unwrap_or((u32::MAX, 0, 0));
+            if quiet == 0 && bps >= incoming_bps {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((best_ch, _, best_quiet, best_bps, best_tick)) => {
+                    (quiet > best_quiet)
+                        || (quiet == best_quiet && bps < best_bps)
+                        || (quiet == best_quiet && bps == best_bps && active_tick < best_tick)
+                        || (quiet == best_quiet
+                            && bps == best_bps
+                            && active_tick == best_tick
+                            && ch < best_ch)
+                }
+            };
+            if replace {
+                best = Some((ch, key, quiet, bps, active_tick));
+            }
+        }
+        best.map(|(ch, key, _, _, _)| (ch, key))
+    }
+
     fn read_fe_stats(&self) -> FeStatsSample {
         let Ok(text) = fs::read_to_string(&self.cfg.fe_stats_path) else {
             return FeStatsSample::default();
         };
         parse_fe_stats(&text)
+    }
+
+    /// Read `/sys/kernel/debug/fe/fe_err_radar` strictly read-only, refusing
+    /// symlinks and non-regular files, with a 64 KiB read cap against OOM
+    /// (100% Fail-Open when absent).
+    fn read_fe_err_radar_total(&self) -> Option<u64> {
+        use std::io::Read;
+        const MAX_RADAR_BYTES: u64 = 64 * 1024;
+        let meta = fs::symlink_metadata(&self.cfg.fe_err_radar_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let file = fs::File::open(&self.cfg.fe_err_radar_path).ok()?;
+        let mut text = String::new();
+        file.take(MAX_RADAR_BYTES).read_to_string(&mut text).ok()?;
+        parse_fe_err_radar_total(&text)
     }
 
     fn read_npu_telemetry_drops(&self) -> [Option<u64>; 3] {
@@ -768,14 +865,20 @@ impl AiQosController {
             maps.list_host_stats().unwrap_or_default();
         let active_hosts = host_stats.len();
 
-        // Detect heavy bulkers and manage isolated WAN channels (1:10..=1:24).
+        // Read-only SPI 49/64 hardware error radar (996-17, Fail-Open on missing/symlink).
+        let radar_cur = self.read_fe_err_radar_total();
+        let radar_delta = baseline_delta_opt(&mut self.last_fe_err_radar_total, radar_cur);
+        self.fe_err_radar_events = self.fe_err_radar_events.saturating_add(radar_delta);
+        let radar_holdback = radar_delta > 0;
+
+        // Detect heavy bulkers and manage 21-slot isolated WAN channels (1:10..=1:30).
         let any_realtime = host_stats.iter().any(|(_, st)| {
             st.class_flows[TrafficClass::RealtimeGamingVoip as usize] > 0
                 || st.class_flows[TrafficClass::InteractiveControl as usize] > 0
                 || st.class_flows[TrafficClass::InteractiveProxy as usize] > 0
         });
 
-        let mut to_isolate: Vec<XrHostKey> = Vec::new();
+        let mut to_isolate: Vec<(XrHostKey, u64)> = Vec::new();
         let mut to_release: Vec<(XrHostKey, u8)> = Vec::new();
 
         let mut seen_keys = std::collections::BTreeSet::new();
@@ -784,6 +887,8 @@ impl AiQosController {
             let rec = self.hosts.entry(*key).or_insert(TrackedHost {
                 prev_bytes: st.total_bytes,
                 prev_ns: now_ns,
+                last_bps: 0,
+                last_active_tick: self.tick_count,
                 isolated_chan: None,
                 quiet_ticks: 0,
             });
@@ -792,13 +897,15 @@ impl AiQosController {
             let bps = dbytes.saturating_mul(1_000_000_000) / dt_ns;
             rec.prev_bytes = st.total_bytes;
             rec.prev_ns = now_ns;
+            rec.last_bps = bps;
 
             let bulk_flows = st.class_flows[TrafficClass::BulkElephant as usize];
             let is_bulker = bulk_flows > 0 && bps >= self.cfg.bulker_bytes_per_sec;
             if is_bulker {
                 rec.quiet_ticks = 0;
+                rec.last_active_tick = self.tick_count;
                 if rec.isolated_chan.is_none() {
-                    to_isolate.push(*key);
+                    to_isolate.push((*key, bps));
                 }
             } else if let Some(ch) = rec.isolated_chan {
                 rec.quiet_ticks += 1;
@@ -823,9 +930,87 @@ impl AiQosController {
             }
         }
 
-        // Apply isolation for newly detected heavy bulkers.
-        for key in to_isolate {
-            if let Some(ch) = self.alloc_isolation_chan(key) {
+        // Release quiet bulkers FIRST so freed slots are immediately reusable without eviction.
+        for (key, ch) in to_release {
+            if let Some(rec) = self.hosts.get_mut(&key) {
+                rec.isolated_chan = None;
+                rec.quiet_ticks = 0;
+            }
+            self.release_isolation_chan(ch);
+            if maps.available() && !self.cfg.dry_run {
+                let _ = maps.delete_host_action(&key);
+            }
+            if self.cfg.ppe_genl {
+                let req = AirohaPpeMigrateHostReq::for_host(
+                    &key,
+                    HTB_MAIN_WAN_CHAN,
+                    PPE_EGRESS_WAN_QDMA1,
+                    64,
+                );
+                if matches!(ppe.migrate_host(&req), Ok(r) if r.applied > 0) {
+                    self.ppe_migrations += 1;
+                }
+            }
+            if self.cfg.qdma_shaping && self.htb_ready {
+                let b = compute_trtcm_dual_queue_budget(self.cfg.wan_up_mbit, self.used_chans.len());
+                let restore = if radar_holdback {
+                    b.per_host_pir_mbit()
+                } else {
+                    b.effective_wan_up_mbit
+                };
+                if qdma.update_channel_rate(ch, restore, restore).is_ok() {
+                    self.qdma_updates += 1;
+                }
+            }
+        }
+
+        // Apply isolation for newly detected heavy bulkers (heaviest first when pool is full).
+        to_isolate.sort_by(|a, b| b.1.cmp(&a.1));
+        for (key, bps) in to_isolate {
+            let assigned = if let Some(ch) = self.alloc_isolation_chan(key) {
+                Some(ch)
+            } else if let Some((victim_ch, victim_key)) = self.pick_eviction_victim(bps) {
+                // Two-phase eviction (zero channel aliasing): return the evicted
+                // victim to HTB_MAIN_WAN_CHAN (1:2) via in-place airoha_ppe Genl
+                // CMD_MIGRATE_HOST BEFORE mutating host_chan_map or reusing victim_ch.
+                // If PPE migration returns Err, abort this eviction and retry next tick.
+                let migrated_ok = if self.cfg.ppe_genl {
+                    let vreq = AirohaPpeMigrateHostReq::for_host(
+                        &victim_key,
+                        HTB_MAIN_WAN_CHAN,
+                        PPE_EGRESS_WAN_QDMA1,
+                        64,
+                    );
+                    match ppe.migrate_host(&vreq) {
+                        Ok(r) => {
+                            if r.applied > 0 {
+                                self.ppe_migrations += 1;
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    true
+                };
+                if migrated_ok {
+                    if let Some(vrec) = self.hosts.get_mut(&victim_key) {
+                        vrec.isolated_chan = None;
+                        vrec.quiet_ticks = 0;
+                    }
+                    if maps.available() && !self.cfg.dry_run {
+                        let _ = maps.delete_host_action(&victim_key);
+                    }
+                    self.used_chans.insert(victim_ch, key);
+                    Some(victim_ch)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ch) = assigned {
                 if let Some(rec) = self.hosts.get_mut(&key) {
                     rec.isolated_chan = Some(ch);
                 }
@@ -850,11 +1035,15 @@ impl AiQosController {
                     }
                 }
                 if self.cfg.qdma_shaping && self.htb_ready {
-                    let cir = (self.cfg.wan_up_mbit / 5).max(20);
-                    let pir = if any_realtime {
-                        (self.cfg.wan_up_mbit * 7 / 10).max(cir)
+                    let b = compute_trtcm_dual_queue_budget(
+                        self.cfg.wan_up_mbit,
+                        self.used_chans.len(),
+                    );
+                    let cir = b.per_host_cir_mbit();
+                    let pir = if any_realtime || radar_holdback {
+                        b.per_host_pir_mbit()
                     } else {
-                        self.cfg.wan_up_mbit
+                        b.effective_wan_up_mbit
                     };
                     if qdma.update_channel_rate(ch, cir, pir).is_ok() {
                         self.qdma_updates += 1;
@@ -863,32 +1052,38 @@ impl AiQosController {
             }
         }
 
-        // Release quiet bulkers and restore channel full line rate.
-        for (key, ch) in to_release {
-            if let Some(rec) = self.hosts.get_mut(&key) {
-                rec.isolated_chan = None;
-                rec.quiet_ticks = 0;
-            }
-            self.release_isolation_chan(ch);
-            if maps.available() && !self.cfg.dry_run {
-                let _ = maps.delete_host_action(&key);
-            }
-            if self.cfg.ppe_genl {
-                let req = AirohaPpeMigrateHostReq::for_host(
-                    &key,
-                    HTB_MAIN_WAN_CHAN,
-                    PPE_EGRESS_WAN_QDMA1,
-                    64,
-                );
-                if matches!(ppe.migrate_host(&req), Ok(r) if r.applied > 0) {
-                    self.ppe_migrations += 1;
+        // Maintain TRTCM dual-queue budgets for TCP ACK SP fast lane (1:3) and
+        // default main channel (1:2) via zero-fork RTM_NEWTCLASS when changed.
+        let trtcm_budget =
+            compute_trtcm_dual_queue_budget(self.cfg.wan_up_mbit, self.used_chans.len());
+        if self.cfg.qdma_shaping && self.htb_ready {
+            let want_ack = (trtcm_budget.ack_sp_cir_mbit(), trtcm_budget.ack_sp_pir_mbit());
+            let allow_ack = match self.last_ack_sp_rate {
+                None => true,
+                Some(prev) => {
+                    prev != want_ack
+                        && (!radar_holdback || (want_ack.0 <= prev.0 && want_ack.1 <= prev.1))
                 }
+            };
+            if allow_ack && qdma.update_channel_rate(HTB_ACK_SP_CHAN, want_ack.0, want_ack.1).is_ok() {
+                self.last_ack_sp_rate = Some(want_ack);
+                self.qdma_updates += 1;
             }
-            if self.cfg.qdma_shaping && self.htb_ready {
-                let full = self.cfg.wan_up_mbit;
-                if qdma.update_channel_rate(ch, full, full).is_ok() {
-                    self.qdma_updates += 1;
+            let want_main = (trtcm_budget.main_cir_mbit(), trtcm_budget.main_pir_mbit());
+            let allow_main = match self.last_main_rate {
+                None => true,
+                Some(prev) => {
+                    prev != want_main
+                        && (!radar_holdback || (want_main.0 <= prev.0 && want_main.1 <= prev.1))
                 }
+            };
+            if allow_main
+                && qdma
+                    .update_channel_rate(HTB_MAIN_WAN_CHAN, want_main.0, want_main.1)
+                    .is_ok()
+            {
+                self.last_main_rate = Some(want_main);
+                self.qdma_updates += 1;
             }
         }
 
@@ -1095,6 +1290,9 @@ impl AiQosController {
             mib13: self.aqm.current_mib13,
             aqm_congested: self.aqm.congested,
             fe_drops,
+            fe_err_radar_events: self.fe_err_radar_events,
+            trtcm_ack_sp_cir_mbit: trtcm_budget.ack_sp_cir_mbit(),
+            trtcm_main_cir_mbit: trtcm_budget.main_cir_mbit(),
             metrics,
         };
 
@@ -1168,21 +1366,25 @@ pub fn write_status_json_atomic(
         .map(|(ch, k)| format!("{{\"chan\":{ch},\"ip\":\"{}\"}}", k.display_ip()))
         .collect();
     let body = format!(
-        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"mark_bit\": \"0x{:08x}\",\n  \"ppe_dscp_remark\": {},\n  \"experimental_qos15\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }}\n}}\n",
+        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolation_pool_cap\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"trtcm_ack_sp_cir_mbit\": {},\n  \"trtcm_main_cir_mbit\": {},\n  \"mark_bit\": \"0x{:08x}\",\n  \"ppe_dscp_remark\": {},\n  \"experimental_qos15\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"fe_err_radar_events\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }}\n}}\n",
         s.tick,
         s.heartbeat_ns,
         s.active_hosts,
         s.isolated_hosts,
+        HTB_ISOLATION_POOL_SIZE,
         hosts_json.join(","),
         s.ppe_reweights,
         s.ppe_migrations,
         s.qdma_updates,
+        s.trtcm_ack_sp_cir_mbit,
+        s.trtcm_main_cir_mbit,
         XR_AI_QOS_READY_MARK,
         s.ppe_dscp_remark,
         s.experimental_qos15,
         s.mib13,
         s.aqm_congested,
         s.fe_drops,
+        s.fe_err_radar_events,
         s.metrics.pkts_seen,
         s.metrics.classified,
         s.metrics.dscp_rewrites,
@@ -1224,11 +1426,18 @@ impl Drop for TmpDirGuard {
 }
 
 pub fn run_self_test() -> Result<(), String> {
-    let tmp = std::env::temp_dir().join(format!("xr-aiqos-selftest-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SELFTEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SELFTEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "xr-aiqos-selftest-{}-{seq}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("mkdir {}: {e}", tmp.display()))?;
     let _tmp_guard = TmpDirGuard(tmp.clone());
     let fe_stats_path = tmp.join("fe_stats");
+    let fe_err_radar_path = tmp.join("fe_err_radar");
     let npu_telemetry_path = tmp.join("npu_telemetry");
     let mt76_token_info_path = tmp.join("token_info");
 
@@ -1262,6 +1471,7 @@ pub fn run_self_test() -> Result<(), String> {
     cfg.status_path = tmp.join("status.json");
     cfg.flowsense_sock_path = tmp.join("flow.sock");
     cfg.fe_stats_path = fe_stats_path.clone();
+    cfg.fe_err_radar_path = fe_err_radar_path;
     cfg.npu_telemetry_path = npu_telemetry_path.clone();
     cfg.mt76_token_info_path = mt76_token_info_path;
     let mut ctrl = AiQosController::new(cfg)?;
@@ -1312,9 +1522,11 @@ pub fn run_self_test() -> Result<(), String> {
     if s2.isolated_hosts != 1
         || ppe.reweights.is_empty()
         || ppe.migrations.len() != 1
-        || qdma.updates.len() != 1
+        || !qdma.updates.iter().any(|(ch, _, _)| *ch == HTB_ACK_SP_CHAN)
+        || !qdma.updates.iter().any(|(ch, _, _)| *ch == HTB_MAIN_WAN_CHAN)
+        || !qdma.updates.iter().any(|(ch, _, _)| *ch == HTB_ISOLATION_FIRST_CHAN)
     {
-        return Err("self-test failed: heavy bulker / flow reweight was not executed across BPF/PPE/QDMA".into());
+        return Err("self-test failed: heavy bulker / flow reweight / TRTCM dual-queue was not executed across BPF/PPE/QDMA".into());
     }
     if !maps.host_actions.contains_key(&host) {
         return Err("self-test failed: xr_host_chan_map not populated".into());
@@ -2439,5 +2651,332 @@ mod tests {
         assert!(body.contains("\"mark_bit\": \"0x20000000\""));
         assert!(body.contains("\"ppe_dscp_remark\": true"));
         assert!(body.contains("\"experimental_qos15\": false"));
+        assert!(body.contains("\"fe_err_radar_events\": 0"));
+        assert!(body.contains("\"isolation_pool_cap\": 21"));
+    }
+
+    #[test]
+    fn isolation_pool_21_slots_and_deterministic_eviction_via_ppe_migrate() {
+        let tmp = unique_test_dir("xr-aiqos-pool21");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.wan_up_mbit = 1_000;
+        cfg.bulker_bytes_per_sec = 10_000_000;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        cfg.fe_stats_path = tmp.join("missing-fe");
+        cfg.fe_err_radar_path = tmp.join("missing-radar");
+        cfg.npu_telemetry_path = tmp.join("missing-tel");
+        cfg.mt76_token_info_path = tmp.join("missing-tok");
+
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = MockPpeBackend::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        // Seed 21 heavy bulkers with distinct rates (host i => (20 + i) MB/s).
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 10, 10 + i]);
+            maps.host_stats.insert(
+                host,
+                XrHostStats {
+                    total_bytes: 0,
+                    total_pkts: 100,
+                    active_flows: 2,
+                    class_flows: [0, 0, 0, 0, 0, 2],
+                    last_seen_ns: 1_000_000_000,
+                    reserved: 0,
+                },
+            );
+        }
+        // Tick 1: baseline.
+        let s1 = ctrl
+            .tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(s1.isolated_hosts, 0);
+
+        // Tick 2: all 21 hosts exceed threshold -> occupy 1:10..=1:30 strictly (< 31).
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 10, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes = (20 + i as u64) * 1_000_000;
+        }
+        let s2 = ctrl
+            .tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(s2.isolated_hosts, HTB_ISOLATION_POOL_SIZE);
+        assert_eq!(ctrl.used_chans.len(), 21);
+        for (&ch, _) in &ctrl.used_chans {
+            assert!(ch >= HTB_ISOLATION_FIRST_CHAN && ch <= HTB_ISOLATION_LAST_CHAN);
+            assert!(ch < 31);
+        }
+
+        // Tick 3: add 22nd host that is LIGHTER (15 MB/s) than all 21 active bulkers ->
+        // must NOT evict heavier hosts or allocate channel >= 31.
+        let light_new = XrHostKey::from_ipv4_octets([192, 168, 10, 99]);
+        maps.host_stats.insert(
+            light_new,
+            XrHostStats {
+                total_bytes: 0,
+                total_pkts: 50,
+                active_flows: 1,
+                class_flows: [0, 0, 0, 0, 0, 1],
+                last_seen_ns: 2_000_000_000,
+                reserved: 0,
+            },
+        );
+        // Keep all 21 hosts active at their respective rates.
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 10, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes += (20 + i as u64) * 1_000_000;
+        }
+        let _ = ctrl
+            .tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        // Now give light_new 15 MB/s on tick 4 (still < min active 20 MB/s).
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 10, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes += (20 + i as u64) * 1_000_000;
+        }
+        maps.host_stats.get_mut(&light_new).unwrap().total_bytes = 15_000_000;
+        let _ = ctrl
+            .tick(4_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(ctrl.used_chans.len(), 21);
+        assert!(!maps.host_actions.contains_key(&light_new));
+
+        // Tick 5: add 23rd host that is HEAVIER (100 MB/s) -> deterministically evicts
+        // lightest host (192.168.10.10 at 20 MB/s) back to HTB_MAIN_WAN_CHAN (2).
+        let heavy_new = XrHostKey::from_ipv4_octets([192, 168, 10, 100]);
+        maps.host_stats.insert(
+            heavy_new,
+            XrHostStats {
+                total_bytes: 0,
+                total_pkts: 100,
+                active_flows: 2,
+                class_flows: [0, 0, 0, 0, 0, 2],
+                last_seen_ns: 4_000_000_000,
+                reserved: 0,
+            },
+        );
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 10, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes += (20 + i as u64) * 1_000_000;
+        }
+        let _ = ctrl
+            .tick(5_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 10, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes += (20 + i as u64) * 1_000_000;
+        }
+        maps.host_stats.get_mut(&heavy_new).unwrap().total_bytes = 100_000_000;
+        let mig_before = ppe.migrations.len();
+        let s6 = ctrl
+            .tick(6_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(s6.isolated_hosts, 21);
+        assert!(maps.host_actions.contains_key(&heavy_new));
+        let victim = XrHostKey::from_ipv4_octets([192, 168, 10, 10]);
+        assert!(!maps.host_actions.contains_key(&victim));
+        // Confirm in-place PPE CMD_MIGRATE_HOST returned victim to HTB_MAIN_WAN_CHAN (2).
+        let new_migs = &ppe.migrations[mig_before..];
+        assert!(new_migs
+            .iter()
+            .any(|m| m.host_ip == victim.ip && m.target_chan == HTB_MAIN_WAN_CHAN));
+        assert!(new_migs
+            .iter()
+            .any(|m| m.host_ip == heavy_new.ip && m.target_chan >= HTB_ISOLATION_FIRST_CHAN && m.target_chan <= HTB_ISOLATION_LAST_CHAN));
+    }
+
+    #[test]
+    fn trtcm_dual_queue_and_fe_err_radar_symlink_and_delta_holdback() {
+        let tmp = unique_test_dir("xr-aiqos-radar");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let real_radar = tmp.join("fe_err_radar.real");
+        let sym_radar = tmp.join("fe_err_radar.link");
+        fs::write(
+            &real_radar,
+            "airoha_eth.fe_err irq=49 enabled=1 total_count=10 storm_trips=0 masked=0 backoff_sec=0 last_cdm4_drops=0\n\
+             airoha_eth.pdma irq=64 enabled=1 total_count=5 storm_trips=0 masked=0 backoff_sec=0 last_cdm4_drops=0\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_radar, &sym_radar).unwrap();
+
+        // 1. Symlink radar path must be refused (Fail-Open, 0 events).
+        let mut sym_cfg = AiQosConfig::default();
+        sym_cfg.dry_run = false;
+        sym_cfg.status_path = tmp.join("status-sym.json");
+        sym_cfg.flowsense_sock_path = tmp.join("flow.sock");
+        sym_cfg.fe_stats_path = tmp.join("missing-fe");
+        sym_cfg.fe_err_radar_path = sym_radar;
+        sym_cfg.npu_telemetry_path = tmp.join("missing-tel");
+        sym_cfg.mt76_token_info_path = tmp.join("missing-tok");
+        let sym_ctrl = AiQosController::new(sym_cfg).unwrap();
+        assert_eq!(sym_ctrl.read_fe_err_radar_total(), None);
+
+        // 2. Real radar file: baseline capture on tick 1, delta on tick 2 recorded in status.json.
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.wan_up_mbit = 1_000;
+        cfg.status_path = tmp.join("status-radar.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        cfg.fe_stats_path = tmp.join("missing-fe");
+        cfg.fe_err_radar_path = real_radar.clone();
+        cfg.npu_telemetry_path = tmp.join("missing-tel");
+        cfg.mt76_token_info_path = tmp.join("missing-tok");
+
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = MockPpeBackend::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        let s1 = ctrl
+            .tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(s1.fe_err_radar_events, 0);
+        assert_eq!(s1.trtcm_ack_sp_cir_mbit, 50);
+        assert_eq!(s1.trtcm_main_cir_mbit, 950);
+        assert!(qdma.updates.iter().any(|&(ch, cir, pir)| ch == HTB_ACK_SP_CHAN && cir == 50 && pir == 200));
+        assert!(qdma.updates.iter().any(|&(ch, cir, pir)| ch == HTB_MAIN_WAN_CHAN && cir == 950 && pir == 1000));
+
+        // Bump fe_err (+3) and pdma (+2) => delta +5 events.
+        fs::write(
+            &real_radar,
+            "airoha_eth.fe_err irq=49 enabled=1 total_count=13 storm_trips=1 masked=0 backoff_sec=2 last_cdm4_drops=0\n\
+             airoha_eth.pdma irq=64 enabled=1 total_count=7 storm_trips=0 masked=0 backoff_sec=0 last_cdm4_drops=0\n",
+        )
+        .unwrap();
+        let s2 = ctrl
+            .tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(s2.fe_err_radar_events, 5);
+        // Tick 3 writes status.json (every 2 ticks after tick 1).
+        let s3 = ctrl
+            .tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(s3.fe_err_radar_events, 5);
+        let status_txt = fs::read_to_string(&ctrl.cfg.status_path).unwrap();
+        assert!(status_txt.contains("\"fe_err_radar_events\": 5"));
+        assert!(status_txt.contains("\"trtcm_ack_sp_cir_mbit\": 50"));
+    }
+
+    #[test]
+    fn eviction_aborts_cleanly_on_ppe_migrate_error_without_channel_aliasing() {
+        use crate::netlink_qos::{AirohaPpeReweightStats, PpeBatchResult};
+
+        struct FailMigratePpe {
+            fail_on_main_return: bool,
+            attempts: usize,
+        }
+        impl PpeControlBackend for FailMigratePpe {
+            fn reweight_batch(&mut self, reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String> {
+                Ok(PpeBatchResult {
+                    applied: reqs.len() as u32,
+                    missed: 0,
+                    matched_mask: 0,
+                    matched_present: false,
+                })
+            }
+            fn migrate_host(&mut self, req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String> {
+                self.attempts += 1;
+                if self.fail_on_main_return && req.target_chan == HTB_MAIN_WAN_CHAN {
+                    return Err("simulated EBUSY on CMD_MIGRATE_HOST".into());
+                }
+                Ok(PpeBatchResult {
+                    applied: 1,
+                    missed: 0,
+                    matched_mask: 0,
+                    matched_present: false,
+                })
+            }
+            fn get_stats(&mut self) -> Result<AirohaPpeReweightStats, String> {
+                Ok(AirohaPpeReweightStats::default())
+            }
+        }
+
+        let tmp = unique_test_dir("xr-aiqos-evict-err");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.wan_up_mbit = 1_000;
+        cfg.bulker_bytes_per_sec = 10_000_000;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        cfg.fe_stats_path = tmp.join("missing-fe");
+        cfg.fe_err_radar_path = tmp.join("missing-radar");
+        cfg.npu_telemetry_path = tmp.join("missing-tel");
+        cfg.mt76_token_info_path = tmp.join("missing-tok");
+
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = FailMigratePpe { fail_on_main_return: true, attempts: 0 };
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 20, 10 + i]);
+            maps.host_stats.insert(
+                host,
+                XrHostStats {
+                    total_bytes: 0,
+                    total_pkts: 100,
+                    active_flows: 2,
+                    class_flows: [0, 0, 0, 0, 0, 2],
+                    last_seen_ns: 1_000_000_000,
+                    reserved: 0,
+                },
+            );
+        }
+        let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 20, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes = (20 + i as u64) * 1_000_000;
+        }
+        let _ = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ctrl.used_chans.len(), 21);
+
+        // Add heavier 22nd host while victim return-to-main migration fails.
+        let heavy_new = XrHostKey::from_ipv4_octets([192, 168, 20, 200]);
+        maps.host_stats.insert(
+            heavy_new,
+            XrHostStats {
+                total_bytes: 0,
+                total_pkts: 100,
+                active_flows: 2,
+                class_flows: [0, 0, 0, 0, 0, 2],
+                last_seen_ns: 2_000_000_000,
+                reserved: 0,
+            },
+        );
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 20, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes += (20 + i as u64) * 1_000_000;
+        }
+        let _ = ctrl.tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        for i in 0..21u8 {
+            let host = XrHostKey::from_ipv4_octets([192, 168, 20, 10 + i]);
+            maps.host_stats.get_mut(&host).unwrap().total_bytes += (20 + i as u64) * 1_000_000;
+        }
+        maps.host_stats.get_mut(&heavy_new).unwrap().total_bytes = 100_000_000;
+        let _ = ctrl.tick(4_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+
+        // Victim must retain its slot and host_action; heavy_new must NOT alias victim_ch.
+        let victim = XrHostKey::from_ipv4_octets([192, 168, 20, 10]);
+        assert!(maps.host_actions.contains_key(&victim));
+        assert!(!maps.host_actions.contains_key(&heavy_new));
+        assert!(ctrl.used_chans.values().any(|k| *k == victim));
+        assert!(!ctrl.used_chans.values().any(|k| *k == heavy_new));
     }
 }

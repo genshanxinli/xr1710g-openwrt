@@ -1,0 +1,32 @@
+config dma 'dma'
+	# GRILL-05 B / S3-16 §3.3 CANON-023 experimental sub-items (ALL default OFF):
+	# IDEA-NPU-14: GDMA ch4 DP_Arena snapshot
+	option arena_snap '0'
+	# IDEA-DMA-06: Host GDMA ch6 dmaengine offload (>=32 KiB cold blocks only)
+	option gdma_dmaengine '0'
+	# IDEA-DMA-08: GDMA ch6 zram cold-page pre-copy
+	option zram_precopy '0'
+	# IDEA-DMA-16: Dynamic DMA/EMI arbiter throttling
+	option emi_arb '0'
+	# CANON-117 permanently REFUTED in S4-05 (28 KiB CPU memcpy = 24.800 us); keep 0.
+	option ch7_crash_dump '0'
+
+config stor 'stor'
+	# IDEA-STOR-18 (CANON-041): SNFI 100 MHz SIDLY sweep default OFF (production locked 66.67 MHz)
+	option sidly_probe '0'
+
+config phy 'phy'
+	# IDEA-WIRE-17 (CANON-006): RTL8261BE TDR-LED diagnostics default OFF (no EEE)
+	option tdr_led '0'
+
+config wifi 'wifi'
+	# IDEA-WIFI-14 (CANON-012): nighttime PCIe ASPM L0s/L1 default OFF (keep [performance])
+	option pcie_aspm_night '0'
+
+config pwr 'pwr'
+	# IDEA-PWR-20 (CANON-012): extreme night minimal mode default OFF (pwm1_enable=2 mandatory)
+	option night_minimal '0'
+
+config ops 'ops'
+	# IDEA-OPS-14 (SUPER-10): extended diagnostic LED beacon default OFF
+	option diag_beacon '0'

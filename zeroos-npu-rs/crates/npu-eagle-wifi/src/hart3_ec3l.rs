@@ -511,7 +511,7 @@ impl Ec3lState {
         last_non_emlsr_wcid: &mut u16,
     ) -> Option<u16> {
         let mut pending_len = 0usize;
-        let mut host_sw_cnt = 0u32;
+        let payload_base = meta.report_read_base.wrapping_add(12);
 
         let mut mode: u8 = if !check_host_fwd {
             0
@@ -527,22 +527,19 @@ impl Ec3lState {
             let mut w = 0u32;
             let mut seen = 0u32;
             'words: while w < meta.word_count && seen < meta.tok_count {
-                let packed =
-                    hal.read32(meta.report_read_base.wrapping_add(12).wrapping_add(w << 2));
+                let packed = hal.read32(payload_base.wrapping_add(w << 2));
                 if packed != 0xFFFF_FFFF && (packed & 0xC000_0000) == 0 {
+                    let mut shifted = packed;
                     let mut lane = 0u32;
                     while lane < 2 {
-                        let tok = if lane == 0 {
-                            (packed & 0x7FFF) as u16
-                        } else {
-                            ((packed >> 15) & 0x7FFF) as u16
-                        };
+                        let tok = (shifted & 0x7FFF) as u16;
+                        shifted >>= 15;
                         if tok != TX_TOKEN_TERM {
                             if seen >= meta.tok_count {
                                 break;
                             }
                             if mode == 0 {
-                                let _ = self.handle_token(
+                                self.handle_token(
                                     hal,
                                     cfg,
                                     tok,
@@ -556,8 +553,12 @@ impl Ec3lState {
                                 if mode == 2 {
                                     break 'words;
                                 }
-                                host_sw_cnt = host_sw_cnt.wrapping_add(1);
-                            } else if mode == 1 && pending_len < EC3L_BUFFERED_TOK_MAX {
+                                self.stats.host_sw_tokens =
+                                    self.stats.host_sw_tokens.wrapping_add(1);
+                            } else if mode == 1 {
+                                // `mode == 1` guarantees `meta.tok_count <= EC3L_BUFFERED_TOK_MAX`,
+                                // so `pending_len <= seen < EC3L_BUFFERED_TOK_MAX`; mask keeps
+                                // indexing panic-free.
                                 self.txdone_pending[pending_len & (EC3L_BUFFERED_TOK_MAX - 1)] =
                                     tok;
                                 pending_len += 1;
@@ -575,31 +576,16 @@ impl Ec3lState {
             }
 
             if has_host_tok {
-                match self.forward_txdone_to_host(
-                    hal,
-                    cfg,
-                    meta.idx,
-                    meta.old_bid,
-                    meta.pkt_len,
-                ) {
-                    Some(new_bid) => cur_bid = new_bid,
-                    None => {
-                        self.stats.txdone_fwd_drops =
-                            self.stats.txdone_fwd_drops.wrapping_add(1);
-                        cur_bid = meta.old_bid;
-                    }
-                }
+                cur_bid = self
+                    .forward_txdone_to_host(hal, cfg, meta.idx, meta.old_bid, meta.pkt_len)
+                    .unwrap_or(meta.old_bid);
             }
 
             if mode == 1 {
-                if host_sw_cnt != 0 {
-                    self.stats.host_sw_tokens =
-                        self.stats.host_sw_tokens.wrapping_add(host_sw_cnt);
-                }
                 let mut i = 0usize;
                 while i < pending_len {
                     let tok = self.txdone_pending[i & (EC3L_BUFFERED_TOK_MAX - 1)];
-                    let _ = self.handle_token(
+                    self.handle_token(
                         hal,
                         cfg,
                         tok,
@@ -628,13 +614,11 @@ impl Ec3lState {
         is_elastic: bool,
         free_len: &mut usize,
         last_non_emlsr_wcid: &mut u16,
-    ) -> bool {
-        if tok == TX_TOKEN_TERM {
-            return false;
-        }
+    ) {
+        // Callers (`process_txdone_report`) filter `TX_TOKEN_TERM` before invoking `handle_token`.
         if Self::is_host_sw_token(tok, npu_limit) {
             self.stats.host_sw_tokens = self.stats.host_sw_tokens.wrapping_add(1);
-            return true;
+            return;
         }
 
         if let Some(wcid) =
@@ -650,26 +634,23 @@ impl Ec3lState {
             if cfg.token_pool.free_jumbo(hal, tok) {
                 self.stats.tokens_reclaimed = self.stats.tokens_reclaimed.wrapping_add(1);
             }
-            return true;
+            return;
         }
 
-        self.scratch_ids[*free_len & 15] = tok;
-        *free_len += 1;
+        let cur_len = *free_len;
+        self.scratch_ids[cur_len & (EC3L_BUFFERED_TOK_MAX - 1)] = tok;
+        let next_len = cur_len.wrapping_add(1);
         self.stats.tokens_reclaimed = self.stats.tokens_reclaimed.wrapping_add(1);
-        if *free_len >= self.scratch_ids.len() {
-            self.reclaim_scratch_tokens(hal, cfg, is_elastic, self.scratch_ids.len());
+        if next_len >= EC3L_BUFFERED_TOK_MAX {
+            self.reclaim_scratch_tokens(hal, cfg, is_elastic, EC3L_BUFFERED_TOK_MAX);
             *free_len = 0;
+        } else {
+            *free_len = next_len;
         }
-        true
     }
 
     #[inline(never)]
-    fn kick_txdone<H: DmaRingOps>(&mut self, hal: &H, cfg: &Ec3lConfig) {
-        let ring_size = if cfg.txdone_ring_size == 0 {
-            TXDONE_RING_SIZE
-        } else {
-            cfg.txdone_ring_size
-        };
+    fn kick_txdone<H: DmaRingOps>(&mut self, hal: &H, cfg: &Ec3lConfig, ring_size: u32) {
         if let Some(reg_base) = crate::resolve_hif_reg(cfg.hif_base, cfg.txdone_reg_off) {
             let last_idx = if self.txdone_idx == 0 {
                 ring_size - 1
@@ -822,16 +803,12 @@ impl Ec3lState {
         pkt_len: u16,
     ) -> Option<u16> {
         let txq0 = cfg.txq_base[0];
-        if txq0 == 0 || (old_bid as u32) >= crate::bufid::RX_BUFID_COUNT {
-            return None;
-        }
         let mut new_ids = [0u16; 1];
-        if cfg.rx_bufid_pool.alloc_batch_fenced(hal, &mut new_ids) == 0 {
-            return None;
-        }
-        let new_bid = new_ids[0];
-        let mut enqueued = false;
+        if txq0 != 0
+            && (old_bid as u32) < crate::bufid::RX_BUFID_COUNT
+            && cfg.rx_bufid_pool.alloc_batch_fenced(hal, &mut new_ids) != 0
         {
+            let new_bid = new_ids[0];
             let widx = self.txq0_widx & TXQ_RING_MASK;
             let e = txq0.wrapping_add((widx << 3).wrapping_add(widx << 2));
             if (hal.read32(e.wrapping_add(8)) & 0x0001_0000) == 0 {
@@ -847,23 +824,21 @@ impl Ec3lState {
                 hal.fence_rw();
                 hal.write32(e.wrapping_add(8), (3u32 << 16) | (pkt_len as u32));
                 self.txq0_widx = widx.wrapping_add(1) & TXQ_RING_MASK;
-                enqueued = true;
                 self.stats.txdone_host_forwarded =
                     self.stats.txdone_host_forwarded.wrapping_add(1);
+                return Some(new_bid);
             }
-        }
-        if !enqueued {
             let _ = cfg.rx_bufid_pool.free_batch_fenced_checked(
                 hal,
                 &[new_bid],
                 &mut self.stats.invalid_bufid_drops,
             );
-            return None;
         }
-        Some(new_bid)
+        self.stats.txdone_fwd_drops = self.stats.txdone_fwd_drops.wrapping_add(1);
+        None
     }
 
-    #[inline(never)]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn process_txdone_entry<H: MmioOps + CacheOps + CycleCounter + HwMutexOps + DmaRingOps>(
         &mut self,
@@ -884,138 +859,121 @@ impl Ec3lState {
         };
         let old_bid_valid = (old_bid as u32) < crate::bufid::RX_BUFID_COUNT;
         let pkt_len = ((word1 >> 16) & 0x3FFF) as u16;
-        let mut bus_fault = false;
         let report_uncached = if old_bid_valid && cfg.rx_pkt_buf_base != 0 {
-            Some(
-                crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, old_bid as u32)
-                    .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM),
-            )
+            crate::eagle_buf_uncached(cfg.rx_pkt_buf_base, old_bid as u32)
+                .wrapping_add(crate::hart2_etxf::EAGLE_PKT_HEADROOM)
         } else {
             let raw = hal.read32(desc);
             // Invalid shadow BufID: fall back to `desc+0`. If even that pointer is
-            // absent/sentinel there is no valid buffer to rearm, so keep `None` (the
+            // absent/sentinel there is no valid buffer to rearm, so return `None` (the
             // caller breaks without advancing `txdone_idx`).
             if raw == 0 || raw == 0xFFFF_FFFF {
-                bus_fault = true;
-                None
-            } else if !crate::gate::gate_dma_range_ok(raw, 12 + EAGLE_TXDONE_REPORT_MAX, 4) {
+                self.stats.bus_faults = self.stats.bus_faults.wrapping_add(1);
+                return None;
+            }
+            if !crate::gate::gate_dma_range_ok(raw, 12 + EAGLE_TXDONE_REPORT_MAX, 4) {
                 self.stats.dma_addr_rejects = self.stats.dma_addr_rejects.wrapping_add(1);
                 self.stats.last_rejected_addr = raw;
                 return None;
-            } else {
-                Some(crate::to_uncached_addr(raw))
             }
+            crate::to_uncached_addr(raw)
         };
 
-        let result = if let Some(report_uncached) = report_uncached {
-            let hdr = hal.read32(report_uncached);
-            if hdr == 0xFFFF_FFFF {
-                // Cold-boot WFDMA0 prefetch: MT7996E may have prefetched Linux
-                // `page_pool` descriptors before SET_WAIT_DESC armed our TXDONE ring,
-                // then written TXFREE events to those prefetched addresses instead of
-                // our buffers. The NPU-local buffer header still holds the
-                // `0xFFFF_FFFF` sentinel stamped by `init_txdone_ring_descs` (unwritten
-                // local DDR4, not a transient bus fault; retrying can never resolve it).
-                // Skip token parsing/forwarding so bogus tokens are never freed and
-                // garbage is never forwarded to `txq[0]`, then return `Some(old_bid)`
-                // so `poll_txdone` rearms the descriptor with `old_bid`, advances
-                // `txdone_idx`, and kicks the ring, draining past the prefetched slots
-                // so subsequent TXFREE reports land in NPU buffers and flow normally.
-                bus_fault = true;
-                Some(old_bid)
-            } else {
-                let hdr_type = (hdr >> 27) & 0x1F;
-                let raw_len = hdr & 0xFFFF;
-                let tok_count = (hdr >> 16) & 0xFF;
+        let hdr = hal.read32(report_uncached);
+        if hdr == 0xFFFF_FFFF {
+            // Cold-boot WFDMA0 prefetch: MT7996E may have prefetched Linux
+            // `page_pool` descriptors before SET_WAIT_DESC armed our TXDONE ring,
+            // then written TXFREE events to those prefetched addresses instead of
+            // our buffers. The NPU-local buffer header still holds the
+            // `0xFFFF_FFFF` sentinel stamped by `init_txdone_ring_descs` (unwritten
+            // local DDR4, not a transient bus fault; retrying can never resolve it).
+            // Skip token parsing/forwarding so bogus tokens are never freed and
+            // garbage is never forwarded to `txq[0]`, then return `Some(old_bid)`
+            // so `poll_txdone` rearms the descriptor with `old_bid`, advances
+            // `txdone_idx`, and kicks the ring, draining past the prefetched slots
+            // so subsequent TXFREE reports land in NPU buffers and flow normally.
+            self.stats.bus_faults = self.stats.bus_faults.wrapping_add(1);
+            return Some(old_bid);
+        }
 
-                if hdr_type == TXDONE_HDR_TYPE_6 || hdr_type == TXDONE_HDR_TYPE_24 {
-                    // Strict `tok_count == 0` skip (100% aligned with
-                    // `ClankerNPU/npu_wifi_eagle_dp.c:1848`): 0 payload reads, 0 frees.
-                    if tok_count > 0 && raw_len >= 12 {
-                        // `EAGLE_TXDONE_REPORT_MAX` (1844) is the post-12B-header payload
-                        // cap (`ClankerNPU/npu_wifi_eagle_dp.c:550, 1838-1842`).
-                        let payload_len = raw_len.wrapping_sub(12).min(EAGLE_TXDONE_REPORT_MAX);
-                        let word_count = payload_len >> 2;
-                        let report_read_base = {
-                            #[cfg(feature = "dcache-txdone-0xfc2")]
-                            {
-                                if old_bid_valid
-                                    && cfg.rx_pkt_buf_base != 0
-                                    && (cfg.rx_pkt_buf_base & 0x3F) == 0
-                                    && report_uncached >= 0x4000_0000
-                                    && report_uncached < 0x8000_0000
-                                {
-                                    let report_cached = crate::to_dma_phys_addr(report_uncached);
-                                    let total_len = 12u32.wrapping_add(payload_len);
-                                    let mut off = 0u32;
-                                    while off < total_len {
-                                        hal.dcache_inv_line_0xfc2(report_cached.wrapping_add(off));
-                                        off = off.wrapping_add(64);
-                                    }
-                                    hal.fence_rw();
-                                    #[cfg(target_arch = "riscv32")]
-                                    {
-                                        report_cached
-                                    }
-                                    #[cfg(not(target_arch = "riscv32"))]
-                                    {
-                                        if hal.read32(report_cached) == hdr {
-                                            report_cached
-                                        } else {
-                                            report_uncached
-                                        }
-                                    }
-                                } else {
-                                    report_uncached
-                                }
-                            }
-                            #[cfg(not(feature = "dcache-txdone-0xfc2"))]
-                            {
+        let hdr_type = (hdr >> 27) & 0x1F;
+        let raw_len = hdr & 0xFFFF;
+        let tok_count = (hdr >> 16) & 0xFF;
+
+        if hdr_type == TXDONE_HDR_TYPE_6 || hdr_type == TXDONE_HDR_TYPE_24 {
+            // Strict `tok_count == 0` skip (100% aligned with
+            // `ClankerNPU/npu_wifi_eagle_dp.c:1848`): 0 payload reads, 0 frees.
+            if tok_count == 0 || raw_len < 12 {
+                return Some(old_bid);
+            }
+            // `EAGLE_TXDONE_REPORT_MAX` (1844) is the post-12B-header payload
+            // cap (`ClankerNPU/npu_wifi_eagle_dp.c:550, 1838-1842`).
+            let payload_len = raw_len.wrapping_sub(12).min(EAGLE_TXDONE_REPORT_MAX);
+            let word_count = payload_len >> 2;
+            let report_read_base = {
+                #[cfg(feature = "dcache-txdone-0xfc2")]
+                {
+                    if old_bid_valid
+                        && cfg.rx_pkt_buf_base != 0
+                        && (cfg.rx_pkt_buf_base & 0x3F) == 0
+                        && report_uncached >= 0x4000_0000
+                        && report_uncached < 0x8000_0000
+                    {
+                        let report_cached = crate::to_dma_phys_addr(report_uncached);
+                        let total_len = 12u32.wrapping_add(payload_len);
+                        let mut off = 0u32;
+                        while off < total_len {
+                            hal.dcache_inv_line_0xfc2(report_cached.wrapping_add(off));
+                            off = off.wrapping_add(64);
+                        }
+                        hal.fence_rw();
+                        #[cfg(target_arch = "riscv32")]
+                        {
+                            report_cached
+                        }
+                        #[cfg(not(target_arch = "riscv32"))]
+                        {
+                            if hal.read32(report_cached) == hdr {
+                                report_cached
+                            } else {
                                 report_uncached
                             }
-                        };
-                        let check_host_fwd = old_bid_valid;
-                        let meta = TxdoneReportMeta {
-                            idx,
-                            report_read_base,
-                            word_count,
-                            tok_count,
-                            old_bid,
-                            pkt_len,
-                            npu_limit,
-                        };
-                        self.process_txdone_report(
-                            hal,
-                            cfg,
-                            &meta,
-                            check_host_fwd,
-                            is_elastic,
-                            free_len,
-                            last_non_emlsr_wcid,
-                        )
-                    } else {
-                        Some(old_bid)
-                    }
-                } else if old_bid_valid {
-                    match self.forward_txdone_to_host(hal, cfg, idx, old_bid, pkt_len) {
-                        Some(new_bid) => Some(new_bid),
-                        None => {
-                            self.stats.txdone_fwd_drops =
-                                self.stats.txdone_fwd_drops.wrapping_add(1);
-                            Some(old_bid)
                         }
+                    } else {
+                        report_uncached
                     }
-                } else {
-                    Some(old_bid)
                 }
-            }
+                #[cfg(not(feature = "dcache-txdone-0xfc2"))]
+                {
+                    report_uncached
+                }
+            };
+            let meta = TxdoneReportMeta {
+                idx,
+                report_read_base,
+                word_count,
+                tok_count,
+                old_bid,
+                pkt_len,
+                npu_limit,
+            };
+            self.process_txdone_report(
+                hal,
+                cfg,
+                &meta,
+                old_bid_valid,
+                is_elastic,
+                free_len,
+                last_non_emlsr_wcid,
+            )
+        } else if old_bid_valid {
+            Some(
+                self.forward_txdone_to_host(hal, cfg, idx, old_bid, pkt_len)
+                    .unwrap_or(old_bid),
+            )
         } else {
-            None
-        };
-        if bus_fault {
-            self.stats.bus_faults = self.stats.bus_faults.wrapping_add(1);
+            Some(old_bid)
         }
-        result
     }
 
     /// S0 hot path: poll TXDONE ring, resolve report address from `txdone_ids_base` (`u16[512]`,
@@ -1032,15 +990,7 @@ impl Ec3lState {
     ) -> u32 {
         let elastic = TxTokenElasticPool::from_legacy(cfg.token_pool);
         let is_elastic = elastic.is_elastic(hal);
-        if cfg.txdone_desc_base == 0 || budget == 0 {
-            if is_elastic {
-                if self.emergency_len != 0 {
-                    self.drain_emergency_tokens(hal, elastic);
-                }
-                let _ = elastic.h3_refill_spsc_queues(hal);
-            }
-            return 0;
-        }
+        let eff_budget = if cfg.txdone_desc_base == 0 { 0 } else { budget };
 
         let npu_limit = if cfg.npu_token_limit == 0 || (cfg.npu_token_limit as u32) > TX_TOKEN_COUNT
         {
@@ -1059,7 +1009,7 @@ impl Ec3lState {
             cfg.txdone_ring_size
         };
 
-        while reports < budget {
+        while reports < eff_budget {
             if crate::wifi_is_stopping() {
                 break;
             }
@@ -1110,7 +1060,7 @@ impl Ec3lState {
             self.stats.txdone_reports = self.stats.txdone_reports.wrapping_add(1);
 
             if pending_kick >= EC3L_KICK_BATCH {
-                self.kick_txdone(hal, cfg);
+                self.kick_txdone(hal, cfg, ring_size);
                 pending_kick = 0;
             }
         }
@@ -1125,7 +1075,7 @@ impl Ec3lState {
             let _ = elastic.h3_refill_spsc_queues(hal);
         }
         if pending_kick > 0 {
-            self.kick_txdone(hal, cfg);
+            self.kick_txdone(hal, cfg, ring_size);
         }
 
         reports

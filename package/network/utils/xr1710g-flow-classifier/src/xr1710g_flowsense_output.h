@@ -17,12 +17,28 @@
 
 #define XR_FLOWSENSE_MAX_SOCKET_CLIENTS		8
 #define XR_FLOWSENSE_JSON_MAX			2048
+#define XR_FLOWSENSE_DEFAULT_PPE_SUMMARY	"/sys/kernel/debug/ppe/summary"
+
+/* CANON-096 (W2-T13): Cortex-A53 64B L1 cacheline alignment (userspace only). */
+#ifndef __bpf__
+#ifndef XR_CACHELINE_BYTES
+#define XR_CACHELINE_BYTES 64
+#endif
+#ifndef XR_CACHELINE_ALIGNED
+#define XR_CACHELINE_ALIGNED __attribute__((aligned(XR_CACHELINE_BYTES)))
+#endif
+#else
+#ifndef XR_CACHELINE_ALIGNED
+#define XR_CACHELINE_ALIGNED
+#endif
+#endif
 
 struct xr_flowsense_config {
 	const char *run_dir;
 	size_t max_log_bytes;
 	unsigned int max_log_files;
 	bool no_log;
+	const char *ppe_summary_path;
 };
 
 struct xr_flowsense_log {
@@ -45,9 +61,18 @@ struct xr_flowsense_output {
 	struct xr_flowsense_log log;
 	struct xr_flowsense_sock sock;
 	unsigned long long events;
+	unsigned long long anomaly_events;
 	unsigned long long log_drops;
 	unsigned long long socket_drops;
-};
+	char ppe_summary_path[256];
+} XR_CACHELINE_ALIGNED;
+
+#ifndef __bpf__
+_Static_assert(_Alignof(struct xr_flowsense_output) == XR_CACHELINE_BYTES,
+	       "struct xr_flowsense_output must be 64B cacheline-aligned");
+_Static_assert(sizeof(struct xr_flowsense_output) % XR_CACHELINE_BYTES == 0,
+	       "struct xr_flowsense_output size must be a multiple of 64B");
+#endif
 
 /*
  * Open the bounded rotating NDJSON log (unless cfg->no_log is set) and the
@@ -85,6 +110,25 @@ int xr_flowsense_publish(struct xr_flowsense_output *out,
  */
 int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
 			  size_t len);
+
+/*
+ * Control-plane-only (do NOT call on per-packet hot paths) reader for
+ * sram_util_permille from a read-only PPE summary path (defaulting to
+ * XR_FLOWSENSE_DEFAULT_PPE_SUMMARY).
+ *
+ * xr_flowsense_try_read_ppe_util_permille():
+ *   Refuses symlinks (O_NOFOLLOW), non-regular files (!S_ISREG), malformed or
+ *   trailing-garbage values, and truncated boundary lines.  Returns 0 on
+ *   success (clamped to 0..1000 in *out_permille) or negative -errno on error
+ *   so fail-safe callers can distinguish read errors from 0 permille.
+ *
+ * xr_flowsense_read_ppe_util_permille():
+ *   Fail-Open convenience wrapper returning 0 when unavailable or unparseable
+ *   (blackhole entries remain hard-capped at XR_IMMUNE_MAX_BLACKHOLE_ENTRIES).
+ */
+int xr_flowsense_try_read_ppe_util_permille(const char *path,
+					    unsigned int *out_permille);
+unsigned int xr_flowsense_read_ppe_util_permille(const char *path);
 
 /* Testing helper: close the listening socket and all connected clients. */
 void xr_flowsense_output_close_socket(struct xr_flowsense_output *out);

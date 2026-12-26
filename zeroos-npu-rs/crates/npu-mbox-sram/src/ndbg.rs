@@ -121,6 +121,14 @@ pub enum NdbgCounter {
     H1PpeTxEnq = 76,
     H1PpeTxKicks = 77,
     H1PpeFallbackTxq = 78,
+    // Wave 2 W2-T03 (CANON-074 + CANON-070): control-plane per-hart cycle counters & boot PLL clock (slots 79..85)
+    H0BusyCycles = 79,
+    H0TotalCycles = 80,
+    H6BusyCycles = 81,
+    H6TotalCycles = 82,
+    H7BusyCycles = 83,
+    H7TotalCycles = 84,
+    BootCpuClkMhz = 85,
 }
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -283,6 +291,19 @@ const _: () = {
     assert!(off::HART_MTVAL == 0x24);
     assert!(off::HART_RA == 0x28);
     assert!(off::HART_SP == 0x2C);
+    // Wave 2 W2-T03 (CANON-074 + CANON-070): compile-time bounds & H1..H5 orthogonality guards
+    assert!(size_of::<NdbgBlock>() <= NDBG_WINDOW_SIZE as usize);
+    assert!((NdbgCounter::H1PpeFallbackTxq as usize) == 78);
+    assert!((NdbgCounter::H0BusyCycles as usize) == 79);
+    assert!((NdbgCounter::H0TotalCycles as usize) == 80);
+    assert!((NdbgCounter::H6BusyCycles as usize) == 81);
+    assert!((NdbgCounter::H6TotalCycles as usize) == 82);
+    assert!((NdbgCounter::H7BusyCycles as usize) == 83);
+    assert!((NdbgCounter::H7TotalCycles as usize) == 84);
+    assert!((NdbgCounter::BootCpuClkMhz as usize) == 85);
+    assert!((NdbgCounter::BootCpuClkMhz as usize) < NDBG_MAX_COUNTERS);
+    assert!((NdbgCounter::H5TotalCycles as usize) < (NdbgCounter::H0BusyCycles as usize));
+    assert!(off::CNT_BASE + ((NdbgCounter::BootCpuClkMhz as u32) << 2) + 4 <= off::TRACE_BASE);
 };
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct NdbgHeader {
@@ -884,5 +905,56 @@ mod tests {
         assert_eq!(ndbg.inc_counter_locked(&hal, 3, 8, NdbgCounter::MboxErrs), Some(6));
         *hal.locked.borrow_mut() = true;
         assert_eq!(ndbg.inc_counter_locked(&hal, 3, 4, NdbgCounter::MboxErrs), None);
+    }
+
+    #[test]
+    fn ndbg_w2_t03_ctrl_hart_cycle_counters_and_boot_clk_slot_disjoint() {
+        let hal = MockNdbgHal::new();
+        let ndbg = NdbgWindow::new();
+        ndbg.init(&hal, b"W2-T03");
+
+        // Seed existing H1..H5 slots to ensure new slots 79..85 never alias or clobber them.
+        ndbg.set_counter(&hal, NdbgCounter::H1BusyCycles, 0x1111_0001);
+        ndbg.set_counter(&hal, NdbgCounter::H5TotalCycles, 0x5555_0002);
+        ndbg.set_counter(&hal, NdbgCounter::H1PpeFallbackTxq, 0x7878_0003);
+
+        // Write and accumulate all 7 newly allocated slots (79..85).
+        assert_eq!(ndbg.add_counter(&hal, NdbgCounter::H0BusyCycles, 1_200), 1_200);
+        assert_eq!(ndbg.add_counter(&hal, NdbgCounter::H0TotalCycles, 10_000), 10_000);
+        assert_eq!(ndbg.add_counter(&hal, NdbgCounter::H6BusyCycles, 2_400), 2_400);
+        assert_eq!(ndbg.add_counter(&hal, NdbgCounter::H6TotalCycles, 20_000), 20_000);
+        assert_eq!(ndbg.add_counter(&hal, NdbgCounter::H7BusyCycles, 3_600), 3_600);
+        assert_eq!(ndbg.add_counter(&hal, NdbgCounter::H7TotalCycles, 30_000), 30_000);
+        ndbg.set_counter(&hal, NdbgCounter::BootCpuClkMhz, 800);
+
+        // Verify exact readback and SRAM byte offsets (CNT_BASE = 0x280 + slot * 4).
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H0BusyCycles), 1_200);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H0TotalCycles), 10_000);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H6BusyCycles), 2_400);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H6TotalCycles), 20_000);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H7BusyCycles), 3_600);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H7TotalCycles), 30_000);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::BootCpuClkMhz), 800);
+        assert_eq!(hal.word_at_off(off::CNT_BASE + 79 * 4), 1_200);
+        assert_eq!(hal.word_at_off(off::CNT_BASE + 85 * 4), 800);
+
+        // Verify H1..H5 slots are completely untouched.
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H1BusyCycles), 0x1111_0001);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H5TotalCycles), 0x5555_0002);
+        assert_eq!(ndbg.read_counter(&hal, NdbgCounter::H1PpeFallbackTxq), 0x7878_0003);
+
+        // Verify Clear command zeroes all 96 counter slots including 79..85.
+        ndbg.clear_counters_and_traces(&hal);
+        for c in [
+            NdbgCounter::H0BusyCycles,
+            NdbgCounter::H0TotalCycles,
+            NdbgCounter::H6BusyCycles,
+            NdbgCounter::H6TotalCycles,
+            NdbgCounter::H7BusyCycles,
+            NdbgCounter::H7TotalCycles,
+            NdbgCounter::BootCpuClkMhz,
+        ] {
+            assert_eq!(ndbg.read_counter(&hal, c), 0);
+        }
     }
 }

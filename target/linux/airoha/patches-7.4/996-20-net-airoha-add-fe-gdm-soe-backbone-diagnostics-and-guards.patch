@@ -1,0 +1,358 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: add FE/GDM/SOE backbone diagnostics and guards
+Origin: local, xr1710g wave-2 w2-t05 (CANON-053/043/048/049)
+
+Add a read-only, zero-write-side-effect debugfs audit view
+(fe_backbone_audit, 0444 under eth->ppe->fe_debugfs_dir) reporting the
+live FE/PSE/PPE/GDM/SOE hardware configuration snapshot:
+- REG_IP_FRAG_FP (0x2010) fragment/reassembly force port and NBQ;
+- REG_FE_GDM4_TMBI_FRAG (0x2028) and REG_FE_GDM4_RMBI_FRAG (0x202c);
+- GDM1..GDM4 ingress flow-control enable status (GDM_INGRESS_FC_EN_MASK);
+- REG_WAN_MTU0 and per-PPE REG_PPE_MTU for GDM1/GDM2/GDM4;
+- PSE shared-pool headroom (fq_limit, all_rsv, underflow-safe free_pages),
+  cached CDM4 OQ reserve pages (q0..1 WDMA, q8..9 SOE) without triggering
+  indirect MMIO writes, and REG_PSE_PORT_DROP(FE_PSE_PORT_CDM4);
+- PPE/SOE split observability (num_ppe, ppe_ready, gdm4_ppe2, soe_present,
+  natt_ifc_ready, and monotonic atomic64 ppe_secpath_skips).
+
+Harden GDM4 TX/RX frag programming in airoha_mac_link_up() with
+compile-time BUILD_BUG_ON bounds checks and clamp guards, consolidate
+port->lock locking, and reset GDM4 frag fields to the conservative <=1G
+baseline on airoha_mac_link_down().
+
+Guard airoha_ppe_check_skb() under #ifdef CONFIG_XFRM so skbs carrying
+SKB_EXT_SEC_PATH never enter plaintext PPE FoE binding and increment
+eth->ppe_secpath_skips on the cold reject path (zero extra locks or
+allocations). Verify at compile time in airoha_soe.c that SOE CDM4 queues
+q8..9 remain disjoint from Wi-Fi 7 WDMA queues q0..1.
+
+Disjoint from drivers/net/ethernet/airoha/airoha_npu.c (reserved for
+W2-T07 996-21) and preserves 996-15/996-17/996-18 ABI and defaults.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -867,6 +867,7 @@
+ #define AIROHA_ERR_IRQ_RADAR_PDMA	1
+ #define AIROHA_ERR_IRQ_RADAR_MAX	2
+ #define AIROHA_ERR_IRQ_STORM_LIMIT	100
++#define AIROHA_PSE_CDM4_NUM_QUEUES	10
+ 
+ struct airoha_err_irq_radar {
+ 	struct airoha_eth *eth;
+@@ -910,6 +911,9 @@
+ 	bool natt_ifc_ready;
+ 	struct airoha_err_irq_radar err_radar[AIROHA_ERR_IRQ_RADAR_MAX];
+ 	struct dentry *err_radar_debugfs;
++	struct dentry *backbone_audit_debugfs;
++	u16 cdm4_oq_rsv[AIROHA_PSE_CDM4_NUM_QUEUES];
++	atomic64_t ppe_secpath_skips;
+ };
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -521,6 +521,8 @@
+ 	u32 tmp, all_rsv, fq_limit;
+ 
+ 	airoha_fe_set_pse_queue_rsv_pages(eth, port, queue, val);
++	if (port == FE_PSE_PORT_CDM4 && queue < ARRAY_SIZE(eth->cdm4_oq_rsv))
++		WRITE_ONCE(eth->cdm4_oq_rsv[queue], val);
+ 
+ 	/* modify all rsv (guard against u32 underflow on shadow drift) */
+ 	all_rsv = airoha_fe_get_pse_all_rsv(eth);
+@@ -7303,6 +7305,52 @@
+ {
+ }
+ 
++#define AIROHA_GDM4_FRAG_10G_TX		8U
++#define AIROHA_GDM4_FRAG_10G_RX		8U
++#define AIROHA_GDM4_FRAG_2500M_TX	2U
++#define AIROHA_GDM4_FRAG_2500M_RX	1U
++#define AIROHA_GDM4_FRAG_1G_TX		1U
++#define AIROHA_GDM4_FRAG_1G_RX		0U
++
++static void airoha_gdm4_set_frag_locked(struct airoha_gdm_dev *dev,
++					u32 frag_size_tx, u32 frag_size_rx)
++{
++	struct airoha_eth *eth = dev->eth;
++	u32 mask, val;
++
++	BUILD_BUG_ON(AIROHA_GDM4_FRAG_10G_TX >
++		     FIELD_MAX(GDM4_SGMII0_TX_FRAG_SIZE_MASK));
++	BUILD_BUG_ON(AIROHA_GDM4_FRAG_10G_TX >
++		     FIELD_MAX(GDM4_SGMII1_TX_FRAG_SIZE_MASK));
++	BUILD_BUG_ON(AIROHA_GDM4_FRAG_10G_RX >
++		     FIELD_MAX(GDM4_SGMII0_RX_FRAG_SIZE_MASK));
++	BUILD_BUG_ON(AIROHA_GDM4_FRAG_10G_RX >
++		     FIELD_MAX(GDM4_SGMII1_RX_FRAG_SIZE_MASK));
++
++	frag_size_tx = min_t(u32, frag_size_tx,
++			     FIELD_MAX(GDM4_SGMII0_TX_FRAG_SIZE_MASK));
++	frag_size_rx = min_t(u32, frag_size_rx,
++			     FIELD_MAX(GDM4_SGMII0_RX_FRAG_SIZE_MASK));
++
++	if (dev->nbq == 1) {
++		mask = GDM4_SGMII1_TX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII1_TX_FRAG_SIZE_MASK, frag_size_tx);
++	} else {
++		mask = GDM4_SGMII0_TX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII0_TX_FRAG_SIZE_MASK, frag_size_tx);
++	}
++	airoha_fe_rmw(eth, REG_FE_GDM4_TMBI_FRAG, mask, val);
++
++	if (dev->nbq == 1) {
++		mask = GDM4_SGMII1_RX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII1_RX_FRAG_SIZE_MASK, frag_size_rx);
++	} else {
++		mask = GDM4_SGMII0_RX_FRAG_SIZE_MASK;
++		val = FIELD_PREP(GDM4_SGMII0_RX_FRAG_SIZE_MASK, frag_size_rx);
++	}
++	airoha_fe_rmw(eth, REG_FE_GDM4_RMBI_FRAG, mask, val);
++}
++
+ static void airoha_mac_link_up(struct phylink_config *config, struct phy_device *phy,
+ 			       unsigned int mode, phy_interface_t interface,
+ 			       int speed, int duplex, bool tx_pause, bool rx_pause)
+@@ -7312,58 +7360,30 @@
+ 	struct airoha_gdm_port *port = dev->port;
+ 	struct airoha_eth *eth = dev->eth;
+ 	u32 frag_size_tx, frag_size_rx;
+-	u32 mask, val;
+-
+-	spin_lock_bh(&port->lock);
+-	airoha_fe_rmw(eth, REG_GDM_INGRESS_CFG(port->id),
+-		      GDM_INGRESS_FC_EN_MASK,
+-		      (tx_pause || rx_pause) ? GDM_INGRESS_FC_EN_MASK : 0);
+-	spin_unlock_bh(&port->lock);
+-
+-	/* TX/RX frag is configured only for GDM4 */
+-	if (port->id != AIROHA_GDM4_IDX)
+-		return;
+ 
+ 	switch (speed) {
+ 	case SPEED_10000:
+ 	case SPEED_5000:
+-		frag_size_tx = 8;
+-		frag_size_rx = 8;
++		frag_size_tx = AIROHA_GDM4_FRAG_10G_TX;
++		frag_size_rx = AIROHA_GDM4_FRAG_10G_RX;
+ 		break;
+ 	case SPEED_2500:
+-		frag_size_tx = 2;
+-		frag_size_rx = 1;
++		frag_size_tx = AIROHA_GDM4_FRAG_2500M_TX;
++		frag_size_rx = AIROHA_GDM4_FRAG_2500M_RX;
+ 		break;
+ 	default:
+-		frag_size_tx = 1;
+-		frag_size_rx = 0;
++		frag_size_tx = AIROHA_GDM4_FRAG_1G_TX;
++		frag_size_rx = AIROHA_GDM4_FRAG_1G_RX;
++		break;
+ 	}
+ 
+ 	spin_lock_bh(&port->lock);
+-
+-	/* Configure TX/RX frag based on speed */
+-	if (dev->nbq == 1) {
+-		mask = GDM4_SGMII1_TX_FRAG_SIZE_MASK;
+-		val = FIELD_PREP(GDM4_SGMII1_TX_FRAG_SIZE_MASK,
+-				 frag_size_tx);
+-	}  else {
+-		mask = GDM4_SGMII0_TX_FRAG_SIZE_MASK;
+-		val = FIELD_PREP(GDM4_SGMII0_TX_FRAG_SIZE_MASK,
+-				 frag_size_tx);
+-	}
+-	airoha_fe_rmw(eth, REG_FE_GDM4_TMBI_FRAG, mask, val);
+-
+-	if (dev->nbq == 1) {
+-		mask = GDM4_SGMII1_RX_FRAG_SIZE_MASK;
+-		val = FIELD_PREP(GDM4_SGMII1_RX_FRAG_SIZE_MASK,
+-				 frag_size_rx);
+-	} else {
+-		mask = GDM4_SGMII0_RX_FRAG_SIZE_MASK;
+-		val = FIELD_PREP(GDM4_SGMII0_RX_FRAG_SIZE_MASK,
+-				 frag_size_rx);
+-	}
+-	airoha_fe_rmw(eth, REG_FE_GDM4_RMBI_FRAG, mask, val);
+-
++	airoha_fe_rmw(eth, REG_GDM_INGRESS_CFG(port->id),
++		      GDM_INGRESS_FC_EN_MASK,
++		      (tx_pause || rx_pause) ? GDM_INGRESS_FC_EN_MASK : 0);
++	/* TX/RX frag is configured only for GDM4 */
++	if (port->id == AIROHA_GDM4_IDX)
++		airoha_gdm4_set_frag_locked(dev, frag_size_tx, frag_size_rx);
+ 	spin_unlock_bh(&port->lock);
+ }
+ 
+@@ -7377,6 +7397,9 @@
+ 	spin_lock_bh(&port->lock);
+ 	airoha_fe_clear(dev->eth, REG_GDM_INGRESS_CFG(port->id),
+ 			GDM_INGRESS_FC_EN_MASK);
++	if (port->id == AIROHA_GDM4_IDX)
++		airoha_gdm4_set_frag_locked(dev, AIROHA_GDM4_FRAG_1G_TX,
++					    AIROHA_GDM4_FRAG_1G_RX);
+ 	spin_unlock_bh(&port->lock);
+ }
+ 
+@@ -7932,6 +7955,111 @@
+ 	}
+ }
+ 
++static int airoha_fe_backbone_audit_show(struct seq_file *s, void *data)
++{
++	struct airoha_eth *eth = s->private;
++	u32 ip_frag_fp, tmbi_frag, rmbi_frag, wan_mtu;
++	u32 fq_limit, all_rsv, free_pages, cdm4_drops;
++	u32 fc1, fc2, fc3, fc4;
++	int i;
++
++	if (!eth || !eth->fe_regs || !eth->soc)
++		return -ENODEV;
++
++	ip_frag_fp = airoha_fe_rr(eth, REG_IP_FRAG_FP);
++	seq_printf(s,
++		   "ip_frag_fp raw=0x%08x frag_port=%u frag_nbq=%u reasm_port=%u reasm_nbq=%u\n",
++		   ip_frag_fp,
++		   (u32)FIELD_GET(IP_FRAGMENT_PORT_MASK, ip_frag_fp),
++		   (u32)FIELD_GET(IP_FRAGMENT_NBQ_MASK, ip_frag_fp),
++		   (u32)FIELD_GET(IP_ASSEMBLE_PORT_MASK, ip_frag_fp),
++		   (u32)FIELD_GET(IP_ASSEMBLE_NBQ_MASK, ip_frag_fp));
++
++	tmbi_frag = airoha_fe_rr(eth, REG_FE_GDM4_TMBI_FRAG);
++	rmbi_frag = airoha_fe_rr(eth, REG_FE_GDM4_RMBI_FRAG);
++	seq_printf(s,
++		   "gdm4_frag tmbi_raw=0x%08x rmbi_raw=0x%08x sgmii0_tx=%u sgmii0_rx=%u sgmii1_tx=%u sgmii1_rx=%u\n",
++		   tmbi_frag, rmbi_frag,
++		   (u32)FIELD_GET(GDM4_SGMII0_TX_FRAG_SIZE_MASK, tmbi_frag),
++		   (u32)FIELD_GET(GDM4_SGMII0_RX_FRAG_SIZE_MASK, rmbi_frag),
++		   (u32)FIELD_GET(GDM4_SGMII1_TX_FRAG_SIZE_MASK, tmbi_frag),
++		   (u32)FIELD_GET(GDM4_SGMII1_RX_FRAG_SIZE_MASK, rmbi_frag));
++
++	fc1 = !!(airoha_fe_rr(eth, REG_GDM_INGRESS_CFG(AIROHA_GDM1_IDX)) &
++		 GDM_INGRESS_FC_EN_MASK);
++	fc2 = !!(airoha_fe_rr(eth, REG_GDM_INGRESS_CFG(AIROHA_GDM2_IDX)) &
++		 GDM_INGRESS_FC_EN_MASK);
++	fc3 = !!(airoha_fe_rr(eth, REG_GDM_INGRESS_CFG(AIROHA_GDM3_IDX)) &
++		 GDM_INGRESS_FC_EN_MASK);
++	fc4 = !!(airoha_fe_rr(eth, REG_GDM_INGRESS_CFG(AIROHA_GDM4_IDX)) &
++		 GDM_INGRESS_FC_EN_MASK);
++	seq_printf(s, "gdm_fc_en gdm1=%u gdm2=%u gdm3=%u gdm4=%u\n",
++		   fc1, fc2, fc3, fc4);
++
++	wan_mtu = airoha_fe_rr(eth, REG_WAN_MTU0);
++	seq_printf(s, "mtu_boundary wan_mtu0=%u wan_mtu1=%u",
++		   (u32)FIELD_GET(WAN_MTU0_MASK, wan_mtu),
++		   (u32)FIELD_GET(WAN_MTU1_MASK, wan_mtu));
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		u32 ppe_gdm1 = airoha_fe_get(eth,
++					     REG_PPE_MTU(i, AIROHA_GDM1_IDX),
++					     FP_EGRESS_MTU_MASK(AIROHA_GDM1_IDX));
++		u32 ppe_gdm2 = airoha_fe_get(eth,
++					     REG_PPE_MTU(i, AIROHA_GDM2_IDX),
++					     FP_EGRESS_MTU_MASK(AIROHA_GDM2_IDX));
++		u32 ppe_gdm4 = airoha_fe_get(eth, REG_PPE_MTU(i, 7),
++					     FP_EGRESS_MTU_MASK(7));
++
++		seq_printf(s, " ppe%d_gdm1=%u ppe%d_gdm2=%u ppe%d_gdm4=%u",
++			   i, ppe_gdm1, i, ppe_gdm2, i, ppe_gdm4);
++	}
++	seq_putc(s, '\n');
++
++	fq_limit = airoha_fe_get(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK);
++	all_rsv = airoha_fe_get(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK);
++	free_pages = fq_limit > all_rsv ? fq_limit - all_rsv : 0;
++	cdm4_drops = airoha_fe_rr(eth, REG_PSE_PORT_DROP(FE_PSE_PORT_CDM4));
++	seq_printf(s,
++		   "pse_cdm4 fq_limit=%u all_rsv=%u free_pages=%u cdm4_rsv_param=%u cdm4_q0_rsv=%u cdm4_q1_rsv=%u cdm4_q8_rsv=%u cdm4_q9_rsv=%u cdm4_drops=%u\n",
++		   fq_limit, all_rsv, free_pages, pse_cdm4_rsv_pages,
++		   READ_ONCE(eth->cdm4_oq_rsv[0]),
++		   READ_ONCE(eth->cdm4_oq_rsv[1]),
++		   READ_ONCE(eth->cdm4_oq_rsv[8]),
++		   READ_ONCE(eth->cdm4_oq_rsv[9]),
++		   cdm4_drops);
++
++	seq_printf(s,
++		   "ppe_soe_split num_ppe=%d ppe_ready=%u gdm4_ppe2=%u soe_present=%u natt_ifc_ready=%u ppe_secpath_skips=%lld\n",
++		   eth->soc->num_ppe,
++		   eth->ppe ? 1U : 0U,
++		   gdm4_ppe2 ? 1U : 0U,
++		   eth->soe_present ? 1U : 0U,
++		   eth->natt_ifc_ready ? 1U : 0U,
++		   (long long)atomic64_read(&eth->ppe_secpath_skips));
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_fe_backbone_audit);
++
++static void airoha_fe_backbone_audit_init(struct airoha_eth *eth)
++{
++	struct dentry *parent;
++
++	parent = (eth->ppe && !IS_ERR_OR_NULL(eth->ppe->fe_debugfs_dir)) ?
++		 eth->ppe->fe_debugfs_dir : NULL;
++	eth->backbone_audit_debugfs =
++		debugfs_create_file("fe_backbone_audit", 0444, parent, eth,
++				    &airoha_fe_backbone_audit_fops);
++	if (IS_ERR(eth->backbone_audit_debugfs))
++		eth->backbone_audit_debugfs = NULL;
++}
++
++static void airoha_fe_backbone_audit_fini(struct airoha_eth *eth)
++{
++	debugfs_remove(eth->backbone_audit_debugfs);
++	eth->backbone_audit_debugfs = NULL;
++}
++
+ static int airoha_probe(struct platform_device *pdev)
+ {
+ 	struct reset_control_bulk_data *xsi_rsts;
+@@ -8041,6 +8169,7 @@
+ 
+ 	airoha_update_tx_hash_key(eth);
+ 	airoha_err_irq_radar_init(pdev, eth);
++	airoha_fe_backbone_audit_init(eth);
+ 
+ 	return 0;
+ 
+@@ -8063,6 +8192,7 @@
+ 	struct airoha_eth *eth = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	airoha_fe_backbone_audit_fini(eth);
+ 	airoha_err_irq_radar_fini(eth);
+ 	airoha_teardown(eth);
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++)
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4005,6 +4005,13 @@
+ 	if (unlikely(!rcu_access_pointer(ppe->eth->npu)))
+ 		return;
+ 
++#ifdef CONFIG_XFRM
++	if (unlikely(skb && skb_ext_exist(skb, SKB_EXT_SEC_PATH))) {
++		atomic64_inc(&ppe->eth->ppe_secpath_skips);
++		return;
++	}
++#endif
++
+ 	num_entries = airoha_ppe_get_total_num_entries(ppe);
+ 	if (hash == AIROHA_RXD4_FOE_ENTRY || hash >= num_entries)
+ 		return;
+--- a/drivers/net/ethernet/airoha/airoha_soe.c
++++ b/drivers/net/ethernet/airoha/airoha_soe.c
+@@ -2351,6 +2351,12 @@
+ 	u32 msg0, msg1;
+ 	int err;
+ 
++	BUILD_BUG_ON(AIROHA_SOE_QDMA_QUEUE_ENCRYPT < 4 ||
++		     AIROHA_SOE_QDMA_QUEUE_ENCRYPT >= AIROHA_PSE_CDM4_NUM_QUEUES);
++	BUILD_BUG_ON(AIROHA_SOE_QDMA_QUEUE_DECRYPT < 4 ||
++		     AIROHA_SOE_QDMA_QUEUE_DECRYPT >= AIROHA_PSE_CDM4_NUM_QUEUES);
++	BUILD_BUG_ON(AIROHA_SOE_QDMA_QUEUE_ENCRYPT == AIROHA_SOE_QDMA_QUEUE_DECRYPT);
++
+ 	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_SOE_SA_MASK, sa->index & 0x3f);
+ 	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, 7) |

@@ -25,6 +25,7 @@ TAIL_LINES="${PSTORE_REPORT_TAIL_LINES:-8}"
 FINGERPRINT_FILE="${PSTORE_REPORT_FINGERPRINT:-/run/xr-boot-fingerprint.json}"
 EXPECTED_RANGE="${PSTORE_REPORT_EXPECTED_RANGE:-86ff0000-86ffffff}"
 SHA256_CMD="${PSTORE_REPORT_SHA256SUM:-sha256sum}"
+NPU_WDT_MAX_EVENTS="${PSTORE_REPORT_NPU_WDT_MAX:-16}"
 
 # Print the DT `reg` window (2 address cells + 2 size cells, big-endian) as
 # normalized "start-end" hex, e.g. 86ff0000-86ffffff.
@@ -243,6 +244,8 @@ write_fingerprint() {
 	local record_count="$6"
 	local records_json="$7"
 	local crash_sha256="$8"
+	local npu_wdt_count="${9:-0}"
+	local npu_wdt_events_json="${10:-}"
 	local wdt_json tmp_file
 
 	fingerprint_path_is_safe "$FINGERPRINT_FILE" || return 0
@@ -273,7 +276,9 @@ write_fingerprint() {
 		printf '  "wdt_bootstatus": %s,\n' "$wdt_json"
 		printf '  "record_count": %s,\n' "$record_count"
 		printf '  "records": [%s],\n' "$records_json"
-		printf '  "crash_sha256": "%s"\n' "$(json_escape "$crash_sha256")"
+		printf '  "crash_sha256": "%s",\n' "$(json_escape "$crash_sha256")"
+		printf '  "npu_wdt_count": %s,\n' "$npu_wdt_count"
+		printf '  "npu_wdt_events": [%s]\n' "$npu_wdt_events_json"
 		printf '}\n'
 	} > "$tmp_file" 2>/dev/null || {
 		rm -f "$tmp_file" 2>/dev/null
@@ -284,12 +289,41 @@ write_fingerprint() {
 	return 0
 }
 
+extract_npu_wdt_lines() {
+	local file="$1"
+	local max_lines="$2"
+
+	[ "$max_lines" -gt 0 ] 2>/dev/null || return 0
+	[ -L "$file" ] && return 0
+	[ -f "$file" ] && [ -r "$file" ] || return 0
+
+	awk -v max="$max_lines" '
+		/NPU_BLACKBOX_(WDT|CORES_0_3|CORES_4_7):/ || /NPU core [0-9]+ WDT triggered \(PC=.*SP=.*LR=.*\)/ {
+			line = $0
+			gsub(/\r/, "", line)
+			if (length(line) > 240) line = substr(line, 1, 240)
+			print line
+			n++
+			if (n >= max) exit
+		}
+	' "$file" 2>/dev/null
+}
+
 boot() {
 	local ramoops_status iomem_range boundary_ok="false" pstore_mounted="false"
 	local wdt_status="" waited=0 found=0 f name size line
 	local has_sha256=0 manifest="" records_json="" crash_sha256="clean" fhash sep=""
+	local npu_wdt_count=0 npu_wdt_events_json="" npu_wdt_sep="" npu_wdt_cap npu_wdt_rem ev ev_lines
 	local prev_lc_all="${LC_ALL-}" prev_lc_all_set=0
 	local probe tag status dt_range param_range auth_range=""
+
+	npu_wdt_cap="$NPU_WDT_MAX_EVENTS"
+	case "$npu_wdt_cap" in
+	''|*[!0-9]*) npu_wdt_cap=16 ;;
+	0[0-9]*) npu_wdt_cap=16 ;;
+	esac
+	[ "${#npu_wdt_cap}" -gt 3 ] && npu_wdt_cap=64
+	[ "$npu_wdt_cap" -gt 64 ] && npu_wdt_cap=64
 
 	if [ "${LC_ALL+x}" = "x" ]; then
 		prev_lc_all_set=1
@@ -351,7 +385,7 @@ boot() {
 	if [ ! -d "$PSTORE_DIR" ] || ! pstore_is_mounted; then
 		logger -t pstore "warning: $PSTORE_DIR not mounted as pstore filesystem"
 		write_fingerprint "$ramoops_status" "$iomem_range" "$boundary_ok" "false" \
-			"$wdt_status" 0 "" "clean"
+			"$wdt_status" 0 "" "clean" 0 ""
 		return 0
 	fi
 	pstore_mounted="true"
@@ -401,6 +435,28 @@ boot() {
 			while IFS= read -r line || [ -n "$line" ]; do
 				[ -n "$line" ] && logger -t pstore "$name: $line"
 			done
+
+		# CANON-080: scan uncompressed ramoops records for NPU WDT blackbox lines.
+		case "$name" in
+		console-ramoops-*|dmesg-ramoops-*|pmsg-ramoops-*)
+			npu_wdt_rem=$((npu_wdt_cap - npu_wdt_count))
+			if [ "$npu_wdt_rem" -gt 0 ]; then
+				ev_lines=$(extract_npu_wdt_lines "$f" "$npu_wdt_rem")
+				if [ -n "$ev_lines" ]; then
+					while IFS= read -r ev; do
+						[ -n "$ev" ] || continue
+						[ "$npu_wdt_count" -lt "$npu_wdt_cap" ] || break
+						logger -t pstore "npu_wdt_blackbox: $name: $ev"
+						npu_wdt_events_json="${npu_wdt_events_json}${npu_wdt_sep}{\"source\":\"$(json_escape "$name")\",\"line\":\"$(json_escape "$ev")\"}"
+						npu_wdt_sep=","
+						npu_wdt_count=$((npu_wdt_count + 1))
+					done <<EOF_NPU_WDT
+$ev_lines
+EOF_NPU_WDT
+				fi
+			fi
+			;;
+		esac
 	done
 
 	if [ "$found" -eq 0 ]; then
@@ -417,7 +473,8 @@ boot() {
 	fi
 
 	write_fingerprint "$ramoops_status" "$iomem_range" "$boundary_ok" "$pstore_mounted" \
-		"$wdt_status" "$found" "$records_json" "$crash_sha256"
+		"$wdt_status" "$found" "$records_json" "$crash_sha256" \
+		"$npu_wdt_count" "$npu_wdt_events_json"
 
 	if [ "$prev_lc_all_set" -eq 1 ]; then
 		LC_ALL="$prev_lc_all"

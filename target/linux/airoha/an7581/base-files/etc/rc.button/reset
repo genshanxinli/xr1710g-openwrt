@@ -1,0 +1,129 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# W2-T15 / CANON-119: Gemtek XR1710G gpio0 Reset Button (KEY_RESTART) Anti-Mistouch Multi-Gesture
+# Board-level override for upstream /etc/rc.button/reset (sourced by procd /etc/hotplug.d/button/00-button).
+# Replaces unsafe upstream <1s blind reboot and 5s accidental factoryreset with 4-stage gestures:
+#   - <1s:    anti-mistouch ignore + non-destructive LED ping (0 reboot, 0 factoryreset, 0 B Flash)
+#   - 1..2s:  screenless status ping (0 reboot, 0 factoryreset, 0 B Flash)
+#   - 3..9s:  graceful reboot (blue blink + sync + reboot, 0 factoryreset)
+#   - >=10s:  confirmed factory reset (red fast blink + factoryreset -y && reboot, requires /overlay)
+# Strictly read-only on mtd0/1/3; never calls sysupgrade -F.
+
+_xr_reset_notify_led() {
+	local led_bin="$1" diag_sh="$2" state="$3" diag_fallback="${4:-}"
+	if [ -n "$led_bin" ] && [ ! -L "$led_bin" ] && [ -x "$led_bin" ]; then
+		if "$led_bin" set "$state" >/dev/null 2>&1; then
+			return 0
+		fi
+	fi
+	if [ -n "$diag_fallback" ] && [ -n "$diag_sh" ] && [ ! -L "$diag_sh" ] && [ -r "$diag_sh" ]; then
+		(
+			# shellcheck disable=SC1090
+			. "$diag_sh"
+			set_state "$diag_fallback"
+		) >/dev/null 2>&1 || true
+	fi
+	return 0
+}
+
+_xr_reset_log() {
+	local logger_bin="$1" prio="$2" msg="$3"
+	if command -v "$logger_bin" >/dev/null 2>&1; then
+		"$logger_bin" -t xr1710g-reset -p "$prio" "$msg" 2>/dev/null || true
+	fi
+}
+
+_xr_reset_main() {
+	local mounts_file="/proc/mounts"
+	local led_bin="/usr/sbin/xr1710g-led-status"
+	local diag_sh="/etc/diag.sh"
+	local logger_bin="logger"
+	local sync_bin="sync"
+	local reboot_bin="reboot"
+	local factoryreset_bin="factoryreset"
+	local overlay="" seen_raw="" seen_norm=""
+
+	if [ "${XR_RESET_TEST_MODE:-0}" = "1" ]; then
+		mounts_file="${XR_RESET_MOUNTS_FILE:-$mounts_file}"
+		led_bin="${XR_RESET_LED_BIN:-$led_bin}"
+		diag_sh="${XR_RESET_DIAG_SH:-$diag_sh}"
+		logger_bin="${XR_RESET_LOGGER_BIN:-$logger_bin}"
+		sync_bin="${XR_RESET_SYNC_BIN:-$sync_bin}"
+		reboot_bin="${XR_RESET_REBOOT_BIN:-$reboot_bin}"
+		factoryreset_bin="${XR_RESET_FACTORYRESET_BIN:-$factoryreset_bin}"
+	fi
+
+	if [ -L "$mounts_file" ]; then
+		local resolved_m=""
+		if [ "$mounts_file" = "/proc/mounts" ] && command -v readlink >/dev/null 2>&1; then
+			resolved_m="$(readlink -f "$mounts_file" 2>/dev/null || true)"
+		fi
+		case "$resolved_m" in
+		/proc/*/mounts) ;;
+		*)
+			_xr_reset_log "$logger_bin" "user.err" "refusing symlink mounts file: $mounts_file"
+			return 0
+			;;
+		esac
+	fi
+
+	if [ -r "$mounts_file" ]; then
+		overlay="$(grep ' /overlay ' "$mounts_file" 2>/dev/null || true)"
+	fi
+
+	case "${ACTION:-}" in
+	pressed)
+		[ -z "$overlay" ] && return 0
+		return 10
+		;;
+	timeout)
+		_xr_reset_notify_led "$led_bin" "$diag_sh" "fault" "failsafe"
+		_xr_reset_log "$logger_bin" "user.warning" "timeout (10s): factory reset threshold reached (red fast blink)"
+		;;
+	released)
+		seen_raw="${SEEN:-}"
+		case "$seen_raw" in
+		''|*[!0-9]*)
+			_xr_reset_log "$logger_bin" "user.warning" "invalid SEEN value '${seen_raw}'; ignoring reset release"
+			return 0
+			;;
+		esac
+		# Strip leading zeros to avoid octal parsing while preserving "0",
+		# and clamp >=3-digit values to avoid 32-bit shell integer overflow.
+		seen_norm="${seen_raw#"${seen_raw%%[!0]*}"}"
+		[ -n "$seen_norm" ] || seen_norm="0"
+		if [ "${#seen_norm}" -ge 3 ]; then
+			seen_norm="999"
+		fi
+
+		if [ "$seen_norm" -lt 1 ]; then
+			_xr_reset_log "$logger_bin" "user.info" "anti-mistouch: brief reset press (<1s) ignored"
+			_xr_reset_notify_led "$led_bin" "$diag_sh" "ping"
+		elif [ "$seen_norm" -lt 3 ]; then
+			_xr_reset_log "$logger_bin" "user.info" "short hold (1-2s): visual status ping"
+			_xr_reset_notify_led "$led_bin" "$diag_sh" "ping"
+		elif [ "$seen_norm" -lt 10 ]; then
+			_xr_reset_notify_led "$led_bin" "$diag_sh" "upgrade"
+			_xr_reset_log "$logger_bin" "user.notice" "medium hold (3-9s): graceful reboot"
+			"$sync_bin"
+			"$reboot_bin"
+		else
+			if [ -n "$overlay" ]; then
+				_xr_reset_notify_led "$led_bin" "$diag_sh" "fault" "failsafe"
+				_xr_reset_log "$logger_bin" "user.crit" "long hold (>=10s): confirmed factory reset"
+				"$factoryreset_bin" -y && "$reboot_bin"
+			else
+				_xr_reset_log "$logger_bin" "user.warning" "long hold (>=10s): no /overlay mounted; refusing factory reset"
+			fi
+		fi
+		;;
+	esac
+
+	return 0
+}
+
+_xr_reset_rc=0
+_xr_reset_main || _xr_reset_rc=$?
+unset -f _xr_reset_main _xr_reset_notify_led _xr_reset_log
+return "$_xr_reset_rc"

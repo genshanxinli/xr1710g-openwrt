@@ -2327,22 +2327,29 @@ def print_size_table(r1: ModeReport, r0: ModeReport) -> None:
         zone = "hot" if hf.in_text_hot else "cg"
         print(f"{short:<56} {zone:<5} {hf.size_bytes:>9} {hf.insns:>7} {hf.stack_frame_bytes:>10} {hf.sp_mem_ops:>8}")
 
-    print("\n=== Wave 9 Per-Hart Private 8 KiB L1 I-Cache Trend (nputx1) ===")
-    print(f"{'Hart':<10} {'Funcs':>7} {'warm (B)':>10} {'per_batch(B)':>13} {'full_reach(B)':>14} {'Span (B)':>10} {'Budget (B)':>12}")
-    print("-" * 82)
-    for hk, st in r1.wave9_per_hart.items():
-        pb = st.get("per_batch_bytes", st["bytes"])
-        pb_str = f"{pb:,}" if pb != st["bytes"] else "-"
-        fr = st.get("full_reachable_bytes", st["bytes"])
-        fr_str = f"{fr:,}"
+    def _print_wave9_per_hart_table(mode_label: str, report: ModeReport) -> None:
+        print(f"\n=== Wave 9 Per-Hart Private 8 KiB L1 I-Cache Trend ({mode_label}) ===")
+        print(f"{'Hart':<10} {'Funcs':>7} {'warm (B)':>10} {'per_batch(B)':>13} {'full_reach(B)':>14} {'Span (B)':>10} {'Budget (B)':>12}")
+        print("-" * 82)
+        for hk, st in report.wave9_per_hart.items():
+            pb = st.get("per_batch_bytes", st["bytes"])
+            pb_str = f"{pb:,}" if pb != st["bytes"] else "-"
+            fr = st.get("full_reachable_bytes", st["bytes"])
+            fr_str = f"{fr:,}"
+            print(
+                f"{hk:<10} {st['funcs']:>7} {st['bytes']:>10,} {pb_str:>13} {fr_str:>14} {st['span']:>10,} {st['budget']:>12,}"
+            )
         print(
-            f"{hk:<10} {st['funcs']:>7} {st['bytes']:>10,} {pb_str:>13} {fr_str:>14} {st['span']:>10,} {st['budget']:>12,}"
+            f"{'UNION':<10} {report.wave9_union_funcs:>7} {report.wave9_union_bytes:>10,} "
+            f"{'-':>13} {'-':>14} {'(trend)':>10} {'informational':>12}"
         )
-    print(f"{'UNION':<10} {r1.wave9_union_funcs:>7} {r1.wave9_union_bytes:>10,} {'-':>13} {'-':>14} {'(trend)':>10} {'informational':>12}")
-    print(
-        "  Note: H3_hot full_reach includes cold 3-pool-full/EMLSR paths (informational only); "
-        "steady-state gates enforce warm <= 4,096 B and Span <= 8,192 B."
-    )
+        print(
+            "  Note: H3_hot full_reach includes cold 3-pool-full/EMLSR paths (informational only); "
+            "steady-state gates enforce warm <= 4,096 B and Span <= 8,192 B."
+        )
+
+    _print_wave9_per_hart_table("nputx1", r1)
+    _print_wave9_per_hart_table("nputx0", r0)
 
     print("\n=== SHA256 Manifest ===")
     print(f"  nputx1 en7581_MT7996_npu_rv32.bin : {r1.rv32_sha256}")
@@ -2501,7 +2508,11 @@ def main() -> int:
     parser.add_argument(
         "--strict-wave5-cg",
         action="store_true",
-        help="Fail if any transitive hot call-graph callee frame > 128 B or transitive hot size > 6,144 B",
+        help=(
+            "[DEPRECATED] Legacy cross-hart union metric superseded by --strict-wave9-m4 "
+            "per-hart 8 KiB L1 I-Cache gates. Fail if any transitive hot call-graph callee "
+            "frame > 128 B or transitive hot size > 6,144 B"
+        ),
     )
     parser.add_argument(
         "--strict-wave9-m4",
@@ -2539,6 +2550,11 @@ def main() -> int:
         help="Override OpenWrt firmware package directory for --verify-openwrt-sync",
     )
     args = parser.parse_args()
+    if args.strict_wave5_cg:
+        print(
+            "[DEPRECATED] --strict-wave5-cg is a legacy cross-hart union metric "
+            "superseded by --strict-wave9-m4 per-hart 8 KiB L1 I-Cache gates."
+        )
     effective_strict_w3 = args.strict_wave3_hot or args.strict_wave5_cg or args.strict_wave9_m4
 
     failures: list[str] = []

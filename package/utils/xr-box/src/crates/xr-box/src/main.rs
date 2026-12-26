@@ -77,7 +77,7 @@ fn dispatch(applet: &str, args: &[String]) -> Result<(), String> {
                    fan        (airoha_fan / airoha-fan-monitor)\n\
                    hotplug    (etc/hotplug.d unified 10-script handler)\n\
                    plugin     (xr-plugin <status|check>)\n\
-                   profile    (xr-profile <status|plan|watch-events>)"
+                   profile    (xr-profile <status|plan|ultra-idle-eval|audit|switch|watch-events>)"
             );
             Ok(())
         }

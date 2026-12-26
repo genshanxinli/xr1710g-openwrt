@@ -147,6 +147,23 @@ pub fn clear_mie_bits(bits: u32) {
     let _ = bits;
 }
 
+/// Enter RISC-V `wfi` low-power wait while keeping `mstatus.MIE == 0` and
+/// temporarily enabling `mie.MEIE == 1` (`CANON-075` / `S305-F05`).
+///
+/// Per the RISC-V privileged ISA, `wfi` wakes on any pending interrupt enabled
+/// in `mie` even with `mstatus.MIE == 0`, resuming linearly at the next
+/// instruction without trapping into `mtvec` (`npu_trap_vector` / `op_trap_vector`).
+/// Clears `mie.MEIE` immediately on wakeup so no asynchronous interrupt tail remains.
+#[inline(always)]
+pub fn cpu_wfi_meie_masked() {
+    write_mie(MIE_MEIE_BIT);
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        core::arch::asm!("wfi", options(nostack, preserves_flags));
+    }
+    clear_mie_bits(MIE_MEIE_BIT);
+}
+
 /// Pure host-testable trap routing decision for `npu_trap_dispatch`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct NpuTrapDecision {
@@ -400,5 +417,13 @@ mod tests {
         let sync_32 = decide_npu_trap(5, 0x8400_0400, 0x0013);
         assert_eq!(sync_32.resume_pc, 0x8400_0404);
         assert!(sync_32.record_sync_trap);
+    }
+
+    #[test]
+    fn cpu_wfi_meie_masked_host_safe_and_bit_constants() {
+        assert_eq!(MIE_MEIE_BIT, 1u32 << 11);
+        assert_eq!(MSTATUS_MIE_BIT, 1u32 << 3);
+        // Host build executes no-op cleanly without trapping
+        cpu_wfi_meie_masked();
     }
 }

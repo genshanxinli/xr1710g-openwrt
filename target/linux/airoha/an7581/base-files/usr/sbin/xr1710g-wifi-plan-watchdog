@@ -13,6 +13,10 @@ HEALTH_FILE=""
 STATE_FILE=""
 USE_LOGGER=1
 MAX_CYCLES=0
+XR1710G_MT7996_PARAM_DIR="${XR1710G_MT7996_PARAM_DIR:-/sys/module/mt7996e/parameters}"
+XR1710G_PROC_IRQ_DIR="${XR1710G_PROC_IRQ_DIR:-/proc/irq}"
+XR1710G_NPU_W3_STATUS="${XR1710G_NPU_W3_STATUS:-}"
+EXPECTED_NPU_TX_RING_SIZE=1024
 
 usage() {
 	cat <<'EOF'
@@ -206,6 +210,8 @@ PREV_R18_CIDX=""
 PREV_R19_CIDX=""
 PREV_R9_CIDX=""
 PREV_R9_DIDX=""
+PREV_W3_RECOVERIES=""
+PREV_EMLSR_DESYNC=""
 BACKOFF_STEP=0
 OK_STREAK=0
 GUIDE_PRINTED=0
@@ -217,6 +223,55 @@ R18_CIDX=0
 R19_CIDX=0
 R9_CIDX=0
 R9_DIDX=0
+W3_RECOVERIES=0
+EMLSR_DESYNC=0
+HIF2_MRRS="na"
+PCIE0_MRRS="na"
+NPU_TX_RING_SIZE_CUR="na"
+
+# Pure-shell single-line reader for sysfs/procfs nodes (zero subshell fork, symlink-safe).
+_SYSFS_LINE=""
+read_sysfs_line() {
+	_SYSFS_LINE=""
+	_rf="$1"
+	[ -f "$_rf" ] && [ -r "$_rf" ] && [ ! -L "$_rf" ] || return 1
+	IFS= read -r _SYSFS_LINE < "$_rf" || [ -n "$_SYSFS_LINE" ] || return 1
+	while :; do
+		case "$_SYSFS_LINE" in
+			' '*|'	'*) _SYSFS_LINE="${_SYSFS_LINE#?}" ;;
+			*' '|*'	') _SYSFS_LINE="${_SYSFS_LINE%?}" ;;
+			*) break ;;
+		esac
+	done
+	return 0
+}
+
+# Read-only PCIe SPI 39 (pcie0 -> CPU2) / SPI 41 (pcie2 -> CPU3) affinity drift check.
+# Diagnostic warning only; never writes /proc/irq (single writer is W1-T06 / xr-box irq).
+check_pcie_irq_affinity() {
+	[ -d "$XR1710G_PROC_IRQ_DIR" ] || return 0
+	for _irq_dir in "$XR1710G_PROC_IRQ_DIR"/[0-9]*; do
+		[ -d "$_irq_dir" ] || continue
+		_dev=""
+		_exp=""
+		if [ -e "$_irq_dir/1fc00000.pcie" ] || [ -e "$_irq_dir/pcie0" ]; then
+			_dev="pcie0"
+			_exp="2"
+		elif [ -e "$_irq_dir/1fc40000.pcie" ] || [ -e "$_irq_dir/pcie2" ]; then
+			_dev="pcie2"
+			_exp="3"
+		else
+			continue
+		fi
+		if read_sysfs_line "$_irq_dir/smp_affinity_list"; then
+			if [ "$_SYSFS_LINE" != "$_exp" ]; then
+				_dmsg="DIAG=PCIE_IRQ_AFFINITY_DRIFT dev=${_dev} expected_cpu=${_exp} actual_cpu=${_SYSFS_LINE}"
+				printf '%s\n' "$_dmsg"
+				log_alert "$_dmsg"
+			fi
+		fi
+	done
+}
 
 ensure_state_path_safe() {
 	_sfile="$1"
@@ -305,6 +360,8 @@ load_state() {
 			PREV_R19_CIDX) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_R19_CIDX="$_UINT_VAL"; } ;;
 			PREV_R9_CIDX) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_R9_CIDX="$_UINT_VAL"; } ;;
 			PREV_R9_DIDX) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_R9_DIDX="$_UINT_VAL"; } ;;
+			PREV_W3_RECOVERIES) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_W3_RECOVERIES="$_UINT_VAL"; } ;;
+			PREV_EMLSR_DESYNC) is_uint "$v" && [ "${#v}" -le 15 ] && { parse_uint_or "$v" 0; PREV_EMLSR_DESYNC="$_UINT_VAL"; } ;;
 			BACKOFF_STEP)
 				if is_uint "$v" && [ "${#v}" -le 2 ]; then
 					parse_uint_or "$v" 0
@@ -347,6 +404,8 @@ PREV_R18_CIDX=$R18_CIDX
 PREV_R19_CIDX=$R19_CIDX
 PREV_R9_CIDX=$R9_CIDX
 PREV_R9_DIDX=$R9_DIDX
+PREV_W3_RECOVERIES=$W3_RECOVERIES
+PREV_EMLSR_DESYNC=$EMLSR_DESYNC
 BACKOFF_STEP=$BACKOFF_STEP
 OK_STREAK=$OK_STREAK
 EOF
@@ -415,6 +474,11 @@ check_once() {
 	SW_TOKEN_USED=0
 	SW_TOKEN_POOL_SIZE=0
 	SW_TOKEN_START=0
+	W3_RECOVERIES=0
+	EMLSR_DESYNC=0
+	HIF2_MRRS="na"
+	PCIE0_MRRS="na"
+	NPU_TX_RING_SIZE_CUR="na"
 
 	R18_CIDX=0; R18_DIDX=0; R18_QUEUED=0; R18_STALL_MS=0
 	R19_CIDX=0; R19_DIDX=0; R19_QUEUED=0; R19_STALL_MS=0; R5G_NAME="ring19_5g"
@@ -473,10 +537,28 @@ check_once() {
 					sw_token_used|sw_token_count) parse_uint_or "$v" 0; SW_TOKEN_USED="$_UINT_VAL" ;;
 					sw_token_pool_size|sw_token_size) parse_uint_or "$v" 0; SW_TOKEN_POOL_SIZE="$_UINT_VAL" ;;
 					sw_token_start|hw_token_start) parse_uint_or "$v" 0; SW_TOKEN_START="$_UINT_VAL" ;;
+					w3_recoveries) parse_uint_or "$v" 0; W3_RECOVERIES="$_UINT_VAL" ;;
+					emlsr_desync) parse_uint_or "$v" 0; EMLSR_DESYNC="$_UINT_VAL" ;;
 				esac
 				;;
 		esac
 	done < "$hfile"
+
+	# Optional external NPU W3/Q8 & EMLSR telemetry file (read-only, symlink-safe)
+	if [ -n "$XR1710G_NPU_W3_STATUS" ] && [ -f "$XR1710G_NPU_W3_STATUS" ] && [ -r "$XR1710G_NPU_W3_STATUS" ] && [ ! -L "$XR1710G_NPU_W3_STATUS" ]; then
+		while IFS= read -r wline || [ -n "$wline" ]; do
+			case "$wline" in
+				*=*)
+					wk="${wline%%=*}"
+					wv="${wline#*=}"
+					case "$wk" in
+						w3_recoveries) parse_uint_or "$wv" "$W3_RECOVERIES"; W3_RECOVERIES="$_UINT_VAL" ;;
+						emlsr_desync) parse_uint_or "$wv" "$EMLSR_DESYNC"; EMLSR_DESYNC="$_UINT_VAL" ;;
+					esac
+					;;
+			esac
+		done < "$XR1710G_NPU_W3_STATUS"
+	fi
 
 	REASONS=""
 
@@ -554,6 +636,71 @@ check_once() {
 		add_reason "RING21_2G_HOST_DMA_STALL(${R21_STALL_MS}ms>${STALL_MS_THRESH}ms,cidx=${R21_CIDX},didx=${R21_DIDX})"
 	fi
 
+	# Criterion 7 (CANON-082): Read-only HIF2 & PCIe0 MRRS module parameter check
+	if [ -d "$XR1710G_MT7996_PARAM_DIR" ]; then
+		if read_sysfs_line "$XR1710G_MT7996_PARAM_DIR/hif2_mrrs"; then
+			case "$_SYSFS_LINE" in
+				0|512|1024|2048|4096) HIF2_MRRS="$_SYSFS_LINE" ;;
+				*)
+					HIF2_MRRS="invalid"
+					add_reason "HIF2_MRRS_INVALID(cur=${_SYSFS_LINE})"
+					;;
+			esac
+		fi
+		if read_sysfs_line "$XR1710G_MT7996_PARAM_DIR/pcie0_mrrs"; then
+			case "$_SYSFS_LINE" in
+				0|512|1024|2048|4096) PCIE0_MRRS="$_SYSFS_LINE" ;;
+				*)
+					PCIE0_MRRS="invalid"
+					add_reason "PCIE0_MRRS_INVALID(cur=${_SYSFS_LINE})"
+					;;
+			esac
+		fi
+	fi
+
+	# Criterion 8 (CANON-089 / REJ-CANON-007): Bidirectional NPU TX ring depth guard (must equal 1024)
+	if [ -d "$XR1710G_MT7996_PARAM_DIR" ]; then
+		if read_sysfs_line "$XR1710G_MT7996_PARAM_DIR/npu_tx_ring_size"; then
+			NPU_TX_RING_SIZE_CUR="$_SYSFS_LINE"
+			if ! is_uint "$_SYSFS_LINE" || [ "${#_SYSFS_LINE}" -gt 15 ]; then
+				add_reason "npu_tx_ring_size_mismatch(cur=${_SYSFS_LINE},expected=${EXPECTED_NPU_TX_RING_SIZE})"
+			else
+				parse_uint_or "$_SYSFS_LINE" 0
+				if [ "$_UINT_VAL" -ne "$EXPECTED_NPU_TX_RING_SIZE" ]; then
+					add_reason "npu_tx_ring_size_mismatch(cur=${_UINT_VAL},expected=${EXPECTED_NPU_TX_RING_SIZE})"
+				fi
+			fi
+		fi
+	fi
+
+	# Criterion 9 (CANON-091): W3/Q8 & EMLSR desync telemetry (rate-limited via 30s->120s->300s backoff)
+	if [ -n "$PREV_W3_RECOVERIES" ]; then
+		if [ "$W3_RECOVERIES" -gt "$PREV_W3_RECOVERIES" ]; then
+			add_reason "NPU_W3_RECOVERY_INCREMENTED(${PREV_W3_RECOVERIES}->${W3_RECOVERIES})"
+		fi
+	elif [ "$W3_RECOVERIES" -gt 0 ]; then
+		add_reason "NPU_W3_RECOVERY_HISTORICAL_NONZERO(w3_recoveries=${W3_RECOVERIES})"
+	fi
+	if [ -n "$PREV_EMLSR_DESYNC" ]; then
+		if [ "$EMLSR_DESYNC" -gt "$PREV_EMLSR_DESYNC" ]; then
+			add_reason "EMLSR_DESYNC_INCREMENTED(${PREV_EMLSR_DESYNC}->${EMLSR_DESYNC})"
+		fi
+	elif [ "$EMLSR_DESYNC" -gt 0 ]; then
+		add_reason "EMLSR_DESYNC_HISTORICAL_NONZERO(emlsr_desync=${EMLSR_DESYNC})"
+	fi
+
+	# Read-only diagnostic hint: suggest HIF2 MRRS fallback on AER / L1 SER when hif2_mrrs > 512
+	if is_uint "$HIF2_MRRS" && [ "$HIF2_MRRS" -gt 512 ]; then
+		if [ "$AER_COUNT" -gt 0 ] || [ "$L1_SER_COUNT" -gt 0 ] || [ "$AER_PENDING" -ne 0 ]; then
+			_mrrs_diag="DIAG=HIF2_MRRS_FALLBACK_HINT cur_hif2_mrrs=${HIF2_MRRS} aer=${AER_COUNT} l1_ser=${L1_SER_COUNT} suggest='hif2_mrrs=512 (or hif2_mrrs=0)'"
+			printf '%s\n' "$_mrrs_diag"
+			log_alert "$_mrrs_diag"
+		fi
+	fi
+
+	# Read-only PCIe SPI 39/41 IRQ affinity drift diagnostic (never mutates /proc/irq)
+	check_pcie_irq_affinity
+
 	PREV_AER="$AER_COUNT"
 	PREV_BUS_HUNG="$BUS_HUNG_COUNT"
 	PREV_L1_SER="$L1_SER_COUNT"
@@ -561,8 +708,10 @@ check_once() {
 	PREV_R19_CIDX="$R19_CIDX"
 	PREV_R9_CIDX="$R9_CIDX"
 	PREV_R9_DIDX="$R9_DIDX"
+	PREV_W3_RECOVERIES="$W3_RECOVERIES"
+	PREV_EMLSR_DESYNC="$EMLSR_DESYNC"
 
-	LAST_SNAPSHOT="plan=${PLAN} npu=${NPU_ACTIVE} hif2=${HIF2} r18_stall_ms=${R18_STALL_MS} r19_stall_ms=${R19_STALL_MS} r21_stall_ms=${R21_STALL_MS} r9_stall_ms=${R9_STALL_MS} r9_didx_frozen_ms=${R9_DIDX_FROZEN_MS} sw_tokens=${SW_TOKEN_USED}/${SW_TOKEN_POOL_SIZE}(${SW_TOKEN_PCT}%) aer=${AER_COUNT} bus_hung=${BUS_HUNG_COUNT} l1_ser=${L1_SER_COUNT}"
+	LAST_SNAPSHOT="plan=${PLAN} npu=${NPU_ACTIVE} hif2=${HIF2} hif2_mrrs=${HIF2_MRRS} pcie0_mrrs=${PCIE0_MRRS} r18_stall_ms=${R18_STALL_MS} r19_stall_ms=${R19_STALL_MS} r21_stall_ms=${R21_STALL_MS} r9_stall_ms=${R9_STALL_MS} r9_didx_frozen_ms=${R9_DIDX_FROZEN_MS} sw_tokens=${SW_TOKEN_USED}/${SW_TOKEN_POOL_SIZE}(${SW_TOKEN_PCT}%) aer=${AER_COUNT} bus_hung=${BUS_HUNG_COUNT} l1_ser=${L1_SER_COUNT} w3_rec=${W3_RECOVERIES} emlsr_desync=${EMLSR_DESYNC}"
 
 	if [ -n "$REASONS" ]; then
 		summary="STATUS=ALERT plan=${PLAN} npu=${NPU_ACTIVE} reasons=${REASONS}"

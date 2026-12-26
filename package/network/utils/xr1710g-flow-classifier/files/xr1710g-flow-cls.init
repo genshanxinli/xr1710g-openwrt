@@ -16,9 +16,24 @@ USE_PROCD=1
 BPF_OBJ=/usr/lib/bpf/xr1710g_flow_cls.o
 BPF_SEC=classifier
 STATE_FILE=/var/run/xr1710g-flow-cls.state
-STATE_TMP=$STATE_FILE.tmp
 BPF_PIN_DIR=/sys/fs/bpf/tc/globals
 FLOWSENSE_INIT=/etc/init.d/xr1710g-flowsense
+TC_BIN=tc
+LOGGER_BIN=logger
+SYS_NET_DIR=/sys/class/net
+FLOWSENSE_RINGBUF_BIN=/usr/libexec/xr1710g-flowsense-ringbuf
+
+if [ "${XR_FLOW_CLS_TEST_MODE:-0}" = "1" ]; then
+	BPF_OBJ="${XR_BPF_OBJ:-$BPF_OBJ}"
+	STATE_FILE="${XR_STATE_FILE:-$STATE_FILE}"
+	BPF_PIN_DIR="${XR_BPF_PIN_DIR:-$BPF_PIN_DIR}"
+	FLOWSENSE_INIT="${XR_FLOWSENSE_INIT:-$FLOWSENSE_INIT}"
+	TC_BIN="${XR_TC_BIN:-$TC_BIN}"
+	LOGGER_BIN="${XR_LOGGER_BIN:-$LOGGER_BIN}"
+	SYS_NET_DIR="${XR_SYS_NET_DIR:-$SYS_NET_DIR}"
+	FLOWSENSE_RINGBUF_BIN="${XR_FLOWSENSE_RINGBUF_BIN:-$FLOWSENSE_RINGBUF_BIN}"
+fi
+STATE_TMP="$STATE_FILE.tmp"
 
 PINNED_MAPS="xr_flow_stats xr_flow_events xr_aiqos_cfg xr_model_nodes xr_host_chan_map xr_host_stats_map xr_flow_metrics"
 
@@ -31,8 +46,8 @@ detach_one() {
 	local dir="$2"
 	local prio="$3"
 
-	[ -e "/sys/class/net/$dev" ] || return 0
-	tc filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
+	[ -e "$SYS_NET_DIR/$dev" ] || return 0
+	"$TC_BIN" filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
 }
 
 has_any_pin() {
@@ -81,28 +96,28 @@ attach_one() {
 	local dir="$2"
 	local prio="$3"
 
-	if [ ! -e "/sys/class/net/$dev" ]; then
-		logger -t xr1710g-flow-cls "netdev $dev not present, skipped"
+	if [ ! -e "$SYS_NET_DIR/$dev" ]; then
+		"$LOGGER_BIN" -t xr1710g-flow-cls "netdev $dev not present, skipped"
 		return 0
 	fi
 
-	tc qdisc add dev "$dev" clsact 2>/dev/null
-	if ! tc qdisc show dev "$dev" | grep -q clsact; then
-		logger -t xr1710g-flow-cls "clsact qdisc unavailable on $dev"
+	"$TC_BIN" qdisc add dev "$dev" clsact 2>/dev/null
+	if ! "$TC_BIN" qdisc show dev "$dev" | grep -q clsact; then
+		"$LOGGER_BIN" -t xr1710g-flow-cls "clsact qdisc unavailable on $dev"
 		return 1
 	fi
 
 	# Clear a leftover filter of ours at this prio, then install the BPF
 	# filter directly in chain 0.  The prio is package-owned (default
 	# 1000), well away from the prio 1 qosify/CAKE uses.
-	tc filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
-	if ! tc filter add dev "$dev" "$dir" protocol all prio "$prio" \
+	"$TC_BIN" filter del dev "$dev" "$dir" prio "$prio" 2>/dev/null
+	if ! "$TC_BIN" filter add dev "$dev" "$dir" protocol all prio "$prio" \
 			bpf da obj "$BPF_OBJ" sec "$BPF_SEC"; then
-		logger -t xr1710g-flow-cls "attach failed on $dev/$dir"
+		"$LOGGER_BIN" -t xr1710g-flow-cls "attach failed on $dev/$dir"
 		return 1
 	fi
 
-	logger -t xr1710g-flow-cls "attached $dir classifier prio $prio on $dev"
+	"$LOGGER_BIN" -t xr1710g-flow-cls "attached $dir classifier prio $prio on $dev"
 	record "$dev" "$dir" "$prio"
 	XR_ATTACHED=$((XR_ATTACHED + 1))
 	return 0
@@ -138,12 +153,23 @@ find_classifier_section() {
 }
 
 start_service() {
-	local enabled had_pins
+	local enabled had_pins xdp_flood_shield af_xdp_xsk
 
 	CLS_SEC=""
 	config_load xr1710g-flow-cls
 	config_foreach find_classifier_section classifier
 	[ -n "$CLS_SEC" ] || CLS_SEC="classifier"
+
+	# W2-T10 dual-lock production gate (IDEA-QOS-15 & CANON-042 default OFF):
+	# Fail-closed before any tc/BPF operation if either switch is not '0'.
+	config_get xdp_flood_shield "$CLS_SEC" xdp_flood_shield 0
+	config_get af_xdp_xsk "$CLS_SEC" af_xdp_xsk 0
+	if [ "$xdp_flood_shield" != "0" ] || [ "$af_xdp_xsk" != "0" ]; then
+		"$LOGGER_BIN" -t xr1710g-flow-cls \
+			"ERROR: fail-closed dual-lock refusal (IDEA-QOS-15 xdp_flood_shield=$xdp_flood_shield, CANON-042 af_xdp_xsk=$af_xdp_xsk); must remain 0 in production"
+		return 1
+	fi
+
 	config_get_bool enabled "$CLS_SEC" enabled 0
 
 	if [ "$enabled" != 1 ]; then
@@ -152,19 +178,19 @@ start_service() {
 		# the xr_aiqos_cfg pin, so both disappear together here.
 		detach_state
 		cleanup_pins
-		logger -t xr1710g-flow-cls "disabled in /etc/config/xr1710g-flow-cls"
+		"$LOGGER_BIN" -t xr1710g-flow-cls "disabled in /etc/config/xr1710g-flow-cls"
 		return 0
 	fi
 
 	# Validate prerequisites BEFORE detaching the currently running filters:
 	# a failed start must leave the previous attachment untouched.
-	if ! command -v tc >/dev/null 2>&1; then
-		logger -t xr1710g-flow-cls "tc not installed"
+	if ! command -v "$TC_BIN" >/dev/null 2>&1; then
+		"$LOGGER_BIN" -t xr1710g-flow-cls "tc not installed"
 		return 1
 	fi
 
 	if [ ! -r "$BPF_OBJ" ]; then
-		logger -t xr1710g-flow-cls "missing BPF object $BPF_OBJ"
+		"$LOGGER_BIN" -t xr1710g-flow-cls "missing BPF object $BPF_OBJ"
 		return 1
 	fi
 
@@ -201,11 +227,11 @@ start_service() {
 	# consumer is disabled.  This must also happen when re-attaching to
 	# existing pins (restart/reload), otherwise the GC instance is missing
 	# after a restart.
-	if [ -x /usr/libexec/xr1710g-flowsense-ringbuf ]; then
+	if [ -x "$FLOWSENSE_RINGBUF_BIN" ]; then
 		procd_open_instance flow_stats_gc
-		procd_set_param command /usr/libexec/xr1710g-flowsense-ringbuf \
+		procd_set_param command "$FLOWSENSE_RINGBUF_BIN" \
 			--gc-only \
-			--stats-map /sys/fs/bpf/tc/globals/xr_flow_stats \
+			--stats-map "$BPF_PIN_DIR/xr_flow_stats" \
 			--gc-idle-sec 60
 		procd_set_param respawn 3600 5 0
 		procd_close_instance

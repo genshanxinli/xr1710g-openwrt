@@ -1265,6 +1265,271 @@ static void test_l2_vlan_pppoe_key_isolation(void)
 	assert(vlan_tci == 10U && inner_tci == 300U && pppoe_sid == 0x5678U && pad == 0U);
 }
 
+static void test_anomaly_fingerprint_and_immune_wall(void)
+{
+	struct xr_flow_event e;
+	struct xr_anomaly_verdict v;
+	char buf[XR_FLOWSENSE_JSON_MAX];
+	int n;
+
+	/* Null safety */
+	assert(xr_detect_anomaly_fingerprint(NULL, &v) == XR_ANOM_NONE);
+	assert(xr_detect_anomaly_fingerprint(&e, NULL) == XR_ANOM_NONE);
+	assert(xr_immune_wall_decide(NULL, 100, 0, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_NONE);
+
+	/* 1. SYN Flood detection: TCP, rev=0, fwd>=8, len_mean<=80, 0<iat<=2000us */
+	fill_event(&e, 4, 6);
+	e.sample_packets = 16;
+	e.packets = 16;
+	e.fwd_packets = 16;
+	e.rev_packets = 0;
+	e.len_sum = 16 * 60;
+	e.iat_sum_ns = 15 * 500000ULL; /* 500 us */
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_SYN_FLOOD);
+	assert(v.kind == XR_ANOM_SYN_FLOOD && v.len_mean == 60 && v.iat_mean_us == 500);
+	assert(strcmp(xr_anomaly_kind_name(v.kind), "syn_flood") == 0);
+	n = xr_flow_event_to_json(&e, buf, sizeof(buf));
+	assert(n > 0 && strstr(buf, "\"anomaly\":\"syn_flood\"") != NULL);
+	/* ENOSPC truncation check with anomaly field */
+	assert(xr_flow_event_to_json(&e, buf, (size_t)n) == -ENOSPC);
+
+	/* 2. UDP Amplification Storm: UDP, rev=0, fwd>=8, len_mean>=512, 0<iat<=5000us */
+	fill_event(&e, 4, 17);
+	e.sport = htons(53);
+	e.dport = htons(45000);
+	e.sample_packets = 10;
+	e.packets = 10;
+	e.fwd_packets = 10;
+	e.rev_packets = 0;
+	e.len_sum = 10 * 1200;
+	e.iat_sum_ns = 9 * 1000000ULL; /* 1000 us */
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_UDP_AMP_STORM);
+	assert(v.kind == XR_ANOM_UDP_AMP_STORM && v.len_mean == 1200 && v.iat_mean_us == 1000);
+	assert(strcmp(xr_anomaly_kind_name(v.kind), "udp_amp") == 0);
+	n = xr_flow_event_to_json(&e, buf, sizeof(buf));
+	assert(n > 0 && strstr(buf, "\"anomaly\":\"udp_amp\"") != NULL);
+
+	/* 3. Small-Packet Flood: UDP (or TCP 81..128B), rev=0, fwd>=12, len_mean<=128, 0<iat<=500us */
+	fill_event(&e, 4, 17);
+	e.sample_packets = 16;
+	e.packets = 16;
+	e.fwd_packets = 16;
+	e.rev_packets = 0;
+	e.len_sum = 16 * 64;
+	e.iat_sum_ns = 15 * 200000ULL; /* 200 us */
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_SMALL_PKT_FLOOD);
+	assert(v.kind == XR_ANOM_SMALL_PKT_FLOOD && v.len_mean == 64 && v.iat_mean_us == 200);
+	assert(strcmp(xr_anomaly_kind_name(v.kind), "small_pkt_flood") == 0);
+	n = xr_flow_event_to_json(&e, buf, sizeof(buf));
+	assert(n > 0 && strstr(buf, "\"anomaly\":\"small_pkt_flood\"") != NULL);
+
+	/* Sub-microsecond IAT (500ns -> floored to 1us) still triggers small-pkt flood */
+	e.iat_sum_ns = 15 * 500ULL;
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_SMALL_PKT_FLOOD);
+	assert(v.iat_mean_us == 1U);
+
+	/* 4. Anti-false-positive guardrails */
+	/* 4a. Bidirectional Gaming/VoIP UDP (rev_packets > 0, iat >= 2000us) -> NONE */
+	fill_event(&e, 4, 17);
+	e.sample_packets = 16;
+	e.fwd_packets = 8;
+	e.rev_packets = 8;
+	e.len_sum = 16 * 100;
+	e.iat_sum_ns = 15 * 15000000ULL; /* 15 ms */
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_NONE);
+	n = xr_flow_event_to_json(&e, buf, sizeof(buf));
+	assert(n > 0 && strstr(buf, "\"anomaly\":\"none\"") != NULL);
+
+	/* 4b. Normal DNS/NTP control flow (bidirectional or low-pkt) -> NONE */
+	fill_event(&e, 4, 17);
+	e.sport = htons(53000);
+	e.dport = htons(53);
+	e.sample_packets = 2;
+	e.fwd_packets = 1;
+	e.rev_packets = 1;
+	e.len_sum = 2 * 72;
+	e.iat_sum_ns = 1 * 2000000ULL;
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_NONE);
+	/* Unanswered low-packet DNS retry (fwd=4 < 8) -> NONE */
+	e.sample_packets = 4;
+	e.fwd_packets = 4;
+	e.rev_packets = 0;
+	e.len_sum = 4 * 72;
+	e.iat_sum_ns = 3 * 100000ULL;
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_NONE);
+
+	/* 4c. Normal bulk TCP download with reverse ACKs -> NONE */
+	fill_event(&e, 4, 6);
+	e.sample_packets = 16;
+	e.fwd_packets = 14;
+	e.rev_packets = 2;
+	e.len_sum = 16 * 1400;
+	e.iat_sum_ns = 15 * 100000ULL;
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_NONE);
+
+	/* 4d. Zero IAT (iat_sum_ns == 0) -> NONE */
+	fill_event(&e, 4, 6);
+	e.sample_packets = 16;
+	e.fwd_packets = 16;
+	e.rev_packets = 0;
+	e.len_sum = 16 * 60;
+	e.iat_sum_ns = 0;
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_NONE);
+
+	/* 4e. Zero mean length (len_sum == 0) -> NONE */
+	fill_event(&e, 4, 6);
+	e.sample_packets = 16;
+	e.fwd_packets = 16;
+	e.rev_packets = 0;
+	e.len_sum = 0;
+	e.iat_sum_ns = 15 * 400000ULL;
+	assert(xr_detect_anomaly_fingerprint(&e, &v) == XR_ANOM_NONE);
+
+	/* 5. PPE 16K independent aging waterline protection & blackhole quota */
+	assert(xr_ppe_waterline_state(0) == XR_PPE_WATERLINE_OK);
+	assert(xr_ppe_waterline_state(799) == XR_PPE_WATERLINE_OK);
+	assert(xr_ppe_waterline_state(800) == XR_PPE_WATERLINE_WARN);
+	assert(xr_ppe_waterline_state(899) == XR_PPE_WATERLINE_WARN);
+	assert(xr_ppe_waterline_state(900) == XR_PPE_WATERLINE_CRIT);
+	assert(xr_ppe_waterline_state(1000) == XR_PPE_WATERLINE_CRIT);
+
+	v.kind = XR_ANOM_SYN_FLOOD;
+	/* ok (<800): allows up to max_blackholes (256) */
+	assert(xr_immune_wall_decide(&v, 500, 0, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_BLACKHOLE_CANDIDATE);
+	assert(xr_immune_wall_decide(&v, 799, 255, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_BLACKHOLE_CANDIDATE);
+	assert(xr_immune_wall_decide(&v, 799, 256, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_LOG_ONLY);
+	/* warn (800..899): tightens quota to max/4 capped at 64 */
+	assert(xr_immune_wall_decide(&v, 800, 63, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_BLACKHOLE_CANDIDATE);
+	assert(xr_immune_wall_decide(&v, 800, 64, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_LOG_ONLY);
+	assert(xr_immune_wall_decide(&v, 899, 64, 512) == XR_IMMUNE_ACT_LOG_ONLY);
+	assert(xr_immune_wall_decide(&v, 899, 63, 512) ==
+	       XR_IMMUNE_ACT_BLACKHOLE_CANDIDATE);
+	/* crit (>=900): immediately refuses new PPE blackhole entries */
+	assert(xr_immune_wall_decide(&v, 900, 0, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_LOG_ONLY);
+	assert(xr_immune_wall_decide(&v, 1000, 0, XR_IMMUNE_MAX_BLACKHOLE_ENTRIES) ==
+	       XR_IMMUNE_ACT_LOG_ONLY);
+	/* max_blackholes == 0 -> LOG_ONLY */
+	assert(xr_immune_wall_decide(&v, 100, 0, 0) == XR_IMMUNE_ACT_LOG_ONLY);
+
+	/* 6. PPE summary reader (valid, clamp, missing, symlink, malformed, truncated) + counter */
+	{
+		char dir_tpl[] = "/tmp/xr-flow-test-immune-XXXXXX";
+		char *dir = mkdtemp(dir_tpl);
+		char summary_path[256], link_path[256];
+		unsigned int pm = 999U;
+		FILE *fp;
+		struct xr_flowsense_output out;
+		struct xr_flowsense_config cfg = {
+			.run_dir = dir,
+			.no_log = true,
+			.ppe_summary_path = summary_path,
+		};
+
+		assert(dir != NULL);
+		snprintf(summary_path, sizeof(summary_path), "%s/summary", dir);
+		snprintf(link_path, sizeof(link_path), "%s/summary.lnk", dir);
+
+		/* Missing file -> try_read -ENOENT, wrapper Fail-Open 0 */
+		assert(xr_flowsense_try_read_ppe_util_permille(summary_path, &pm) == -ENOENT);
+		assert(xr_flowsense_read_ppe_util_permille(summary_path) == 0U);
+
+		/* Valid debugfs-style summary file */
+		fp = fopen(summary_path, "w");
+		assert(fp != NULL);
+		fprintf(fp, "sram_entries: 16384\n"
+			    "sram_util_permille: 850\n"
+			    "waterline_state: warn\n");
+		fclose(fp);
+		assert(xr_flowsense_try_read_ppe_util_permille(summary_path, &pm) == 0);
+		assert(pm == 850U);
+		assert(xr_flowsense_read_ppe_util_permille(summary_path) == 850U);
+
+		/* Out-of-range (>1000) clamped to 1000 */
+		fp = fopen(summary_path, "w");
+		assert(fp != NULL);
+		fprintf(fp, "sram_util_permille: 1500\n");
+		fclose(fp);
+		assert(xr_flowsense_try_read_ppe_util_permille(summary_path, &pm) == 0);
+		assert(pm == 1000U);
+
+		/* Negative value rejected (-EINVAL -> Fail-Open 0) */
+		fp = fopen(summary_path, "w");
+		assert(fp != NULL);
+		fprintf(fp, "sram_util_permille: -50\n");
+		fclose(fp);
+		assert(xr_flowsense_try_read_ppe_util_permille(summary_path, &pm) == -EINVAL);
+		assert(xr_flowsense_read_ppe_util_permille(summary_path) == 0U);
+
+		/* Trailing garbage (850abc) rejected (-EINVAL -> Fail-Open 0) */
+		fp = fopen(summary_path, "w");
+		assert(fp != NULL);
+		fprintf(fp, "sram_util_permille: 850abc\n");
+		fclose(fp);
+		assert(xr_flowsense_try_read_ppe_util_permille(summary_path, &pm) == -EINVAL);
+		assert(xr_flowsense_read_ppe_util_permille(summary_path) == 0U);
+
+		/* Empty / missing-key file rejected (-ENOENT -> Fail-Open 0) */
+		fp = fopen(summary_path, "w");
+		assert(fp != NULL);
+		fclose(fp);
+		assert(xr_flowsense_try_read_ppe_util_permille(summary_path, &pm) == -ENOENT);
+
+		/* 4096-byte truncated boundary line rejected (-EMSGSIZE -> Fail-Open 0) */
+		fp = fopen(summary_path, "w");
+		assert(fp != NULL);
+		{
+			size_t i;
+
+			for (i = 0; i < 4073; i++)
+				fputc(i == 4072 ? '\n' : 'x', fp);
+			fprintf(fp, "sram_util_permille: 999\n");
+		}
+		fclose(fp);
+		assert(xr_flowsense_try_read_ppe_util_permille(summary_path, &pm) == -EMSGSIZE);
+		assert(xr_flowsense_read_ppe_util_permille(summary_path) == 0U);
+
+		/* Restore valid summary for symlink & open tests */
+		fp = fopen(summary_path, "w");
+		assert(fp != NULL);
+		fprintf(fp, "sram_util_permille: 850\n");
+		fclose(fp);
+
+		/* Symlink must be refused (-ELOOP -> Fail-Open 0) */
+		assert(symlink(summary_path, link_path) == 0);
+		assert(xr_flowsense_try_read_ppe_util_permille(link_path, &pm) == -ELOOP);
+		assert(xr_flowsense_read_ppe_util_permille(link_path) == 0U);
+
+		/* Publish increments anomaly_events only on anomalous flows */
+		assert(xr_flowsense_output_open(&out, &cfg) == 0);
+		assert(strcmp(out.ppe_summary_path, summary_path) == 0);
+		fill_event(&e, 4, 6);
+		e.sample_packets = 16;
+		e.fwd_packets = 10;
+		e.rev_packets = 6;
+		assert(xr_flowsense_publish(&out, &e) > 0);
+		assert(out.events == 1 && out.anomaly_events == 0);
+
+		e.fwd_packets = 16;
+		e.rev_packets = 0;
+		e.len_sum = 16 * 60;
+		e.iat_sum_ns = 15 * 400000ULL;
+		assert(xr_flowsense_publish(&out, &e) > 0);
+		assert(out.events == 2 && out.anomaly_events == 1);
+
+		xr_flowsense_output_close(&out);
+		unlink(link_path);
+		unlink(summary_path);
+		rmdir(dir);
+	}
+}
+
 int main(void)
 {
 	test_abi_contract_c();
@@ -1282,6 +1547,7 @@ int main(void)
 	test_ready_mark_and_gate_semantics();
 	test_cross_language_differential_vectors();
 	test_l2_vlan_pppoe_key_isolation();
-	printf("test_flowsense: all 15 test suites passed\n");
+	test_anomaly_fingerprint_and_immune_wall();
+	printf("test_flowsense: all 16 test suites passed\n");
 	return 0;
 }

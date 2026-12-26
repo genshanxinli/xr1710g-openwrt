@@ -1,13 +1,24 @@
 #!/bin/sh
-# Ensure PPPoE lower Ethernet/VLAN devices support >=1508 MTU for RFC 4638 1500B PPPoE.
+# Ensure PPPoE lower Ethernet/VLAN/QinQ devices support >=1508 MTU for RFC 4638
+# 1500B PPPoE, preventing silent FE IP_FRAG_FP fragmentation cliffs.
 # Applies to any proto=pppoe interface (wan, wan2, dual-WAN, etc.), while never
-# modifying bridge or Wi-Fi 7 interfaces (br-*, phy*).
+# modifying bridge or Wi-Fi 7 interfaces (br-*, phy*) and never writing Flash.
+
+XR_HOTPLUG_BIN="${XR_HOTPLUG_BIN:-/usr/sbin/xr-hotplug}"
+XR_HOTPLUG_HOOK="${XR_HOTPLUG_HOOK:-/etc/hotplug.d/iface/51-xr-hotplug}"
+XR_PPPOE_SYS_NET="${XR_PPPOE_SYS_NET:-/sys/class/net}"
+XR_UBUS_BIN="${XR_UBUS_BIN:-ubus}"
+XR_JSONFILTER_BIN="${XR_JSONFILTER_BIN:-jsonfilter}"
+XR_IP_BIN="${XR_IP_BIN:-ip}"
+XR_UCI_BIN="${XR_UCI_BIN:-uci}"
+XR_LOGGER_BIN="${XR_LOGGER_BIN:-logger}"
+XR_PPPOE_TARGET_MTU="${XR_PPPOE_TARGET_MTU:-1508}"
 
 # F23: yield to unified Rust xr-hotplug (iface/51-xr-hotplug) when installed
 # to eliminate duplicate ubus/jsonfilter/ip forks and CPU/power spikes.
 if [ "${XR_LEGACY_HOTPLUG_FORCE:-0}" != "1" ] &&
-	[ -x /usr/sbin/xr-hotplug ] &&
-	[ -f /etc/hotplug.d/iface/51-xr-hotplug ]; then
+	[ -x "$XR_HOTPLUG_BIN" ] &&
+	[ -f "$XR_HOTPLUG_HOOK" ]; then
 	exit 0
 fi
 
@@ -18,13 +29,13 @@ case "$INTERFACE" in
 	;;
 esac
 
-command -v ubus >/dev/null 2>&1 || exit 0
-command -v jsonfilter >/dev/null 2>&1 || exit 0
-command -v ip >/dev/null 2>&1 || exit 0
+command -v "$XR_UBUS_BIN" >/dev/null 2>&1 || exit 0
+command -v "$XR_JSONFILTER_BIN" >/dev/null 2>&1 || exit 0
+command -v "$XR_IP_BIN" >/dev/null 2>&1 || exit 0
 
 valid_netdev() {
 	case "$1" in
-	""|.|..|-*|br-*|phy*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-]*)
+	""|.|..|*..*|.*|*.|-*|br-*|phy*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-]*)
 		return 1
 		;;
 	esac
@@ -32,34 +43,93 @@ valid_netdev() {
 	return 0
 }
 
+resolve_target_mtu() {
+	raw="$1"
+	case "$raw" in
+	""|*[!0-9]*)
+		printf '1508\n'
+		return 0
+		;;
+	esac
+	while [ "${#raw}" -gt 1 ] && [ "${raw#0}" != "$raw" ]; do
+		raw="${raw#0}"
+	done
+	if [ "${#raw}" -gt 5 ] || [ "$raw" -gt 9000 ]; then
+		printf '9000\n'
+	elif [ "$raw" -lt 1508 ]; then
+		printf '1508\n'
+	else
+		printf '%s\n' "$raw"
+	fi
+}
+
 raise_mtu() {
 	dev="$1"
 	target="$2"
 	valid_netdev "$dev" || return 0
-	[ -r "/sys/class/net/$dev/mtu" ] || return 0
-	cur="$(cat "/sys/class/net/$dev/mtu" 2>/dev/null)"
+	[ -r "$XR_PPPOE_SYS_NET/$dev/mtu" ] || return 0
+	cur="$(cat "$XR_PPPOE_SYS_NET/$dev/mtu" 2>/dev/null)"
 	case "$cur" in
 	""|*[!0-9]*) return 0 ;;
 	esac
+	while [ "${#cur}" -gt 1 ] && [ "${cur#0}" != "$cur" ]; do
+		cur="${cur#0}"
+	done
+	[ "${#cur}" -le 5 ] || return 0
 	if [ "$cur" -lt "$target" ]; then
-		ip link set dev "$dev" mtu "$target" >/dev/null 2>&1 || true
+		if ! "$XR_IP_BIN" link set dev "$dev" mtu "$target" >/dev/null 2>&1; then
+			if command -v "$XR_LOGGER_BIN" >/dev/null 2>&1; then
+				"$XR_LOGGER_BIN" -t pppoe-mtu -p daemon.warn \
+					"failed to raise MTU on $dev ($cur -> $target); FE IP_FRAG_FP fragmentation cliff possible" \
+					>/dev/null 2>&1 || true
+			fi
+		fi
 	fi
+	return 0
 }
 
-STATUS="$(ubus -t 5 call "network.interface.$INTERFACE" status 2>/dev/null)"
-PROTO="$(printf '%s\n' "$STATUS" | jsonfilter -e '@.proto' 2>/dev/null)"
+# Traverse stacked VLAN / 802.1ad QinQ parent chain from outermost root down
+# to BASEDEV (e.g. wan -> wan.10 -> wan.10.20) so kernel MTU bounds hold.
+raise_vlan_chain() {
+	dev="$1"
+	target="$2"
+	depth=0
+	chain="$dev"
+	cur_dev="$dev"
+
+	while [ "$depth" -lt 4 ]; do
+		case "$cur_dev" in
+		*.*)
+			parent="${cur_dev%.*}"
+			[ -n "$parent" ] || break
+			[ "$parent" != "$cur_dev" ] || break
+			chain="$parent $chain"
+			cur_dev="$parent"
+			depth=$((depth + 1))
+			;;
+		*)
+			break
+			;;
+		esac
+	done
+
+	for d in $chain; do
+		raise_mtu "$d" "$target"
+	done
+}
+
+TARGET_MTU="$(resolve_target_mtu "$XR_PPPOE_TARGET_MTU")"
+
+STATUS="$("$XR_UBUS_BIN" -t 5 call "network.interface.$INTERFACE" status 2>/dev/null)"
+PROTO="$(printf '%s\n' "$STATUS" | "$XR_JSONFILTER_BIN" -e '@.proto' 2>/dev/null)"
 [ "$PROTO" = "pppoe" ] || exit 0
 
-BASEDEV="$(printf '%s\n' "$STATUS" | jsonfilter -e '@.device' 2>/dev/null)"
-[ -n "$BASEDEV" ] || BASEDEV="$(uci -q get "network.$INTERFACE.device" 2>/dev/null)"
+BASEDEV="$(printf '%s\n' "$STATUS" | "$XR_JSONFILTER_BIN" -e '@.device' 2>/dev/null)"
+if [ -z "$BASEDEV" ] && command -v "$XR_UCI_BIN" >/dev/null 2>&1; then
+	BASEDEV="$("$XR_UCI_BIN" -q get "network.$INTERFACE.device" 2>/dev/null)"
+fi
 valid_netdev "$BASEDEV" || exit 0
 
-case "$BASEDEV" in
-*.*)
-	PARENTDEV="${BASEDEV%%.*}"
-	raise_mtu "$PARENTDEV" 1508
-	;;
-esac
-raise_mtu "$BASEDEV" 1508
+raise_vlan_chain "$BASEDEV" "$TARGET_MTU"
 
 exit 0

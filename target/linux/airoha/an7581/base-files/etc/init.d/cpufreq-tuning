@@ -1,19 +1,41 @@
 #!/bin/sh /etc/rc.common
 # shellcheck disable=SC2034
-# Tune AN7581 cpufreq governor and optional turbo boost on Gemtek XR1710G.
+# Tune AN7581 cpufreq governor, thermal-power profiles, and turbo boost on Gemtek XR1710G.
 
 START=50
+EXTRA_COMMANDS="apply_profile"
+EXTRA_HELP="        apply_profile <mainline|ultra-idle>  Switch runtime cpufreq profile (zero UCI/NAND writes)"
 
 CPUFREQ_DIR="${CPUFREQ_DIR:-/sys/devices/system/cpu/cpufreq}"
 CPUFREQ_POLICY0="$CPUFREQ_DIR/policy0"
 ONDEMAND_DIR="$CPUFREQ_DIR/ondemand"
+XR_UCI_BIN="${XR_UCI_BIN:-uci}"
 NOMINAL_MAX_KHZ=1200000
 DEFAULT_BOOST_MAX_KHZ=1350000
 ABSOLUTE_MAX_KHZ=1400000
+DEFAULT_SCHEDUTIL_RATE_LIMIT_US=1000
+MIN_SCHEDUTIL_RATE_LIMIT_US=500
+MAX_SCHEDUTIL_RATE_LIMIT_US=20000
 
 write_attr() {
 	[ -w "$1" ] || return 0
 	printf '%s\n' "$2" > "$1" 2>/dev/null || true
+}
+
+uci_get() {
+	if command -v "$XR_UCI_BIN" >/dev/null 2>&1; then
+		"$XR_UCI_BIN" -q get "$1" 2>/dev/null || true
+	fi
+}
+
+is_xr1710g_board() {
+	local _board
+	_board="${BOARD_NAME:-}"
+	[ -n "$_board" ] || _board="$(board_name 2>/dev/null || true)"
+	case "$_board" in
+	gemtek,xr1710g*) return 0 ;;
+	*) return 1 ;;
+	esac
 }
 
 freq_available() {
@@ -45,15 +67,34 @@ freq_available() {
 }
 
 apply_boost() {
+	local force_max_khz="${1:-}"
 	local boost="1"
 	local max_freq="$DEFAULT_BOOST_MAX_KHZ"
+	local exp_allow_1400="0"
+	local cap_khz="$DEFAULT_BOOST_MAX_KHZ"
 	local target="$NOMINAL_MAX_KHZ"
+	local uci_val
 
 	[ -w "$CPUFREQ_DIR/boost" ] || return 0
 
-	if command -v uci >/dev/null 2>&1; then
-		boost="$(uci -q get cpufreq.global.boost 2>/dev/null || echo 1)"
-		max_freq="$(uci -q get cpufreq.global.max_freq 2>/dev/null || echo "$DEFAULT_BOOST_MAX_KHZ")"
+	if [ -n "$force_max_khz" ]; then
+		boost="1"
+		max_freq="$force_max_khz"
+		cap_khz="$DEFAULT_BOOST_MAX_KHZ"
+	else
+		uci_val="$(uci_get cpufreq.global.boost)"
+		[ -n "$uci_val" ] && boost="$uci_val"
+		uci_val="$(uci_get cpufreq.global.max_freq)"
+		[ -n "$uci_val" ] && max_freq="$uci_val"
+		uci_val="$(uci_get cpufreq.global.exp_allow_1400)"
+		[ -n "$uci_val" ] && exp_allow_1400="$uci_val"
+
+		# REJ-CANON-003 guardrail: clamp sustained 4-core ceiling to 1350 MHz
+		# unless exp_allow_1400='1' is explicitly opted in for bench testing.
+		case "$exp_allow_1400" in
+		1|true|yes|on) cap_khz="$ABSOLUTE_MAX_KHZ" ;;
+		*) cap_khz="$DEFAULT_BOOST_MAX_KHZ" ;;
+		esac
 	fi
 
 	case "$boost" in
@@ -62,7 +103,7 @@ apply_boost() {
 		''|*[!0-9]*) max_freq="$DEFAULT_BOOST_MAX_KHZ" ;;
 		esac
 		[ "$max_freq" -lt "$NOMINAL_MAX_KHZ" ] && max_freq="$NOMINAL_MAX_KHZ"
-		[ "$max_freq" -gt "$ABSOLUTE_MAX_KHZ" ] && max_freq="$ABSOLUTE_MAX_KHZ"
+		[ "$max_freq" -gt "$cap_khz" ] && max_freq="$cap_khz"
 
 		write_attr "$CPUFREQ_DIR/boost" 1
 		if freq_available "$max_freq" 1; then
@@ -93,11 +134,15 @@ governor_available() {
 }
 
 apply_governor() {
-	local want_gov=""
+	local want_gov="${1:-}"
 
-	if command -v uci >/dev/null 2>&1; then
-		want_gov="$(uci -q get cpufreq.global.governor 2>/dev/null || true)"
+	if [ -z "$want_gov" ] && [ -n "${XR_CPUFREQ_GOVERNOR:-}" ]; then
+		want_gov="$XR_CPUFREQ_GOVERNOR"
 	fi
+	if [ -z "$want_gov" ]; then
+		want_gov="$(uci_get cpufreq.global.governor)"
+	fi
+
 	# Default kernel policy is CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y;
 	# only switch governor when explicitly requested and supported by cpufreq.
 	[ -n "$want_gov" ] || return 0
@@ -106,28 +151,80 @@ apply_governor() {
 	fi
 }
 
-start() {
-	local _board
-	_board="${BOARD_NAME:-}"
-	[ -n "$_board" ] || _board="$(board_name 2>/dev/null || true)"
-	case "$_board" in
-	gemtek,xr1710g*) ;;
-	*) return 0 ;;
+apply_schedutil_tunables() {
+	local rate_limit="${XR_SCHEDUTIL_RATE_LIMIT_US:-}"
+
+	if [ -z "$rate_limit" ]; then
+		rate_limit="$(uci_get cpufreq.global.schedutil_rate_limit_us)"
+	fi
+	case "$rate_limit" in
+	''|*[!0-9]*) rate_limit="$DEFAULT_SCHEDUTIL_RATE_LIMIT_US" ;;
 	esac
+	[ "$rate_limit" -lt "$MIN_SCHEDUTIL_RATE_LIMIT_US" ] && rate_limit="$MIN_SCHEDUTIL_RATE_LIMIT_US"
+	[ "$rate_limit" -gt "$MAX_SCHEDUTIL_RATE_LIMIT_US" ] && rate_limit="$MAX_SCHEDUTIL_RATE_LIMIT_US"
+
+	if [ -w "$CPUFREQ_POLICY0/schedutil/rate_limit_us" ]; then
+		write_attr "$CPUFREQ_POLICY0/schedutil/rate_limit_us" "$rate_limit"
+	elif [ -w "$CPUFREQ_DIR/schedutil/rate_limit_us" ]; then
+		write_attr "$CPUFREQ_DIR/schedutil/rate_limit_us" "$rate_limit"
+	fi
+}
+
+apply_governor_tunables() {
+	local _gov=""
+
+	[ -r "$CPUFREQ_POLICY0/scaling_governor" ] || return 0
+	read -r _gov < "$CPUFREQ_POLICY0/scaling_governor" 2>/dev/null || return 0
+
+	case "$_gov" in
+	schedutil)
+		apply_schedutil_tunables
+		;;
+	ondemand)
+		# A1-2: kernel default is `performance`; ondemand sysfs tunables below are
+		# intentionally inactive unless the operator explicitly selects `ondemand`.
+		[ -d "$ONDEMAND_DIR" ] || return 0
+		write_attr "$ONDEMAND_DIR/sampling_rate" 50000
+		write_attr "$ONDEMAND_DIR/sampling_down_factor" 5
+		write_attr "$ONDEMAND_DIR/up_threshold" 85
+		;;
+	esac
+}
+
+apply_profile() {
+	local profile="${1:-}"
+	local target_gov=""
+
+	is_xr1710g_board || return 0
+
+	case "$profile" in
+	mainline)
+		apply_boost "$DEFAULT_BOOST_MAX_KHZ"
+		target_gov="$(uci_get cpufreq.global.governor)"
+		[ -n "$target_gov" ] || target_gov="performance"
+		apply_governor "$target_gov"
+		apply_governor_tunables
+		;;
+	ultra-idle)
+		# Keep 1350 MHz burst ceiling while dropping idle floors to 500 MHz
+		# via schedutil (Domain A us-ms wake); Fail-Open if schedutil is absent.
+		apply_boost "$DEFAULT_BOOST_MAX_KHZ"
+		apply_governor "schedutil"
+		apply_governor_tunables
+		;;
+	*)
+		printf 'Usage: %s apply_profile <mainline|ultra-idle>\n' "$0" >&2
+		return 1
+		;;
+	esac
+}
+
+start() {
+	is_xr1710g_board || return 0
 
 	apply_boost
 	apply_governor
-
-	# A1-2: kernel default is `performance`; ondemand sysfs tunables below are
-	# intentionally inactive unless the operator explicitly selects `ondemand`.
-	[ -r "$CPUFREQ_POLICY0/scaling_governor" ] || return 0
-	read -r _gov < "$CPUFREQ_POLICY0/scaling_governor" 2>/dev/null || return 0
-	[ "$_gov" = "ondemand" ] || return 0
-	[ -d "$ONDEMAND_DIR" ] || return 0
-
-	write_attr "$ONDEMAND_DIR/sampling_rate" 50000
-	write_attr "$ONDEMAND_DIR/sampling_down_factor" 5
-	write_attr "$ONDEMAND_DIR/up_threshold" 85
+	apply_governor_tunables
 }
 
 reload() {

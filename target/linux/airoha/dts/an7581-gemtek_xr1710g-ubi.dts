@@ -66,6 +66,15 @@
 	airoha,assert-resets = <EN7581_EMMC_RST EN7581_USB_HOST_P0_RST>,
 			       <EN7581_PCM1_RST EN7581_PCM2_ZSI_ISI_RST EN7581_I2S_RST>,
 			       <EN7581_CRYPTO_RST>;
+
+	/*
+	 * W2-T02 (CANON-112): EIP-93 is held in reset via EN7581_CRYPTO_RST above,
+	 * but EN7523_CLK_CRYPTO has no hardware clock gate and defaults to 540 MHz.
+	 * Step it down to 480 MHz (REG_CRYPTO_CLKSRC2 bit 0 = 1) via standard CCF
+	 * assigned-clocks; EMI (540 MHz) and BUS (300 MHz) remain strictly untouched.
+	 */
+	assigned-clocks = <&scuclk EN7523_CLK_CRYPTO>;
+	assigned-clock-rates = <480000000>;
 };
 
 &{/soc/crypto@1fb70000} {

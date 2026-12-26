@@ -1,0 +1,623 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# W2-T10 / CANON-004: MT7530 Lossless Hardware Port-Mirroring Observation Window
+# Pure POSIX / BusyBox ash; SW_ONLY; zero Flash writes; zero uci commit.
+#
+# Hardware guarantees (aligned with Linux 7.4 drivers/net/dsa/mt7530.c:2065-2122):
+#   - Mandatory hardware offload (`matchall skip_sw action mirred egress mirror`)
+#   - Strict DSA user-port whitelist (production default: lan3 lan4; rejects wan/lan2/cpu/br-*/phy*)
+#   - Production binary/path/whitelist constants locked unless XR_MIRROR_TEST_MODE=1
+#   - Single monitor_port constraint enforcement via atomic RAM state + flock
+#   - Hard isolation from CANON-042 (AF_XDP XSK, default OFF) and IDEA-QOS-15 (Native XDP)
+#   - Package-owned tc prio (default 2000; avoids prio 1 qosify & prio 1000 flow-cls)
+#   - Safe teardown: deletes ONLY self-owned {dev,dir,prio}; NEVER deletes clsact qdisc.
+
+set -euf
+
+ALLOWED_PORTS="lan3 lan4"
+MIRROR_PRIO="2000"
+STATE_FILE="/var/run/xr1710g-port-mirror.state"
+LOCK_FILE="/var/run/xr1710g-port-mirror.lock"
+TC_BIN="tc"
+IP_BIN="ip"
+FLOCK_BIN="flock"
+SYS_NET_DIR="/sys/class/net"
+PROC_NET_XDP=""
+
+if [ "${XR_MIRROR_TEST_MODE:-0}" = "1" ]; then
+	ALLOWED_PORTS="${XR_MIRROR_ALLOWED_PORTS:-$ALLOWED_PORTS}"
+	MIRROR_PRIO="${XR_MIRROR_PRIO:-$MIRROR_PRIO}"
+	STATE_FILE="${XR_MIRROR_STATE_FILE:-$STATE_FILE}"
+	LOCK_FILE="${XR_MIRROR_LOCK_FILE:-$LOCK_FILE}"
+	TC_BIN="${XR_TC_BIN:-$TC_BIN}"
+	IP_BIN="${XR_IP_BIN:-$IP_BIN}"
+	FLOCK_BIN="${XR_FLOCK_BIN:-$FLOCK_BIN}"
+	SYS_NET_DIR="${XR_SYS_NET_DIR:-$SYS_NET_DIR}"
+	PROC_NET_XDP="${XR_PROC_NET_XDP:-$PROC_NET_XDP}"
+fi
+
+RC_OK=0
+RC_ERR=1
+RC_USAGE=2
+RC_ISOLATION=3
+RC_CONFLICT=4
+
+usage() {
+	cat <<'EOF'
+Usage:
+  xr1710g-port-mirror start --src <if> --dst <if> [--dir ingress|egress|both]
+  xr1710g-port-mirror stop
+  xr1710g-port-mirror status [--json]
+  xr1710g-port-mirror audit [--json]
+
+Exit codes:
+  0  OK
+  1  Operational failure (e.g. hardware skip_sw rejected, missing netdev/tc/ip/flock)
+  2  Usage / validation / symlink refusal error
+  3  CANON-042 / IDEA-QOS-15 isolation violation (XDP/XSK detected or forbidden flag/env)
+  4  MT7530 single monitor_port hardware conflict (active mirror targets a different dst)
+EOF
+}
+
+err_msg() {
+	printf 'xr1710g-port-mirror: ERROR: %s\n' "$1" >&2
+}
+
+is_forbidden_flag() {
+	case "$1" in
+	--xdp|--xsk|--af-xdp|--canon-042|--canon042|--xdp-flood-shield)
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+check_regular_or_absent() {
+	local path="$1"
+	local label="$2"
+
+	if [ -L "$path" ]; then
+		err_msg "refusing symlink for $label: $path"
+		return "$RC_USAGE"
+	fi
+	if [ -e "$path" ] && [ ! -f "$path" ]; then
+		err_msg "refusing non-regular file for $label: $path"
+		return "$RC_USAGE"
+	fi
+	return 0
+}
+
+check_forbidden_env() {
+	local v_canon042="${XR_EXP_CANON042:-0}"
+	local v_xdp="${XR_EXP_XDP_FLOOD_SHIELD:-0}"
+
+	if [ "$v_canon042" != "0" ] || [ "$v_xdp" != "0" ]; then
+		err_msg "CANON-042/IDEA-QOS-15 isolation violation: forbidden env (XR_EXP_CANON042=$v_canon042, XR_EXP_XDP_FLOOD_SHIELD=$v_xdp)"
+		return "$RC_ISOLATION"
+	fi
+	return 0
+}
+
+validate_prio_val() {
+	local val="$1"
+
+	case "$val" in
+	''|*[!0-9]*)
+		return 1
+		;;
+	esac
+	if [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+		return 1
+	fi
+	if [ "$val" -eq 1 ] || [ "$val" -eq 1000 ]; then
+		return 1
+	fi
+	return 0
+}
+
+validate_prio() {
+	if ! validate_prio_val "$MIRROR_PRIO"; then
+		err_msg "invalid or reserved MIRROR_PRIO (must be 1..65535 and not 1/1000): $MIRROR_PRIO"
+		return "$RC_USAGE"
+	fi
+	return 0
+}
+
+validate_ifname_syntax() {
+	local dev="$1"
+
+	if [ -z "$dev" ] || [ "${#dev}" -gt 15 ]; then
+		return 1
+	fi
+	case "$dev" in
+	*..*|*/*|*[!a-zA-Z0-9_-]*)
+		return 1
+		;;
+	wan|lan2|cpu|br-*|phy*|eth*|pppoe-*|tun*|lo)
+		return 1
+		;;
+	esac
+	return 0
+}
+
+validate_ifname() {
+	local dev="$1"
+	local p found
+
+	if ! validate_ifname_syntax "$dev"; then
+		err_msg "interface invalid or forbidden for MT7530 mirror window: $dev"
+		return "$RC_USAGE"
+	fi
+
+	found=0
+	for p in $ALLOWED_PORTS; do
+		if [ "$p" = "$dev" ]; then
+			found=1
+			break
+		fi
+	done
+	if [ "$found" -ne 1 ]; then
+		err_msg "interface '$dev' not in ALLOWED_PORTS ($ALLOWED_PORTS)"
+		return "$RC_USAGE"
+	fi
+	return 0
+}
+
+check_dev_no_xdp() {
+	local dev="$1"
+	local out
+
+	if [ -n "$PROC_NET_XDP" ]; then
+		check_regular_or_absent "$PROC_NET_XDP" "XR_PROC_NET_XDP" || return "$RC_USAGE"
+		if [ -f "$PROC_NET_XDP" ]; then
+			if grep -qiE '(prog/xdp|(^|[[:space:]])xdp([[:space:]:/]|$)|(^|[[:space:]])xsk([[:space:]:/]|$))' "$PROC_NET_XDP" 2>/dev/null; then
+				err_msg "XDP/XSK activity detected via $PROC_NET_XDP; refusing CANON-042/IDEA-QOS-15 mix"
+				return "$RC_ISOLATION"
+			fi
+		fi
+	fi
+
+	if ! command -v "$IP_BIN" >/dev/null 2>&1; then
+		err_msg "ip binary not found ($IP_BIN); fail-closed on XDP isolation check"
+		return "$RC_ERR"
+	fi
+
+	if ! out=$("$IP_BIN" -details link show dev "$dev" 2>/dev/null); then
+		err_msg "ip link inspection failed for $dev; fail-closed on XDP isolation check"
+		return "$RC_ERR"
+	fi
+
+	if printf '%s\n' "$out" | grep -qiE '(prog/xdp|xdpdrv|xdpgeneric|xdpoffload|[[:space:]]xdp([[:space:]]|/|$))'; then
+		err_msg "XDP program detected on $dev; refusing CANON-042/IDEA-QOS-15 mix"
+		return "$RC_ISOLATION"
+	fi
+	return 0
+}
+
+acquire_lock() {
+	local lock_dir
+
+	check_regular_or_absent "$LOCK_FILE" "lock file" || return "$RC_USAGE"
+	if ! command -v "$FLOCK_BIN" >/dev/null 2>&1; then
+		err_msg "flock binary not found ($FLOCK_BIN); fail-closed"
+		return "$RC_ERR"
+	fi
+	lock_dir=$(dirname "$LOCK_FILE")
+	if [ ! -d "$lock_dir" ]; then
+		mkdir -p "$lock_dir" 2>/dev/null || {
+			err_msg "cannot create lock directory: $lock_dir"
+			return "$RC_ERR"
+		}
+	fi
+	exec 9>"$LOCK_FILE"
+	"$FLOCK_BIN" -x 9 || {
+		err_msg "failed to acquire flock on $LOCK_FILE"
+		return "$RC_ERR"
+	}
+	return 0
+}
+
+read_state_fields() {
+	ST_ACTIVE=0
+	ST_SRC=""
+	ST_DST=""
+	ST_DIRS=""
+	ST_PRIO=""
+
+	check_regular_or_absent "$STATE_FILE" "state file" || return "$RC_USAGE"
+	[ -f "$STATE_FILE" ] || return 0
+
+	local s_src s_dir s_prio s_dst
+	while read -r s_src s_dir s_prio s_dst || [ -n "$s_src" ]; do
+		validate_ifname_syntax "$s_src" || continue
+		validate_ifname_syntax "$s_dst" || continue
+		case "$s_dir" in
+		ingress|egress) ;;
+		*) continue ;;
+		esac
+		validate_prio_val "$s_prio" || continue
+		ST_ACTIVE=1
+		ST_SRC="$s_src"
+		ST_DST="$s_dst"
+		ST_PRIO="$s_prio"
+		if [ -z "$ST_DIRS" ]; then
+			ST_DIRS="$s_dir"
+		else
+			ST_DIRS="$ST_DIRS,$s_dir"
+		fi
+	done < "$STATE_FILE"
+	return 0
+}
+
+# Shared teardown helper: deletes ONLY self-owned {dev,dir,pref}; NEVER deletes clsact.
+clear_mirror_rules() {
+	local s_src s_dir s_prio s_dst
+	CLEARED_COUNT=0
+
+	[ -f "$STATE_FILE" ] || return 0
+	while read -r s_src s_dir s_prio s_dst || [ -n "$s_src" ]; do
+		validate_ifname_syntax "$s_src" || continue
+		case "$s_dir" in
+		ingress|egress) ;;
+		*) continue ;;
+		esac
+		validate_prio_val "$s_prio" || continue
+		if [ -e "$SYS_NET_DIR/$s_src" ] && command -v "$TC_BIN" >/dev/null 2>&1; then
+			if "$TC_BIN" filter del dev "$s_src" "$s_dir" pref "$s_prio" 2>/dev/null; then
+				CLEARED_COUNT=$((CLEARED_COUNT + 1))
+			fi
+		fi
+	done < "$STATE_FILE"
+	return 0
+}
+
+rollback_added_dirs() {
+	local src="$1"
+	local dirs="$2"
+	local prio="$3"
+	local d_rb
+
+	for d_rb in $dirs; do
+		"$TC_BIN" filter del dev "$src" "$d_rb" pref "$prio" 2>/dev/null || true
+	done
+}
+
+add_one_dir() {
+	local src="$1"
+	local dst="$2"
+	local dir="$3"
+	local prio="$4"
+
+	"$TC_BIN" filter del dev "$src" "$dir" pref "$prio" 2>/dev/null || true
+	"$TC_BIN" filter add dev "$src" "$dir" protocol all pref "$prio" \
+		matchall skip_sw action mirred egress mirror dev "$dst"
+}
+
+cmd_start() {
+	local src="" dst="" dir="ingress"
+	local state_dir tmp_state added_dirs d
+
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1': CANON-042/IDEA-QOS-15 strictly isolated and default OFF"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		--src)
+			[ "$#" -ge 2 ] || { err_msg "--src requires an argument"; return "$RC_USAGE"; }
+			src="$2"
+			shift 2
+			;;
+		--dst)
+			[ "$#" -ge 2 ] || { err_msg "--dst requires an argument"; return "$RC_USAGE"; }
+			dst="$2"
+			shift 2
+			;;
+		--dir)
+			[ "$#" -ge 2 ] || { err_msg "--dir requires an argument"; return "$RC_USAGE"; }
+			dir="$2"
+			shift 2
+			;;
+		-h|--help)
+			usage
+			return "$RC_OK"
+			;;
+		*)
+			err_msg "unknown start option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	check_forbidden_env || return $?
+	validate_prio || return $?
+	validate_ifname "$src" || return $?
+	validate_ifname "$dst" || return $?
+
+	if [ "$src" = "$dst" ]; then
+		err_msg "self-mirroring forbidden: src == dst ($src)"
+		return "$RC_USAGE"
+	fi
+
+	case "$dir" in
+	ingress|egress|both) ;;
+	*)
+		err_msg "invalid --dir '$dir' (must be ingress|egress|both)"
+		return "$RC_USAGE"
+		;;
+	esac
+
+	if ! command -v "$TC_BIN" >/dev/null 2>&1; then
+		err_msg "tc binary not found: $TC_BIN"
+		return "$RC_ERR"
+	fi
+
+	if [ ! -e "$SYS_NET_DIR/$src" ]; then
+		err_msg "source netdev not present: $src"
+		return "$RC_ERR"
+	fi
+	if [ ! -e "$SYS_NET_DIR/$dst" ]; then
+		err_msg "destination netdev not present: $dst"
+		return "$RC_ERR"
+	fi
+
+	check_dev_no_xdp "$src" || return $?
+	check_dev_no_xdp "$dst" || return $?
+
+	acquire_lock || return $?
+	read_state_fields || return $?
+
+	# MT7530 single monitor_port hardware constraint (mt7530.c:2081-2085)
+	if [ "$ST_ACTIVE" -eq 1 ] && [ "$ST_DST" != "$dst" ]; then
+		err_msg "MT7530 single monitor_port conflict: active mirror uses dst=$ST_DST (requested dst=$dst); run 'stop' first"
+		return "$RC_CONFLICT"
+	fi
+
+	# Ensure clsact qdisc exists on src (shared safely with qosify/flow-cls)
+	"$TC_BIN" qdisc add dev "$src" clsact 2>/dev/null || true
+	if ! "$TC_BIN" qdisc show dev "$src" 2>/dev/null | grep -q clsact; then
+		err_msg "clsact qdisc unavailable on $src"
+		return "$RC_ERR"
+	fi
+
+	# If reconfiguring same dst, cleanly remove previous mirror filters first
+	if [ "$ST_ACTIVE" -eq 1 ]; then
+		clear_mirror_rules
+	fi
+
+	added_dirs=""
+	if [ "$dir" = "both" ]; then
+		for d in ingress egress; do
+			if ! add_one_dir "$src" "$dst" "$d" "$MIRROR_PRIO"; then
+				rollback_added_dirs "$src" "$added_dirs" "$MIRROR_PRIO"
+				rm -f "$STATE_FILE"
+				err_msg "hardware skip_sw mirror attach failed on $src ($d -> $dst); rolled back and cleared state"
+				return "$RC_ERR"
+			fi
+			added_dirs="$added_dirs $d"
+		done
+	else
+		if ! add_one_dir "$src" "$dst" "$dir" "$MIRROR_PRIO"; then
+			rm -f "$STATE_FILE"
+			err_msg "hardware skip_sw mirror attach failed on $src ($dir -> $dst); cleared state"
+			return "$RC_ERR"
+		fi
+		added_dirs="$dir"
+	fi
+
+	state_dir=$(dirname "$STATE_FILE")
+	[ -d "$state_dir" ] || mkdir -p "$state_dir"
+	check_regular_or_absent "$STATE_FILE" "state file" || {
+		rollback_added_dirs "$src" "$added_dirs" "$MIRROR_PRIO"
+		return "$RC_USAGE"
+	}
+
+	umask 077
+	if command -v mktemp >/dev/null 2>&1; then
+		tmp_state=$(mktemp "${STATE_FILE}.tmp.XXXXXX") || {
+			rollback_added_dirs "$src" "$added_dirs" "$MIRROR_PRIO"
+			rm -f "$STATE_FILE"
+			err_msg "failed to create temp state file"
+			return "$RC_ERR"
+		}
+	else
+		tmp_state="${STATE_FILE}.tmp.$$"
+		check_regular_or_absent "$tmp_state" "temp state file" || {
+			rollback_added_dirs "$src" "$added_dirs" "$MIRROR_PRIO"
+			rm -f "$STATE_FILE"
+			return "$RC_USAGE"
+		}
+		: > "$tmp_state"
+	fi
+
+	for d in $added_dirs; do
+		if ! printf '%s %s %s %s\n' "$src" "$d" "$MIRROR_PRIO" "$dst" >> "$tmp_state"; then
+			rm -f "$tmp_state" "$STATE_FILE"
+			rollback_added_dirs "$src" "$added_dirs" "$MIRROR_PRIO"
+			err_msg "failed to write state file"
+			return "$RC_ERR"
+		fi
+	done
+
+	if ! mv -f "$tmp_state" "$STATE_FILE"; then
+		rm -f "$tmp_state" "$STATE_FILE"
+		rollback_added_dirs "$src" "$added_dirs" "$MIRROR_PRIO"
+		err_msg "failed to atomically replace state file"
+		return "$RC_ERR"
+	fi
+
+	printf 'started: src=%s dst=%s dir=%s prio=%s mode=skip_sw\n' \
+		"$src" "$dst" "$dir" "$MIRROR_PRIO"
+	return "$RC_OK"
+}
+
+cmd_stop() {
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1': CANON-042/IDEA-QOS-15 strictly isolated and default OFF"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		-h|--help)
+			usage
+			return "$RC_OK"
+			;;
+		*)
+			err_msg "unknown stop option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	check_forbidden_env || return $?
+	acquire_lock || return $?
+	check_regular_or_absent "$STATE_FILE" "state file" || return "$RC_USAGE"
+
+	if [ ! -f "$STATE_FILE" ]; then
+		printf 'stopped: no active port-mirror session\n'
+		return "$RC_OK"
+	fi
+
+	clear_mirror_rules
+	rm -f "$STATE_FILE"
+	printf 'stopped: removed=%d clsact_preserved=true\n' "$CLEARED_COUNT"
+	return "$RC_OK"
+}
+
+cmd_status() {
+	local json_mode=0
+
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1'"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		--json) json_mode=1; shift ;;
+		-h|--help) usage; return "$RC_OK" ;;
+		*)
+			err_msg "unknown status option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	validate_prio || return $?
+	acquire_lock || return $?
+	read_state_fields || return $?
+
+	if [ "$json_mode" -eq 1 ]; then
+		if [ "$ST_ACTIVE" -eq 1 ]; then
+			printf '{"active":true,"src":"%s","dst":"%s","dirs":"%s","prio":%s,"skip_sw":true,"canon042_isolated":true,"flash_writes":0}\n' \
+				"$ST_SRC" "$ST_DST" "$ST_DIRS" "$ST_PRIO"
+		else
+			printf '{"active":false,"src":null,"dst":null,"dirs":null,"prio":%s,"skip_sw":true,"canon042_isolated":true,"flash_writes":0}\n' \
+				"$MIRROR_PRIO"
+		fi
+	else
+		if [ "$ST_ACTIVE" -eq 1 ]; then
+			printf 'active=true src=%s dst=%s dirs=%s prio=%s skip_sw=true canon042_isolated=true\n' \
+				"$ST_SRC" "$ST_DST" "$ST_DIRS" "$ST_PRIO"
+		else
+			printf 'active=false prio=%s skip_sw=true canon042_isolated=true\n' \
+				"$MIRROR_PRIO"
+		fi
+	fi
+	return "$RC_OK"
+}
+
+cmd_audit() {
+	local json_mode=0 p xdp_violation=0 env_violation=0 rc=0
+
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1'"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		--json) json_mode=1; shift ;;
+		-h|--help) usage; return "$RC_OK" ;;
+		*)
+			err_msg "unknown audit option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	validate_prio || return $?
+	acquire_lock || return $?
+	read_state_fields || return $?
+
+	if ! check_forbidden_env; then
+		env_violation=1
+		rc="$RC_ISOLATION"
+	fi
+
+	for p in $ALLOWED_PORTS; do
+		if [ -e "$SYS_NET_DIR/$p" ]; then
+			if ! check_dev_no_xdp "$p"; then
+				xdp_violation=1
+				rc="$RC_ISOLATION"
+			fi
+		fi
+	done
+
+	if [ "$json_mode" -eq 1 ]; then
+		printf '{"status":"%s","active":%s,"prio":%s,"skip_sw_enforced":true,"canon042_isolated":%s,"xdp_detected":%s,"env_violation":%s,"flash_writes":0}\n' \
+			"$([ "$rc" -eq 0 ] && printf 'ok' || printf 'violation')" \
+			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$MIRROR_PRIO" \
+			"$([ "$rc" -eq 0 ] && printf 'true' || printf 'false')" \
+			"$([ "$xdp_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$env_violation" -eq 1 ] && printf 'true' || printf 'false')"
+	else
+		printf 'audit=%s active=%s prio=%s skip_sw_enforced=true canon042_isolated=%s xdp_detected=%s env_violation=%s\n' \
+			"$([ "$rc" -eq 0 ] && printf 'ok' || printf 'violation')" \
+			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$MIRROR_PRIO" \
+			"$([ "$rc" -eq 0 ] && printf 'true' || printf 'false')" \
+			"$([ "$xdp_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$env_violation" -eq 1 ] && printf 'true' || printf 'false')"
+	fi
+	return "$rc"
+}
+
+if [ "$#" -lt 1 ]; then
+	usage >&2
+	exit "$RC_USAGE"
+fi
+
+SUBCMD="$1"
+shift
+
+if is_forbidden_flag "$SUBCMD"; then
+	err_msg "forbidden flag '$SUBCMD': CANON-042/IDEA-QOS-15 strictly isolated"
+	exit "$RC_ISOLATION"
+fi
+
+case "$SUBCMD" in
+start)
+	cmd_start "$@"
+	;;
+stop)
+	cmd_stop "$@"
+	;;
+status)
+	cmd_status "$@"
+	;;
+audit)
+	cmd_audit "$@"
+	;;
+-h|--help)
+	usage
+	exit "$RC_OK"
+	;;
+*)
+	err_msg "unknown subcommand: $SUBCMD"
+	usage >&2
+	exit "$RC_USAGE"
+	;;
+esac

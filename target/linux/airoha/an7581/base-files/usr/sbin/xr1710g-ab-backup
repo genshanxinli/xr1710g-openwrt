@@ -17,8 +17,38 @@ LOCK_RETRIES="${XR_AB_LOCK_RETRIES:-15}"
 LOCK_SLEEP="${XR_AB_LOCK_SLEEP:-1}"
 BOOTLIMIT_DEFAULT="${XR_AB_BOOTLIMIT:-3}"
 ALTBOOTCMD_DEFAULT="${XR_AB_ALTBOOTCMD:-run boot_ab_fallback}"
+# SUPER-10 production paths are locked unless XR_AB_TEST_MODE=1.
+# Legacy W0-04 XR_* overrides above remain intact for frozen test_w0_04_antibrick.sh compatibility.
+LED_STATUS_BIN="/usr/sbin/xr1710g-led-status"
+SYS_NVMEM="/sys/bus/nvmem/devices"
+SYS_SOC="/sys/devices/soc0"
+DT_COMPAT="/proc/device-tree/compatible"
+TRNG_HEALTH="/sys/bus/platform/devices/1faa1000.rng/health_status"
+EXP_CONF="/etc/config/xr_exp"
+PROC_CMDLINE="/proc/cmdline"
+if [ "${XR_AB_TEST_MODE:-0}" = "1" ]; then
+	LED_STATUS_BIN="${XR_AB_LED_BIN:-$LED_STATUS_BIN}"
+	SYS_NVMEM="${XR_SYS_NVMEM:-$SYS_NVMEM}"
+	SYS_SOC="${XR_SYS_SOC:-$SYS_SOC}"
+	DT_COMPAT="${XR_DT_COMPAT:-$DT_COMPAT}"
+	TRNG_HEALTH="${XR_TRNG_HEALTH:-$TRNG_HEALTH}"
+	EXP_CONF="${XR_EXP_CONF:-$EXP_CONF}"
+	PROC_CMDLINE="${XR_PROC_CMDLINE:-$PROC_CMDLINE}"
+fi
+LED_FAIL_HINT=0
+
+notify_led() {
+	local state="$1"
+	if [ -n "$LED_STATUS_BIN" ] && [ ! -L "$LED_STATUS_BIN" ] && [ -x "$LED_STATUS_BIN" ]; then
+		"$LED_STATUS_BIN" set "$state" >/dev/null 2>&1 || true
+	fi
+}
 
 die() {
+	if [ "${LED_FAIL_HINT:-0}" -eq 1 ]; then
+		LED_FAIL_HINT=0
+		notify_led fault || true
+	fi
 	echo "xr1710g-ab-backup: ERROR: $*" >&2
 	exit 1
 }
@@ -405,7 +435,11 @@ cmd_snapshot() {
 	acquire_lock
 	check_board_and_ubi
 	assert_not_fallback_slot
+	LED_FAIL_HINT=1
+	notify_led upgrade
 	do_snapshot
+	LED_FAIL_HINT=0
+	notify_led running
 }
 
 cmd_arm() {
@@ -423,6 +457,8 @@ cmd_arm() {
 
 	fit_dev="$(find_vol_dev fit)" || die "refusing arm: UBI volume 'fit' not found"
 	verify_fit_volume fit "$fit_dev" || die "refusing arm: volume 'fit' failed FIT validation"
+	LED_FAIL_HINT=1
+	notify_led upgrade
 	fit_bytes="$(vol_data_bytes "$SYS_UBI/$(basename "$fit_dev")")"
 	bak_bytes="$(vol_data_bytes "$SYS_UBI/$(basename "$bak_dev")")"
 	if ! verify_fit_volume fit_backup "$bak_dev" 2>/dev/null || [ "$bak_bytes" -ne "$fit_bytes" ]; then
@@ -442,6 +478,8 @@ cmd_arm() {
 	verify_fit_volume fit_backup "$bak_dev" || die "refusing arm: fit_backup failed FIT validation"
 	printf 'ab_slot fit\nbootcount 0\nbootlimit %s\nupgrade_available 1\naltbootcmd %s\n' \
 		"$BOOTLIMIT_DEFAULT" "$ALTBOOTCMD_DEFAULT" | fw_setenv -c "$FW_ENV_CONFIG" -s -
+	LED_FAIL_HINT=0
+	notify_led upgrade
 	echo "OK: armed bootcount rollback (bootlimit=${BOOTLIMIT_DEFAULT}, altbootcmd='${ALTBOOTCMD_DEFAULT}' -> fit_backup)"
 }
 
@@ -460,7 +498,385 @@ cmd_reset_slot() {
 		die "refusing reset-slot: target volume '$target_slot' ($target_dev) failed FIT validation"
 
 	printf 'ab_slot %s\nbootcount 0\nupgrade_available 0\n' "$target_slot" | fw_setenv -c "$FW_ENV_CONFIG" -s -
+	if [ "$target_slot" = "fit" ]; then
+		notify_led running
+	else
+		notify_led fallback
+	fi
 	echo "OK: reset ab_slot=${target_slot} bootcount=0 upgrade_available=0"
+}
+
+trust_json_escape() {
+	printf '%s' "$1" | awk '
+		BEGIN { ORS = "" }
+		{
+			if (NR > 1) printf "\\n"
+			s = $0
+			gsub(/\\/, "\\\\", s)
+			gsub(/"/, "\\\"", s)
+			gsub(/\r/, "\\r", s)
+			gsub(/\t/, "\\t", s)
+			gsub(/[\001-\037]/, "", s)
+			printf "%s", s
+		}
+	'
+}
+
+trust_check_no_symlink() {
+	local p="$1" label="$2"
+	if [ -L "$p" ]; then
+		echo "xr1710g-ab-backup: ERROR: refusing symlink for $label: $p" >&2
+		exit 2
+	fi
+}
+
+trust_check_sysfs_dir() {
+	local dir="$1" label="$2" resolved=""
+	if [ -L "$dir" ]; then
+		if command -v readlink >/dev/null 2>&1; then
+			resolved="$(readlink -f "$dir" 2>/dev/null || true)"
+		fi
+		case "$resolved" in
+		/sys/devices/*) ;;
+		*)
+			echo "xr1710g-ab-backup: ERROR: refusing symlink for $label: $dir" >&2
+			exit 2
+			;;
+		esac
+	fi
+}
+
+trust_add_alert() {
+	local item="$1"
+	if [ -z "$TRUST_ALERTS" ]; then
+		TRUST_ALERTS="$item"
+	else
+		TRUST_ALERTS="${TRUST_ALERTS},${item}"
+	fi
+	TRUST_FAULT_COUNT=$((TRUST_FAULT_COUNT + 1))
+}
+
+trust_check_mtd_ro_one() {
+	local idx="$1" expected="$2" mdir name flags_raw flags_num
+	mdir="$SYS_MTD/mtd${idx}"
+	trust_check_sysfs_dir "$mdir" "mtd${idx}"
+	trust_check_no_symlink "$mdir/name" "mtd${idx}/name"
+	trust_check_no_symlink "$mdir/flags" "mtd${idx}/flags"
+
+	if [ ! -d "$mdir" ]; then
+		return 2
+	fi
+	if [ ! -r "$mdir/name" ] || [ ! -r "$mdir/flags" ]; then
+		return 1
+	fi
+	name="$(cat "$mdir/name" 2>/dev/null | tr -d '\r\n')"
+	[ "$name" = "$expected" ] || return 1
+	flags_raw="$(cat "$mdir/flags" 2>/dev/null | tr -d ' \t\r\n')"
+	case "$flags_raw" in
+	0[xX][0-9a-fA-F]*)
+		case "${flags_raw#0[xX]}" in
+		''|*[!0-9a-fA-F]*) return 1 ;;
+		esac
+		flags_num=$((flags_raw))
+		;;
+	[0-9]*)
+		case "$flags_raw" in
+		''|*[!0-9]*) return 1 ;;
+		esac
+		flags_raw="${flags_raw#"${flags_raw%%[!0]*}"}"
+		[ -n "$flags_raw" ] || flags_raw="0"
+		flags_num=$((flags_raw))
+		;;
+	*) return 1 ;;
+	esac
+	# MTD_WRITEABLE = 0x400; must be 0 on mtd0/1/3.
+	if [ $((flags_num & 0x400)) -ne 0 ]; then
+		return 1
+	fi
+	return 0
+}
+
+# SUPER-10 read-only hardware trust audit (zero Flash writes, zero eFuse plaintext output).
+cmd_trust_audit() {
+	local json_mode=0 arg
+	local efuse_state="unavailable" efuse_fp="unavailable" efuse_file="" efuse_size=0 nz=0 nff=0 d=""
+	local soc_state="unavailable" soc_id="" soc_machine="" soc_rev="" dt_compat="" soc_probe=""
+	local trng_state="unavailable" trng_parsed="" trng_ok=0
+	local ab_state="unavailable" ab_slot="<unset>" bootlimit="<unset>" fit_present=0 bak_present=0 fallback_active=0
+	local mtd_ro_state="unavailable" mtd_seen=0 mtd_bad=0 mtd_rc=0
+	local exp_gate_state="ok" idea_ops_14_enabled=0 conf_val="0" cmd_val="0"
+	local overall_state="ok" alerts_json="" first_a=1 a="" old_ifs=""
+
+	for arg in "$@"; do
+		case "$arg" in
+		--json) json_mode=1 ;;
+		*)
+			echo "xr1710g-ab-backup: ERROR: unknown trust-audit option '$arg'" >&2
+			exit 2
+			;;
+		esac
+	done
+
+	TRUST_ALERTS=""
+	TRUST_FAULT_COUNT=0
+
+	# Symlink guard on all root paths up front.
+	trust_check_no_symlink "$SYS_NVMEM" "sys_nvmem"
+	trust_check_no_symlink "$SYS_SOC" "sys_soc"
+	trust_check_no_symlink "$DT_COMPAT" "dt_compat"
+	trust_check_no_symlink "$TRNG_HEALTH" "trng_health"
+	trust_check_no_symlink "$SYS_UBI" "sys_ubi"
+	trust_check_no_symlink "$SYS_MTD" "sys_mtd"
+	trust_check_no_symlink "$EXP_CONF" "xr_exp"
+	trust_check_no_symlink "$PROC_CMDLINE" "proc_cmdline"
+
+	# 1. eFuse (SIP SMC 0x82000005): non-empty, non-all-zero, non-all-0xFF; SHA-256 16-hex only.
+	if [ -d "$SYS_NVMEM" ]; then
+		for d in "$SYS_NVMEM"/airoha-efuse-*; do
+			[ -e "$d" ] || [ -L "$d" ] || continue
+			trust_check_sysfs_dir "$d" "efuse_dir"
+			if [ -e "$d/nvmem" ] || [ -L "$d/nvmem" ]; then
+				trust_check_no_symlink "$d/nvmem" "efuse_nvmem"
+				efuse_file="$d/nvmem"
+				break
+			fi
+		done
+	fi
+	if [ -n "$efuse_file" ] && [ -f "$efuse_file" ] && [ -r "$efuse_file" ]; then
+		efuse_size="$(wc -c < "$efuse_file" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+		case "$efuse_size" in ''|*[!0-9]*) efuse_size=0 ;; esac
+		if [ "$efuse_size" -le 0 ]; then
+			efuse_state="fault"
+			efuse_fp="invalid"
+			trust_add_alert "efuse_empty"
+		else
+			nz="$(LC_ALL=C tr -d '\000' < "$efuse_file" 2>/dev/null | wc -c | tr -d ' \t\r\n' || echo 0)"
+			nff="$(LC_ALL=C tr -d '\377' < "$efuse_file" 2>/dev/null | wc -c | tr -d ' \t\r\n' || echo 0)"
+			efuse_fp="$(sha256sum < "$efuse_file" 2>/dev/null | awk '{print substr($1, 1, 16)}' || echo "")"
+			if [ "$nz" -eq 0 ]; then
+				efuse_state="fault"
+				trust_add_alert "efuse_all_zero"
+			elif [ "$nff" -eq 0 ]; then
+				efuse_state="fault"
+				trust_add_alert "efuse_all_ff"
+			else
+				case "$efuse_fp" in
+				[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+					efuse_state="ok"
+					;;
+				*)
+					efuse_state="fault"
+					efuse_fp="invalid"
+					trust_add_alert "efuse_hash_failed"
+					;;
+				esac
+			fi
+		fi
+	fi
+
+	# 2. PDIDR / SoC ID & Device-Tree compatible attribution.
+	for d in soc_id machine revision; do
+		trust_check_no_symlink "$SYS_SOC/$d" "sys_soc/$d"
+	done
+	if [ -r "$SYS_SOC/soc_id" ]; then
+		soc_id="$(cat "$SYS_SOC/soc_id" 2>/dev/null | tr -d '\r\n' || true)"
+	fi
+	if [ -r "$SYS_SOC/machine" ]; then
+		soc_machine="$(cat "$SYS_SOC/machine" 2>/dev/null | tr -d '\r\n' || true)"
+	fi
+	if [ -r "$SYS_SOC/revision" ]; then
+		soc_rev="$(cat "$SYS_SOC/revision" 2>/dev/null | tr -d '\r\n' || true)"
+	fi
+	if [ -r "$DT_COMPAT" ]; then
+		dt_compat="$(LC_ALL=C tr '\000' ' ' < "$DT_COMPAT" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//' || true)"
+	fi
+	if [ -n "$soc_id" ] || [ -n "$soc_machine" ] || [ -n "$dt_compat" ]; then
+		soc_probe="$(printf '%s %s %s' "$soc_id" "$soc_machine" "$dt_compat" | tr 'A-Z' 'a-z')"
+		case "$soc_probe" in
+		*airoha,an7581*|*airoha,en7581*|*gemtek,xr1710g*)
+			soc_state="ok"
+			;;
+		*)
+			soc_state="fault"
+			trust_add_alert "soc_mismatch"
+			;;
+		esac
+	fi
+
+	# 3. TRNG BIT(2) continuous health_status (W2-T11 airoha-trng).
+	if [ -r "$TRNG_HEALTH" ]; then
+		trng_parsed="$(awk '
+			BEGIN {
+				sd = ""; irq = ""; ap = ""; rc = ""; fl = ""; fc = ""
+			}
+			{
+				line = $0
+				gsub(/[:=]/, " ", line)
+				n = split(line, a, /[[:space:]]+/)
+				for (i = 1; i < n; i++) {
+					if (a[i] == "startup_done") sd = a[i+1]
+					else if (a[i] == "continuous_irq_en") irq = a[i+1]
+					else if (a[i] == "ap_fail") ap = a[i+1]
+					else if (a[i] == "rc_fail") rc = a[i+1]
+					else if (a[i] == "fault_latched") fl = a[i+1]
+					else if (a[i] == "fault_count") fc = a[i+1]
+				}
+			}
+			END {
+				ok = 1
+				if (irq != "1" || ap != "0" || rc != "0" || fl != "0") ok = 0
+				if (sd != "" && sd != "1") ok = 0
+				print ok
+			}
+		' "$TRNG_HEALTH" 2>/dev/null || echo 0)"
+		if [ "$trng_parsed" = "1" ]; then
+			trng_state="ok"
+		else
+			trng_state="fault"
+			trust_add_alert "trng_health_fault"
+		fi
+	fi
+
+	# 4. A/B dual-slot & mtd0/1/3 RO guardrails.
+	if [ -d "$SYS_UBI" ]; then
+		find_vol_dev fit >/dev/null 2>&1 && fit_present=1 || fit_present=0
+		find_vol_dev fit_backup >/dev/null 2>&1 && bak_present=1 || bak_present=0
+		ab_state="ok"
+	fi
+	if ab_slot="$(read_env_var ab_slot 2>/dev/null)"; then
+		:
+	else
+		ab_slot="<unset>"
+	fi
+	if bootlimit="$(read_env_var bootlimit 2>/dev/null)"; then
+		:
+	else
+		bootlimit="<unset>"
+	fi
+	if [ "$ab_slot" = "fit_backup" ]; then
+		fallback_active=1
+		ab_state="fallback"
+		trust_add_alert "fallback_slot_active"
+	fi
+
+	if [ -d "$SYS_MTD" ]; then
+		for d in "0:vendor" "1:chainloader" "3:reserved_bmt"; do
+			mtd_rc=0
+			trust_check_mtd_ro_one "${d%%:*}" "${d#*:}" || mtd_rc=$?
+			if [ "$mtd_rc" -eq 0 ]; then
+				mtd_seen=$((mtd_seen + 1))
+			elif [ "$mtd_rc" -eq 1 ]; then
+				mtd_seen=$((mtd_seen + 1))
+				mtd_bad=1
+			fi
+		done
+		if [ "$mtd_seen" -eq 0 ]; then
+			mtd_ro_state="unavailable"
+		elif [ "$mtd_bad" -eq 0 ] && [ "$mtd_seen" -eq 3 ]; then
+			mtd_ro_state="ok"
+		else
+			mtd_ro_state="fault"
+			trust_add_alert "mtd_ro_violation"
+		fi
+	fi
+
+	# 5. IDEA-OPS-14 default-OFF gate (xr_exp.ops.diag_beacon & cmdline xr_exp.ops_diag_beacon).
+	if [ -f "$EXP_CONF" ] && [ -r "$EXP_CONF" ]; then
+		conf_val="$(awk '
+			BEGIN { in_ops = 0; val = "0" }
+			/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+			/^[[:space:]]*config[[:space:]]+/ {
+				in_ops = ($2 == "ops") ? 1 : 0
+				next
+			}
+			in_ops && /^[[:space:]]*option[[:space:]]+diag_beacon[[:space:]]+/ {
+				v = $3
+				sub(/#.*/, "", v)
+				gsub(/^[\047"]|[\047"]$/, "", v)
+				val = v
+			}
+			END { print val }
+		' "$EXP_CONF" 2>/dev/null || echo "0")"
+	fi
+	if [ -f "$PROC_CMDLINE" ] && [ -r "$PROC_CMDLINE" ]; then
+		cmd_val="$(awk '
+			BEGIN { val = "0" }
+			{
+				for (i = 1; i <= NF; i++) {
+					if (index($i, "xr_exp.ops_diag_beacon=") == 1) {
+						val = substr($i, 24)
+					}
+				}
+			}
+			END { print val }
+		' "$PROC_CMDLINE" 2>/dev/null || echo "0")"
+	fi
+	if [ "$conf_val" != "0" ] || [ "$cmd_val" != "0" ]; then
+		idea_ops_14_enabled=1
+		exp_gate_state="fault"
+		trust_add_alert "exp_subitem_enabled:IDEA-OPS-14"
+	fi
+
+	if [ "$TRUST_FAULT_COUNT" -gt 0 ]; then
+		overall_state="fault"
+	else
+		overall_state="ok"
+	fi
+
+	if [ "$json_mode" -eq 1 ]; then
+		alerts_json=""
+		if [ -n "$TRUST_ALERTS" ]; then
+			old_ifs="$IFS"
+			IFS=","
+			for a in $TRUST_ALERTS; do
+				if [ "$first_a" -eq 0 ]; then
+					alerts_json="${alerts_json},"
+				fi
+				first_a=0
+				alerts_json="${alerts_json}\"$(trust_json_escape "$a")\""
+			done
+			IFS="$old_ifs"
+		fi
+		printf '{"status":"%s","fault_count":%d,"efuse":{"state":"%s","fp":"%s"},"soc":{"state":"%s","soc_id":"%s","machine":"%s","revision":"%s"},"trng":{"state":"%s"},"ab":{"state":"%s","ab_slot":"%s","bootlimit":"%s","fit_present":%s,"fit_backup_present":%s,"fallback_active":%s},"mtd_ro":{"state":"%s"},"idea_ops_14":{"state":"%s","enabled":%s},"alerts":[%s]}\n' \
+			"$(trust_json_escape "$overall_state")" \
+			"$TRUST_FAULT_COUNT" \
+			"$(trust_json_escape "$efuse_state")" \
+			"$(trust_json_escape "$efuse_fp")" \
+			"$(trust_json_escape "$soc_state")" \
+			"$(trust_json_escape "${soc_id:-unavailable}")" \
+			"$(trust_json_escape "${soc_machine:-unavailable}")" \
+			"$(trust_json_escape "${soc_rev:-unavailable}")" \
+			"$(trust_json_escape "$trng_state")" \
+			"$(trust_json_escape "$ab_state")" \
+			"$(trust_json_escape "$ab_slot")" \
+			"$(trust_json_escape "$bootlimit")" \
+			"$([ "$fit_present" -eq 1 ] && echo true || echo false)" \
+			"$([ "$bak_present" -eq 1 ] && echo true || echo false)" \
+			"$([ "$fallback_active" -eq 1 ] && echo true || echo false)" \
+			"$(trust_json_escape "$mtd_ro_state")" \
+			"$(trust_json_escape "$exp_gate_state")" \
+			"$([ "$idea_ops_14_enabled" -eq 1 ] && echo true || echo false)" \
+			"$alerts_json"
+	else
+		printf 'trust_status=%s\n' "$overall_state"
+		printf 'fault_count=%d\n' "$TRUST_FAULT_COUNT"
+		printf 'efuse_state=%s\n' "$efuse_state"
+		printf 'efuse_fp=%s\n' "$efuse_fp"
+		printf 'soc_state=%s\n' "$soc_state"
+		printf 'trng_state=%s\n' "$trng_state"
+		printf 'ab_state=%s\n' "$ab_state"
+		printf 'ab_slot=%s\n' "$ab_slot"
+		printf 'bootlimit=%s\n' "$bootlimit"
+		printf 'fallback_active=%d\n' "$fallback_active"
+		printf 'mtd_ro_state=%s\n' "$mtd_ro_state"
+		printf 'idea_ops_14_enabled=%d\n' "$idea_ops_14_enabled"
+		printf 'alerts=%s\n' "${TRUST_ALERTS:-none}"
+	fi
+
+	if [ "$TRUST_FAULT_COUNT" -gt 0 ]; then
+		exit 10
+	fi
+	exit 0
 }
 
 case "${1:-status}" in
@@ -468,8 +884,9 @@ status) cmd_status ;;
 snapshot) cmd_snapshot ;;
 arm) cmd_arm ;;
 reset-slot) cmd_reset_slot "${2:-fit}" ;;
+trust-audit) shift; cmd_trust_audit "$@" ;;
 *)
-	echo "Usage: $0 {status|snapshot|arm|reset-slot [fit|fit_backup]}" >&2
+	echo "Usage: $0 {status|snapshot|arm|reset-slot [fit|fit_backup]|trust-audit [--json]}" >&2
 	exit 2
 	;;
 esac

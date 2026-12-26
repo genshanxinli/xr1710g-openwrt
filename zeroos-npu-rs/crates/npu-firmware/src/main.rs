@@ -79,6 +79,11 @@ const _: () = {
     assert!(TR471_TMPL + 256 <= DP_ARENA_S4_BASE);
 };
 const FRAG_TIMEOUT_TICKS: u32 = 800_000_000;
+const DEFAULT_CPU_CLK_MHZ: u32 = 800;
+const MIN_VALID_CPU_CLK_MHZ: u32 = 75;
+const MAX_VALID_CPU_CLK_MHZ: u32 = 1_000;
+const TR471_CLOCK_MHZ_BYTE_OFF: usize = 0x968;
+const CTRL_PMU_FLUSH_ITERS: u32 = 16;
 const OPERATOR_FAULT_THRESHOLD: u32 = 3;
 
 const CTRL_BEAT_DIV_MASK: u32 = 63; // NdbgWindow::beat once every 64 iterations (well under W3 WDT)
@@ -150,6 +155,99 @@ static mut HART_SAFE: [u32; 8] = [0; 8];
 static mut HART_WIFI_BUSY: [u32; 8] = [0; 8];
 /// Release/acquire flag published by Hart 0 (`1` = Wi-Fi datapath active, `0` = quiescent).
 static mut WIFI_ACTIVE: u32 = 0;
+/// Boot-detected NPU CPU clock in MHz (read once from `PLL_CFG_REG 0x1FA2_01FC` by Hart 0
+/// before `NPU_CTRL_READY`, clamped to `[75, 1000]` MHz with `800 MHz` safe fallback).
+/// Zero-initialized in `.bss` so `.data` stays strictly `104 B` (`0x68`).
+static mut BOOT_CPU_CLK_MHZ: u32 = 0;
+/// Control-hart `PLIC x wfi` enable flag in `.bss` (`0` = Fail-Open `delay_cycles`
+/// default on cold boot; non-zero = `ULTRA-IDLE` / control-plane enabled).
+static mut CTRL_WFI_ENABLED: u32 = 0;
+/// Control-hart static `NPU_TIMER0_BASE` enable mask in `.bss` (excluding AOT Timer 1).
+static mut CTRL_WFI_TIMER_KEEP: u32 = 0;
+/// Hart 6 AOT active/loaded flag in `.bss` (`0` = inactive, `1` = active/loaded;
+/// forces control harts to Fail-Open `delay_cycles` so `op_sandbox` owns Timer 1 exclusively).
+static mut HART6_AOT_ACTIVE: u32 = 0;
+
+#[inline(always)]
+fn ctrl_wfi_state() -> (bool, bool, u32) {
+    unsafe {
+        (
+            read_volatile(&raw const CTRL_WFI_ENABLED) != 0,
+            read_volatile(&raw const HART6_AOT_ACTIVE) != 0,
+            read_volatile(&raw const CTRL_WFI_TIMER_KEEP),
+        )
+    }
+}
+
+/// Pure decision predicate for control-hart `PLIC x wfi` entry (`CANON-075` / `S305-F05`).
+#[inline(always)]
+const fn ctrl_hart_should_wfi(
+    wfi_enabled: bool,
+    hart_id: u8,
+    hart6_op_active: bool,
+    idle_delay: u32,
+    idle_max: u32,
+) -> bool {
+    wfi_enabled
+        && !hart6_op_active
+        && idle_delay >= idle_max
+        && npu_plic_timer::ctrl_hart_idle_timer(hart_id, hart6_op_active).is_some()
+}
+
+/// Control-hart idle wait: enters `PLIC x wfi` when explicitly enabled and at max
+/// idle backoff with AOT inactive; otherwise 100% Fail-Open to `delay_cycles`.
+/// Zero `HW_MUTEX`, zero data-plane (`H1..H5`) contact.
+#[inline(never)]
+fn ctrl_hart_idle_wait(hal: &DynHartHal, hart_id: u8, idle_delay: u32, idle_max: u32) {
+    let (wfi_enabled, hart6_op_active, ctrl_keep) = ctrl_wfi_state();
+    if ctrl_hart_should_wfi(wfi_enabled, hart_id, hart6_op_active, idle_delay, idle_max) {
+        let plic = npu_plic_timer::An7581Plic::new();
+        let timer = npu_plic_timer::An7581Timer::new();
+        let _ = npu_plic_timer::ctrl_hart_wfi_cycle(
+            &plic,
+            &timer,
+            hal,
+            hart_id,
+            hart6_op_active,
+            ctrl_keep,
+            boot::cpu_wfi_meie_masked,
+            || ctrl_wfi_state().1,
+        );
+    } else {
+        delay_cycles(hal, idle_delay);
+    }
+}
+
+#[inline(always)]
+const fn sanitize_cpu_clk_mhz(raw_mhz: u32) -> u32 {
+    if raw_mhz >= MIN_VALID_CPU_CLK_MHZ && raw_mhz <= MAX_VALID_CPU_CLK_MHZ {
+        raw_mhz
+    } else {
+        DEFAULT_CPU_CLK_MHZ
+    }
+}
+
+#[inline(always)]
+fn detect_boot_cpu_clk_mhz<M: MmioOps>(mmio: &M) -> u32 {
+    let raw = npu_plic_timer::An7581Timer::new().cpu_clock_mhz(mmio, false);
+    sanitize_cpu_clk_mhz(raw)
+}
+
+#[inline(always)]
+fn boot_cpu_clk_mhz() -> u32 {
+    let cached = unsafe { read_volatile(&raw const BOOT_CPU_CLK_MHZ) };
+    sanitize_cpu_clk_mhz(cached)
+}
+
+#[inline(always)]
+const fn telemetry_period_cycles(clk_mhz: u32) -> u32 {
+    sanitize_cpu_clk_mhz(clk_mhz).saturating_mul(50_000)
+}
+
+#[inline(always)]
+const fn frag_timeout_cycles(clk_mhz: u32) -> u32 {
+    sanitize_cpu_clk_mhz(clk_mhz).saturating_mul(1_000_000)
+}
 
 /// Single concrete HAL type shared by all 8 harts to avoid 8x monomorphization bloat.
 struct DynHartHal {
@@ -167,6 +265,11 @@ impl CycleCounter for DynHartHal {
     #[inline(always)]
     fn mcycle(&self) -> u32 {
         read_mcycle()
+    }
+
+    #[inline(always)]
+    fn cpu_clock_mhz(&self) -> u32 {
+        boot_cpu_clk_mhz()
     }
 }
 
@@ -920,6 +1023,7 @@ struct FirmwareCluster {
     /// without a fresh `init_tdma_tx_hw` or state reset) must NOT overwrite the live cursor.
     wifi_tdma_tx_gen: u32,
     wifi_epoch: u32,
+    boot_cpu_clk_mhz: u32,
     wifi_needs_reset: bool,
 }
 
@@ -946,6 +1050,7 @@ impl FirmwareCluster {
             wifi_tdma_gen: 0,
             wifi_tdma_tx_gen: 0,
             wifi_epoch: 0,
+            boot_cpu_clk_mhz: DEFAULT_CPU_CLK_MHZ,
             wifi_needs_reset: true,
         }
     }
@@ -1750,12 +1855,17 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
     let mut idle_delay = HART0_IDLE_BASE;
     let mut beats = [0u32; 8];
     let mut safe = [false; 8];
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(0, beat, false);
         if (beat & CTRL_BEAT_DIV_MASK) == 1 {
             let _ = unsafe { (*cluster).ndbg.beat(&hal, 0) };
         }
+        let p0 = hal.mcycle();
         let had_mail = service_hart0_mbox_and_ndbg(cluster, &hal);
 
         if had_mail {
@@ -1765,6 +1875,7 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
             mail_streak = 0;
         }
 
+        let mut should_sleep = false;
         // Prevent continuous mailbox bursts from starving W3 supervision.
         if !had_mail || mail_streak >= MAX_MBOX_STREAK_BEFORE_W3 {
             mail_streak = 0;
@@ -1786,6 +1897,17 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                     .w3
                     .hart0_poll_with_tlm(&hal, &beats, &safe, tlm_summary);
                 if ticked {
+                    if (*cluster).rt.w3.last_tick_critical_trigger
+                        != npu_supervisor::w3::T6_TRIGGER_NONE
+                    {
+                        (*cluster).ndbg.set_counter(
+                            &hal,
+                            NdbgCounter::BootCpuClkMhz,
+                            boot_cpu_clk_mhz(),
+                        );
+                        let _ = (*cluster).ndbg.inc_counter(&hal, NdbgCounter::TrapErrs);
+                        hal.fence_rw();
+                    }
                     (*cluster).rt.emlsr.scan_tick(&hal, &mut (*cluster).rt.w3);
                     npu_eagle_wifi::set_emlsr_armed_count(
                         (*cluster).rt.emlsr.stats.active_entries,
@@ -1793,16 +1915,29 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                 }
                 ticked
             };
-            record_local_beat(0, beat, true);
             if !had_mail {
                 if ticked {
                     idle_delay = HART0_IDLE_BASE;
                 }
-                delay_cycles(&hal, idle_delay);
-                idle_delay = idle_backoff_step(idle_delay, HART0_IDLE_MAX);
+                should_sleep = true;
             }
-        } else {
-            record_local_beat(0, beat, true);
+        }
+        let p1 = hal.mcycle();
+        acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
+        acc_total = acc_total.wrapping_add(p1.wrapping_sub(last_cyc));
+        last_cyc = p1;
+        acc_iters = acc_iters.wrapping_add(1);
+        if acc_iters >= CTRL_PMU_FLUSH_ITERS {
+            let _ = unsafe { (*cluster).ndbg.add_counter(&hal, NdbgCounter::H0BusyCycles, acc_busy) };
+            let _ = unsafe { (*cluster).ndbg.add_counter(&hal, NdbgCounter::H0TotalCycles, acc_total) };
+            acc_busy = 0;
+            acc_total = 0;
+            acc_iters = 0;
+        }
+        record_local_beat(0, beat, true);
+        if should_sleep {
+            ctrl_hart_idle_wait(&hal, 0, idle_delay, HART0_IDLE_MAX);
+            idle_delay = idle_backoff_step(idle_delay, HART0_IDLE_MAX);
         }
     }
 }
@@ -2270,14 +2405,20 @@ fn run_hart6_governance(
     let mut seen_sig: [(u32, u32, u32); 4] = [(0, 0, 0); 4];
     let mut scan_div: u32 = 0;
     let mut last_telemetry_cycle = hal.mcycle();
+    let telemetry_period = telemetry_period_cycles(boot_cpu_clk_mhz());
     let mut telemetry_heartbeat = 0u32;
     let mut last_anomaly_errs = 0u32;
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(6, beat, false);
         if (beat & CTRL_BEAT_DIV_MASK) == 1 {
             let _ = ndbg.beat(&hal, 6);
         }
+        let p0 = hal.mcycle();
         let mut had_event = false;
         scan_div = scan_div.wrapping_add(1);
         if scan_div >= 64 {
@@ -2393,8 +2534,9 @@ fn run_hart6_governance(
                 }
             }
             let now = hal.mcycle();
-            // Exact 50 ms @ 800 MHz = 40,000,000 cycles (0 HW_MUTEX on Hart 6).
-            if now.wrapping_sub(last_telemetry_cycle) >= 40_000_000 {
+            // Dynamic 50 ms telemetry cadence derived from `PLL_CFG_REG` (`clk_mhz * 50_000`,
+            // exact `40,000,000` cycles @ 800 MHz; 0 runtime div, 0 HW_MUTEX on Hart 6).
+            if now.wrapping_sub(last_telemetry_cycle) >= telemetry_period {
                 had_event = true;
                 last_telemetry_cycle = now;
                 telemetry_heartbeat = telemetry_heartbeat.wrapping_add(1);
@@ -2407,13 +2549,28 @@ fn run_hart6_governance(
                     &mut last_anomaly_errs,
                 );
             }
+            let aot_active = (*rt).operator.loaded_mask() != 0;
+            write_volatile(&raw mut HART6_AOT_ACTIVE, if aot_active { 1 } else { 0 });
+            hal.fence_rw();
             (*rt).operator.is_bypass()
         };
+        let p1 = hal.mcycle();
+        acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
+        acc_total = acc_total.wrapping_add(p1.wrapping_sub(last_cyc));
+        last_cyc = p1;
+        acc_iters = acc_iters.wrapping_add(1);
+        if acc_iters >= CTRL_PMU_FLUSH_ITERS {
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H6BusyCycles, acc_busy);
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H6TotalCycles, acc_total);
+            acc_busy = 0;
+            acc_total = 0;
+            acc_iters = 0;
+        }
         record_local_beat(6, beat, !is_bypass);
         if had_event {
             idle_delay = HART6_IDLE_BASE;
         }
-        delay_cycles(&hal, idle_delay);
+        ctrl_hart_idle_wait(&hal, 6, idle_delay, HART6_IDLE_MAX);
         if !had_event {
             idle_delay = idle_backoff_step(idle_delay, HART6_IDLE_MAX);
         }
@@ -2425,17 +2582,23 @@ fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
     const HART7_IDLE_BASE: u32 = 16_000;
     const HART7_IDLE_MAX: u32 = 128_000;
     let hal = DynHartHal { hart_id: 7 };
+    let ndbg = NdbgWindow::new();
     unsafe {
         let _ = (*rt).tr471.init_page(&hal);
     }
     let mut beat = 0u32;
     let mut idle_delay = HART7_IDLE_BASE;
+    let mut last_cyc = hal.mcycle();
+    let mut acc_busy = 0u32;
+    let mut acc_total = 0u32;
+    let mut acc_iters = 0u32;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(7, beat, false);
         if (beat & CTRL_BEAT_DIV_MASK) == 1 {
-            let _ = NdbgWindow::new().beat(&hal, 7);
+            let _ = ndbg.beat(&hal, 7);
         }
+        let p0 = hal.mcycle();
         // Hart 7 takes over all former Hart 5 control-plane tasks (`fasttab` + `tunnel_h5` MIB25
         // + `tunnel_h5.frag`) alongside `tunnel_h7` and `tr471` via the shared tick body
         // (zero Wi-Fi TX, zero HW_MUTEX).
@@ -2449,11 +2612,23 @@ fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
             )
             .had_event()
         };
+        let p1 = hal.mcycle();
+        acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
+        acc_total = acc_total.wrapping_add(p1.wrapping_sub(last_cyc));
+        last_cyc = p1;
+        acc_iters = acc_iters.wrapping_add(1);
+        if acc_iters >= CTRL_PMU_FLUSH_ITERS {
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H7BusyCycles, acc_busy);
+            let _ = ndbg.add_counter(&hal, NdbgCounter::H7TotalCycles, acc_total);
+            acc_busy = 0;
+            acc_total = 0;
+            acc_iters = 0;
+        }
         record_local_beat(7, beat, true);
         if had_event {
             idle_delay = HART7_IDLE_BASE;
         }
-        delay_cycles(&hal, idle_delay);
+        ctrl_hart_idle_wait(&hal, 7, idle_delay, HART7_IDLE_MAX);
         if !had_event {
             idle_delay = idle_backoff_step(idle_delay, HART7_IDLE_MAX);
         }
@@ -2463,6 +2638,29 @@ fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
 #[inline(never)]
 fn init_hart0_subsystems(c: &mut FirmwareCluster, hal0: &DynHartHal) {
     c.ndbg.init(hal0, NPU_FW_VERSION_STR);
+    // CANON-070 (closes S305-F04): dynamically detect NPU CPU clock from `PLL_CFG_REG`
+    // (`0x1FA2_01FC`) via `An7581Timer` (0 unsafe, 0 runtime div), guardrail-clamped to
+    // `[75, 1000]` MHz with `800 MHz` fallback, and override cold-start defaults before
+    // releasing Harts 1..7 via `NPU_CTRL_READY`.
+    let clk_mhz = detect_boot_cpu_clk_mhz(hal0);
+    c.boot_cpu_clk_mhz = clk_mhz;
+    unsafe {
+        write_volatile(&raw mut BOOT_CPU_CLK_MHZ, clk_mhz);
+        let tr471_clk =
+            (core::ptr::addr_of_mut!(c.rt.tr471) as *mut u8).add(TR471_CLOCK_MHZ_BYTE_OFF)
+                as *mut u32;
+        write_volatile(tr471_clk, clk_mhz);
+        let frag_ticks = frag_timeout_cycles(clk_mhz);
+        let tun5_to =
+            (core::ptr::addr_of_mut!(c.rt.tunnel_h5) as *mut u8).add(FRAG_TIMEOUT_BYTE_OFF)
+                as *mut u32;
+        let tun7_to =
+            (core::ptr::addr_of_mut!(c.rt.tunnel_h7) as *mut u8).add(FRAG_TIMEOUT_BYTE_OFF)
+                as *mut u32;
+        write_volatile(tun5_to, frag_ticks);
+        write_volatile(tun7_to, frag_ticks);
+    }
+    c.ndbg.set_counter(hal0, NdbgCounter::BootCpuClkMhz, clk_mhz);
     let _ = c.ndbg.set_hart_loop(hal0, 0, npu_mbox_sram::ndbg::ndbg_tag(b'W', b'3', b'H', b'0'));
     let _ = c.ndbg.set_hart_loop(hal0, 1, loop_tag::ERXD);
     #[cfg(feature = "nputx1")]
@@ -2534,6 +2732,12 @@ pub extern "C" fn rust_npu_main() -> ! {
                 desc_zero_8w_ptr((&raw mut HART_SAFE) as *mut u32);
                 desc_zero_8w_ptr((&raw mut HART_WIFI_BUSY) as *mut u32);
                 write_volatile(&raw mut WIFI_ACTIVE, 0);
+                write_volatile(&raw mut CTRL_WFI_ENABLED, 0);
+                write_volatile(
+                    &raw mut CTRL_WFI_TIMER_KEEP,
+                    npu_plic_timer::CTRL_TIMER_ENABLE_MASK_NO_AOT,
+                );
+                write_volatile(&raw mut HART6_AOT_ACTIVE, 0);
                 // Zero the whole Wi-Fi Buffer SRAM (0x78000 B) before cluster init.
                 zero_words_8w(
                     regs::NPU_BUFFER_SRAM_BASE as *mut u32,
@@ -2900,5 +3104,134 @@ mod tests {
         assert_eq!(arena.mib30_rejects, 1);
         sync_dp_arena_resident_slots(&mut arena);
         assert_eq!(arena.active_slot_bytes(), 0);
+    }
+
+    #[test]
+    fn dynamic_pll_clock_detection_guardrails_and_derived_cadences() {
+        // Out-of-range clock values fall back safely to 800 MHz (zero divide/hang risk).
+        assert_eq!(sanitize_cpu_clk_mhz(0), 800);
+        assert_eq!(sanitize_cpu_clk_mhz(74), 800);
+        assert_eq!(sanitize_cpu_clk_mhz(75), 75);
+        assert_eq!(sanitize_cpu_clk_mhz(600), 600);
+        assert_eq!(sanitize_cpu_clk_mhz(800), 800);
+        assert_eq!(sanitize_cpu_clk_mhz(1_000), 1_000);
+        assert_eq!(sanitize_cpu_clk_mhz(1_001), 800);
+        assert_eq!(sanitize_cpu_clk_mhz(u32::MAX), 800);
+
+        // Derived 50 ms telemetry & 1 s frag timeout match exact 800 MHz values & scale dynamically.
+        assert_eq!(telemetry_period_cycles(800), 40_000_000);
+        assert_eq!(telemetry_period_cycles(600), 30_000_000);
+        assert_eq!(telemetry_period_cycles(75), 3_750_000);
+        assert_eq!(telemetry_period_cycles(0), 40_000_000);
+        assert_eq!(frag_timeout_cycles(800), 800_000_000);
+        assert_eq!(frag_timeout_cycles(750), 750_000_000);
+        assert_eq!(frag_timeout_cycles(0), 800_000_000);
+
+        // Live PLL_CFG_REG (0x1FA2_01FC) decoding via An7581Timer::cpu_clock_mhz.
+        let mmio = MockDmaMmio::new(0);
+        mmio.write32(npu_plic_timer::PLL_CFG_REG, 0x000);
+        assert_eq!(detect_boot_cpu_clk_mhz(&mmio), 800);
+        mmio.write32(npu_plic_timer::PLL_CFG_REG, 0x100);
+        assert_eq!(detect_boot_cpu_clk_mhz(&mmio), 750);
+        mmio.write32(npu_plic_timer::PLL_CFG_REG, 0x200);
+        assert_eq!(detect_boot_cpu_clk_mhz(&mmio), 720);
+        mmio.write32(npu_plic_timer::PLL_CFG_REG, 0x300);
+        assert_eq!(detect_boot_cpu_clk_mhz(&mmio), 600);
+        mmio.write32(npu_plic_timer::PLL_CFG_REG, 0x001);
+        assert_eq!(detect_boot_cpu_clk_mhz(&mmio), 400);
+        mmio.write32(npu_plic_timer::PLL_CFG_REG, 0x307);
+        assert_eq!(detect_boot_cpu_clk_mhz(&mmio), 75);
+    }
+
+    #[test]
+    fn ctrl_wfi_fail_open_gating_aot_exclusion_and_ack_fence_complete_integration() {
+        use npu_plic_timer::{
+            An7581Plic, An7581Timer, CTRL_TIMER_ENABLE_MASK_NO_AOT, NPU_TIMER0_BASE,
+            NPU_TIMER_CTRL_KEEP, PLIC_CLAIM_REG,
+        };
+
+        // 1. Cold-boot default in .bss is Fail-Open (disabled)
+        let (enabled, aot_active, _) = ctrl_wfi_state();
+        assert!(!enabled);
+        assert!(!aot_active);
+        assert!(!ctrl_hart_should_wfi(false, 0, false, 64_000, 64_000));
+        assert!(!ctrl_hart_should_wfi(false, 6, false, 128_000, 128_000));
+        assert!(!ctrl_hart_should_wfi(false, 7, false, 128_000, 128_000));
+
+        // 2. Enabled + max idle backoff + !aot_active -> allowed for Harts 0, 6, 7 only
+        assert!(ctrl_hart_should_wfi(true, 0, false, 64_000, 64_000));
+        assert!(ctrl_hart_should_wfi(true, 6, false, 128_000, 128_000));
+        assert!(ctrl_hart_should_wfi(true, 7, false, 128_000, 128_000));
+        // Below max idle backoff -> stays on fast delay_cycles
+        assert!(!ctrl_hart_should_wfi(true, 0, false, 8_000, 64_000));
+        assert!(!ctrl_hart_should_wfi(true, 6, false, 16_000, 128_000));
+
+        // 3. Hart 6 AOT active -> strictly refuses WFI across control harts (S305-F05)
+        assert!(!ctrl_hart_should_wfi(true, 6, true, 128_000, 128_000));
+        assert!(!ctrl_hart_should_wfi(true, 0, true, 64_000, 64_000));
+        assert!(!ctrl_hart_should_wfi(true, 7, true, 128_000, 128_000));
+
+        // 4. Data-plane Harts 1..=5 never enter control WFI
+        for h in 1..=5u8 {
+            assert!(!ctrl_hart_should_wfi(true, h, false, 128_000, 128_000));
+        }
+
+        // 5. Integration path: ctrl_hart_wfi_cycle + boot::cpu_wfi_meie_masked orders
+        //    ack_irq_stateless -> fence_rw -> plic.complete
+        struct SeqHal {
+            claim_next: Cell<u32>,
+            log: RefCell<std::vec::Vec<(u8, u32, u32)>>,
+        }
+        impl MmioOps for SeqHal {
+            fn read32(&self, addr: u32) -> u32 {
+                if addr == PLIC_CLAIM_REG {
+                    let v = self.claim_next.get();
+                    self.claim_next.set(0);
+                    v
+                } else {
+                    0
+                }
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.log.borrow_mut().push((1, addr, val));
+            }
+        }
+        impl CacheOps for SeqHal {
+            fn fence_rw(&self) {
+                self.log.borrow_mut().push((2, 0, 0));
+            }
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+
+        let seq = SeqHal {
+            claim_next: Cell::new(22), // HW claim 22 -> SW IRQ 21 (Timer 3 for Hart 6 idle)
+            log: RefCell::new(std::vec::Vec::new()),
+        };
+        let plic = An7581Plic::new();
+        let timer = An7581Timer::new();
+        let got = npu_plic_timer::ctrl_hart_wfi_cycle(
+            &plic,
+            &timer,
+            &seq,
+            6,
+            false,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            boot::cpu_wfi_meie_masked,
+            || false,
+        );
+        assert_eq!(got, Some(21));
+        assert_eq!(
+            seq.log.borrow().as_slice(),
+            &[
+                (2, 0, 0),
+                (
+                    1,
+                    NPU_TIMER0_BASE,
+                    (CTRL_TIMER_ENABLE_MASK_NO_AOT & NPU_TIMER_CTRL_KEEP) | (1u32 << 21)
+                ),
+                (2, 0, 0),
+                (1, PLIC_CLAIM_REG, 22),
+            ]
+        );
     }
 }

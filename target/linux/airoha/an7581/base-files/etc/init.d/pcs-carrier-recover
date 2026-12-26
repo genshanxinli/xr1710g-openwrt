@@ -3,6 +3,8 @@
 # Bounce lan2 on XR1710G if AN7581 PCS RX calibration fails and leaves carrier down.
 START=95
 STOP=10
+EXTRA_COMMANDS="health"
+EXTRA_HELP="	health [--json]	Read-only SNFI 66.67MHz MTD & RTL8261BE PHY health radar"
 
 PCS_DEV="${PCS_DEV:-lan2}"
 PCS_LOG_PATTERN="${PCS_LOG_PATTERN:-FreqDet module after 50 calibration try}"
@@ -11,7 +13,13 @@ PCS_DOWN_SECS="${PCS_DOWN_SECS:-3}"
 PCS_UP_SECS="${PCS_UP_SECS:-12}"
 PCS_MAX_ATTEMPTS="${PCS_MAX_ATTEMPTS:-2}"
 PCS_SYS_NET="${PCS_SYS_NET:-/sys/class/net}"
+PCS_SYS_MTD="${PCS_SYS_MTD:-/sys/class/mtd}"
 PCS_PROC_DIR="${PCS_PROC_DIR:-/proc}"
+PCS_XR_EXP="${PCS_XR_EXP:-/etc/config/xr_exp}"
+PCS_CMDLINE="${PCS_CMDLINE:-/proc/cmdline}"
+PCS_MTD_CORR_WARN="${PCS_MTD_CORR_WARN:-64}"
+PCS_MTD_BAD_WARN="${PCS_MTD_BAD_WARN:-8}"
+XR_PCS_BOX_BIN="${XR_PCS_BOX_BIN:-/usr/bin/xr-box}"
 LOG_TAG="pcs-carrier-recover"
 PIDFILE="${PCS_PIDFILE:-/var/run/${LOG_TAG}.pid}"
 LOCKFILE="${PCS_LOCKFILE:-/var/run/xr1710g-locks/${LOG_TAG}.lock}"
@@ -183,4 +191,284 @@ stop() {
 			rm -f "$PIDFILE"
 		fi
 	)
+}
+
+pcs_read_regular_file() {
+	local p="$1"
+	if [ -L "$p" ]; then
+		echo "pcs-health: refusing symlink: $p" >&2
+		return 2
+	fi
+	if [ ! -e "$p" ]; then
+		return 1
+	fi
+	if [ ! -f "$p" ]; then
+		echo "pcs-health: refusing non-regular file: $p" >&2
+		return 2
+	fi
+	cat "$p" 2>/dev/null
+	return 0
+}
+
+pcs_json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n\t' '   ' | tr -d '\001-\010\013\014\016-\037'
+}
+
+pcs_check_regular_path() {
+	local p="$1"
+	if [ -L "$p" ]; then
+		echo "pcs-health: refusing symlink: $p" >&2
+		return 2
+	fi
+	if [ -e "$p" ] && [ ! -f "$p" ]; then
+		echo "pcs-health: refusing non-regular file: $p" >&2
+		return 2
+	fi
+	return 0
+}
+
+pcs_parse_uci_opt() {
+	local file="$1" sec="$2" opt="$3"
+	awk -v sec="$sec" -v opt="$opt" '
+		{
+			sub(/#.*/, "")
+			gsub(/^[ \t]+|[ \t]+$/, "")
+			if ($0 == "") next
+			if ($1 == "config") {
+				cur = $2
+				gsub(/^[\047"]|[\047"]$/, "", cur)
+				next
+			}
+			if ($1 == "option" && cur == sec) {
+				k = $2
+				gsub(/^[\047"]|[\047"]$/, "", k)
+				if (k == opt) {
+					seen = 1
+					v = $3
+					gsub(/^[\047"]|[\047"]$/, "", v)
+					val = v
+				}
+			}
+		}
+		END { if (seen) print (val == "" ? "<empty>" : val) }
+	' "$file" 2>/dev/null
+}
+
+pcs_parse_cmdline_opt() {
+	local file="$1" key="$2"
+	(
+		set -f
+		seen=0
+		val=""
+		for tok in $(cat "$file" 2>/dev/null); do
+			case "$tok" in
+			"$key") seen=1; val="1" ;;
+			"$key"=*) seen=1; val="${tok#*=}" ;;
+			esac
+		done
+		if [ "$seen" -eq 1 ]; then
+			[ -n "$val" ] && printf '%s\n' "$val" || printf '<empty>\n'
+		fi
+	)
+}
+
+pcs_health_posix() {
+	local json=0 alerts="" alert_count=0 mtd_status="unavailable" phy_status="unavailable"
+	local idea_stor_18="false" idea_wire_17="false"
+	local val rc dev name bad corr ecc flags flags_num d c_val p
+	local lan2_carrier="null" wan_carrier="null"
+	local bad_warn="$PCS_MTD_BAD_WARN" corr_warn="$PCS_MTD_CORR_WARN"
+
+	case "$bad_warn" in ''|*[!0-9]*) bad_warn=8 ;; esac
+	case "$corr_warn" in ''|*[!0-9]*) corr_warn=64 ;; esac
+
+	for p in "$@"; do
+		case "$p" in
+		--json) json=1 ;;
+		esac
+	done
+
+	# Symlink/non-regular guard on direct config/cmdline paths
+	pcs_check_regular_path "$PCS_XR_EXP" || return 2
+	pcs_check_regular_path "$PCS_CMDLINE" || return 2
+
+	# Double-lock check for IDEA-STOR-18 and IDEA-WIRE-17 (fail-closed on any non-'0' value)
+	if [ -f "$PCS_XR_EXP" ]; then
+		val=$(pcs_parse_uci_opt "$PCS_XR_EXP" "stor" "sidly_probe")
+		[ -n "$val" ] && [ "$val" != "0" ] && idea_stor_18="true"
+		val=$(pcs_parse_uci_opt "$PCS_XR_EXP" "phy" "tdr_led")
+		[ -n "$val" ] && [ "$val" != "0" ] && idea_wire_17="true"
+	fi
+	if [ -f "$PCS_CMDLINE" ]; then
+		val=$(pcs_parse_cmdline_opt "$PCS_CMDLINE" "xr_exp.snfi_sidly_probe")
+		[ -n "$val" ] && [ "$val" != "0" ] && idea_stor_18="true"
+		val=$(pcs_parse_cmdline_opt "$PCS_CMDLINE" "xr_exp.phy_tdr_led")
+		[ -n "$val" ] && [ "$val" != "0" ] && idea_wire_17="true"
+	fi
+
+	if [ "$idea_stor_18" = "true" ]; then
+		alert_count=$((alert_count + 1))
+		alerts="${alerts}${alerts:+
+}exp_subitem_enabled:IDEA-STOR-18"
+	fi
+	if [ "$idea_wire_17" = "true" ]; then
+		alert_count=$((alert_count + 1))
+		alerts="${alerts}${alerts:+
+}exp_subitem_enabled:IDEA-WIRE-17"
+	fi
+
+	# Read-only Linux 7.4 sysfs MTD radar
+	if [ -d "$PCS_SYS_MTD" ]; then
+		for d in "$PCS_SYS_MTD"/mtd*; do
+			[ -d "$d" ] || continue
+			dev="${d##*/}"
+			case "$dev" in
+			mtd[0-9]|mtd[0-9][0-9]|mtd[0-9][0-9][0-9]) ;;
+			*) continue ;;
+			esac
+			name=$(pcs_read_regular_file "$d/name")
+			rc=$?
+			[ "$rc" -eq 2 ] && return 2
+			name=$(printf '%s' "$name" | tr '\r\n\t' '   ')
+			[ -z "$name" ] && name="unknown"
+
+			bad=$(pcs_read_regular_file "$d/bad_blocks")
+			rc=$?
+			[ "$rc" -eq 2 ] && return 2
+			corr=$(pcs_read_regular_file "$d/corrected_bits")
+			rc=$?
+			[ "$rc" -eq 2 ] && return 2
+			ecc=$(pcs_read_regular_file "$d/ecc_failures")
+			rc=$?
+			[ "$rc" -eq 2 ] && return 2
+			flags=$(pcs_read_regular_file "$d/flags")
+			rc=$?
+			[ "$rc" -eq 2 ] && return 2
+
+			if [ -n "$bad" ] || [ -n "$corr" ] || [ -n "$ecc" ]; then
+				[ "$mtd_status" = "unavailable" ] && mtd_status="ok"
+			fi
+			case "$ecc" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ "$ecc" -gt 0 ]; then
+					mtd_status="crit"
+					alert_count=$((alert_count + 1))
+					alerts="${alerts}${alerts:+
+}${dev}(${name}): uncorrectable ecc_failures=${ecc}"
+				fi
+				;;
+			esac
+			case "$name" in
+			vendor|chainloader|reserved_bmt)
+				case "$flags" in
+				0x[0-9a-fA-F]*|0X[0-9a-fA-F]*|[0-9]*)
+					case "$flags" in
+					0x*[!0-9a-fA-F]*|0X*[!0-9a-fA-F]*) ;;
+					0x*|0X*)
+						flags_num=$((flags))
+						if [ $((flags_num & 1024)) -ne 0 ]; then
+							mtd_status="crit"
+							alert_count=$((alert_count + 1))
+							alerts="${alerts}${alerts:+
+}${dev}(${name}): read-only partition exposes MTD_WRITEABLE (${flags})"
+						fi
+						;;
+					*[!0-9]*) ;;
+					*)
+						if [ $((flags & 1024)) -ne 0 ]; then
+							mtd_status="crit"
+							alert_count=$((alert_count + 1))
+							alerts="${alerts}${alerts:+
+}${dev}(${name}): read-only partition exposes MTD_WRITEABLE (${flags})"
+						fi
+						;;
+					esac
+					;;
+				esac
+				;;
+			esac
+			case "$bad" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ "$bad" -gt "$bad_warn" ]; then
+					[ "$mtd_status" != "crit" ] && mtd_status="warn"
+					alert_count=$((alert_count + 1))
+					alerts="${alerts}${alerts:+
+}${dev}(${name}): bad_blocks=${bad} > threshold ${bad_warn}"
+				fi
+				;;
+			esac
+			case "$corr" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ "$corr" -gt "$corr_warn" ]; then
+					[ "$mtd_status" != "crit" ] && mtd_status="warn"
+					alert_count=$((alert_count + 1))
+					alerts="${alerts}${alerts:+
+}${dev}(${name}): corrected_bits=${corr} > threshold ${corr_warn}"
+				fi
+				;;
+			esac
+		done
+	fi
+
+	# Read-only dual 10G PHY carrier check
+	for dev in lan2 wan; do
+		if [ -d "$PCS_SYS_NET/$dev" ]; then
+			c_val=$(pcs_read_regular_file "$PCS_SYS_NET/$dev/carrier")
+			rc=$?
+			[ "$rc" -eq 2 ] && return 2
+			case "$c_val" in
+			0|1)
+				phy_status="ok"
+				if [ "$dev" = "lan2" ]; then
+					lan2_carrier="$c_val"
+				else
+					wan_carrier="$c_val"
+				fi
+				;;
+			esac
+		fi
+	done
+
+	if [ "$json" -eq 1 ]; then
+		local healthy_json="true" first=1 line esc
+		[ "$alert_count" -gt 0 ] && healthy_json="false"
+		printf '{"healthy":%s,"mtd_status":"%s","phy_status":"%s","snfi_safe_clk_hz":66666667,"snfi_100m_status":"RO-66M-BASELINE-VERIFIED; 100M-SIDLY-SWEEP-NEED-DEDICATED-KMOD","rtl8261_eee_supported":false,"idea_stor_18_enabled":%s,"idea_wire_17_enabled":%s,"lan2_carrier":%s,"wan_carrier":%s,"alerts":[' \
+			"$healthy_json" "$mtd_status" "$phy_status" "$idea_stor_18" "$idea_wire_17" "$lan2_carrier" "$wan_carrier"
+		if [ "$alert_count" -gt 0 ]; then
+			printf '%s\n' "$alerts" | while IFS= read -r line; do
+				[ -n "$line" ] || continue
+				esc=$(pcs_json_escape "$line")
+				if [ "$first" -eq 1 ]; then
+					printf '"%s"' "$esc"
+					first=0
+				else
+					printf ',"%s"' "$esc"
+				fi
+			done
+		fi
+		printf ']}\n'
+	else
+		local healthy_txt="true"
+		[ "$alert_count" -gt 0 ] && healthy_txt="false"
+		echo "pcs-health(posix): healthy=$healthy_txt mtd_status=$mtd_status phy_status=$phy_status snfi_clk_hz=66666667 rtl8261_eee=false idea_stor_18=$idea_stor_18 idea_wire_17=$idea_wire_17 lan2_carrier=$lan2_carrier wan_carrier=$wan_carrier"
+		if [ "$alert_count" -gt 0 ]; then
+			printf '%s\n' "$alerts" | while IFS= read -r line; do
+				[ -n "$line" ] && echo "  alert: $line"
+			done
+		fi
+	fi
+
+	[ "$alert_count" -eq 0 ] && return 0
+	return 1
+}
+
+health() {
+	if [ ! -L "$XR_PCS_BOX_BIN" ] && [ -f "$XR_PCS_BOX_BIN" ] && [ -x "$XR_PCS_BOX_BIN" ]; then
+		"$XR_PCS_BOX_BIN" pcs health "$@"
+		return $?
+	fi
+	pcs_health_posix "$@"
 }

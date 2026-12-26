@@ -6,6 +6,11 @@
 
 use npu_hal_iface::{regs, CacheOps, CycleCounter, MmioOps};
 
+use crate::dp_arena::{
+    DpArena, DpArenaErr, DpArenaSlot, AOT_POOL_SLOT_COUNT, AOT_POOL_SLOT_SIZE,
+    AOT_POOL_TOTAL_BYTES, DP_ARENA_END, DP_ARENA_S4_SIZE, NPU_BUFFER_SRAM_BUDGET_BYTES,
+    NPU_DATA_SRAM_BUDGET_BYTES,
+};
 use crate::tlm::{TlmRing, LANE_BYPASS, LANE_OPERATOR};
 
 pub const OP_SLOT_MAGIC: u32 = 0x3241_504F; // "OPA2"
@@ -52,6 +57,14 @@ const _: () = {
     assert!(OP_EXEC_PRIVATE_END == 0x841F_0000);
     assert!(OP_SAVE_BASE + 0x800 <= OP_CTX_ADDR);
     assert!(OP_CTX_SIZE == 0x200);
+    // CANON-021 / 6C compile-time invariants: 4x32 KiB == S4 (128 KiB), zero overlap with DP_Arena.
+    assert!(OP_SLOT_COUNT == AOT_POOL_SLOT_COUNT);
+    assert!(regs::OP_SLOT_SIZE == AOT_POOL_SLOT_SIZE);
+    assert!((OP_SLOT_COUNT as u32) * regs::OP_SLOT_SIZE == DP_ARENA_S4_SIZE);
+    assert!(AOT_POOL_TOTAL_BYTES == DP_ARENA_S4_SIZE);
+    assert!(OP_EXEC_PRIVATE_BASE >= DP_ARENA_END);
+    assert!(NPU_BUFFER_SRAM_BUDGET_BYTES == 14_240);
+    assert!(NPU_DATA_SRAM_BUDGET_BYTES == 14_208);
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -80,6 +93,14 @@ pub enum OperatorFault {
     FaultInjected,
     Bypassed,
     IllegalInstruction,
+    VerifyZeroFailed,
+}
+
+/// Combined error for `6C` AOT micro-operator pool operations coordinated with `DP_Arena` `S4`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AotPoolErr {
+    Arena(DpArenaErr),
+    Operator(OperatorFault),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1785,6 +1806,126 @@ impl OperatorGovernance {
     }
 
     #[inline]
+    pub fn any_slot_loaded(&self) -> bool {
+        let mut i = 0usize;
+        while i < OP_SLOT_COUNT {
+            if self.slots[i].loaded {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// 4-step hardware zeroing hot-unload for one 32 KiB private AOT execution slot (`CANON-021`):
+    /// 1. Fail-closed clear slot metadata (and private staging buffer if it held `slot_id`),
+    ///    clean+invalidate cached alias, then write `0` across all `8192` words of
+    ///    `OP_EXEC_PRIVATE_UNCACHED_BASE + slot_id * 0x8000`;
+    /// 2. `cache.dcache_inv_range(exec_cached_base, OP_SLOT_SIZE)`;
+    /// 3. `cache.fence_rw()`;
+    /// 4. Read back all `8192` words and verify strictly `0`; returns `Err(VerifyZeroFailed)` on mismatch.
+    pub fn unload_and_zero_slot<M: MmioOps, C: CacheOps>(
+        &mut self,
+        mmio: &M,
+        cache: &C,
+        slot_id: u8,
+    ) -> Result<(), OperatorFault> {
+        let exec_cached_base = match Self::exec_slot_base(slot_id) {
+            Some(b) => b,
+            None => return Err(OperatorFault::InvalidSlot),
+        };
+        let exec_uncached_base = match Self::exec_slot_uncached_base(slot_id) {
+            Some(b) => b,
+            None => return Err(OperatorFault::InvalidSlot),
+        };
+
+        let was_staged = self.staged_slot == Some(slot_id);
+        self.unload_slot(slot_id);
+        if was_staged {
+            for word in self.staging.iter_mut() {
+                *word = 0;
+            }
+        }
+
+        // Clean+invalidate any dirty cached lines before uncached zeroing.
+        cache.dcache_wb_inv_range(exec_cached_base, regs::OP_SLOT_SIZE);
+        cache.fence_rw();
+
+        // Step 1: Zero all 8192 words (32 KiB) via uncached alias.
+        let mut w = 0u32;
+        while (w as usize) < OP_SLOT_WORDS {
+            mmio.write32(exec_uncached_base + w * 4, 0);
+            w += 1;
+        }
+        // Step 2: Invalidate cached alias range.
+        cache.dcache_inv_range(exec_cached_base, regs::OP_SLOT_SIZE);
+        // Step 3: Memory barrier.
+        cache.fence_rw();
+        // Step 4: Full-word readback zero verification.
+        w = 0;
+        while (w as usize) < OP_SLOT_WORDS {
+            if mmio.read32(exec_uncached_base + w * 4) != 0 {
+                return Err(OperatorFault::VerifyZeroFailed);
+            }
+            w += 1;
+        }
+        Ok(())
+    }
+
+    /// Load & verify an `OPA2` micro-operator into `slot_id` under `6C` `DP_Arena` `S4` coordination:
+    /// - Enforces `arena.v2_enabled && arena.s4_experimental_enabled`, `S4 ⊥ (S2 | S3)`, Hart 6
+    ///   ownership, and `active_slot_bytes() <= 768 KiB` before touching the slot;
+    /// - Transactionally rolls back and 4-step hardware zeroes a fresh `S4` reservation if
+    ///   verification fails and no other slot is loaded (fail-closed error propagation).
+    pub fn load_and_verify_opa2_slot_with_s4<H: MmioOps + CacheOps>(
+        &mut self,
+        hal: &H,
+        arena: &mut DpArena,
+        slot_id: u8,
+        read_base: u32,
+    ) -> Result<OperatorSlotMeta, AotPoolErr> {
+        if (slot_id as usize) >= OP_SLOT_COUNT {
+            return Err(AotPoolErr::Operator(OperatorFault::InvalidSlot));
+        }
+        let was_s4_active = arena.slot_active(DpArenaSlot::S4);
+        let _ = arena
+            .ensure_s4_aot_pool_reserved()
+            .map_err(AotPoolErr::Arena)?;
+
+        match self.load_and_verify_opa2_slot(hal, hal, slot_id, read_base) {
+            Ok(meta) => Ok(meta),
+            Err(fault) => {
+                if !was_s4_active && !self.any_slot_loaded() {
+                    arena
+                        .zero_and_release_slot(hal, DpArenaSlot::S4)
+                        .map_err(AotPoolErr::Arena)?;
+                }
+                Err(AotPoolErr::Operator(fault))
+            }
+        }
+    }
+
+    /// Hot-unload & 4-step hardware zero `slot_id`; when no active/loaded slots remain and `S4`
+    /// is reserved, triggers `arena.zero_and_release_slot(hal, DpArenaSlot::S4)` so zero residual
+    /// code or orphaned `S4` reservation remains. Returns `Ok(true)` iff `S4` was released.
+    pub fn unload_and_zero_slot_with_s4<H: MmioOps + CacheOps>(
+        &mut self,
+        hal: &H,
+        arena: &mut DpArena,
+        slot_id: u8,
+    ) -> Result<bool, AotPoolErr> {
+        self.unload_and_zero_slot(hal, hal, slot_id)
+            .map_err(AotPoolErr::Operator)?;
+        if !self.any_slot_loaded() && arena.slot_active(DpArenaSlot::S4) {
+            arena
+                .zero_and_release_slot(hal, DpArenaSlot::S4)
+                .map_err(AotPoolErr::Arena)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline]
     pub fn loaded_mask(&self) -> u32 {
         let mut mask = 0u32;
         let mut i = 0usize;
@@ -2249,5 +2390,134 @@ mod tests {
             gov.load_and_verify_opa2_slot(&hal, &hal, 0, shared_uncached),
             Err(OperatorFault::IllegalInstruction)
         );
+    }
+
+    #[test]
+    fn test_canon021_s4_pool_coordination_four_step_zero_and_rollback() {
+        struct StickyZeroHal {
+            inner: OpTestHal,
+            stuck_addr: Cell<Option<u32>>,
+        }
+        impl MmioOps for StickyZeroHal {
+            fn read32(&self, addr: u32) -> u32 {
+                if self.stuck_addr.get() == Some(addr) {
+                    return 0xDEAD_0001;
+                }
+                self.inner.read32(addr)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.inner.write32(addr, val);
+            }
+        }
+        impl CacheOps for StickyZeroHal {
+            fn fence_rw(&self) {
+                self.inner.fence_rw();
+            }
+            fn dcache_inv_line_0xfc2(&self, addr: u32) {
+                self.inner.dcache_inv_line_0xfc2(addr);
+            }
+            fn dcache_wb_inv_line_0xfc0(&self, addr: u32) {
+                self.inner.dcache_wb_inv_line_0xfc0(addr);
+            }
+        }
+        impl CycleCounter for StickyZeroHal {
+            fn mcycle(&self) -> u32 {
+                self.inner.mcycle()
+            }
+        }
+
+        let hal = StickyZeroHal {
+            inner: OpTestHal::new(),
+            stuck_addr: Cell::new(None),
+        };
+        let mut gov = OperatorGovernance::new(3);
+        let mut tlm = TlmRing::new();
+        gov.init(&hal, &hal);
+        tlm.init(&hal, &hal);
+
+        let mut arena = DpArena::new(false);
+        let s0_shared = regs::OP_SLOT_BASE - regs::NPU_ADDR_MASK;
+        let s1_shared = regs::OP_SLOT_BASE + regs::OP_SLOT_SIZE - regs::NPU_ADDR_MASK;
+        write_opa2_slot(&hal.inner, s0_shared, &[RV32_NOP, RV32_RET], 128);
+        write_opa2_slot(&hal.inner, s1_shared, &[RV32_NOP, RV32_RET], 128);
+
+        // 1. v2 disabled -> Arena(AbiV2Disabled)
+        assert_eq!(
+            gov.load_and_verify_opa2_slot_with_s4(&hal, &mut arena, 0, s0_shared),
+            Err(AotPoolErr::Arena(DpArenaErr::AbiV2Disabled))
+        );
+
+        // 2. v2 enabled, s4_experimental_enabled default false -> Arena(ExperimentalDisabled)
+        arena.v2_enabled = true;
+        assert_eq!(
+            gov.load_and_verify_opa2_slot_with_s4(&hal, &mut arena, 0, s0_shared),
+            Err(AotPoolErr::Arena(DpArenaErr::ExperimentalDisabled))
+        );
+
+        // 3. S2 active -> S4 ⊥ S2 conflict
+        arena.s4_experimental_enabled = true;
+        let _ = arena.reserve_slot(DpArenaSlot::S2, 7).unwrap();
+        assert_eq!(
+            gov.load_and_verify_opa2_slot_with_s4(&hal, &mut arena, 0, s0_shared),
+            Err(AotPoolErr::Arena(DpArenaErr::SlotConflict))
+        );
+        arena.release_slot(DpArenaSlot::S2).unwrap();
+
+        // 4. Transactional rollback: invalid image must 4-step zero & release S4 (no orphan / residual)
+        hal.write32(DpArenaSlot::S4.uncached_base() + 64, 0xBEEF_CAFE);
+        let bad_slot = regs::OP_SLOT_BASE + 2 * regs::OP_SLOT_SIZE - regs::NPU_ADDR_MASK;
+        write_opa2_slot(&hal.inner, bad_slot, &[0x0000_0073, RV32_RET], 128); // ecall rejected
+        assert_eq!(
+            gov.load_and_verify_opa2_slot_with_s4(&hal, &mut arena, 2, bad_slot),
+            Err(AotPoolErr::Operator(OperatorFault::IllegalInstruction))
+        );
+        assert!(!arena.slot_active(DpArenaSlot::S4), "S4 must roll back on failed first load");
+        assert_eq!(hal.read32(DpArenaSlot::S4.uncached_base() + 64), 0, "S4 must be zeroed on rollback");
+
+        // 5. Load slot 0 & slot 1 with S4 coordination
+        gov.load_and_verify_opa2_slot_with_s4(&hal, &mut arena, 0, s0_shared)
+            .unwrap();
+        assert!(arena.slot_active(DpArenaSlot::S4));
+        assert_eq!(arena.slot_owner(DpArenaSlot::S4), Some(6));
+        gov.load_and_verify_opa2_slot_with_s4(&hal, &mut arena, 1, s1_shared)
+            .unwrap();
+        assert_eq!(gov.loaded_mask(), 0b0011);
+
+        // 6. Hot-unload slot 0: private exec slot 0 zeroed, S4 remains active because slot 1 is still loaded
+        let priv0 = OperatorGovernance::exec_slot_uncached_base(0).unwrap();
+        assert_eq!(hal.read32(priv0 + OP_OPA2_CODE_OFF), RV32_NOP);
+        let s4_released = gov.unload_and_zero_slot_with_s4(&hal, &mut arena, 0).unwrap();
+        assert!(!s4_released);
+        assert!(arena.slot_active(DpArenaSlot::S4));
+        assert_eq!(hal.read32(priv0 + OP_OPA2_CODE_OFF), 0);
+        assert_eq!(hal.read32(priv0 + OP_OPA2_CODE_OFF + 4), 0);
+
+        // 7. Readback failure on slot 1 must return VerifyZeroFailed and NOT release S4
+        let priv1 = OperatorGovernance::exec_slot_uncached_base(1).unwrap();
+        hal.stuck_addr.set(Some(priv1 + 64));
+        assert_eq!(
+            gov.unload_and_zero_slot_with_s4(&hal, &mut arena, 1),
+            Err(AotPoolErr::Operator(OperatorFault::VerifyZeroFailed))
+        );
+        assert!(arena.slot_active(DpArenaSlot::S4));
+
+        // 8. Clear fault and unload slot 1 -> private exec slot 1 zeroed AND S4 zeroed & released
+        hal.stuck_addr.set(None);
+        hal.write32(DpArenaSlot::S4.uncached_base() + 128, 0xCAFE_BABE);
+        let s4_released_last = gov.unload_and_zero_slot_with_s4(&hal, &mut arena, 1).unwrap();
+        assert!(s4_released_last);
+        assert!(!arena.slot_active(DpArenaSlot::S4));
+        assert_eq!(gov.loaded_mask(), 0);
+        assert_eq!(hal.read32(priv1 + OP_OPA2_CODE_OFF), 0);
+        assert_eq!(hal.read32(DpArenaSlot::S4.uncached_base() + 128), 0);
+
+        // 9. BYPASS circuit breaker triggers on 3 consecutive faults
+        gov.record_fault(&hal, &hal, &hal, &mut tlm, OperatorFault::CycleOverrun, false);
+        assert!(gov.bypass_stats().state == BypassState::Degraded);
+        gov.record_fault(&hal, &hal, &hal, &mut tlm, OperatorFault::CycleOverrun, false);
+        assert!(gov.bypass_stats().state == BypassState::Degraded);
+        gov.record_fault(&hal, &hal, &hal, &mut tlm, OperatorFault::CycleOverrun, false);
+        assert!(gov.bypass_stats().state == BypassState::BypassActive);
+        assert!(gov.is_bypass());
     }
 }

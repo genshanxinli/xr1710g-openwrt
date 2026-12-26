@@ -1,7 +1,12 @@
 #!/bin/sh
-# Enforce low-latency EEE off policy:
+# Enforce low-latency EEE policy (CANON-005):
 # - 10G RTL8261BE ports (wan, lan2): EEE permanently OFF.
-# - 1G MT7530 GPHYs (lan3, lan4): EEE OFF by default unless network.@globals[0].gphy_eee='1'.
+#   S4-05 Domain B empirical constraint: RTL8261BE (PHYAD 8/5) reports
+#   "ethtool --show-eee: Not supported" and driver "PMA low-power suspend disabled".
+# - 1G MT7530 internal GPHYs (lan3, lan4; gsw_phy1/2, PHYAD 9/10):
+#   EEE OFF by default (PROFILE-MAINLINE-24X7 zero jitter); opt-in 100/1000baseT/Full
+#   EEE via XR_GPHY_EEE_OVERRIDE (0|1, RAM-only for PROFILE-ULTRA-IDLE, zero Flash writes)
+#   or UCI network.@globals[0].gphy_eee='1' (wake latency is Domain B: ms-s).
 
 # F23: yield to unified Rust xr-hotplug (net/20-xr-hotplug) when installed
 # to eliminate duplicate shell/uci/ethtool forks and CPU/power spikes.
@@ -12,18 +17,33 @@ if [ "${XR_LEGACY_HOTPLUG_FORCE:-0}" != "1" ] &&
 fi
 
 [ "$ACTION" = "add" ] || [ "$ACTION" = "move" ] || exit 0
-command -v ethtool >/dev/null 2>&1 || exit 0
+
+ETHTOOL_BIN="${XR_ETHTOOL_BIN:-ethtool}"
+UCI_BIN="${XR_UCI_BIN:-uci}"
+command -v "$ETHTOOL_BIN" >/dev/null 2>&1 || exit 0
 
 case "$DEVICENAME" in
 wan|lan2)
-	ethtool --set-eee "$DEVICENAME" eee off >/dev/null 2>&1 || true
+	# Permanently lock 10G RTL8261BE EEE OFF regardless of overrides.
+	"$ETHTOOL_BIN" --set-eee "$DEVICENAME" eee off >/dev/null 2>&1 || true
 	;;
 lan3|lan4)
-	eee_opt="$(uci -q get network.@globals[0].gphy_eee 2>/dev/null)"
+	case "${XR_GPHY_EEE_OVERRIDE:-}" in
+	0|1)
+		eee_opt="$XR_GPHY_EEE_OVERRIDE"
+		;;
+	*)
+		if command -v "$UCI_BIN" >/dev/null 2>&1; then
+			eee_opt="$("$UCI_BIN" -q get network.@globals[0].gphy_eee 2>/dev/null || true)"
+		else
+			eee_opt=""
+		fi
+		;;
+	esac
 	if [ "$eee_opt" = "1" ]; then
-		ethtool --set-eee "$DEVICENAME" eee on >/dev/null 2>&1 || true
+		"$ETHTOOL_BIN" --set-eee "$DEVICENAME" eee on >/dev/null 2>&1 || true
 	else
-		ethtool --set-eee "$DEVICENAME" eee off >/dev/null 2>&1 || true
+		"$ETHTOOL_BIN" --set-eee "$DEVICENAME" eee off >/dev/null 2>&1 || true
 	fi
 	;;
 esac

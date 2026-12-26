@@ -39,7 +39,9 @@ static struct {
 	bool enabled;
 	const char *mode;
 	const char *manual_pwm;
-} g_mock_uci = { false, NULL, NULL };
+	const char *profile;
+	const char *seasonal_adapt;
+} g_mock_uci = { false, NULL, NULL, NULL, NULL };
 
 static struct uci_package g_mock_pkg;
 static struct uci_section g_mock_sec = { "settings" };
@@ -101,6 +103,10 @@ static const char *uci_lookup_option_string(struct uci_context *ctx,
 		return g_mock_uci.mode;
 	if (strcmp(name, "manual_pwm") == 0)
 		return g_mock_uci.manual_pwm;
+	if (strcmp(name, "profile") == 0)
+		return g_mock_uci.profile;
+	if (strcmp(name, "seasonal_adapt") == 0)
+		return g_mock_uci.seasonal_adapt;
 	return NULL;
 }
 
@@ -111,6 +117,12 @@ static void mock_uci_reset(void)
 	g_mock_uci.enabled = false;
 	g_mock_uci.mode = NULL;
 	g_mock_uci.manual_pwm = NULL;
+	g_mock_uci.profile = NULL;
+	g_mock_uci.seasonal_adapt = NULL;
+	unsetenv("AIROHA_FAN_PROFILE");
+	unsetenv("AIROHA_FAN_SEASONAL_ADAPT");
+	unsetenv("AIROHA_FAN_MIN_RPM");
+	unsetenv("AIROHA_FAN_SEASONAL_COOLDOWN");
 }
 
 static void join_path(char *out, size_t sz, const char *dir, const char *name)
@@ -261,6 +273,8 @@ static void mock_env_setup(struct mock_env *e, const char *tag)
 	e->cfg.zero_confirm_reads = 0;
 	e->cfg.zero_confirm_sleep_s = 0;
 	e->cfg.recover_cooldown = 1;
+	e->cfg.fan1_min_rpm = FAN1_MIN_RPM_DEFAULT;
+	e->cfg.seasonal_cooldown_samples = SEASONAL_COOLDOWN_SAMPLES_DEFAULT;
 	e->cfg.monitor_max_samples = 1;
 }
 
@@ -273,6 +287,10 @@ static void mock_env_cleanup(const struct mock_env *e)
 	rm_tree_file(e->nct, "temp1_input");
 	rm_tree_file(e->nct, "temp4_input");
 	rm_tree_file(e->nct, "fan1_input");
+	rm_tree_file(e->nct, "fan1_min");
+	rm_tree_file(e->nct, "fan1_alarm");
+	rm_tree_file(e->nct, "pwm1_step_up_time");
+	rm_tree_file(e->nct, "pwm1_step_down_time");
 	rm_tree_file(e->nct, "pwm1");
 	rm_tree_file(e->nct, "pwm1_enable");
 	rm_tree_file(e->nct, "in0_input");
@@ -737,6 +755,431 @@ static void test_tach_stall_and_unstall(void)
 	printf("PASS: test_tach_stall_and_unstall\n");
 }
 
+static void status_get_str(const char *status_text, const char *key, char *out, size_t sz)
+{
+	const char *p = status_text;
+	size_t klen = strlen(key);
+
+	while (*p) {
+		if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+			const char *v = p + klen + 1;
+			size_t len = 0;
+
+			while (v[len] && v[len] != '\n')
+				len++;
+			assert(len + 1 <= sz);
+			memcpy(out, v, len);
+			out[len] = '\0';
+			return;
+		}
+		while (*p && *p != '\n')
+			p++;
+		if (*p == '\n')
+			p++;
+	}
+	fprintf(stderr, "missing status string key: %s\n", key);
+	assert(0);
+}
+
+static void test_three_mode_profiles_and_fallback(void)
+{
+	struct mock_env e;
+	struct fan_uci_cfg uci_cfg;
+	char attr[PATH_MAX];
+	char name[64];
+	char buf[1024];
+	char prof[32];
+	size_t i;
+
+	mock_uci_reset();
+	mock_env_setup(&e, "profiles");
+	/* Fix ambient at reference 25C so seasonal shift is 0 when checking exact profile points. */
+	join_path(attr, sizeof(attr), e.nct, "temp4_input");
+	write_file_int(attr, 25000);
+
+	/* 1. Default/balanced equals GRILL-09 A stock points & forbids zero-spin. */
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(uci_cfg.profile == PROFILE_BALANCED);
+	assert(init_fan(&e.cfg) == 0);
+	for (i = 0; i < STOCK_POINT_COUNT; i++) {
+		snprintf(name, sizeof(name), "pwm1_auto_point%zu_temp", i + 1);
+		join_path(attr, sizeof(attr), e.nct, name);
+		assert(read_file_int(attr) == STOCK_TEMPS_MC[i]);
+	}
+	for (i = 0; i < STOCK_POINT_COUNT - 1; i++) {
+		snprintf(name, sizeof(name), "pwm1_auto_point%zu_pwm", i + 1);
+		join_path(attr, sizeof(attr), e.nct, name);
+		assert(read_file_int(attr) == STOCK_PWMS[i]);
+		assert(read_file_int(attr) >= STOCK_PWM_1);
+	}
+
+	/* 2. UCI quiet profile: exact quiet points, pwm[0]>=54, FF exit hard-line at 65C eff. */
+	g_mock_uci.enabled = true;
+	g_mock_uci.profile = "quiet";
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(uci_cfg.profile == PROFILE_QUIET);
+	assert(init_fan(&e.cfg) == 0);
+	for (i = 0; i < STOCK_POINT_COUNT; i++) {
+		snprintf(name, sizeof(name), "pwm1_auto_point%zu_temp", i + 1);
+		join_path(attr, sizeof(attr), e.nct, name);
+		assert(read_file_int(attr) == FAN_PROFILES[PROFILE_QUIET].temps_mc[i]);
+	}
+	for (i = 0; i < STOCK_POINT_COUNT - 1; i++) {
+		snprintf(name, sizeof(name), "pwm1_auto_point%zu_pwm", i + 1);
+		join_path(attr, sizeof(attr), e.nct, name);
+		assert(read_file_int(attr) == FAN_PROFILES[PROFILE_QUIET].pwms[i]);
+		assert(read_file_int(attr) >= STOCK_PWM_1);
+	}
+	assert(feedforward_pwm_for_profile(PROFILE_QUIET, 65000) == 0);
+	assert(feedforward_pwm_for_profile(PROFILE_QUIET, 65001) == 95);
+	assert(feedforward_pwm_for_profile(PROFILE_QUIET, 85000) == 255);
+
+	/* 3. Env override AIROHA_FAN_PROFILE=turbo overrides UCI quiet without touching /etc. */
+	setenv("AIROHA_FAN_PROFILE", "turbo", 1);
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(uci_cfg.profile == PROFILE_TURBO);
+	assert(init_fan(&e.cfg) == 0);
+	for (i = 0; i < STOCK_POINT_COUNT; i++) {
+		snprintf(name, sizeof(name), "pwm1_auto_point%zu_temp", i + 1);
+		join_path(attr, sizeof(attr), e.nct, name);
+		assert(read_file_int(attr) == FAN_PROFILES[PROFILE_TURBO].temps_mc[i]);
+	}
+	for (i = 0; i < STOCK_POINT_COUNT - 1; i++) {
+		snprintf(name, sizeof(name), "pwm1_auto_point%zu_pwm", i + 1);
+		join_path(attr, sizeof(attr), e.nct, name);
+		assert(read_file_int(attr) == FAN_PROFILES[PROFILE_TURBO].pwms[i]);
+		assert(read_file_int(attr) >= STOCK_PWM_1);
+	}
+	assert(feedforward_pwm_for_profile(PROFILE_TURBO, 55000) == 0);
+	assert(feedforward_pwm_for_profile(PROFILE_TURBO, 55001) == 128);
+	assert(feedforward_pwm_for_profile(PROFILE_TURBO, 78000) == 255);
+
+	/* Verify monitor_fan exports turbo profile in status snapshot. */
+	e.cfg.monitor_max_samples = 1;
+	g_stop_requested = 0;
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	status_get_str(buf, "profile", prof, sizeof(prof));
+	assert(strcmp(prof, "turbo") == 0);
+
+	/* 4. Invalid env value falls back safely to balanced. */
+	setenv("AIROHA_FAN_PROFILE", "ludicrous", 1);
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(uci_cfg.profile == PROFILE_BALANCED);
+	unsetenv("AIROHA_FAN_PROFILE");
+
+	/* Invalid UCI profile also falls back safely to balanced. */
+	g_mock_uci.profile = "nonsense";
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(uci_cfg.profile == PROFILE_BALANCED);
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_three_mode_profiles_and_fallback\n");
+}
+
+struct seasonal_ctx {
+	const char *temp4_path;
+	const char *pt1_path;
+	const char *pt5_path;
+	const char *en_path;
+	const char *status_path;
+	int seen_samples;
+};
+
+static void seasonal_step_cb(long sample, void *raw_ctx)
+{
+	struct seasonal_ctx *c = (struct seasonal_ctx *)raw_ctx;
+	char buf[1024];
+
+	c->seen_samples++;
+	assert(read_file_all(c->status_path, buf, sizeof(buf)));
+	assert(read_file_int(c->en_path) == 2);
+
+	if (sample == 1) {
+		/* Baseline 25C -> shift 0, curve unchanged. */
+		assert(status_get_int(buf, "ambient_temp4_mc") == 25000);
+		assert(status_get_int(buf, "seasonal_shift_mc") == 0);
+		assert(read_file_int(c->pt1_path) == 40000);
+		assert(read_file_int(c->pt5_path) == 80000);
+		/* Small drift +1.5C (< 2C hysteresis): must NOT rewrite I2C. */
+		write_file_int(c->temp4_path, 26500);
+	} else if (sample == 2) {
+		assert(status_get_int(buf, "ambient_temp4_mc") == 26500);
+		assert(status_get_int(buf, "seasonal_shift_mc") == 0);
+		assert(read_file_int(c->pt1_path) == 40000);
+		/* Large jump to summer 40C, but cooldown (3 samples) not elapsed yet. */
+		write_file_int(c->temp4_path, 40000);
+	} else if (sample == 3) {
+		assert(status_get_int(buf, "ambient_temp4_mc") == 40000);
+		assert(status_get_int(buf, "seasonal_shift_mc") == 0);
+		assert(read_file_int(c->pt1_path) == 40000);
+	} else if (sample == 4) {
+		/* Cooldown elapsed (4 - 1 >= 3) & delta >= 2C -> applies -5000 mC shift. */
+		assert(status_get_int(buf, "ambient_temp4_mc") == 40000);
+		assert(status_get_int(buf, "seasonal_shift_mc") == -5000);
+		assert(read_file_int(c->pt1_path) == 35000);
+		assert(read_file_int(c->pt5_path) == 75000);
+		/* Disable seasonal_adapt via env -> immediate rollback to fixed curve. */
+		setenv("AIROHA_FAN_SEASONAL_ADAPT", "0", 1);
+	} else if (sample == 5) {
+		assert(status_get_int(buf, "seasonal_shift_mc") == 0);
+		assert(read_file_int(c->pt1_path) == 40000);
+		assert(read_file_int(c->pt5_path) == 80000);
+	}
+}
+
+static void test_seasonal_ambient_adaptation_and_hysteresis(void)
+{
+	struct mock_env e;
+	struct seasonal_ctx ctx;
+	int adj[STOCK_POINT_COUNT];
+	char temp4_path[PATH_MAX], pt1_path[PATH_MAX], pt5_path[PATH_MAX], en_path[PATH_MAX];
+
+	mock_uci_reset();
+
+	/* Unit checks for shift calculation & curve clamping across seasons. */
+	assert(compute_seasonal_shift_mc(true, true, 15000) == 3000);   /* Winter 15C -> +3C cap */
+	assert(compute_seasonal_shift_mc(true, true, 25000) == 0);      /* Reference 25C -> 0 */
+	assert(compute_seasonal_shift_mc(true, true, 40000) == -5000);  /* Summer 40C -> -5C cap */
+	assert(compute_seasonal_shift_mc(true, false, 40000) == 0);     /* Missing temp4 -> Fail-Open */
+	assert(compute_seasonal_shift_mc(true, true, 4000) == 0);       /* Below 5C -> Fail-Open */
+	assert(compute_seasonal_shift_mc(true, true, 70000) == 0);      /* Above 65C -> Fail-Open */
+	assert(compute_seasonal_shift_mc(false, true, 40000) == 0);     /* Disabled -> 0 */
+
+	/* Winter +3000 mC on quiet profile: point5 MUST stay <= 80000 mC and strictly ascending. */
+	build_adjusted_curve(FAN_PROFILES[PROFILE_QUIET].temps_mc, 3000, adj);
+	assert(curve_temps_valid(adj));
+	assert(adj[0] == 48000);
+	assert(adj[1] == 58000);
+	assert(adj[2] == 66500);
+	assert(adj[3] == 73000);
+	assert(adj[4] == 80000);
+
+	/* Summer -5000 mC on turbo profile: point0 >= 30000 mC, strictly ascending. */
+	build_adjusted_curve(FAN_PROFILES[PROFILE_TURBO].temps_mc, -5000, adj);
+	assert(curve_temps_valid(adj));
+	assert(adj[0] == 30000);
+	assert(adj[4] == 70000);
+
+	/* End-to-end hysteresis + cooldown + instant disable rollback in monitor_fan(). */
+	mock_env_setup(&e, "seasonal");
+	join_path(temp4_path, sizeof(temp4_path), e.nct, "temp4_input");
+	join_path(pt1_path, sizeof(pt1_path), e.nct, "pwm1_auto_point1_temp");
+	join_path(pt5_path, sizeof(pt5_path), e.nct, "pwm1_auto_point5_temp");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+	write_file_int(temp4_path, 25000);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.temp4_path = temp4_path;
+	ctx.pt1_path = pt1_path;
+	ctx.pt5_path = pt5_path;
+	ctx.en_path = en_path;
+	ctx.status_path = e.status;
+
+	e.cfg.seasonal_cooldown_samples = 3;
+	e.cfg.monitor_max_samples = 5;
+	g_stop_requested = 0;
+	g_test_after_sample_cb = seasonal_step_cb;
+	g_test_after_sample_ctx = &ctx;
+	assert(monitor_fan(&e.cfg) == 0);
+	g_test_after_sample_cb = NULL;
+	g_test_after_sample_ctx = NULL;
+	assert(ctx.seen_samples == 5);
+	assert(read_file_int(en_path) == 2);
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_seasonal_ambient_adaptation_and_hysteresis\n");
+}
+
+static void test_canon010_fan1_min_alarm_and_acoustic_ramp(void)
+{
+	struct mock_env e;
+	char fan_min_path[PATH_MAX], fan_alarm_path[PATH_MAX];
+	char step_up_path[PATH_MAX], step_down_path[PATH_MAX];
+	char fan_path[PATH_MAX], pwm_path[PATH_MAX], en_path[PATH_MAX];
+	char buf[1024];
+
+	mock_uci_reset();
+	mock_env_setup(&e, "canon010");
+	join_path(fan_min_path, sizeof(fan_min_path), e.nct, "fan1_min");
+	join_path(fan_alarm_path, sizeof(fan_alarm_path), e.nct, "fan1_alarm");
+	join_path(step_up_path, sizeof(step_up_path), e.nct, "pwm1_step_up_time");
+	join_path(step_down_path, sizeof(step_down_path), e.nct, "pwm1_step_down_time");
+	join_path(fan_path, sizeof(fan_path), e.nct, "fan1_input");
+	join_path(pwm_path, sizeof(pwm_path), e.nct, "pwm1");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+
+	/* 1. Missing optional nodes -> 100% Fail-Open, fan1_alarm=-1 in status. */
+	e.cfg.monitor_max_samples = 1;
+	g_stop_requested = 0;
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "fan1_alarm") == -1);
+	assert(read_file_int(en_path) == 2);
+
+	/* 2. Present optional nodes: fan1_min + acoustic ramp written per profile. */
+	write_file_int(fan_min_path, 0);
+	write_file_int(fan_alarm_path, 0);
+	write_file_int(step_up_path, 0);
+	write_file_int(step_down_path, 0);
+
+	setenv("AIROHA_FAN_PROFILE", "quiet", 1);
+	assert(init_fan(&e.cfg) == 0);
+	assert(read_file_int(fan_min_path) == FAN1_MIN_RPM_DEFAULT);
+	assert(read_file_int(step_up_path) == QUIET_STEP_UP_MS);
+	assert(read_file_int(step_down_path) == QUIET_STEP_DOWN_MS);
+
+	/* AIROHA_FAN_MIN_RPM=0 skips overwriting fan1_min. */
+	write_file_int(fan_min_path, 450);
+	e.cfg.fan1_min_rpm = 0;
+	setenv("AIROHA_FAN_PROFILE", "turbo", 1);
+	assert(init_fan(&e.cfg) == 0);
+	assert(read_file_int(fan_min_path) == 450);
+	assert(read_file_int(step_up_path) == TURBO_STEP_UP_MS);
+	assert(read_file_int(step_down_path) == TURBO_STEP_DOWN_MS);
+	e.cfg.fan1_min_rpm = FAN1_MIN_RPM_DEFAULT;
+	unsetenv("AIROHA_FAN_PROFILE");
+
+	/* 3. fan1_alarm=1 with rpm>0: logs warning, reports fan1_alarm=1, does NOT force 255. */
+	write_file_int(fan_alarm_path, 1);
+	write_file_int(fan_path, 650);
+	write_file_int(pwm_path, 54);
+	e.cfg.failsafe_samples = 2;
+	e.cfg.monitor_max_samples = 1;
+	g_stop_requested = 0;
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "fan1_alarm") == 1);
+	assert(status_get_int(buf, "forced") == 0);
+	assert(read_file_int(en_path) == 2);
+
+	/* 4. fan1_alarm=1 with rpm==0: accelerates stall confirmation (triggers on sample 1). */
+	write_file_int(fan_path, 0);
+	write_file_int(pwm_path, 54);
+	e.cfg.failsafe_samples = 2;
+	e.cfg.monitor_max_samples = 1;
+	g_stop_requested = 0;
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "fan1_alarm") == 1);
+	assert(status_get_int(buf, "forced") == 1);
+	assert(status_get_int(buf, "pwm1") == 255);
+	/* Exit failsafe must still restore pwm1_enable=2 cleanly. */
+	assert(read_file_int(en_path) == 2);
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_canon010_fan1_min_alarm_and_acoustic_ramp\n");
+}
+
+static void test_voltage_rails_volt_ok_and_no_disruption(void)
+{
+	struct mock_env e;
+	char in0_path[PATH_MAX], in1_path[PATH_MAX], en_path[PATH_MAX];
+	char buf[1024];
+
+	mock_uci_reset();
+	mock_env_setup(&e, "voltok");
+	join_path(in0_path, sizeof(in0_path), e.nct, "in0_input");
+	join_path(in1_path, sizeof(in1_path), e.nct, "in1_input");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+
+	/* Missing rails -> Fail-Open volt_ok=1, in0_mv=-1, in1_mv=-1. */
+	e.cfg.monitor_max_samples = 1;
+	g_stop_requested = 0;
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "volt_ok") == 1);
+	assert(status_get_int(buf, "in0_mv") == -1);
+	assert(status_get_int(buf, "in1_mv") == -1);
+	assert(read_file_int(en_path) == 2);
+
+	/* Nominal S4-05 rails (in0=3324 mV, in1=624 mV static divider) -> volt_ok=1. */
+	write_file_int(in0_path, 3324);
+	write_file_int(in1_path, 624);
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "volt_ok") == 1);
+	assert(status_get_int(buf, "in0_mv") == 3324);
+	assert(status_get_int(buf, "in1_mv") == 624);
+	assert(read_file_int(en_path) == 2);
+
+	/* in0 out of range -> volt_ok=0, fan control undisturbed (pwm1_enable=2). */
+	write_file_int(in0_path, 2900);
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "volt_ok") == 0);
+	assert(read_file_int(en_path) == 2);
+
+	/* in0 nominal, in1 static divider rail out of range -> volt_ok=0, fan undisturbed. */
+	write_file_int(in0_path, 3324);
+	write_file_int(in1_path, 450);
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "volt_ok") == 0);
+	assert(read_file_int(en_path) == 2);
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_voltage_rails_volt_ok_and_no_disruption\n");
+}
+
+static void test_status_snapshot_all_fields_no_truncation(void)
+{
+	struct mock_env e;
+	struct status_snapshot st;
+	char buf[1024], tmp_path[PATH_MAX], prof[32];
+
+	mock_uci_reset();
+	mock_env_setup(&e, "snapshot");
+
+	memset(&st, 0, sizeof(st));
+	st.pwm1_enable = 2;
+	st.pwm1 = 69;
+	st.rpm = 824;
+	st.temp1_mc = 48000;
+	st.eff_temp_mc = 52000;
+	st.ff_active = false;
+	st.forced = false;
+	st.manual_forced = false;
+	st.in0_mv = 3326;
+	st.in1_mv = 625;
+	st.profile = PROFILE_QUIET;
+	st.ambient_temp4_mc = 38000;
+	st.seasonal_shift_mc = -4333;
+	st.fan1_alarm = 0;
+	st.volt_ok = true;
+
+	assert(write_status_snapshot(e.status, &st) == 0);
+	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", e.status, (long)getpid());
+	assert(access(tmp_path, F_OK) != 0); /* temp file atomically renamed away */
+
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "mono_s") >= 0);
+	assert(status_get_int(buf, "pwm1_enable") == 2);
+	assert(status_get_int(buf, "pwm1") == 69);
+	assert(status_get_int(buf, "rpm") == 824);
+	assert(status_get_int(buf, "temp1_mc") == 48000);
+	assert(status_get_int(buf, "eff_temp_mc") == 52000);
+	assert(status_get_int(buf, "ff_active") == 0);
+	assert(status_get_int(buf, "forced") == 0);
+	assert(status_get_int(buf, "manual_forced") == 0);
+	assert(status_get_int(buf, "in0_mv") == 3326);
+	assert(status_get_int(buf, "in1_mv") == 625);
+	status_get_str(buf, "profile", prof, sizeof(prof));
+	assert(strcmp(prof, "quiet") == 0);
+	assert(status_get_int(buf, "ambient_temp4_mc") == 38000);
+	assert(status_get_int(buf, "seasonal_shift_mc") == -4333);
+	assert(status_get_int(buf, "fan1_alarm") == 0);
+	assert(status_get_int(buf, "volt_ok") == 1);
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_status_snapshot_all_fields_no_truncation\n");
+}
+
 int main(void)
 {
 	test_cfg_and_init_fan();
@@ -746,6 +1189,11 @@ int main(void)
 	test_feedforward_enter_and_cooldown();
 	test_manual_mode_overtemp_force();
 	test_tach_stall_and_unstall();
-	printf("ALL W0-01 UNIT TESTS PASSED (7/7)\n");
+	test_three_mode_profiles_and_fallback();
+	test_seasonal_ambient_adaptation_and_hysteresis();
+	test_canon010_fan1_min_alarm_and_acoustic_ramp();
+	test_voltage_rails_volt_ok_and_no_disruption();
+	test_status_snapshot_all_fields_no_truncation();
+	printf("ALL W0-01 + W2-T01 UNIT TESTS PASSED (12/12)\n");
 	return 0;
 }

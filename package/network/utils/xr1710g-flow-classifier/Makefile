@@ -48,6 +48,18 @@ XR_FLOW_CFLAGS:= \
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/bpf.mk
 
+# CANON-096 (W2-T13): targeted GCC 15.3 LTO for userspace RingBuf consumer only
+# (never passed to CompileBPF); toggleable via XR_TARGETED_LTO=0 for A/B regression.
+XR_TARGETED_LTO ?= 1
+XR_LTO_CFLAGS := $(if $(filter 1,$(XR_TARGETED_LTO)),-flto=auto -fno-fat-lto-objects,)
+XR_LTO_LDFLAGS := $(if $(filter 1,$(XR_TARGETED_LTO)),-flto=auto,)
+
+# HL-01 fail-closed guard: forbid ARMv8 Crypto Extension flags on Cortex-A53.
+XR_PLUS := +
+XR_FORBIDDEN_CE_FLAGS := $(XR_PLUS)crypto $(XR_PLUS)aes $(XR_PLUS)sha2 $(XR_PLUS)sha3 $(XR_PLUS)sm4
+XR_CHECK_NO_CE = $(foreach _f,$(XR_FORBIDDEN_CE_FLAGS),$(if $(findstring $(_f),$(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS)),$(error HL-01 violation: forbidden ARMv8 CE flag '$(_f)' in target flags)))
+$(XR_CHECK_NO_CE)
+
 define Package/xr1710g-flow-classifier
   SECTION:=net
   CATEGORY:=Network
@@ -69,11 +81,13 @@ define Package/xr1710g-flow-classifier/description
 endef
 
 define Build/Compile
+	$(XR_CHECK_NO_CE)
 	$(call CompileBPF,$(PKG_BUILD_DIR)/xr1710g_flow_cls.bpf.c,$(XR_FLOW_CFLAGS))
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS) \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(XR_LTO_CFLAGS) $(TARGET_CPPFLAGS) -Wall -Wextra -Werror \
 		-o $(PKG_BUILD_DIR)/xr1710g-flowsense-ringbuf \
 		$(PKG_BUILD_DIR)/xr1710g_flowsense_ringbuf.c \
-		$(PKG_BUILD_DIR)/xr1710g_flowsense_output.c -lbpf -lelf -lz
+		$(PKG_BUILD_DIR)/xr1710g_flowsense_output.c \
+		$(TARGET_LDFLAGS) $(XR_LTO_LDFLAGS) -lbpf -lelf -lz
 endef
 
 define Package/xr1710g-flow-classifier/conffiles

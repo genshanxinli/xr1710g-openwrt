@@ -177,6 +177,29 @@ has_sae_key() {
 		;;
 	esac
 
+	# CANON-027: Zero-Wait DFS background radar prescan (MT7996E VAR_TYPE_444).
+	# Idempotently enable background_radar=1 only when radio1 uses EHT160 (xr1710g_5g160=1
+	# on UNII-1/2A/2C) or an explicit 5 GHz DFS channel, under a valid 2-letter regdomain,
+	# and not opted out via xr1710g_zwdfs='0'. Default non-DFS ch149/EHT80 stays untouched.
+	if [ "$(uci -q get wireless.radio1.xr1710g_zwdfs)" != "0" ]; then
+		_zwdfs_need=0
+		_r1_ch="$(uci -q get wireless.radio1.channel)"
+		if [ "$(uci -q get wireless.radio1.xr1710g_5g160)" = "1" ]; then
+			case "$_r1_ch" in
+			36|40|44|48|52|56|60|64|100|104|108|112|116|120|124|128|132|136|140|144) _zwdfs_need=1 ;;
+			esac
+		fi
+		case "$_r1_ch" in
+		52|56|60|64|100|104|108|112|116|120|124|128|132|136|140|144) _zwdfs_need=1 ;;
+		esac
+		if [ "$_zwdfs_need" -eq 1 ]; then
+			case "$c1" in
+			00|ZZ|'') ;;
+			[A-Z][A-Z]) set_from radio1 background_radar 1 ;;
+			esac
+		fi
+	fi
+
 	# 6 GHz mandates WPA3-SAE (H2E); ap.uc refuses SAE without a valid passphrase (SAE_NO_PASSWORD).
 	if uci -q get wireless.default_radio2 >/dev/null; then
 		case "$c2" in

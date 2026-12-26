@@ -213,12 +213,14 @@ static void usage(const char *prog)
 		"  -g, --gc-idle-sec N      idle seconds before GC eviction, 0=off (default %u)\n"
 		"  -G, --gc-only            run lightweight xr_flow_stats HASH GC only (no RingBuf/log)\n"
 		"  -r, --run-dir DIR        runtime/log directory (default %s)\n"
+		"  -p, --ppe-summary PATH   read-only PPE summary path (default %s)\n"
 		"  -b, --max-log-bytes N    per-file log limit (default %u)\n"
 		"  -n, --max-log-files N    total rotating log files (default %u)\n"
 		"  -L, --no-log             disable tmpfs NDJSON log writes\n"
 		"  -h, --help               show this help\n",
 		prog, DEFAULT_MAP_PATH, DEFAULT_STATS_MAP_PATH,
 		DEFAULT_GC_IDLE_SEC, XR_FLOWSENSE_RUN_DIR,
+		XR_FLOWSENSE_DEFAULT_PPE_SUMMARY,
 		XR_FLOWSENSE_DEFAULT_MAX_LOG_BYTES,
 		XR_FLOWSENSE_DEFAULT_MAX_LOG_FILES);
 }
@@ -229,6 +231,7 @@ int main(int argc, char **argv)
 	const char *stats_map_path = DEFAULT_STATS_MAP_PATH;
 	unsigned int gc_idle_sec = DEFAULT_GC_IDLE_SEC;
 	const char *run_dir = XR_FLOWSENSE_RUN_DIR;
+	const char *ppe_summary_path = XR_FLOWSENSE_DEFAULT_PPE_SUMMARY;
 	size_t max_log_bytes = XR_FLOWSENSE_DEFAULT_MAX_LOG_BYTES;
 	unsigned int max_log_files = XR_FLOWSENSE_DEFAULT_MAX_LOG_FILES;
 	bool no_log = false;
@@ -247,6 +250,7 @@ int main(int argc, char **argv)
 		{ "gc-idle-sec", required_argument, NULL, 'g' },
 		{ "gc-only", no_argument, NULL, 'G' },
 		{ "run-dir", required_argument, NULL, 'r' },
+		{ "ppe-summary", required_argument, NULL, 'p' },
 		{ "max-log-bytes", required_argument, NULL, 'b' },
 		{ "max-log-files", required_argument, NULL, 'n' },
 		{ "no-log", no_argument, NULL, 'L' },
@@ -254,7 +258,7 @@ int main(int argc, char **argv)
 		{ NULL, 0, NULL, 0 },
 	};
 
-	while ((opt = getopt_long(argc, argv, "m:s:g:Gr:b:n:Lh", long_opts,
+	while ((opt = getopt_long(argc, argv, "m:s:g:Gr:p:b:n:Lh", long_opts,
 				  NULL)) != -1) {
 		char *end = NULL;
 		unsigned long val;
@@ -278,6 +282,9 @@ int main(int argc, char **argv)
 			break;
 		case 'r':
 			run_dir = optarg;
+			break;
+		case 'p':
+			ppe_summary_path = optarg;
 			break;
 		case 'b':
 			errno = 0;
@@ -340,6 +347,7 @@ int main(int argc, char **argv)
 	cfg.max_log_bytes = max_log_bytes;
 	cfg.max_log_files = max_log_files;
 	cfg.no_log = no_log;
+	cfg.ppe_summary_path = ppe_summary_path;
 	if (xr_flowsense_output_open(&dc.out, &cfg) < 0) {
 		fprintf(stderr, "cannot open FlowSense output under %s: %s\n",
 			run_dir, strerror(errno));
@@ -432,11 +440,19 @@ out:
 		close(epfd);
 	ring_buffer__free(rb);
 	close(map_fd);
-	xr_flowsense_output_close(&dc.out);
-	fprintf(stderr,
-		"flowsense: events=%llu log_drops=%llu socket_drops=%llu invalid=%llu publish_errors=%llu gc_sweeps=%llu gc_deleted=%llu\n",
-		dc.out.events, dc.out.log_drops, dc.out.socket_drops,
-		dc.invalid_events, dc.publish_errors,
-		dc.gc_sweeps, dc.gc_deleted);
+	{
+		unsigned int ppe_util = xr_flowsense_read_ppe_util_permille(
+			dc.out.ppe_summary_path);
+		unsigned int ppe_wl = xr_ppe_waterline_state(ppe_util);
+
+		xr_flowsense_output_close(&dc.out);
+		fprintf(stderr,
+			"flowsense: events=%llu anomalies=%llu ppe_util_pm=%u ppe_waterline=%u log_drops=%llu socket_drops=%llu invalid=%llu publish_errors=%llu gc_sweeps=%llu gc_deleted=%llu\n",
+			dc.out.events, dc.out.anomaly_events,
+			ppe_util, ppe_wl,
+			dc.out.log_drops, dc.out.socket_drops,
+			dc.invalid_events, dc.publish_errors,
+			dc.gc_sweeps, dc.gc_deleted);
+	}
 	return err < 0 ? 1 : 0;
 }

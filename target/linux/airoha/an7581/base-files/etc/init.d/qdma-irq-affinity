@@ -21,6 +21,7 @@ CPU_ONLINE_FILE="${CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
 PROC_INTERRUPTS="${PROC_INTERRUPTS:-/proc/interrupts}"
 SYS_PCI_DEVICES="${SYS_PCI_DEVICES:-/sys/bus/pci/devices}"
 IRQ_ROOT="${IRQ_ROOT:-/proc/irq}"
+FE_ERR_RADAR_PATH="${XR_FE_ERR_RADAR_PATH:-/sys/kernel/debug/fe/fe_err_radar}"
 LOCK_FILE="${XR_IRQ_LOCK_FILE:-/var/run/qdma-irq-affinity.lock}"
 LOG_TAG="qdma-irq-affinity"
 
@@ -518,8 +519,39 @@ reapply() {
 	run_locked try
 }
 
+fe_err_radar_summary() {
+	local summary
+
+	if [ -L "$FE_ERR_RADAR_PATH" ]; then
+		printf 'fe_err_radar=unavailable\n'
+		return 0
+	fi
+	if [ ! -f "$FE_ERR_RADAR_PATH" ] || [ ! -r "$FE_ERR_RADAR_PATH" ]; then
+		printf 'fe_err_radar=unavailable\n'
+		return 0
+	fi
+	summary="$(awk '
+		$1 == "airoha_eth.fe_err" || $1 == "airoha_eth.pdma" {
+			tag = ($1 == "airoha_eth.fe_err") ? "fe_err" : "pdma"
+			tot = 0; trips = 0; masked = 0; seen = 1
+			for (i = 2; i <= NF; i++) {
+				if (index($i, "total_count=") == 1) tot = substr($i, 13)
+				else if (index($i, "storm_trips=") == 1) trips = substr($i, 13)
+				else if (index($i, "masked=") == 1) masked = substr($i, 8)
+			}
+			out = out " " tag "_total=" tot " " tag "_trips=" trips " " tag "_masked=" masked
+		}
+		END {
+			if (seen) printf "fe_err_radar=ok%s\n", out
+			else print "fe_err_radar=empty"
+		}
+	' "$FE_ERR_RADAR_PATH" 2>/dev/null)" || summary="fe_err_radar=unavailable"
+	printf '%s\n' "${summary:-fe_err_radar=unavailable}"
+}
+
 status() {
 	local irq name suffix cur irqs fallback_cpus
+	local b23_total=0 b23_bound=0 exp_cpu exp_mask
 
 	ACTIVE_PROFILE=$(normalize_profile)
 	CPU_LIST=$(online_cpu_list)
@@ -527,15 +559,31 @@ status() {
 	printf 'profile=%s\n' "$ACTIVE_PROFILE"
 	printf 'online_cpus=%s\n' "${CPU_LIST:-none}"
 	printf 'fallback_cpus=%s\n' "${fallback_cpus:-none}"
-	irqs="$(matching_irqs 2>/dev/null)" || return 0
-	[ -n "$irqs" ] || return 0
-	printf '%s\n' "$irqs" | while read -r irq name suffix; do
-		[ -n "$irq" ] || continue
-		if [ -r "$IRQ_ROOT/$irq/smp_affinity" ]; then
-			cur=$(cat "$IRQ_ROOT/$irq/smp_affinity" 2>/dev/null)
-		else
-			cur="unreadable"
-		fi
-		printf 'irq=%s name=%s%s smp_affinity=%s\n' "$irq" "$name" "$suffix" "$cur"
-	done
+	irqs="$(matching_irqs 2>/dev/null)" || irqs=""
+	if [ -n "$irqs" ]; then
+		while read -r irq name suffix; do
+			[ -n "$irq" ] || continue
+			if [ -r "$IRQ_ROOT/$irq/smp_affinity" ]; then
+				cur=$(cat "$IRQ_ROOT/$irq/smp_affinity" 2>/dev/null)
+			else
+				cur="unreadable"
+			fi
+			if [ "$name" = "airoha_eth" ]; then
+				case "${suffix#.}" in
+				6|7)
+					b23_total=$((b23_total + 1))
+					if exp_cpu=$(deterministic_cpu "$irq" "$name" "$suffix"); then
+						exp_mask=$(printf '%x' "$((1 << exp_cpu))")
+						[ "$(norm_mask "$cur")" = "$exp_mask" ] && b23_bound=$((b23_bound + 1))
+					fi
+					;;
+				esac
+			fi
+			printf 'irq=%s name=%s%s smp_affinity=%s\n' "$irq" "$name" "$suffix" "$cur"
+		done <<EOF
+$irqs
+EOF
+	fi
+	printf 'qdma1_bank2_3_bound=%d/%d\n' "$b23_bound" "$b23_total"
+	fe_err_radar_summary
 }

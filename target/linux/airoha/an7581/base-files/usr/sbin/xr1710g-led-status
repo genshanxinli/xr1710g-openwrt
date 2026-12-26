@@ -1,0 +1,449 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# W2-T15 / CANON-035: Gemtek XR1710G 4-Color Status LED Screenless Interaction Language
+# Manages ONLY the 4 GPIO status LEDs defined in an7581-gemtek-common.dtsi:
+#   - green:status (gpio17, led-boot)
+#   - blue:status  (gpio19, led-upgrade)
+#   - white:status (gpio20, led-running)
+#   - red:status   (gpio29, led-failsafe)
+# Never touches 10G/2.5G PHY port LEDs (mt7530-*).
+# Pure POSIX / BusyBox ash; event-driven control plane; 0 background daemons; 0 B/day NAND writes.
+
+set -euf
+
+LEDS_SYS_DIR="/sys/class/leds"
+EXP_CONF="/etc/config/xr_exp"
+PROC_CMDLINE="/proc/cmdline"
+PING_DELAY="0.15"
+
+if [ "${XR_LED_TEST_MODE:-0}" = "1" ]; then
+	LEDS_SYS_DIR="${XR_LEDS_SYS_DIR:-$LEDS_SYS_DIR}"
+	EXP_CONF="${XR_EXP_CONF:-$EXP_CONF}"
+	PROC_CMDLINE="${XR_PROC_CMDLINE:-$PROC_CMDLINE}"
+	PING_DELAY="${XR_LED_PING_DELAY:-$PING_DELAY}"
+fi
+
+RC_OK=0
+RC_USAGE=2
+RC_POLICY=3
+
+STATUS_LEDS="green:status blue:status white:status red:status"
+
+err_msg() {
+	printf 'xr1710g-led-status: ERROR: %s\n' "$1" >&2
+}
+
+usage() {
+	cat <<'EOF'
+Usage:
+  xr1710g-led-status set <state>
+  xr1710g-led-status status [--json]
+
+States:
+  boot | running | ultra-idle | night-dim | vpn-edge | upgrade | fallback | fault | failsafe | ping | off
+
+Exit codes:
+  0  OK (missing LED sysfs nodes fail-open)
+  2  Usage error or symlink refusal
+  3  Policy refusal (IDEA-OPS-14 diag-beacon is disabled by default)
+EOF
+}
+
+json_escape() {
+	printf '%s' "$1" | awk '
+		BEGIN { ORS = "" }
+		{
+			if (NR > 1) printf "\\n"
+			s = $0
+			gsub(/\\/, "\\\\", s)
+			gsub(/"/, "\\\"", s)
+			gsub(/\r/, "\\r", s)
+			gsub(/\t/, "\\t", s)
+			gsub(/[\001-\037]/, "", s)
+			printf "%s", s
+		}
+	'
+}
+
+check_no_symlink() {
+	local p="$1" label="$2"
+	if [ -L "$p" ]; then
+		err_msg "refusing symlink for $label: $p"
+		return "$RC_USAGE"
+	fi
+	return "$RC_OK"
+}
+
+# Real Linux /sys/class/leds/<led> is a kernel symlink into /sys/devices/...
+# Allow that exact sysfs class link on real hardware, while rejecting arbitrary symlinks.
+check_led_dir_safe() {
+	local dir="$1" resolved=""
+	if [ -L "$dir" ]; then
+		if command -v readlink >/dev/null 2>&1; then
+			resolved="$(readlink -f "$dir" 2>/dev/null || true)"
+		fi
+		case "$resolved" in
+		/sys/devices/*) ;;
+		*)
+			err_msg "refusing symlink for led dir: $dir"
+			return "$RC_USAGE"
+			;;
+		esac
+	fi
+	return "$RC_OK"
+}
+
+check_base_paths() {
+	local led ldir attr
+	check_no_symlink "$LEDS_SYS_DIR" "leds_sys_dir" || return $?
+	check_no_symlink "$EXP_CONF" "xr_exp" || return $?
+	check_no_symlink "$PROC_CMDLINE" "proc_cmdline" || return $?
+	for led in $STATUS_LEDS; do
+		ldir="$LEDS_SYS_DIR/$led"
+		check_led_dir_safe "$ldir" || return $?
+		if [ -d "$ldir" ]; then
+			for attr in trigger brightness delay_on delay_off; do
+				check_no_symlink "$ldir/$attr" "$led/$attr" || return $?
+			done
+		fi
+	done
+	return "$RC_OK"
+}
+
+# Parse IDEA-OPS-14 (xr_exp.ops.diag_beacon and cmdline xr_exp.ops_diag_beacon).
+# Returns 0 if disabled (default), prints "1" if non-'0' detected, else "0".
+read_idea_ops_14() {
+	local conf_val="0" cmd_val="0" tok val
+
+	if [ -f "$EXP_CONF" ] && [ -r "$EXP_CONF" ]; then
+		conf_val="$(awk '
+			BEGIN { in_ops = 0; val = "0" }
+			/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+			/^[[:space:]]*config[[:space:]]+/ {
+				in_ops = ($2 == "ops") ? 1 : 0
+				next
+			}
+			in_ops && /^[[:space:]]*option[[:space:]]+diag_beacon[[:space:]]+/ {
+				v = $3
+				sub(/#.*/, "", v)
+				gsub(/^[\047"]|[\047"]$/, "", v)
+				val = v
+			}
+			END { print val }
+		' "$EXP_CONF" 2>/dev/null || echo "0")"
+	fi
+
+	if [ -f "$PROC_CMDLINE" ] && [ -r "$PROC_CMDLINE" ]; then
+		cmd_val="$(awk '
+			BEGIN { val = "0" }
+			{
+				for (i = 1; i <= NF; i++) {
+					if (index($i, "xr_exp.ops_diag_beacon=") == 1) {
+						val = substr($i, 24)
+					}
+				}
+			}
+			END { print val }
+		' "$PROC_CMDLINE" 2>/dev/null || echo "0")"
+	fi
+
+	if [ "$conf_val" != "0" ] || [ "$cmd_val" != "0" ]; then
+		echo "1"
+	else
+		echo "0"
+	fi
+}
+
+extract_active_trigger() {
+	local raw="$1"
+	case "$raw" in
+	*'['*']'*)
+		raw="${raw#*\[}"
+		raw="${raw%%\]*}"
+		printf '%s' "$raw"
+		;;
+	*)
+		printf '%s' "$raw" | awk '{print $1}'
+		;;
+	esac
+}
+
+led_write_attr() {
+	local path="$1" val="$2"
+	check_no_symlink "$path" "led_attr" || return $?
+	if [ -e "$path" ] && [ -w "$path" ]; then
+		printf '%s\n' "$val" > "$path" 2>/dev/null || true
+	fi
+	return "$RC_OK"
+}
+
+led_set_off() {
+	local led="$1" ldir="$LEDS_SYS_DIR/$1"
+	check_led_dir_safe "$ldir" || return $?
+	[ -d "$ldir" ] || return "$RC_OK"
+	led_write_attr "$ldir/trigger" "none" || return $?
+	led_write_attr "$ldir/brightness" "0" || return $?
+	return "$RC_OK"
+}
+
+led_set_solid() {
+	local led="$1" ldir="$LEDS_SYS_DIR/$1"
+	check_led_dir_safe "$ldir" || return $?
+	[ -d "$ldir" ] || return "$RC_OK"
+	led_write_attr "$ldir/trigger" "none" || return $?
+	led_write_attr "$ldir/brightness" "1" || return $?
+	return "$RC_OK"
+}
+
+led_set_timer() {
+	local led="$1" on_ms="$2" off_ms="$3" ldir="$LEDS_SYS_DIR/$1"
+	check_led_dir_safe "$ldir" || return $?
+	[ -d "$ldir" ] || return "$RC_OK"
+	led_write_attr "$ldir/trigger" "timer" || return $?
+	led_write_attr "$ldir/delay_on" "$on_ms" || return $?
+	led_write_attr "$ldir/delay_off" "$off_ms" || return $?
+	return "$RC_OK"
+}
+
+led_all_off() {
+	local led
+	for led in $STATUS_LEDS; do
+		led_set_off "$led" || return $?
+	done
+	return "$RC_OK"
+}
+
+sleep_ping_delay() {
+	case "$PING_DELAY" in
+	0|0.0|0.00|'') return 0 ;;
+	esac
+	sleep "$PING_DELAY" 2>/dev/null && return 0
+	if command -v usleep >/dev/null 2>&1; then
+		usleep 150000 2>/dev/null && return 0
+	fi
+	sleep 1 2>/dev/null || true
+}
+
+cmd_ping() {
+	local ldir="$LEDS_SYS_DIR/green:status"
+	local prev_trig="none" prev_br="0" prev_on="" prev_off="" raw_trig=""
+
+	check_led_dir_safe "$ldir" || return $?
+	[ -d "$ldir" ] || return "$RC_OK"
+
+	check_no_symlink "$ldir/trigger" "green:status/trigger" || return $?
+	check_no_symlink "$ldir/brightness" "green:status/brightness" || return $?
+	check_no_symlink "$ldir/delay_on" "green:status/delay_on" || return $?
+	check_no_symlink "$ldir/delay_off" "green:status/delay_off" || return $?
+
+	if [ -r "$ldir/trigger" ]; then
+		raw_trig="$(cat "$ldir/trigger" 2>/dev/null || true)"
+		prev_trig="$(extract_active_trigger "$raw_trig")"
+		[ -n "$prev_trig" ] || prev_trig="none"
+	fi
+	if [ -r "$ldir/brightness" ]; then
+		prev_br="$(cat "$ldir/brightness" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+		case "$prev_br" in ''|*[!0-9]*) prev_br="0" ;; esac
+	fi
+	if [ "$prev_trig" = "timer" ]; then
+		[ -r "$ldir/delay_on" ] && prev_on="$(cat "$ldir/delay_on" 2>/dev/null | tr -d ' \t\r\n' || true)"
+		[ -r "$ldir/delay_off" ] && prev_off="$(cat "$ldir/delay_off" 2>/dev/null | tr -d ' \t\r\n' || true)"
+	fi
+
+	led_set_solid "green:status" || return $?
+	sleep_ping_delay
+
+	led_write_attr "$ldir/trigger" "$prev_trig" || return $?
+	if [ "$prev_trig" = "timer" ]; then
+		[ -n "$prev_on" ] && led_write_attr "$ldir/delay_on" "$prev_on"
+		[ -n "$prev_off" ] && led_write_attr "$ldir/delay_off" "$prev_off"
+	else
+		led_write_attr "$ldir/brightness" "$prev_br" || return $?
+	fi
+	return "$RC_OK"
+}
+
+cmd_set() {
+	local state="${1:-}"
+	check_base_paths || return $?
+
+	case "$state" in
+	--diag-beacon|diag-beacon)
+		err_msg "IDEA-OPS-14 (diag-beacon) is disabled by default; refusing state '$state'"
+		return "$RC_POLICY"
+		;;
+	boot)
+		led_set_off "blue:status" || return $?
+		led_set_off "white:status" || return $?
+		led_set_off "red:status" || return $?
+		led_set_timer "green:status" 500 500 || return $?
+		;;
+	running)
+		led_set_off "green:status" || return $?
+		led_set_off "blue:status" || return $?
+		led_set_off "red:status" || return $?
+		led_set_solid "white:status" || return $?
+		;;
+	ultra-idle|night-dim|off)
+		led_all_off || return $?
+		;;
+	vpn-edge)
+		led_set_off "green:status" || return $?
+		led_set_off "white:status" || return $?
+		led_set_off "red:status" || return $?
+		led_set_solid "blue:status" || return $?
+		;;
+	upgrade)
+		led_set_off "green:status" || return $?
+		led_set_off "white:status" || return $?
+		led_set_off "red:status" || return $?
+		led_set_timer "blue:status" 200 200 || return $?
+		;;
+	fallback)
+		led_set_off "green:status" || return $?
+		led_set_off "white:status" || return $?
+		led_set_solid "blue:status" || return $?
+		led_set_timer "red:status" 800 800 || return $?
+		;;
+	fault|failsafe)
+		led_set_off "green:status" || return $?
+		led_set_off "blue:status" || return $?
+		led_set_off "white:status" || return $?
+		led_set_timer "red:status" 100 100 || return $?
+		;;
+	ping)
+		cmd_ping || return $?
+		;;
+	*)
+		err_msg "unknown LED state '${state:-<empty>}'"
+		usage >&2
+		return "$RC_USAGE"
+		;;
+	esac
+	return "$RC_OK"
+}
+
+cmd_status() {
+	local json_mode=0 arg led ldir raw_trig trig br present first=1
+	local ops14 ops14_bool esc_led esc_trig esc_br
+
+	for arg in "$@"; do
+		case "$arg" in
+		--json) json_mode=1 ;;
+		--diag-beacon|diag-beacon)
+			err_msg "IDEA-OPS-14 (diag-beacon) is disabled by default"
+			return "$RC_POLICY"
+			;;
+		*)
+			err_msg "unknown status option '$arg'"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	check_base_paths || return $?
+
+	ops14="$(read_idea_ops_14)"
+	if [ "$ops14" = "1" ]; then
+		ops14_bool="true"
+	else
+		ops14_bool="false"
+	fi
+
+	if [ "$json_mode" -eq 1 ]; then
+		printf '{"idea_ops_14_enabled":%s,"leds":{' "$ops14_bool"
+		for led in $STATUS_LEDS; do
+			ldir="$LEDS_SYS_DIR/$led"
+			if [ -d "$ldir" ]; then
+				present="true"
+				if [ -r "$ldir/trigger" ]; then
+					raw_trig="$(cat "$ldir/trigger" 2>/dev/null || true)"
+					trig="$(extract_active_trigger "$raw_trig")"
+					[ -n "$trig" ] || trig="unavailable"
+				else
+					trig="unavailable"
+				fi
+				if [ -r "$ldir/brightness" ]; then
+					br="$(cat "$ldir/brightness" 2>/dev/null | tr -d ' \t\r\n' || echo "unavailable")"
+					[ -n "$br" ] || br="unavailable"
+				else
+					br="unavailable"
+				fi
+			else
+				present="false"
+				trig="unavailable"
+				br="unavailable"
+			fi
+			esc_led="$(json_escape "$led")"
+			esc_trig="$(json_escape "$trig")"
+			esc_br="$(json_escape "$br")"
+			if [ "$first" -eq 0 ]; then
+				printf ','
+			fi
+			first=0
+			printf '"%s":{"present":%s,"trigger":"%s","brightness":"%s"}' \
+				"$esc_led" "$present" "$esc_trig" "$esc_br"
+		done
+		printf '}}\n'
+	else
+		printf 'idea_ops_14_enabled=%s\n' "$ops14"
+		for led in $STATUS_LEDS; do
+			ldir="$LEDS_SYS_DIR/$led"
+			if [ -d "$ldir" ]; then
+				if [ -r "$ldir/trigger" ]; then
+					raw_trig="$(cat "$ldir/trigger" 2>/dev/null || true)"
+					trig="$(extract_active_trigger "$raw_trig")"
+					[ -n "$trig" ] || trig="unavailable"
+				else
+					trig="unavailable"
+				fi
+				if [ -r "$ldir/brightness" ]; then
+					br="$(cat "$ldir/brightness" 2>/dev/null | tr -d ' \t\r\n' || echo "unavailable")"
+					[ -n "$br" ] || br="unavailable"
+				else
+					br="unavailable"
+				fi
+				printf 'led=%s present=1 trigger=%s brightness=%s\n' "$led" "$trig" "$br"
+			else
+				printf 'led=%s present=0 trigger=unavailable brightness=unavailable\n' "$led"
+			fi
+		done
+	fi
+	return "$RC_OK"
+}
+
+# Scan arguments for forbidden IDEA-OPS-14 diag-beacon flag anywhere.
+for _arg in "$@"; do
+	case "$_arg" in
+	--diag-beacon|diag-beacon)
+		err_msg "IDEA-OPS-14 (diag-beacon) is disabled by default; refusing '$_arg'"
+		exit "$RC_POLICY"
+		;;
+	esac
+done
+
+case "${1:-}" in
+set)
+	shift
+	[ $# -eq 1 ] || {
+		err_msg "set requires exactly one state argument"
+		usage >&2
+		exit "$RC_USAGE"
+	}
+	cmd_set "$1"
+	;;
+status)
+	shift
+	cmd_status "$@"
+	;;
+-h|--help)
+	usage
+	exit "$RC_OK"
+	;;
+*)
+	err_msg "unknown command '${1:-<empty>}'"
+	usage >&2
+	exit "$RC_USAGE"
+	;;
+esac

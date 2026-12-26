@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "xr1710g_flowsense_output.h"
+#include "xr1710g_microtree.h"
 
 static const char *xr_event_type_name(__u16 event_type)
 {
@@ -74,8 +75,9 @@ static int xr_format_addr(const __be32 *words, __u8 family, char *buf,
 	return 0;
 }
 
-int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
-			  size_t len)
+static int xr_flow_event_to_json_verdict(const struct xr_flow_event *evt,
+					 char *buf, size_t len,
+					 struct xr_anomaly_verdict *out_anom)
 {
 	char saddr[INET6_ADDRSTRLEN] = "?";
 	char daddr[INET6_ADDRSTRLEN] = "?";
@@ -84,6 +86,7 @@ int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
 	unsigned long long iat_samples;
 	unsigned long long iat_mean = 0;
 	unsigned int vlan0 = 0, vlan1 = 0;
+	struct xr_anomaly_verdict anom;
 	int n;
 
 	if (!evt || !buf || !len)
@@ -109,6 +112,10 @@ int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
 	if (evt->vlan_count >= 2)
 		vlan1 = evt->vlan_tci[1];
 
+	xr_detect_anomaly_fingerprint(evt, &anom);
+	if (out_anom)
+		*out_anom = anom;
+
 	n = snprintf(buf, len,
 		"{\"v\":2,\"type\":\"%s\",\"event_type\":%u,"
 		"\"ts_ns\":%llu,\"first_seen_ns\":%llu,\"last_seen_ns\":%llu,"
@@ -125,7 +132,7 @@ int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
 		"\"fwd_bytes\":%llu,\"rev_bytes\":%llu,\"init_dir\":%u},"
 		"\"l2\":{\"vlan_count\":%u,\"vlan_tci\":[%u,%u],"
 		"\"pppoe_sid\":%u,\"dscp\":%u,\"flags\":%u},"
-		"\"dir_init\":\"%s\"}\n",
+		"\"dir_init\":\"%s\",\"anomaly\":\"%s\"}\n",
 		xr_event_type_name(evt->event_type), (unsigned int)evt->event_type,
 		(unsigned long long)evt->ts_ns,
 		(unsigned long long)evt->first_seen_ns,
@@ -158,13 +165,20 @@ int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
 		(unsigned int)evt->vlan_count, vlan0, vlan1,
 		(unsigned int)evt->pppoe_sid, (unsigned int)evt->dscp,
 		(unsigned int)evt->flags,
-		evt->init_dir == XR_FLOW_DIR_FWD ? "fwd" : "rev");
+		evt->init_dir == XR_FLOW_DIR_FWD ? "fwd" : "rev",
+		xr_anomaly_kind_name(anom.kind));
 
 	if (n < 0)
 		return -EIO;
 	if ((size_t)n >= len)
 		return -ENOSPC;
 	return n;
+}
+
+int xr_flow_event_to_json(const struct xr_flow_event *evt, char *buf,
+			  size_t len)
+{
+	return xr_flow_event_to_json_verdict(evt, buf, len, NULL);
 }
 
 static int xr_log_open_fd(struct xr_flowsense_log *log)
@@ -399,6 +413,17 @@ int xr_flowsense_output_open(struct xr_flowsense_output *out,
 
 	run_dir = (cfg->run_dir && cfg->run_dir[0]) ? cfg->run_dir :
 						      XR_FLOWSENSE_RUN_DIR;
+	{
+		const char *ppe_path = (cfg->ppe_summary_path &&
+					cfg->ppe_summary_path[0]) ?
+					       cfg->ppe_summary_path :
+					       XR_FLOWSENSE_DEFAULT_PPE_SUMMARY;
+		int pn = snprintf(out->ppe_summary_path,
+				  sizeof(out->ppe_summary_path), "%s", ppe_path);
+
+		if (pn < 0 || (size_t)pn >= sizeof(out->ppe_summary_path))
+			return -ENAMETOOLONG;
+	}
 	max_bytes = cfg->max_log_bytes ? cfg->max_log_bytes :
 					 XR_FLOWSENSE_DEFAULT_MAX_LOG_BYTES;
 	max_files = cfg->max_log_files ? cfg->max_log_files :
@@ -463,19 +488,135 @@ void xr_flowsense_output_close(struct xr_flowsense_output *out)
 	}
 }
 
+/*
+ * Control-plane-only helper (do NOT call on per-packet hot paths).
+ * Uses a 4 KiB stack buffer; refuses symlinks, non-regular files, malformed
+ * trailing characters, and truncated boundary lines.
+ */
+int xr_flowsense_try_read_ppe_util_permille(const char *path,
+					    unsigned int *out_permille)
+{
+	static const char key[] = "sram_util_permille:";
+	const char *target = (path && path[0]) ? path :
+						 XR_FLOWSENSE_DEFAULT_PPE_SUMMARY;
+	char buf[4096];
+	struct stat st;
+	size_t off = 0;
+	bool hit_cap = false;
+	const char *line;
+	int fd;
+
+	if (!out_permille)
+		return -EINVAL;
+	*out_permille = 0U;
+
+	fd = open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+
+	if (fstat(fd, &st) != 0) {
+		int err = -errno;
+
+		close(fd);
+		return err;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		close(fd);
+		return -EINVAL;
+	}
+
+	while (off < sizeof(buf) - 1) {
+		ssize_t r = read(fd, buf + off, sizeof(buf) - 1 - off);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			{
+				int err = -errno;
+
+				close(fd);
+				return err;
+			}
+		}
+		if (r == 0)
+			break;
+		off += (size_t)r;
+	}
+	if (off == sizeof(buf) - 1) {
+		char extra;
+		ssize_t r;
+
+		do {
+			r = read(fd, &extra, 1);
+		} while (r < 0 && errno == EINTR);
+		if (r > 0)
+			hit_cap = true;
+	}
+	close(fd);
+	buf[off] = '\0';
+
+	line = buf;
+	while (line && *line) {
+		const char *nl = strchr(line, '\n');
+
+		if (strncmp(line, key, sizeof(key) - 1) == 0) {
+			const char *p = line + (sizeof(key) - 1);
+			char *end = NULL;
+			unsigned long val;
+
+			/* Reject truncated final line so 999 is never read as 99 */
+			if (hit_cap && !nl)
+				return -EMSGSIZE;
+
+			while (*p == ' ' || *p == '\t')
+				p++;
+			if (*p < '0' || *p > '9')
+				return -EINVAL;
+			errno = 0;
+			val = strtoul(p, &end, 10);
+			if (errno || end == p)
+				return -EINVAL;
+			if (*end != '\0' && *end != '\n' && *end != '\r' &&
+			    *end != ' ' && *end != '\t')
+				return -EINVAL;
+			if (val > 1000UL)
+				val = 1000UL;
+			*out_permille = (unsigned int)val;
+			return 0;
+		}
+		if (!nl)
+			break;
+		line = nl + 1;
+	}
+
+	return -ENOENT;
+}
+
+unsigned int xr_flowsense_read_ppe_util_permille(const char *path)
+{
+	unsigned int val = 0U;
+
+	if (xr_flowsense_try_read_ppe_util_permille(path, &val) != 0)
+		return 0U;
+	return val;
+}
+
 int xr_flowsense_publish(struct xr_flowsense_output *out,
 			 const struct xr_flow_event *evt)
 {
 	char line[XR_FLOWSENSE_JSON_MAX];
+	struct xr_anomaly_verdict anom;
 	int n;
 
 	if (!out || !evt)
 		return -EINVAL;
-	n = xr_flow_event_to_json(evt, line, sizeof(line));
+	n = xr_flow_event_to_json_verdict(evt, line, sizeof(line), &anom);
 	if (n < 0)
 		return n;
 
 	out->events++;
+	if (anom.kind != XR_ANOM_NONE)
+		out->anomaly_events++;
 	if (!out->log.disabled && xr_log_write(out, line, (size_t)n))
 		out->log_drops++;
 	xr_sock_stream(out, line, (size_t)n);

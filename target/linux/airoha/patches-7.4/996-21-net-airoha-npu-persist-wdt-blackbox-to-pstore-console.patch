@@ -1,0 +1,103 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: npu: persist 8-core WDT REG_PC_DBG blackbox to console/pstore
+
+Origin: local, xr1710g wave-2 w2-t07 (CANON-080)
+
+When an AN7581 NPU core triggers its hardware watchdog in
+airoha_npu_wdt_work(), capture all 8 cores' REG_PC_DBG(0..7) (PC/SP/LR)
+together with the triggering core's REG_WDT_TIMER_CTRL(c) register and
+emit compact machine-readable dev_emerg() lines so the snapshot lands in
+the in-memory ramoops console ring (console-ramoops-0) with zero NAND
+writes and zero blocking file I/O. Also append the 8-core snapshot to the
+dev_coredumpv() buffer using bounds-checked scnprintf().
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 60 ++++++++++++++++++++++++++---
+ 1 file changed, 55 insertions(+), 5 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -1240,27 +1240,77 @@ static void airoha_npu_wdt_work(struct w
+ 	struct airoha_npu_core *core;
+ 	struct airoha_npu_priv *priv;
+ 	struct airoha_npu *npu;
++	u32 all_regs[NPU_NUM_CORES][3] = { 0 };
++	u32 wdt_ctrl = 0;
++	s64 wdt_events;
+ 	void *dump;
+-	u32 val[3];
+-	int c;
++	u32 val[3] = { 0 };
++	int c, i;
+ 
+ 	core = container_of(work, struct airoha_npu_core, wdt_work);
+ 	npu = core->npu;
+ 	priv = container_of(npu, struct airoha_npu_priv, npu);
+ 
+ 	c = core - &npu->cores[0];
+ 	regmap_bulk_read(npu->regmap, REG_PC_DBG(c), val, ARRAY_SIZE(val));
++	regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &wdt_ctrl);
++	for (i = 0; i < NPU_NUM_CORES; i++) {
++		if (i == c) {
++			all_regs[i][0] = val[0];
++			all_regs[i][1] = val[1];
++			all_regs[i][2] = val[2];
++		} else {
++			regmap_bulk_read(npu->regmap, REG_PC_DBG(i),
++					 all_regs[i], ARRAY_SIZE(all_regs[i]));
++		}
++	}
+ 	atomic64_inc(&priv->core_wdt[c]);
+-	atomic64_inc(&priv->wdt_events);
++	wdt_events = atomic64_inc_return(&priv->wdt_events);
+ 
+ 	dev_err(npu->dev,
+ 		"NPU core %d WDT triggered (PC=%08x SP=%08x LR=%08x)\n",
+ 		c, val[0], val[1], val[2]);
+ 
++	/* Persist compact 8-core blackbox to console/ramoops (0 B NAND). */
++	dev_emerg(npu->dev,
++		  "NPU_BLACKBOX_WDT: trigger_core=%d wdt_events=%lld pc=%08x sp=%08x lr=%08x wdt_ctrl=%08x\n",
++		  c, (long long)wdt_events, val[0], val[1], val[2], wdt_ctrl);
++	BUILD_BUG_ON(NPU_NUM_CORES != 8);
++	dev_emerg(npu->dev,
++		  "NPU_BLACKBOX_CORES_0_3: c0=%08x/%08x/%08x c1=%08x/%08x/%08x c2=%08x/%08x/%08x c3=%08x/%08x/%08x\n",
++		  all_regs[0][0], all_regs[0][1], all_regs[0][2],
++		  all_regs[1][0], all_regs[1][1], all_regs[1][2],
++		  all_regs[2][0], all_regs[2][1], all_regs[2][2],
++		  all_regs[3][0], all_regs[3][1], all_regs[3][2]);
++	dev_emerg(npu->dev,
++		  "NPU_BLACKBOX_CORES_4_7: c4=%08x/%08x/%08x c5=%08x/%08x/%08x c6=%08x/%08x/%08x c7=%08x/%08x/%08x\n",
++		  all_regs[4][0], all_regs[4][1], all_regs[4][2],
++		  all_regs[5][0], all_regs[5][1], all_regs[5][2],
++		  all_regs[6][0], all_regs[6][1], all_regs[6][2],
++		  all_regs[7][0], all_regs[7][1], all_regs[7][2]);
++
+ 	dump = vzalloc(NPU_DUMP_SIZE);
+ 	if (dump) {
+-		snprintf(dump, NPU_DUMP_SIZE, "PC: %08x SP: %08x LR: %08x\n",
+-			 val[0], val[1], val[2]);
++		size_t off = 0;
++
++		off += scnprintf(dump + off, NPU_DUMP_SIZE - off,
++				 "PC: %08x SP: %08x LR: %08x\n",
++				 val[0], val[1], val[2]);
++		off += scnprintf(dump + off, NPU_DUMP_SIZE - off,
++				 "NPU_BLACKBOX_WDT: trigger_core=%d wdt_events=%lld pc=%08x sp=%08x lr=%08x wdt_ctrl=%08x\n",
++				 c, (long long)wdt_events, val[0], val[1], val[2], wdt_ctrl);
++		off += scnprintf(dump + off, NPU_DUMP_SIZE - off,
++				 "NPU_BLACKBOX_CORES_0_3: c0=%08x/%08x/%08x c1=%08x/%08x/%08x c2=%08x/%08x/%08x c3=%08x/%08x/%08x\n",
++				 all_regs[0][0], all_regs[0][1], all_regs[0][2],
++				 all_regs[1][0], all_regs[1][1], all_regs[1][2],
++				 all_regs[2][0], all_regs[2][1], all_regs[2][2],
++				 all_regs[3][0], all_regs[3][1], all_regs[3][2]);
++		off += scnprintf(dump + off, NPU_DUMP_SIZE - off,
++				 "NPU_BLACKBOX_CORES_4_7: c4=%08x/%08x/%08x c5=%08x/%08x/%08x c6=%08x/%08x/%08x c7=%08x/%08x/%08x\n",
++				 all_regs[4][0], all_regs[4][1], all_regs[4][2],
++				 all_regs[5][0], all_regs[5][1], all_regs[5][2],
++				 all_regs[6][0], all_regs[6][1], all_regs[6][2],
++				 all_regs[7][0], all_regs[7][1], all_regs[7][2]);
+ 		dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
+ 	}
+ 

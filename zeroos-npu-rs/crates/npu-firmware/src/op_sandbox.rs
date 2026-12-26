@@ -11,7 +11,10 @@
 use core::mem::{offset_of, size_of};
 
 use npu_hal_iface::regs;
-use npu_supervisor::operator::{OperatorFault, OperatorSandboxHook, OP_MAX_CYCLES};
+use npu_supervisor::operator::{
+    OperatorFault, OperatorSandboxHook, OP_MAX_CODE_SIZE, OP_MAX_CYCLES, OP_MAX_RODATA_SIZE,
+    OP_MAX_STACK, OP_OPA2_CODE_OFF, OP_OPA2_RODATA_OFF,
+};
 
 #[cfg(target_arch = "riscv32")]
 use crate::boot::clear_mie_bits;
@@ -31,6 +34,12 @@ pub const OP_PLIC_SRC_TIMER1: u32 = 19;
 pub const OP_TIMER_WD_RESERVE: u32 = 64;
 /// Default AN7581 ratio: `cpu_clock (800 MHz) / timer_clk (200 MHz) = 4 cycles/tick`.
 pub const OP_DEFAULT_CYCLES_PER_TICK_SHIFT: u32 = 2;
+/// `Bank A` NPU Timer 1 base clock (`200 MHz`, `5 ns/tick`).
+pub const OP_BANK_A_TIMER_MHZ: u32 = 200;
+/// Dynamic CPU clock bounds for watchdog tick derivation (`[75, 1000] MHz`, fallback `800 MHz`).
+pub const OP_CPU_CLK_MIN_MHZ: u32 = 75;
+pub const OP_CPU_CLK_MAX_MHZ: u32 = 1000;
+pub const OP_CPU_CLK_DEFAULT_MHZ: u32 = 800;
 
 pub const OP_ABORT_TIMEOUT: u32 = 1;
 pub const OP_ABORT_FAULT: u32 = 2;
@@ -140,6 +149,69 @@ pub const fn compute_watchdog_ticks(max_cycles: u32, cpt_shift: u32) -> u32 {
     let base = max_cycles >> shift;
     let ticks = base.saturating_add(OP_TIMER_WD_RESERVE);
     if ticks == 0 { 1 } else { ticks }
+}
+
+/// Compute `Bank A` (`200 MHz`) Timer 1 watchdog reload ticks for a dynamic `cpu_clk_mhz`
+/// (clamped to `[75, 1000] MHz`, with `0` falling back to `800 MHz`).
+///
+/// Pure safe integer arithmetic using 32-bit quotient/remainder decomposition:
+/// - Zero overflow (saturates to `u32::MAX` on extreme budgets)
+/// - Zero 64-bit `__udivdi3` helper pulls on RV32IMC
+/// - Control-plane Hart 6 only (never invoked on Harts 1..5 hot paths).
+#[inline]
+pub const fn compute_watchdog_ticks_for_clock(max_cycles: u32, cpu_clk_mhz: u32) -> u32 {
+    let clk = if cpu_clk_mhz == 0 {
+        OP_CPU_CLK_DEFAULT_MHZ
+    } else if cpu_clk_mhz < OP_CPU_CLK_MIN_MHZ {
+        OP_CPU_CLK_MIN_MHZ
+    } else if cpu_clk_mhz > OP_CPU_CLK_MAX_MHZ {
+        OP_CPU_CLK_MAX_MHZ
+    } else {
+        cpu_clk_mhz
+    };
+    let q = max_cycles / clk;
+    let r = max_cycles % clk;
+    // r < clk <= 1000, so r * 200 < 200_000 (cannot overflow u32).
+    let base = q
+        .saturating_mul(OP_BANK_A_TIMER_MHZ)
+        .saturating_add((r * OP_BANK_A_TIMER_MHZ) / clk);
+    let ticks = base.saturating_add(OP_TIMER_WD_RESERVE);
+    if ticks == 0 { 1 } else { ticks }
+}
+
+/// Pure safe `6C` AOT micro-operator pool bounds validation for a 4x32 KiB slot.
+#[inline]
+pub const fn validate_aot_pool_bounds(
+    slot_id: u8,
+    code_size: u32,
+    rodata_size: u32,
+    stack_size: u32,
+    max_cycles: u32,
+) -> Result<(), OperatorFault> {
+    if (slot_id as usize) >= regs::OP_SLOT_COUNT {
+        return Err(OperatorFault::InvalidSlot);
+    }
+    if code_size == 0 || (code_size & 3) != 0 || code_size > OP_MAX_CODE_SIZE {
+        return Err(OperatorFault::CodeTooLarge);
+    }
+    match OP_OPA2_CODE_OFF.checked_add(code_size) {
+        Some(end) if end <= OP_OPA2_RODATA_OFF => {}
+        _ => return Err(OperatorFault::CodeTooLarge),
+    }
+    if (rodata_size & 3) != 0 || rodata_size > OP_MAX_RODATA_SIZE {
+        return Err(OperatorFault::RodataTooLarge);
+    }
+    match OP_OPA2_RODATA_OFF.checked_add(rodata_size) {
+        Some(end) if end <= regs::OP_SLOT_SIZE => {}
+        _ => return Err(OperatorFault::RodataTooLarge),
+    }
+    if stack_size == 0 || stack_size > OP_MAX_STACK {
+        return Err(OperatorFault::StackTooLarge);
+    }
+    if max_cycles == 0 || max_cycles > OP_MAX_CYCLES {
+        return Err(OperatorFault::BudgetTooLarge);
+    }
+    Ok(())
 }
 
 /// Snapshot of `OP_PLIC_SRC_MBOX` (14) enable/mask bits saved before entering the Hart 6
@@ -785,5 +857,79 @@ mod tests {
         assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & mbox_bit, 0);
         assert_eq!(mmio.0.borrow().get(&mask_reg).copied().unwrap() & mbox_bit, 0);
         assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & peer_bit, 0);
+    }
+
+    #[test]
+    fn dynamic_clock_watchdog_ticks_and_aot_pool_bounds_validation() {
+        // 800 MHz matches legacy shift=2 exactly
+        assert_eq!(
+            compute_watchdog_ticks_for_clock(120_000, 800),
+            compute_watchdog_ticks(120_000, 2)
+        );
+        assert_eq!(compute_watchdog_ticks_for_clock(120_000, 800), 30_064);
+        // 0 MHz falls back to 800 MHz
+        assert_eq!(compute_watchdog_ticks_for_clock(120_000, 0), 30_064);
+        // 1000 MHz (faster CPU => fewer 200 MHz timer ticks)
+        assert_eq!(compute_watchdog_ticks_for_clock(120_000, 1000), 24_064);
+        // >1000 MHz clamped to 1000 MHz
+        assert_eq!(compute_watchdog_ticks_for_clock(120_000, 2400), 24_064);
+        // 75 MHz floor (slower CPU => more 200 MHz timer ticks)
+        assert_eq!(compute_watchdog_ticks_for_clock(120_000, 75), 320_064);
+        // <75 MHz clamped to 75 MHz
+        assert_eq!(compute_watchdog_ticks_for_clock(120_000, 10), 320_064);
+        // Zero budget still >= 1; u32::MAX saturates without overflow
+        assert!(compute_watchdog_ticks_for_clock(0, 800) >= 1);
+        assert_eq!(compute_watchdog_ticks_for_clock(u32::MAX, 75), u32::MAX);
+
+        // Valid AOT pool bounds (all 4 slots, max sizes)
+        assert_eq!(
+            validate_aot_pool_bounds(0, 4, 0, 16, 100),
+            Ok(())
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(3, OP_MAX_CODE_SIZE, OP_MAX_RODATA_SIZE, OP_MAX_STACK, OP_MAX_CYCLES),
+            Ok(())
+        );
+        // Reject every out-of-bounds / unaligned parameter
+        assert_eq!(
+            validate_aot_pool_bounds(4, 4, 0, 16, 100),
+            Err(OperatorFault::InvalidSlot)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 0, 0, 16, 100),
+            Err(OperatorFault::CodeTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 6, 0, 16, 100),
+            Err(OperatorFault::CodeTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, OP_MAX_CODE_SIZE + 4, 0, 16, 100),
+            Err(OperatorFault::CodeTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 4, 2, 16, 100),
+            Err(OperatorFault::RodataTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 4, OP_MAX_RODATA_SIZE + 4, 16, 100),
+            Err(OperatorFault::RodataTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 4, 0, 0, 100),
+            Err(OperatorFault::StackTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 4, 0, OP_MAX_STACK + 1, 100),
+            Err(OperatorFault::StackTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 4, 0, 16, 0),
+            Err(OperatorFault::BudgetTooLarge)
+        );
+        assert_eq!(
+            validate_aot_pool_bounds(0, 4, 0, 16, OP_MAX_CYCLES + 1),
+            Err(OperatorFault::BudgetTooLarge)
+        );
     }
 }

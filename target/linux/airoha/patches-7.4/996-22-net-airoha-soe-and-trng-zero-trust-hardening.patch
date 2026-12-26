@@ -1,0 +1,367 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: harden SOE 32-SA observability and TRNG continuous health check
+Origin: local, xr1710g wave-2 w2-t11 (CANON-030/033/SUPER-03)
+
+Harden the EN7581 zero-trust VPN edge crypto stack in two disjoint drivers:
+
+1. drivers/net/ethernet/airoha/airoha_soe.c (CANON-033 / IDEA-SEC-02):
+   - Add read-only module parameter soe_hidden_probe (0444, default 0/false)
+     keeping experimental IDEA-SEC-02 hidden-mode probing disabled with zero
+     MMIO write side effects.
+   - Add read-only debugfs view soe_sa_status (0444 under fe_debugfs_dir,
+     guarded by CONFIG_DEBUG_FS) exposing max_sa/active_sa/free_sa/sa_map,
+     replay_windows=64,128,192,256 esn_supported=0, hw_glb_cfg/enc_en/dec_en/
+     seq_stopped/dead, and exp_hidden_probe without modifying any data-plane
+     hot path or 996-20 BUILD_BUG_ON queue isolation guards.
+   - Cleanly remove soe_sa_status at the top of airoha_soe_deinit() and on
+     airoha_soe_init() error paths.
+
+2. drivers/char/hw_random/airoha-trng.c (SUPER-03):
+   - Enable CONTINUOUS_HEALTH_INITR_EN (BIT(2)) and unmask IRQ after startup
+     health check and CNT_TRANS == 0x80 readiness in airoha_trng_init(), and
+     mask/clear it cleanly in airoha_trng_cleanup().
+   - Split airoha_trng_irq() on startup_done to mask IRQ immediately (zero
+     IRQ storm risk) and latch continuous_fault + increment
+     continuous_health_fails on AP/RC continuous health failure bits.
+   - Fail-closed in airoha_trng_read(): refuse entropy output with -EIO if
+     continuous_fault is latched or AP/RC failure bits are set.
+   - Expose read-only sysfs health_status (0444 via devm_device_add_group)
+     with zero MMIO write side effects.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_soe.c
++++ b/drivers/net/ethernet/airoha/airoha_soe.c
+@@ -15,7 +15,9 @@
+ #include <linux/atomic.h>
+ #include <linux/bitfield.h>
+ #include <linux/bitmap.h>
++#include <linux/bitops.h>
+ #include <linux/completion.h>
++#include <linux/debugfs.h>
+ #include <linux/device.h>
+ #include <linux/err.h>
+ #include <linux/if_ether.h>
+@@ -25,6 +27,7 @@
+ #include <linux/io.h>
+ #include <linux/ipv6.h>
+ #include <linux/list.h>
++#include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/of.h>
+@@ -32,6 +35,7 @@
+ #include <linux/of_irq.h>
+ #include <linux/rcupdate.h>
+ #include <linux/refcount.h>
++#include <linux/seq_file.h>
+ #include <linux/skbuff.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -331,6 +335,7 @@
+ 	unsigned int bind_tx_queued;
+ 	bool ppe_bind_active;
+ 	bool bind_tx_draining;
++	struct dentry *debugfs_sa_status;
+ };
+ 
+ static LIST_HEAD(airoha_soe_list);
+@@ -3852,6 +3857,82 @@
+ 	return true;
+ }
+ 
++static bool soe_hidden_probe;
++module_param(soe_hidden_probe, bool, 0444);
++MODULE_PARM_DESC(soe_hidden_probe,
++		 "Experimental IDEA-SEC-02 SOE hidden-mode probe flag (default: 0, read-only)");
++
++#ifdef CONFIG_DEBUG_FS
++static int airoha_soe_sa_status_show(struct seq_file *s, void *data)
++{
++	struct airoha_soe *soe = s->private;
++	unsigned long flags;
++	u32 sa_map, active_sa, free_sa, glb_cfg;
++	bool seq_stopped, dead;
++
++	if (!soe || !soe->base)
++		return -ENODEV;
++
++	mutex_lock(&soe->sa_lock);
++	sa_map = (u32)(soe->sa_map & GENMASK(AIROHA_SOE_NUM_SA - 1, 0));
++	active_sa = min_t(u32, hweight32(sa_map), AIROHA_SOE_NUM_SA);
++	free_sa = AIROHA_SOE_NUM_SA - active_sa;
++	mutex_unlock(&soe->sa_lock);
++
++	spin_lock_irqsave(&soe->state_lock, flags);
++	dead = soe->dead;
++	spin_unlock_irqrestore(&soe->state_lock, flags);
++
++	spin_lock_irqsave(&soe->seq_lock, flags);
++	seq_stopped = soe->seq_stopped;
++	glb_cfg = readl(soe->base + AIROHA_SOE_GLB_CFG);
++	spin_unlock_irqrestore(&soe->seq_lock, flags);
++
++	seq_printf(s, "max_sa=%u active_sa=%u free_sa=%u sa_map=0x%08x\n",
++		   AIROHA_SOE_NUM_SA, active_sa, free_sa, sa_map);
++	seq_puts(s, "replay_windows=64,128,192,256 esn_supported=0\n");
++	seq_printf(s, "hw_glb_cfg=0x%08x enc_en=%u dec_en=%u seq_stopped=%u dead=%u\n",
++		   glb_cfg,
++		   !!(glb_cfg & AIROHA_SOE_GLB_CFG_ENC_EN),
++		   !!(glb_cfg & AIROHA_SOE_GLB_CFG_DEC_EN),
++		   seq_stopped ? 1U : 0U,
++		   dead ? 1U : 0U);
++	seq_printf(s, "exp_hidden_probe=%u\n", soe_hidden_probe ? 1U : 0U);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_soe_sa_status);
++
++static void airoha_soe_debugfs_init(struct airoha_eth *eth,
++				    struct airoha_soe *soe)
++{
++	struct dentry *parent;
++
++	parent = (eth->ppe && !IS_ERR_OR_NULL(eth->ppe->fe_debugfs_dir)) ?
++		 eth->ppe->fe_debugfs_dir : NULL;
++	soe->debugfs_sa_status =
++		debugfs_create_file("soe_sa_status", 0444, parent, soe,
++				    &airoha_soe_sa_status_fops);
++	if (IS_ERR(soe->debugfs_sa_status))
++		soe->debugfs_sa_status = NULL;
++}
++
++static void airoha_soe_debugfs_fini(struct airoha_soe *soe)
++{
++	debugfs_remove(soe->debugfs_sa_status);
++	soe->debugfs_sa_status = NULL;
++}
++#else
++static inline void airoha_soe_debugfs_init(struct airoha_eth *eth,
++					   struct airoha_soe *soe)
++{
++}
++
++static inline void airoha_soe_debugfs_fini(struct airoha_soe *soe)
++{
++}
++#endif
++
+ int airoha_soe_init(struct airoha_eth *eth)
+ {
+ 	struct device *dev = eth->dev;
+@@ -3943,12 +4024,14 @@
+ 	if (err)
+ 		goto clear_soe;
+ 	airoha_soe_policy_register(soe);
++	airoha_soe_debugfs_init(eth, soe);
+ 
+ 	of_node_put(np);
+ 
+ 	return 0;
+ 
+ clear_soe:
++	airoha_soe_debugfs_fini(soe);
+ 	eth->soe = NULL;
+ 	spin_lock_irqsave(&soe->state_lock, flags);
+ 	soe->dead = true;
+@@ -3972,6 +4055,7 @@
+ 
+ 	if (!soe)
+ 		return;
++	airoha_soe_debugfs_fini(soe);
+ 	airoha_soe_ppe_quiesce_persistent(soe);
+ 
+ 	spin_lock_irqsave(&soe->state_lock, flags);
+--- a/drivers/char/hw_random/airoha-trng.c
++++ b/drivers/char/hw_random/airoha-trng.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (C) 2024 Christian Marangi */
+ 
++#include <linux/atomic.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/bitfield.h>
+@@ -10,6 +11,7 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/platform_device.h>
++#include <linux/sysfs.h>
+ 
+ #define TRNG_IP_RDY			0x800
+ #define   CNT_TRANS			GENMASK(15, 8)
+@@ -28,6 +30,8 @@
+ #define TRNG_HEALTH_TEST_STATUS		0x824
+ #define   CONTINUOUS_HEALTH_AP_TEST_FAIL BIT(23)
+ #define   CONTINUOUS_HEALTH_RC_TEST_FAIL BIT(22)
++#define   TRNG_CONTINUOUS_HEALTH_FAIL_MASK \
++	(CONTINUOUS_HEALTH_AP_TEST_FAIL | CONTINUOUS_HEALTH_RC_TEST_FAIL)
+ #define   SW_STARTUP_TEST_DONE		BIT(21)
+ #define   SW_STARTUP_AP_TEST_FAIL	BIT(20)
+ #define   SW_STARTUP_RC_TEST_FAIL	BIT(19)
+@@ -48,6 +52,9 @@
+ 	struct device *dev;
+ 
+ 	struct completion rng_op_done;
++	atomic_t startup_done;
++	atomic_t continuous_fault;
++	atomic64_t continuous_health_fails;
+ };
+ 
+ static int airoha_trng_irq_mask(struct airoha_trng *trng)
+@@ -78,6 +85,15 @@
+ 	int ret;
+ 	u32 val;
+ 
++	reinit_completion(&trng->rng_op_done);
++	atomic_set(&trng->startup_done, 0);
++	atomic_set(&trng->continuous_fault, 0);
++
++	val = readl(trng->base + TRNG_INTR_EN);
++	val &= ~CONTINUOUS_HEALTH_INITR_EN;
++	val |= RST_STARTUP_INITR_EN;
++	writel(val, trng->base + TRNG_INTR_EN);
++
+ 	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
+ 	val |= RNG_EN;
+ 	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
+@@ -118,6 +134,14 @@
+ 		return -ENODEV;
+ 	}
+ 
++	atomic_set(&trng->continuous_fault, 0);
++	atomic_set(&trng->startup_done, 1);
++
++	val = readl(trng->base + TRNG_INTR_EN);
++	val |= CONTINUOUS_HEALTH_INITR_EN;
++	writel(val, trng->base + TRNG_INTR_EN);
++	airoha_trng_irq_unmask(trng);
++
+ 	return 0;
+ }
+ 
+@@ -126,6 +150,12 @@
+ 	struct airoha_trng *trng = container_of(rng, struct airoha_trng, rng);
+ 	u32 val;
+ 
++	airoha_trng_irq_mask(trng);
++	val = readl(trng->base + TRNG_INTR_EN);
++	val &= ~CONTINUOUS_HEALTH_INITR_EN;
++	writel(val, trng->base + TRNG_INTR_EN);
++	atomic_set(&trng->startup_done, 0);
++
+ 	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
+ 	val &= ~RNG_EN;
+ 	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
+@@ -141,13 +171,29 @@
+ 	u32 status;
+ 	int ret;
+ 
++	if (unlikely(atomic_read(&trng->continuous_fault)))
++		return -EIO;
++
+ 	ret = readl_poll_timeout(trng->base + TRNG_HEALTH_TEST_STATUS, status,
+-				 status & RAW_DATA_VALID, 10, 1000);
++				 status & (RAW_DATA_VALID |
++					   TRNG_CONTINUOUS_HEALTH_FAIL_MASK),
++				 10, 1000);
+ 	if (ret < 0) {
+-		dev_err(trng->dev, "Timeout waiting for TRNG RAW Data valid\n");
++		dev_err_ratelimited(trng->dev,
++				    "Timeout waiting for TRNG RAW Data valid\n");
+ 		return ret;
+ 	}
+ 
++	if (unlikely(atomic_read(&trng->continuous_fault) ||
++		     (status & TRNG_CONTINUOUS_HEALTH_FAIL_MASK))) {
++		atomic_set(&trng->continuous_fault, 1);
++		atomic64_inc(&trng->continuous_health_fails);
++		dev_err_ratelimited(trng->dev,
++				    "TRNG continuous health fault; refusing entropy output (status=0x%08x)\n",
++				    status);
++		return -EIO;
++	}
++
+ 	*data = readl(trng->base + TRNG_RAW_DATA_OUT);
+ 
+ 	return 4;
+@@ -156,14 +202,62 @@
+ static irqreturn_t airoha_trng_irq(int irq, void *priv)
+ {
+ 	struct airoha_trng *trng = (struct airoha_trng *)priv;
++	u32 status;
+ 
+ 	airoha_trng_irq_mask(trng);
+-	/* Just complete the task, we will read the value later */
+-	complete(&trng->rng_op_done);
++
++	if (!atomic_read(&trng->startup_done)) {
++		/* Just complete the task, we will read the value later */
++		complete(&trng->rng_op_done);
++		return IRQ_HANDLED;
++	}
++
++	status = readl(trng->base + TRNG_HEALTH_TEST_STATUS);
++	if (status & TRNG_CONTINUOUS_HEALTH_FAIL_MASK) {
++		atomic_set(&trng->continuous_fault, 1);
++		atomic64_inc(&trng->continuous_health_fails);
++		dev_err_ratelimited(trng->dev,
++				    "TRNG continuous health IRQ fault (ap=%u rc=%u status=0x%08x)\n",
++				    !!(status & CONTINUOUS_HEALTH_AP_TEST_FAIL),
++				    !!(status & CONTINUOUS_HEALTH_RC_TEST_FAIL),
++				    status);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
++static ssize_t health_status_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct airoha_trng *trng = dev_get_drvdata(dev);
++	u32 intr_en, status;
++
++	if (!trng || !trng->base)
++		return -ENODEV;
++
++	intr_en = readl(trng->base + TRNG_INTR_EN);
++	status = readl(trng->base + TRNG_HEALTH_TEST_STATUS);
++
++	return sysfs_emit(buf,
++			  "startup_done=%d continuous_irq_en=%u ap_fail=%u rc_fail=%u fault_latched=%d fault_count=%lld\n",
++			  atomic_read(&trng->startup_done),
++			  !!(intr_en & CONTINUOUS_HEALTH_INITR_EN),
++			  !!(status & CONTINUOUS_HEALTH_AP_TEST_FAIL),
++			  !!(status & CONTINUOUS_HEALTH_RC_TEST_FAIL),
++			  atomic_read(&trng->continuous_fault),
++			  (long long)atomic64_read(&trng->continuous_health_fails));
++}
++static DEVICE_ATTR_RO(health_status);
++
++static struct attribute *airoha_trng_attrs[] = {
++	&dev_attr_health_status.attr,
++	NULL,
++};
++
++static const struct attribute_group airoha_trng_group = {
++	.attrs = airoha_trng_attrs,
++};
++
+ static int airoha_trng_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -211,6 +305,14 @@
+ 	trng->rng.read = airoha_trng_read;
+ 	trng->rng.quality = 900;
+ 
++	platform_set_drvdata(pdev, trng);
++
++	ret = devm_device_add_group(dev, &airoha_trng_group);
++	if (ret) {
++		dev_err(dev, "failed to add health_status sysfs group: %d\n", ret);
++		return ret;
++	}
++
+ 	ret = devm_hwrng_register(dev, &trng->rng);
+ 	if (ret) {
+ 		dev_err(dev, "failed to register rng device: %d\n", ret);

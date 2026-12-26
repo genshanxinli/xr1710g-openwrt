@@ -5,13 +5,19 @@
 #    (fq_codel is not in kernel patch 986's tc_sw_shaping_qdiscs deny-list;
 #     only touches devices whose root qdisc is mq, so M4 HTB offload on wan
 #     is never disturbed).
+#  - apply RAM-only bounded QDMA hardware interrupt coalescing (ethtool -C)
+#    for mainline (low-jitter 10G) or ultra-idle (idle wakeup reduction).
 
 START=40
+EXTRA_COMMANDS="apply_coalesce"
+EXTRA_HELP="	apply_coalesce [profile]	Apply RAM-only QDMA ethtool -C coalesce profile (mainline|ultra-idle)"
+
 SYS_NET="${XR_NET_TUNING_SYS_NET:-/sys/class/net}"
 ETHTOOL_BIN="${XR_ETHTOOL_BIN:-ethtool}"
 TC_BIN="${XR_TC_BIN:-tc}"
 WAN_DEV="${XR_WAN_DEV:-wan}"
 FQ_CODEL_DEVS="${XR_FQ_CODEL_DEVS:-${WAN_DEV} lan2 cpu}"
+COALESCE_DEVS="${XR_QDMA_COALESCE_DEVS:-${WAN_DEV} lan2}"
 LOCK_FILE="${XR_NET_TUNING_LOCK:-/var/run/xr-net-tuning.lock}"
 LOG_TAG="xr-net-tuning"
 
@@ -100,32 +106,145 @@ tune_wan_fq_codel() {
 	return 0
 }
 
-apply_locked() {
-	local lock_dir
+valid_ifname() {
+	case "$1" in
+	""|.|..|-*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-]*)
+		return 1
+		;;
+	esac
+	[ "${#1}" -le 15 ] || return 1
+	return 0
+}
+
+clamp_uint() {
+	local raw="$1" min="$2" max="$3" fallback="$4" v
+
+	case "$raw" in
+	''|*[!0-9]*)
+		printf '%s' "$fallback"
+		return 0
+		;;
+	esac
+	# Strip leading zeros so BusyBox ash never treats 08/010 as octal.
+	v="${raw#"${raw%%[!0]*}"}"
+	[ -n "$v" ] || v="0"
+	if [ "${#v}" -gt 9 ]; then
+		printf '%s' "$max"
+		return 0
+	fi
+	if [ "$v" -lt "$min" ]; then
+		printf '%s' "$min"
+	elif [ "$v" -gt "$max" ]; then
+		printf '%s' "$max"
+	else
+		printf '%s' "$v"
+	fi
+}
+
+tune_qdma_coalesce() {
+	local req_profile="${1:-${XR_QDMA_COALESCE_PROFILE:-mainline}}"
+	local profile rx_u rx_f tx_u tx_f dev
+
+	command -v "$ETHTOOL_BIN" >/dev/null 2>&1 || return 0
+	case "$req_profile" in
+	mainline)
+		profile="mainline"
+		rx_u=20
+		rx_f=16
+		tx_u=25
+		tx_f=8
+		;;
+	ultra-idle)
+		profile="ultra-idle"
+		rx_u=100
+		rx_f=32
+		tx_u=100
+		tx_f=16
+		;;
+	*)
+		log_info "unknown qdma coalesce profile '$req_profile'; falling back to mainline"
+		profile="mainline"
+		rx_u=20
+		rx_f=16
+		tx_u=25
+		tx_f=8
+		;;
+	esac
+
+	[ -n "${XR_QDMA_RX_USECS:-}" ] && rx_u="$(clamp_uint "$XR_QDMA_RX_USECS" 0 500 "$rx_u")"
+	[ -n "${XR_QDMA_RX_FRAMES:-}" ] && rx_f="$(clamp_uint "$XR_QDMA_RX_FRAMES" 1 127 "$rx_f")"
+	[ -n "${XR_QDMA_TX_USECS:-}" ] && tx_u="$(clamp_uint "$XR_QDMA_TX_USECS" 0 500 "$tx_u")"
+	[ -n "${XR_QDMA_TX_FRAMES:-}" ] && tx_f="$(clamp_uint "$XR_QDMA_TX_FRAMES" 1 64 "$tx_f")"
+
+	for dev in $COALESCE_DEVS; do
+		valid_ifname "$dev" || continue
+		[ -d "$SYS_NET/$dev" ] || continue
+		if "$ETHTOOL_BIN" -C "$dev" \
+			rx-usecs "$rx_u" rx-frames "$rx_f" \
+			tx-usecs "$tx_u" tx-frames "$tx_f" >/dev/null 2>&1; then
+			log_info "applied qdma coalesce profile=$profile dev=$dev rx-usecs=$rx_u rx-frames=$rx_f tx-usecs=$tx_u tx-frames=$tx_f"
+		else
+			log_info "qdma coalesce unsupported on $dev (profile=$profile); fail-open"
+		fi
+	done
+	return 0
+}
+
+apply_all_steps() {
+	enable_udp_gro
+	tune_wan_fq_codel
+	tune_qdma_coalesce
+}
+
+run_serialized() {
+	local action="$1" arg="${2:-}" lock_dir
 
 	if [ "${XR_NET_TUNING_LOCKED:-0}" = "1" ]; then
-		enable_udp_gro
-		tune_wan_fq_codel
+		if [ "$action" = "coalesce" ]; then
+			tune_qdma_coalesce "$arg"
+		else
+			apply_all_steps
+		fi
 		return 0
 	fi
 	if command -v flock >/dev/null 2>&1; then
 		lock_dir="${LOCK_FILE%/*}"
 		[ -n "$lock_dir" ] && [ "$lock_dir" != "$LOCK_FILE" ] && mkdir -p "$lock_dir" 2>/dev/null || true
+		if [ -L "$LOCK_FILE" ]; then
+			log_info "refusing symlink lock file: $LOCK_FILE"
+			return 1
+		fi
 		(
-			exec 9>"$LOCK_FILE"
+			[ -L "$LOCK_FILE" ] && exit 1
+			exec 9>>"$LOCK_FILE" 2>/dev/null || exit 0
 			_tries=0
 			while ! flock -n 9; do
 				_tries=$((_tries + 1))
 				[ "$_tries" -ge 10 ] && exit 0
 				sleep 1
 			done
-			enable_udp_gro
-			tune_wan_fq_codel
+			if [ "$action" = "coalesce" ]; then
+				tune_qdma_coalesce "$arg"
+			else
+				apply_all_steps
+			fi
 		)
 	else
-		enable_udp_gro
-		tune_wan_fq_codel
+		if [ "$action" = "coalesce" ]; then
+			tune_qdma_coalesce "$arg"
+		else
+			apply_all_steps
+		fi
 	fi
+}
+
+apply_locked() {
+	run_serialized all
+}
+
+apply_coalesce() {
+	board_supported || return 0
+	run_serialized coalesce "${1:-}"
 }
 
 start() {

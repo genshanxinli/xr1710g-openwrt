@@ -1,12 +1,67 @@
 #!/bin/sh /etc/rc.common
-# Late boot pass: attach hostapd/dnsmasq/ntpd/uhttpd after their init scripts ran.
+# Late boot pass: attach hostapd/dnsmasq/ntpd/uhttpd/edge services after init scripts ran,
+# and ensure encrypted DNS runtime dir exists on tmpfs (zero Flash wear, 100% Fail-Open).
 
 START=99
 CGROUP2_INIT="${XR_CGROUP2_INIT:-/etc/init.d/xr-cgroup2}"
+DNS_RAM_DIR="${XR_DNS_RAM_DIR:-/tmp/xr-edge-dns}"
+MOUNTS_FILE="${XR_MOUNTS_FILE:-/proc/mounts}"
+
+_attach_ensure_dns_ram_dir() {
+	local fstype cur
+	case "$DNS_RAM_DIR" in
+	/*) ;;
+	*) return 0 ;;
+	esac
+	case "$DNS_RAM_DIR" in
+	*/..|*/../*|*/.|*/./*) return 0 ;;
+	esac
+	if [ "$DNS_RAM_DIR" != "/" ]; then
+		case "$DNS_RAM_DIR" in
+		*/) return 0 ;;
+		esac
+	fi
+	cur="$DNS_RAM_DIR"
+	while [ -n "$cur" ] && [ "$cur" != "/" ]; do
+		[ -L "$cur" ] && return 0
+		cur="${cur%/*}"
+	done
+	[ -L "$MOUNTS_FILE" ] && return 0
+	[ -f "$MOUNTS_FILE" ] && [ -r "$MOUNTS_FILE" ] || return 0
+	fstype="$(LC_ALL=C awk -v target="$DNS_RAM_DIR" '
+		BEGIN {
+			sub(/\/+$/, "", target)
+			if (target == "") target = "/"
+			best_len = 0
+			best_fs = ""
+		}
+		NF >= 3 {
+			mp = $2
+			fs = $3
+			gsub(/\\040/, " ", mp)
+			if (mp != "/") sub(/\/+$/, "", mp)
+			if (mp == "/" || target == mp || index(target, mp "/") == 1) {
+				mlen = length(mp)
+				if (mlen >= best_len) {
+					best_len = mlen
+					best_fs = fs
+				}
+			}
+		}
+		END { print best_fs }
+	' < "$MOUNTS_FILE" 2>/dev/null || true)"
+	[ "$fstype" = "tmpfs" ] || return 0
+	mkdir -p "$DNS_RAM_DIR" 2>/dev/null || return 0
+	chmod 0750 "$DNS_RAM_DIR" 2>/dev/null || true
+	return 0
+}
 
 start() {
+	_attach_ensure_dns_ram_dir || true
+	[ -L "$CGROUP2_INIT" ] && return 0
 	[ -x "$CGROUP2_INIT" ] || return 0
-	"$CGROUP2_INIT" attach_services
+	"$CGROUP2_INIT" attach_services || true
+	return 0
 }
 
 reload() {

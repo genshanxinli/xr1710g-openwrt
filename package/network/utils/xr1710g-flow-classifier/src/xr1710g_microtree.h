@@ -791,6 +791,176 @@ XR_INLINE int xr_eval_flow_pipeline(
 	}
 	return xr_eval_model_array(nodes, feat, total_bytes, res);
 }
+
+/*
+ * Wave 2 (W2-T10 / CANON-032 + SUPER-09): Pure-integer anomaly fingerprint
+ * classifier & PPE 16K independent aging waterline immune-wall policy.
+ *
+ * Strictly userspace (#ifndef __bpf__) so xr1710g_flow_cls.bpf.c retains
+ * identical BPF verifier complexity, stack footprint, and 6-class WRR4 logic.
+ * Zero floating point, zero XDP/XSKMAP, 100% Fail-Open on userspace exit.
+ */
+#define XR_ANOM_NONE			0U
+#define XR_ANOM_SYN_FLOOD		1U
+#define XR_ANOM_UDP_AMP_STORM		2U
+#define XR_ANOM_SMALL_PKT_FLOOD		3U
+
+/* Aligned 1:1 with W1-T08 (996-18) AIROHA_PPE_WATERLINE_* thresholds */
+#define XR_PPE_WATERLINE_OK		0U	/* util < 800 permille  */
+#define XR_PPE_WATERLINE_WARN		1U	/* 800..899 permille    */
+#define XR_PPE_WATERLINE_CRIT		2U	/* >= 900 permille      */
+#define XR_PPE_WATERLINE_WARN_PM	800U
+#define XR_PPE_WATERLINE_CRIT_PM	900U
+
+/* Hard cap: 256 entries (< 1.6% of 16,384 SRAM FoE) */
+#define XR_IMMUNE_MAX_BLACKHOLE_ENTRIES	256U
+#define XR_IMMUNE_WARN_BLACKHOLE_CAP	64U
+
+#define XR_IMMUNE_ACT_NONE			0U
+#define XR_IMMUNE_ACT_LOG_ONLY			1U
+#define XR_IMMUNE_ACT_BLACKHOLE_CANDIDATE	2U
+
+struct xr_anomaly_verdict {
+	__u8 kind;
+	__u8 confidence_pct;
+	__u16 pad;
+	__u32 len_mean;
+	__u32 iat_mean_us;
+};
+
+XR_INLINE const char *xr_anomaly_kind_name(__u8 kind)
+{
+	switch (kind) {
+	case XR_ANOM_SYN_FLOOD:
+		return "syn_flood";
+	case XR_ANOM_UDP_AMP_STORM:
+		return "udp_amp";
+	case XR_ANOM_SMALL_PKT_FLOOD:
+		return "small_pkt_flood";
+	case XR_ANOM_NONE:
+	default:
+		return "none";
+	}
+}
+
+XR_INLINE __u8 xr_detect_anomaly_fingerprint(const struct xr_flow_event *evt,
+					     struct xr_anomaly_verdict *out)
+{
+	__u64 spkts_u64;
+	__u32 spkts;
+	__u64 len_mean_u64;
+	__u32 len_mean;
+	__u64 iat_mean_us_u64 = 0ULL;
+	__u32 iat_mean_us = 0U;
+
+	if (!out)
+		return XR_ANOM_NONE;
+	out->kind = XR_ANOM_NONE;
+	out->confidence_pct = 0U;
+	out->pad = 0U;
+	out->len_mean = 0U;
+	out->iat_mean_us = 0U;
+
+	if (!evt)
+		return XR_ANOM_NONE;
+
+	spkts_u64 = evt->sample_packets ? (__u64)evt->sample_packets :
+					  evt->packets;
+	if (spkts_u64 == 0ULL)
+		return XR_ANOM_NONE;
+	spkts = spkts_u64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (__u32)spkts_u64;
+
+	len_mean_u64 = evt->len_sum / (__u64)spkts;
+	len_mean = len_mean_u64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU :
+						  (__u32)len_mean_u64;
+	if (spkts > 1U) {
+		__u64 iat_mean_ns = evt->iat_sum_ns / (__u64)(spkts - 1U);
+
+		iat_mean_us_u64 = iat_mean_ns / 1000ULL;
+		if (evt->iat_sum_ns > 0ULL && iat_mean_us_u64 == 0ULL)
+			iat_mean_us_u64 = 1ULL;
+		iat_mean_us = iat_mean_us_u64 > 0xFFFFFFFFULL ?
+			      0xFFFFFFFFU : (__u32)iat_mean_us_u64;
+	}
+
+	out->len_mean = len_mean;
+	out->iat_mean_us = iat_mean_us;
+
+	/*
+	 * Anti-false-positive hard guardrails:
+	 *   - Any bidirectional flow (rev_packets > 0) is never flagged
+	 *     (protects VoIP, gaming, TCP bulk with ACKs, normal DNS/NTP).
+	 *   - Low-packet unidirectional bursts (fwd_packets < 8), zero mean
+	 *     length (len_mean == 0), or missing IAT (iat_mean_us == 0) are
+	 *     never flagged.
+	 *   - Note: struct xr_flow_event is ABI-frozen (no TCP flags field),
+	 *     so SYN_FLOOD is a pure-integer length + IAT heuristic.
+	 */
+	if (evt->rev_packets > 0U || evt->fwd_packets < 8U ||
+	    len_mean == 0U || iat_mean_us == 0U)
+		return XR_ANOM_NONE;
+
+	if (evt->proto == 6U && len_mean <= 80U && iat_mean_us <= 2000U) {
+		out->kind = XR_ANOM_SYN_FLOOD;
+		out->confidence_pct = 92U;
+		return XR_ANOM_SYN_FLOOD;
+	}
+
+	if (evt->proto == 17U && len_mean >= 512U && iat_mean_us <= 5000U) {
+		out->kind = XR_ANOM_UDP_AMP_STORM;
+		out->confidence_pct = 90U;
+		return XR_ANOM_UDP_AMP_STORM;
+	}
+
+	if (evt->fwd_packets >= 12U && len_mean <= 128U && iat_mean_us <= 500U) {
+		out->kind = XR_ANOM_SMALL_PKT_FLOOD;
+		out->confidence_pct = 88U;
+		return XR_ANOM_SMALL_PKT_FLOOD;
+	}
+
+	return XR_ANOM_NONE;
+}
+
+XR_INLINE __u8 xr_ppe_waterline_state(__u32 ppe_sram_util_permille)
+{
+	if (ppe_sram_util_permille >= XR_PPE_WATERLINE_CRIT_PM)
+		return XR_PPE_WATERLINE_CRIT;
+	if (ppe_sram_util_permille >= XR_PPE_WATERLINE_WARN_PM)
+		return XR_PPE_WATERLINE_WARN;
+	return XR_PPE_WATERLINE_OK;
+}
+
+XR_INLINE __u8 xr_immune_wall_decide(const struct xr_anomaly_verdict *anom,
+				     __u32 ppe_sram_util_permille,
+				     __u32 active_blackholes,
+				     __u32 max_blackholes)
+{
+	__u8 waterline;
+
+	if (!anom || anom->kind == XR_ANOM_NONE)
+		return XR_IMMUNE_ACT_NONE;
+
+	if (max_blackholes == 0U)
+		return XR_IMMUNE_ACT_LOG_ONLY;
+
+	waterline = xr_ppe_waterline_state(ppe_sram_util_permille);
+	if (waterline == XR_PPE_WATERLINE_CRIT)
+		return XR_IMMUNE_ACT_LOG_ONLY;
+
+	if (waterline == XR_PPE_WATERLINE_WARN) {
+		__u32 warn_cap = max_blackholes / 4U;
+
+		if (warn_cap > XR_IMMUNE_WARN_BLACKHOLE_CAP)
+			warn_cap = XR_IMMUNE_WARN_BLACKHOLE_CAP;
+		return active_blackholes < warn_cap ?
+		       XR_IMMUNE_ACT_BLACKHOLE_CANDIDATE :
+		       XR_IMMUNE_ACT_LOG_ONLY;
+	}
+
+	return active_blackholes < max_blackholes ?
+	       XR_IMMUNE_ACT_BLACKHOLE_CANDIDATE :
+	       XR_IMMUNE_ACT_LOG_ONLY;
+}
 #endif
 
 #endif /* _XR1710G_MICROTREE_H */

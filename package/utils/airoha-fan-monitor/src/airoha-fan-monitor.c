@@ -25,6 +25,14 @@
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
+/* CANON-096 (W2-T13): Cortex-A53 64B L1 cacheline alignment for hot structs. */
+#ifndef XR_CACHELINE_BYTES
+#define XR_CACHELINE_BYTES 64
+#endif
+#ifndef XR_CACHELINE_ALIGNED
+#define XR_CACHELINE_ALIGNED __attribute__((aligned(XR_CACHELINE_BYTES)))
+#endif
+
 #define STOCK_POINT_COUNT 5
 #define STOCK_TEMP_1_MC 40000
 #define STOCK_TEMP_2_MC 50000
@@ -67,6 +75,124 @@ static const int STOCK_PWMS[STOCK_POINT_COUNT - 1] = {
 #define IN1_MIN_MV 500
 #define IN1_MAX_MV 750
 #define VOLT_WARN_COOLDOWN_SAMPLES 45
+#define FAN_ALARM_WARN_COOLDOWN_SAMPLES 45
+
+/* CANON-111: three-mode thermal presets (quiet / balanced / turbo). */
+enum fan_profile {
+	PROFILE_QUIET = 0,
+	PROFILE_BALANCED = 1,
+	PROFILE_TURBO = 2,
+	PROFILE_COUNT
+};
+
+#define QUIET_TEMP_1_MC 45000
+#define QUIET_TEMP_2_MC 55000
+#define QUIET_TEMP_3_MC 65000
+#define QUIET_TEMP_4_MC 73000
+#define QUIET_TEMP_5_MC 80000
+#define QUIET_PWM_1 54
+#define QUIET_PWM_2 64
+#define QUIET_PWM_3 90
+#define QUIET_PWM_4 199
+#define QUIET_FF_LOW_MC 65000
+#define QUIET_FF_HIGH_MC 85000
+#define QUIET_FF_PWM_MIN 95
+#define QUIET_STEP_UP_MS 2000
+#define QUIET_STEP_DOWN_MS 4000
+
+#define BALANCED_STEP_UP_MS 1000
+#define BALANCED_STEP_DOWN_MS 2500
+
+#define TURBO_TEMP_1_MC 35000
+#define TURBO_TEMP_2_MC 45000
+#define TURBO_TEMP_3_MC 55000
+#define TURBO_TEMP_4_MC 65000
+#define TURBO_TEMP_5_MC 75000
+#define TURBO_PWM_1 75
+#define TURBO_PWM_2 110
+#define TURBO_PWM_3 165
+#define TURBO_PWM_4 230
+#define TURBO_FF_LOW_MC 55000
+#define TURBO_FF_HIGH_MC 78000
+#define TURBO_FF_PWM_MIN 128
+#define TURBO_STEP_UP_MS 250
+#define TURBO_STEP_DOWN_MS 1000
+
+/* CANON-111: cross-seasonal LTD temp4 ambient adaptation bounds & hysteresis. */
+#define AMBIENT_VALID_MIN_MC 5000
+#define AMBIENT_VALID_MAX_MC 65000
+#define AMBIENT_REF_MC 25000
+#define SEASONAL_SHIFT_MAX_POS_MC 3000
+#define SEASONAL_SHIFT_MAX_NEG_MC (-5000)
+#define SEASONAL_REAPPLY_HYST_MC 2000
+#define SEASONAL_COOLDOWN_SAMPLES_DEFAULT 30
+#define CURVE_MIN_TEMP_MC 30000
+#define CURVE_MAX_TEMP_MC 80000
+#define CURVE_MIN_GAP_MC 2000
+
+/* CANON-010: NCT7802Y fan1_min & acoustic ramp bounds. */
+#define FAN1_MIN_RPM_DEFAULT 300
+#define FAN1_MIN_RPM_MAX 2000
+#define STEP_TIME_MIN_MS 0
+#define STEP_TIME_MAX_MS 10000
+
+struct fan_profile_spec {
+	const char *name;
+	int temps_mc[STOCK_POINT_COUNT];
+	int pwms[STOCK_POINT_COUNT - 1];
+	int ff_low_mc;
+	int ff_high_mc;
+	int ff_pwm_min;
+	int step_up_ms;
+	int step_down_ms;
+} XR_CACHELINE_ALIGNED;
+
+_Static_assert(_Alignof(struct fan_profile_spec) == XR_CACHELINE_BYTES,
+	       "struct fan_profile_spec must be 64B cacheline-aligned");
+_Static_assert(sizeof(struct fan_profile_spec) % XR_CACHELINE_BYTES == 0,
+	       "struct fan_profile_spec size must be a multiple of 64B");
+
+static const struct fan_profile_spec FAN_PROFILES[PROFILE_COUNT] = {
+	[PROFILE_QUIET] = {
+		.name = "quiet",
+		.temps_mc = {
+			QUIET_TEMP_1_MC, QUIET_TEMP_2_MC, QUIET_TEMP_3_MC,
+			QUIET_TEMP_4_MC, QUIET_TEMP_5_MC
+		},
+		.pwms = { QUIET_PWM_1, QUIET_PWM_2, QUIET_PWM_3, QUIET_PWM_4 },
+		.ff_low_mc = QUIET_FF_LOW_MC,
+		.ff_high_mc = QUIET_FF_HIGH_MC,
+		.ff_pwm_min = QUIET_FF_PWM_MIN,
+		.step_up_ms = QUIET_STEP_UP_MS,
+		.step_down_ms = QUIET_STEP_DOWN_MS,
+	},
+	[PROFILE_BALANCED] = {
+		.name = "balanced",
+		.temps_mc = {
+			STOCK_TEMP_1_MC, STOCK_TEMP_2_MC, STOCK_TEMP_3_MC,
+			STOCK_TEMP_4_MC, STOCK_TEMP_5_MC
+		},
+		.pwms = { STOCK_PWM_1, STOCK_PWM_2, STOCK_PWM_3, STOCK_PWM_4 },
+		.ff_low_mc = FF_TEMP_LOW_MC,
+		.ff_high_mc = FF_TEMP_HIGH_MC,
+		.ff_pwm_min = FF_PWM_MIN,
+		.step_up_ms = BALANCED_STEP_UP_MS,
+		.step_down_ms = BALANCED_STEP_DOWN_MS,
+	},
+	[PROFILE_TURBO] = {
+		.name = "turbo",
+		.temps_mc = {
+			TURBO_TEMP_1_MC, TURBO_TEMP_2_MC, TURBO_TEMP_3_MC,
+			TURBO_TEMP_4_MC, TURBO_TEMP_5_MC
+		},
+		.pwms = { TURBO_PWM_1, TURBO_PWM_2, TURBO_PWM_3, TURBO_PWM_4 },
+		.ff_low_mc = TURBO_FF_LOW_MC,
+		.ff_high_mc = TURBO_FF_HIGH_MC,
+		.ff_pwm_min = TURBO_FF_PWM_MIN,
+		.step_up_ms = TURBO_STEP_UP_MS,
+		.step_down_ms = TURBO_STEP_DOWN_MS,
+	},
+};
 
 #define DEFAULT_STATUS_PATH "/run/airoha-fan-monitor.status"
 #define STATUS_HEARTBEAT_SAMPLES 4
@@ -117,6 +243,47 @@ _Static_assert(DELTA_WIFI_MC == 15000, "DELTA_WIFI_MC must be 15000 mC");
 _Static_assert(SENS_MAX == 9, "SENS_MAX must be 9");
 _Static_assert(IN0_MIN_MV < IN0_MAX_MV && IN1_MIN_MV < IN1_MAX_MV, "voltage bounds inverted");
 
+/* Compile-time locks for CANON-111 three-mode presets, seasonal bounds, and CANON-010 limits. */
+_Static_assert(PROFILE_QUIET == 0 && PROFILE_BALANCED == 1 && PROFILE_TURBO == 2 && PROFILE_COUNT == 3,
+	       "fan_profile enum values must stay stable");
+_Static_assert(ARRAY_SIZE(FAN_PROFILES) == PROFILE_COUNT, "FAN_PROFILES size mismatch");
+_Static_assert(QUIET_TEMP_1_MC >= CURVE_MIN_TEMP_MC &&
+	       QUIET_TEMP_1_MC < QUIET_TEMP_2_MC && QUIET_TEMP_2_MC < QUIET_TEMP_3_MC &&
+	       QUIET_TEMP_3_MC < QUIET_TEMP_4_MC && QUIET_TEMP_4_MC < QUIET_TEMP_5_MC &&
+	       QUIET_TEMP_5_MC <= CURVE_MAX_TEMP_MC, "QUIET temps must be strictly ascending and <= 80C");
+_Static_assert(QUIET_PWM_1 >= STOCK_PWM_1 && QUIET_PWM_1 <= QUIET_PWM_2 &&
+	       QUIET_PWM_2 <= QUIET_PWM_3 && QUIET_PWM_3 <= QUIET_PWM_4 && QUIET_PWM_4 <= 255,
+	       "QUIET pwms must forbid zero-spin and be non-decreasing");
+_Static_assert(QUIET_FF_LOW_MC == FF_TEMP_LOW_MC && QUIET_FF_HIGH_MC == FF_TEMP_HIGH_MC &&
+	       QUIET_FF_LOW_MC < QUIET_FF_HIGH_MC && QUIET_FF_PWM_MIN >= FF_PWM_MIN &&
+	       QUIET_FF_PWM_MIN <= FF_PWM_MAX, "QUIET must keep 65C eff_temp exit hard-line");
+_Static_assert(TURBO_TEMP_1_MC >= CURVE_MIN_TEMP_MC &&
+	       TURBO_TEMP_1_MC < TURBO_TEMP_2_MC && TURBO_TEMP_2_MC < TURBO_TEMP_3_MC &&
+	       TURBO_TEMP_3_MC < TURBO_TEMP_4_MC && TURBO_TEMP_4_MC < TURBO_TEMP_5_MC &&
+	       TURBO_TEMP_5_MC <= CURVE_MAX_TEMP_MC, "TURBO temps must be strictly ascending and <= 80C");
+_Static_assert(TURBO_PWM_1 >= STOCK_PWM_1 && TURBO_PWM_1 <= TURBO_PWM_2 &&
+	       TURBO_PWM_2 <= TURBO_PWM_3 && TURBO_PWM_3 <= TURBO_PWM_4 && TURBO_PWM_4 <= 255,
+	       "TURBO pwms must forbid zero-spin and be non-decreasing");
+_Static_assert(TURBO_FF_LOW_MC < TURBO_FF_HIGH_MC && TURBO_FF_LOW_MC > FF_HYST_MC &&
+	       TURBO_FF_PWM_MIN >= STOCK_PWM_1 && TURBO_FF_PWM_MIN <= FF_PWM_MAX,
+	       "TURBO feedforward bounds invalid");
+_Static_assert(QUIET_STEP_UP_MS >= STEP_TIME_MIN_MS && QUIET_STEP_UP_MS <= STEP_TIME_MAX_MS &&
+	       QUIET_STEP_DOWN_MS >= STEP_TIME_MIN_MS && QUIET_STEP_DOWN_MS <= STEP_TIME_MAX_MS &&
+	       BALANCED_STEP_UP_MS >= STEP_TIME_MIN_MS && BALANCED_STEP_UP_MS <= STEP_TIME_MAX_MS &&
+	       BALANCED_STEP_DOWN_MS >= STEP_TIME_MIN_MS && BALANCED_STEP_DOWN_MS <= STEP_TIME_MAX_MS &&
+	       TURBO_STEP_UP_MS >= STEP_TIME_MIN_MS && TURBO_STEP_UP_MS <= STEP_TIME_MAX_MS &&
+	       TURBO_STEP_DOWN_MS >= STEP_TIME_MIN_MS && TURBO_STEP_DOWN_MS <= STEP_TIME_MAX_MS,
+	       "acoustic ramp step times must stay within [0, 10000] ms");
+_Static_assert(AMBIENT_VALID_MIN_MC < AMBIENT_REF_MC && AMBIENT_REF_MC < AMBIENT_VALID_MAX_MC,
+	       "ambient reference must lie inside valid range");
+_Static_assert(SEASONAL_SHIFT_MAX_NEG_MC < 0 && SEASONAL_SHIFT_MAX_POS_MC > 0 &&
+	       SEASONAL_REAPPLY_HYST_MC > 0 && SEASONAL_COOLDOWN_SAMPLES_DEFAULT >= 30,
+	       "seasonal shift and hysteresis constants invalid");
+_Static_assert(CURVE_MIN_TEMP_MC + (STOCK_POINT_COUNT - 1) * CURVE_MIN_GAP_MC <= CURVE_MAX_TEMP_MC,
+	       "curve temp span cannot fit 5 strictly ascending points");
+_Static_assert(FAN1_MIN_RPM_DEFAULT > 0 && FAN1_MIN_RPM_DEFAULT <= FAN1_MIN_RPM_MAX,
+	       "FAN1_MIN_RPM_DEFAULT out of range");
+
 struct sensor_slot {
 	const char *label;
 	int delta_mc;
@@ -129,13 +296,17 @@ struct nct_fds {
 	bool valid;
 	int temp1_fd;
 	int fan1_fd;
+	int fan1_min_fd;   /* optional CANON-010 fan1_min (O_RDWR fallback O_RDONLY) */
+	int fan1_alarm_fd; /* optional CANON-010 fan1_alarm (O_RDONLY) */
+	int step_up_fd;    /* optional CANON-010 pwm1_step_up_time */
+	int step_down_fd;  /* optional CANON-010 pwm1_step_down_time */
 	int pwm1_fd;
 	int pwm1_en_fd;
 	int in0_fd; /* optional read-only VCC 3.3V */
 	int in1_fd; /* optional read-only static divider rail (~622-626 mV) */
 	int auto_temp_fd[STOCK_POINT_COUNT];
 	int auto_pwm_fd[STOCK_POINT_COUNT - 1];
-};
+} XR_CACHELINE_ALIGNED;
 
 struct status_snapshot {
 	int pwm1_enable;
@@ -148,7 +319,21 @@ struct status_snapshot {
 	bool manual_forced;
 	int in0_mv;
 	int in1_mv;
-};
+	enum fan_profile profile;
+	int ambient_temp4_mc;
+	int seasonal_shift_mc;
+	int fan1_alarm;
+	bool volt_ok;
+} XR_CACHELINE_ALIGNED;
+
+_Static_assert(_Alignof(struct nct_fds) == XR_CACHELINE_BYTES,
+	       "struct nct_fds must be 64B cacheline-aligned");
+_Static_assert(sizeof(struct nct_fds) % XR_CACHELINE_BYTES == 0,
+	       "struct nct_fds size must be a multiple of 64B");
+_Static_assert(_Alignof(struct status_snapshot) == XR_CACHELINE_BYTES,
+	       "struct status_snapshot must be 64B cacheline-aligned");
+_Static_assert(sizeof(struct status_snapshot) % XR_CACHELINE_BYTES == 0,
+	       "struct status_snapshot size must be a multiple of 64B");
 
 struct fan_uci_cfg {
 	bool has_config;
@@ -157,6 +342,8 @@ struct fan_uci_cfg {
 	bool has_curve;
 	int point_temp_mc[STOCK_POINT_COUNT];
 	int point_pwm[STOCK_POINT_COUNT - 1];
+	enum fan_profile profile;
+	bool seasonal_adapt;
 };
 
 struct monitor_cfg {
@@ -172,6 +359,8 @@ struct monitor_cfg {
 	int zero_confirm_reads;
 	int zero_confirm_sleep_s;
 	int recover_cooldown;
+	int fan1_min_rpm;
+	int seasonal_cooldown_samples;
 	long monitor_max_samples;
 };
 
@@ -249,6 +438,11 @@ static void load_monitor_cfg(struct monitor_cfg *cfg)
 	cfg->zero_confirm_sleep_s = (int)env_long("AIROHA_FAN_ZERO_CONFIRM_SLEEP", 1, 0, 60);
 	cfg->recover_cooldown = (int)env_long("AIROHA_FAN_RECOVER_COOLDOWN",
 					      cfg->failsafe_samples + 2, 1, 1000);
+	cfg->fan1_min_rpm = (int)env_long("AIROHA_FAN_MIN_RPM", FAN1_MIN_RPM_DEFAULT,
+					  0, FAN1_MIN_RPM_MAX);
+	cfg->seasonal_cooldown_samples = (int)env_long("AIROHA_FAN_SEASONAL_COOLDOWN",
+						       SEASONAL_COOLDOWN_SAMPLES_DEFAULT,
+						       1, 10000);
 	cfg->monitor_max_samples = env_long("AIROHA_FAN_MONITOR_MAX_SAMPLES", -1, 0, LONG_MAX);
 }
 
@@ -378,6 +572,10 @@ static void nct_fds_init(struct nct_fds *nct)
 	memset(nct, 0, sizeof(*nct));
 	nct->temp1_fd = -1;
 	nct->fan1_fd = -1;
+	nct->fan1_min_fd = -1;
+	nct->fan1_alarm_fd = -1;
+	nct->step_up_fd = -1;
+	nct->step_down_fd = -1;
 	nct->pwm1_fd = -1;
 	nct->pwm1_en_fd = -1;
 	nct->in0_fd = -1;
@@ -394,6 +592,10 @@ static void nct_fds_close(struct nct_fds *nct)
 
 	close_fd(&nct->temp1_fd);
 	close_fd(&nct->fan1_fd);
+	close_fd(&nct->fan1_min_fd);
+	close_fd(&nct->fan1_alarm_fd);
+	close_fd(&nct->step_up_fd);
+	close_fd(&nct->step_down_fd);
 	close_fd(&nct->pwm1_fd);
 	close_fd(&nct->pwm1_en_fd);
 	close_fd(&nct->in0_fd);
@@ -473,6 +675,16 @@ static bool open_nct7802_from_dir(struct nct_fds *nct, const char *dir)
 
 	nct->temp1_fd = open_sysfs(dir, "temp1_input", O_RDONLY);
 	nct->fan1_fd = open_sysfs(dir, "fan1_input", O_RDONLY);
+	nct->fan1_min_fd = open_sysfs(dir, "fan1_min", O_RDWR);
+	if (nct->fan1_min_fd < 0)
+		nct->fan1_min_fd = open_sysfs(dir, "fan1_min", O_RDONLY);
+	nct->fan1_alarm_fd = open_sysfs(dir, "fan1_alarm", O_RDONLY);
+	nct->step_up_fd = open_sysfs(dir, "pwm1_step_up_time", O_RDWR);
+	if (nct->step_up_fd < 0)
+		nct->step_up_fd = open_sysfs(dir, "pwm1_step_up_time", O_RDONLY);
+	nct->step_down_fd = open_sysfs(dir, "pwm1_step_down_time", O_RDWR);
+	if (nct->step_down_fd < 0)
+		nct->step_down_fd = open_sysfs(dir, "pwm1_step_down_time", O_RDONLY);
 	nct->in0_fd = open_sysfs(dir, "in0_input", O_RDONLY);
 	nct->in1_fd = open_sysfs(dir, "in1_input", O_RDONLY);
 	nct->pwm1_fd = open_sysfs(dir, "pwm1", O_RDWR);
@@ -618,25 +830,94 @@ static const char *uci_lookup_str(struct uci_context *ctx, struct uci_package *p
 	return val;
 }
 
+static const char *fan_profile_name(enum fan_profile profile)
+{
+	if ((unsigned int)profile >= PROFILE_COUNT)
+		return FAN_PROFILES[PROFILE_BALANCED].name;
+	return FAN_PROFILES[profile].name;
+}
+
+static bool parse_fan_profile(const char *s, enum fan_profile *out)
+{
+	if (!s || !*s)
+		return false;
+	if (strcmp(s, "quiet") == 0) {
+		*out = PROFILE_QUIET;
+		return true;
+	}
+	if (strcmp(s, "balanced") == 0) {
+		*out = PROFILE_BALANCED;
+		return true;
+	}
+	if (strcmp(s, "turbo") == 0) {
+		*out = PROFILE_TURBO;
+		return true;
+	}
+	return false;
+}
+
+static bool parse_bool_flag(const char *s, bool *out)
+{
+	if (!s || !*s)
+		return false;
+	if (strcmp(s, "1") == 0 || strcmp(s, "true") == 0 ||
+	    strcmp(s, "yes") == 0 || strcmp(s, "on") == 0) {
+		*out = true;
+		return true;
+	}
+	if (strcmp(s, "0") == 0 || strcmp(s, "false") == 0 ||
+	    strcmp(s, "no") == 0 || strcmp(s, "off") == 0) {
+		*out = false;
+		return true;
+	}
+	return false;
+}
+
+static void apply_env_fan_overrides(struct fan_uci_cfg *out)
+{
+	const char *env_prof = getenv("AIROHA_FAN_PROFILE");
+	const char *env_adapt = getenv("AIROHA_FAN_SEASONAL_ADAPT");
+	enum fan_profile parsed_prof;
+	bool parsed_adapt;
+
+	if (env_prof && *env_prof) {
+		if (parse_fan_profile(env_prof, &parsed_prof))
+			out->profile = parsed_prof;
+		else
+			out->profile = PROFILE_BALANCED;
+	}
+	if (env_adapt && *env_adapt) {
+		if (parse_bool_flag(env_adapt, &parsed_adapt))
+			out->seasonal_adapt = parsed_adapt;
+	}
+}
+
 static void load_fan_uci(const struct monitor_cfg *cfg, struct fan_uci_cfg *out)
 {
 	struct uci_context *ctx;
 	struct uci_package *pkg = NULL;
-	const char *mode, *preset, *manual_str;
+	const char *mode, *preset, *manual_str, *profile_str, *adapt_str;
+	enum fan_profile parsed_prof;
+	bool parsed_adapt;
 	char opt[32];
 	int i, prev_temp = -1;
 
 	memset(out, 0, sizeof(*out));
 	out->manual_pwm = -1;
+	out->profile = PROFILE_BALANCED;
+	out->seasonal_adapt = true;
 
 	ctx = uci_alloc_context();
-	if (!ctx)
+	if (!ctx) {
+		apply_env_fan_overrides(out);
 		return;
+	}
 	if (cfg->uci_confdir && *cfg->uci_confdir)
 		uci_set_confdir(ctx, cfg->uci_confdir);
 
 	if (uci_load(ctx, "fan", &pkg) != UCI_OK || !pkg) {
 		uci_free_context(ctx);
+		apply_env_fan_overrides(out);
 		return;
 	}
 
@@ -652,6 +933,14 @@ static void load_fan_uci(const struct monitor_cfg *cfg, struct fan_uci_cfg *out)
 		if (parse_trimmed_int(manual_str, &p) && p >= 0 && p <= 255)
 			out->manual_pwm = p;
 	}
+
+	profile_str = uci_lookup_str(ctx, pkg, "settings", "profile");
+	if (profile_str && parse_fan_profile(profile_str, &parsed_prof))
+		out->profile = parsed_prof;
+
+	adapt_str = uci_lookup_str(ctx, pkg, "settings", "seasonal_adapt");
+	if (adapt_str && parse_bool_flag(adapt_str, &parsed_adapt))
+		out->seasonal_adapt = parsed_adapt;
 
 	preset = uci_lookup_str(ctx, pkg, "settings", "curve_preset");
 	if (preset && *preset) {
@@ -685,6 +974,116 @@ static void load_fan_uci(const struct monitor_cfg *cfg, struct fan_uci_cfg *out)
 
 	uci_unload(ctx, pkg);
 	uci_free_context(ctx);
+	apply_env_fan_overrides(out);
+}
+
+static int compute_seasonal_shift_mc(bool enabled, bool has_ambient, int ambient_mc)
+{
+	int diff, shift;
+
+	if (!enabled || !has_ambient ||
+	    ambient_mc < AMBIENT_VALID_MIN_MC || ambient_mc > AMBIENT_VALID_MAX_MC)
+		return 0;
+
+	diff = AMBIENT_REF_MC - ambient_mc;
+	shift = diff / 3;
+	if (shift > SEASONAL_SHIFT_MAX_POS_MC)
+		shift = SEASONAL_SHIFT_MAX_POS_MC;
+	else if (shift < SEASONAL_SHIFT_MAX_NEG_MC)
+		shift = SEASONAL_SHIFT_MAX_NEG_MC;
+	return shift;
+}
+
+static bool curve_temps_valid(const int temps_mc[STOCK_POINT_COUNT])
+{
+	size_t i;
+
+	if (temps_mc[0] < CURVE_MIN_TEMP_MC ||
+	    temps_mc[STOCK_POINT_COUNT - 1] > CURVE_MAX_TEMP_MC)
+		return false;
+	for (i = 1; i < STOCK_POINT_COUNT; i++) {
+		if (temps_mc[i] - temps_mc[i - 1] < CURVE_MIN_GAP_MC)
+			return false;
+	}
+	return true;
+}
+
+static void build_adjusted_curve(const int base_temps[STOCK_POINT_COUNT], int shift_mc,
+				 int out_temps[STOCK_POINT_COUNT])
+{
+	size_t i;
+
+	for (i = 0; i < STOCK_POINT_COUNT; i++) {
+		int delta = 0;
+		int t;
+
+		if (shift_mc > 0) {
+			/* Winter: only relax lower start points; keep upper protection intact. */
+			if (i <= 1)
+				delta = shift_mc;
+			else if (i == 2)
+				delta = shift_mc / 2;
+		} else if (shift_mc < 0) {
+			/* Summer: shift curve downward to pre-cool earlier. */
+			delta = shift_mc;
+		}
+		t = base_temps[i] + delta;
+		if (t < CURVE_MIN_TEMP_MC)
+			t = CURVE_MIN_TEMP_MC;
+		if (t > CURVE_MAX_TEMP_MC)
+			t = CURVE_MAX_TEMP_MC;
+		out_temps[i] = t;
+	}
+
+	/* Enforce ceiling and strictly ascending >= CURVE_MIN_GAP_MC spacing. */
+	if (out_temps[STOCK_POINT_COUNT - 1] > CURVE_MAX_TEMP_MC)
+		out_temps[STOCK_POINT_COUNT - 1] = CURVE_MAX_TEMP_MC;
+	for (i = STOCK_POINT_COUNT - 1; i > 0; i--) {
+		int max_prev = out_temps[i] - CURVE_MIN_GAP_MC;
+
+		if (out_temps[i - 1] > max_prev)
+			out_temps[i - 1] = max_prev;
+	}
+	if (out_temps[0] < CURVE_MIN_TEMP_MC)
+		out_temps[0] = CURVE_MIN_TEMP_MC;
+	for (i = 1; i < STOCK_POINT_COUNT; i++) {
+		int min_cur = out_temps[i - 1] + CURVE_MIN_GAP_MC;
+
+		if (out_temps[i] < min_cur)
+			out_temps[i] = min_cur;
+	}
+}
+
+static void apply_fan1_min(struct nct_fds *nct, int min_rpm)
+{
+	if (!nct->valid || min_rpm <= 0 || min_rpm > FAN1_MIN_RPM_MAX || nct->fan1_min_fd < 0)
+		return;
+	if (!write_fd_int(nct->fan1_min_fd, min_rpm))
+		syslog(LOG_DEBUG, "optional fan1_min=%d write skipped/failed on %s", min_rpm, nct->dir);
+}
+
+static void apply_acoustic_ramp(struct nct_fds *nct, enum fan_profile profile)
+{
+	const struct fan_profile_spec *spec;
+
+	if (!nct->valid)
+		return;
+	if ((unsigned int)profile >= PROFILE_COUNT)
+		profile = PROFILE_BALANCED;
+	spec = &FAN_PROFILES[profile];
+
+	if (nct->step_up_fd >= 0 &&
+	    spec->step_up_ms >= STEP_TIME_MIN_MS && spec->step_up_ms <= STEP_TIME_MAX_MS) {
+		if (!write_fd_int(nct->step_up_fd, spec->step_up_ms))
+			syslog(LOG_DEBUG, "optional pwm1_step_up_time=%d write failed on %s",
+			       spec->step_up_ms, nct->dir);
+	}
+	if (nct->step_down_fd >= 0 &&
+	    spec->step_down_ms >= STEP_TIME_MIN_MS && spec->step_down_ms <= STEP_TIME_MAX_MS) {
+		if (!write_fd_int(nct->step_down_fd, spec->step_down_ms))
+			syslog(LOG_DEBUG, "optional pwm1_step_down_time=%d write failed on %s",
+			       spec->step_down_ms, nct->dir);
+	}
 }
 
 static bool apply_curve_fds(struct nct_fds *nct,
@@ -713,9 +1112,35 @@ static bool apply_curve_fds(struct nct_fds *nct,
 	return ok;
 }
 
+static bool apply_curve_profile_fds(struct nct_fds *nct,
+				    const int temps_mc[STOCK_POINT_COUNT],
+				    const int pwms[STOCK_POINT_COUNT - 1],
+				    enum fan_profile profile)
+{
+	bool ok = apply_curve_fds(nct, temps_mc, pwms);
+
+	if (ok)
+		apply_acoustic_ramp(nct, profile);
+	return ok;
+}
+
+static bool apply_profile_curve(struct nct_fds *nct, enum fan_profile profile, int shift_mc)
+{
+	const struct fan_profile_spec *spec;
+	int adj_temps[STOCK_POINT_COUNT];
+
+	if ((unsigned int)profile >= PROFILE_COUNT)
+		profile = PROFILE_BALANCED;
+	spec = &FAN_PROFILES[profile];
+	build_adjusted_curve(spec->temps_mc, shift_mc, adj_temps);
+	if (!curve_temps_valid(adj_temps))
+		return false;
+	return apply_curve_profile_fds(nct, adj_temps, spec->pwms, profile);
+}
+
 static bool apply_stock_curve(struct nct_fds *nct)
 {
-	return apply_curve_fds(nct, STOCK_TEMPS_MC, STOCK_PWMS);
+	return apply_curve_profile_fds(nct, STOCK_TEMPS_MC, STOCK_PWMS, PROFILE_BALANCED);
 }
 
 static bool read_pwm_state(struct nct_fds *nct, int *enable, int *pwm)
@@ -811,26 +1236,34 @@ static int get_auto_threshold(struct nct_fds *nct, const struct monitor_cfg *cfg
 
 static bool restore_fan_control(struct nct_fds *nct, const struct monitor_cfg *cfg,
 				const struct fan_uci_cfg *uci_cfg, const char *reason,
-				int temp_mc, bool allow_manual)
+				int temp_mc, bool allow_manual, int shift_mc,
+				int *out_applied_shift)
 {
 	int en = -1, pwm = -1;
+
+	apply_fan1_min(nct, cfg->fan1_min_rpm);
 
 	if (uci_cfg->has_config) {
 		if (uci_cfg->manual_mode && allow_manual && uci_cfg->manual_pwm >= 0) {
 			if (write_fd_int(nct->pwm1_en_fd, 1) &&
 			    write_fd_int(nct->pwm1_fd, uci_cfg->manual_pwm) &&
 			    read_pwm_state(nct, &en, &pwm) && en == 1) {
+				if (out_applied_shift)
+					*out_applied_shift = 0;
 				syslog(LOG_INFO,
 				       "UCI manual restored fan control (%s): pwm1_enable=%d pwm1=%d temp1_input=%d",
 				       reason, en, pwm, temp_mc);
 				return true;
 			}
 		} else if (!uci_cfg->manual_mode && uci_cfg->has_curve) {
-			if (apply_curve_fds(nct, uci_cfg->point_temp_mc, uci_cfg->point_pwm) &&
+			if (apply_curve_profile_fds(nct, uci_cfg->point_temp_mc,
+						    uci_cfg->point_pwm, uci_cfg->profile) &&
 			    read_pwm_state(nct, &en, &pwm) && en == 2) {
 				int thr = get_auto_threshold(nct, cfg, false, temp_mc);
 
 				if (allow_manual || pwm != 0 || temp_mc <= thr) {
+					if (out_applied_shift)
+						*out_applied_shift = 0;
 					syslog(LOG_INFO,
 					       "UCI curve restored fan control (%s): pwm1_enable=%d pwm1=%d temp1_input=%d",
 					       reason, en, pwm, temp_mc);
@@ -840,7 +1273,19 @@ static bool restore_fan_control(struct nct_fds *nct, const struct monitor_cfg *c
 		}
 	}
 
+	if (apply_profile_curve(nct, uci_cfg->profile, shift_mc) &&
+	    read_pwm_state(nct, &en, &pwm) && en == 2) {
+		if (out_applied_shift)
+			*out_applied_shift = shift_mc;
+		syslog(LOG_INFO,
+		       "profile '%s' curve applied (%s, shift=%d mC): pwm1_enable=%d pwm1=%d temp1_input=%d",
+		       fan_profile_name(uci_cfg->profile), reason, shift_mc, en, pwm, temp_mc);
+		return true;
+	}
+
 	if (apply_stock_curve(nct) && read_pwm_state(nct, &en, &pwm) && en == 2) {
+		if (out_applied_shift)
+			*out_applied_shift = 0;
 		syslog(LOG_INFO,
 		       "stock curve applied (%s): pwm1_enable=%d pwm1=%d temp1_input=%d",
 		       reason, en, pwm, temp_mc);
@@ -873,20 +1318,41 @@ static int compute_feedforward_temp(struct sensor_slot slots[SENS_MAX], int fall
 	return max_eff;
 }
 
-static int feedforward_pwm_for_temp(int eff_temp_mc)
+static int feedforward_pwm_for_profile(enum fan_profile profile, int eff_temp_mc)
 {
+	const struct fan_profile_spec *spec;
 	long num, den, pwm;
 
-	if (eff_temp_mc <= FF_TEMP_LOW_MC)
+	if ((unsigned int)profile >= PROFILE_COUNT)
+		profile = PROFILE_BALANCED;
+	spec = &FAN_PROFILES[profile];
+
+	if (eff_temp_mc <= spec->ff_low_mc)
 		return 0;
-	if (eff_temp_mc >= FF_TEMP_HIGH_MC)
+	if (eff_temp_mc >= spec->ff_high_mc)
 		return FF_PWM_MAX;
-	num = (long)(eff_temp_mc - FF_TEMP_LOW_MC) * (FF_PWM_MAX - FF_PWM_MIN);
-	den = FF_TEMP_HIGH_MC - FF_TEMP_LOW_MC;
-	pwm = FF_PWM_MIN + (num / den);
+	num = (long)(eff_temp_mc - spec->ff_low_mc) * (FF_PWM_MAX - spec->ff_pwm_min);
+	den = spec->ff_high_mc - spec->ff_low_mc;
+	pwm = spec->ff_pwm_min + (num / den);
 	if (pwm > FF_PWM_MAX)
 		pwm = FF_PWM_MAX;
 	return (int)pwm;
+}
+
+#ifdef AIROHA_FAN_MONITOR_UNDER_TEST
+static int feedforward_pwm_for_temp(int eff_temp_mc)
+{
+	return feedforward_pwm_for_profile(PROFILE_BALANCED, eff_temp_mc);
+}
+#endif
+
+static int read_fan1_alarm(int fd)
+{
+	int v;
+
+	if (fd < 0 || !pread_int(fd, &v) || v < 0)
+		return -1;
+	return v != 0 ? 1 : 0;
 }
 
 static void read_voltage_rail_mv(int fd, bool *has_val, int *mv)
@@ -925,7 +1391,7 @@ static int write_status_snapshot(const char *status_path, const struct status_sn
 {
 	struct timespec ts;
 	char tmp_path[PATH_MAX];
-	char buf[384];
+	char buf[640];
 	int path_len, buf_len, fd;
 	bool ok;
 
@@ -950,7 +1416,12 @@ static int write_status_snapshot(const char *status_path, const struct status_sn
 			   "forced=%d\n"
 			   "manual_forced=%d\n"
 			   "in0_mv=%d\n"
-			   "in1_mv=%d\n",
+			   "in1_mv=%d\n"
+			   "profile=%s\n"
+			   "ambient_temp4_mc=%d\n"
+			   "seasonal_shift_mc=%d\n"
+			   "fan1_alarm=%d\n"
+			   "volt_ok=%d\n",
 			   (long)ts.tv_sec,
 			   st->pwm1_enable,
 			   st->pwm1,
@@ -961,7 +1432,12 @@ static int write_status_snapshot(const char *status_path, const struct status_sn
 			   st->forced ? 1 : 0,
 			   st->manual_forced ? 1 : 0,
 			   st->in0_mv,
-			   st->in1_mv);
+			   st->in1_mv,
+			   fan_profile_name(st->profile),
+			   st->ambient_temp4_mc,
+			   st->seasonal_shift_mc,
+			   st->fan1_alarm,
+			   st->volt_ok ? 1 : 0);
 	if (buf_len <= 0 || (size_t)buf_len >= sizeof(buf))
 		return -1;
 
@@ -989,7 +1465,12 @@ static bool status_snapshot_equal(const struct status_snapshot *a, const struct 
 	       a->forced == b->forced &&
 	       a->manual_forced == b->manual_forced &&
 	       a->in0_mv == b->in0_mv &&
-	       a->in1_mv == b->in1_mv;
+	       a->in1_mv == b->in1_mv &&
+	       a->profile == b->profile &&
+	       a->ambient_temp4_mc == b->ambient_temp4_mc &&
+	       a->seasonal_shift_mc == b->seasonal_shift_mc &&
+	       a->fan1_alarm == b->fan1_alarm &&
+	       a->volt_ok == b->volt_ok;
 }
 
 static int init_fan(const struct monitor_cfg *cfg)
@@ -998,7 +1479,8 @@ static int init_fan(const struct monitor_cfg *cfg)
 	struct sensor_slot slots[SENS_MAX];
 	struct fan_uci_cfg uci_cfg;
 	int t = -1, f = -1, p = -1, e = -1, in0_mv = -1, in1_mv = -1;
-	bool has_t, has_f, has_p, has_e, has_in0, has_in1;
+	int ambient_mc = -1, shift_mc = 0;
+	bool has_t, has_f, has_p, has_e, has_in0, has_in1, has_ambient;
 
 	nct_fds_init(&nct);
 	init_sensor_slots(slots);
@@ -1012,28 +1494,35 @@ static int init_fan(const struct monitor_cfg *cfg)
 	has_f = (nct.fan1_fd >= 0) && pread_int(nct.fan1_fd, &f);
 	has_p = pread_int(nct.pwm1_fd, &p);
 	has_e = pread_int(nct.pwm1_en_fd, &e);
+	has_ambient = (slots[SENS_NCT_INT].fd >= 0) && pread_int(slots[SENS_NCT_INT].fd, &ambient_mc);
 	read_voltage_rail_mv(nct.in0_fd, &has_in0, &in0_mv);
 	read_voltage_rail_mv(nct.in1_fd, &has_in1, &in1_mv);
+	load_fan_uci(cfg, &uci_cfg);
+	shift_mc = uci_cfg.has_curve ? 0 :
+		compute_seasonal_shift_mc(uci_cfg.seasonal_adapt, has_ambient, ambient_mc);
+
 	syslog(LOG_INFO,
-	       "%s: temp1_input=%d%s fan1_input=%d%s pwm1=%d%s pwm1_enable=%d%s in0_mv=%d%s in1_static_rail_mv=%d%s",
+	       "%s: temp1_input=%d%s temp4_input=%d%s fan1_input=%d%s pwm1=%d%s pwm1_enable=%d%s in0_mv=%d%s in1_static_rail_mv=%d%s profile=%s shift_mc=%d",
 	       nct.dir,
 	       has_t ? t : -1, has_t ? "" : "(?)",
+	       has_ambient ? ambient_mc : -1, has_ambient ? "" : "(?)",
 	       has_f ? f : -1, has_f ? "" : "(?)",
 	       has_p ? p : -1, has_p ? "" : "(?)",
 	       has_e ? e : -1, has_e ? "" : "(?)",
 	       has_in0 ? in0_mv : -1, has_in0 ? "" : "(?)",
-	       has_in1 ? in1_mv : -1, has_in1 ? "" : "(?)");
+	       has_in1 ? in1_mv : -1, has_in1 ? "" : "(?)",
+	       fan_profile_name(uci_cfg.profile), shift_mc);
 
-	load_fan_uci(cfg, &uci_cfg);
-	if (!uci_cfg.has_config) {
-		if (!apply_stock_curve(&nct))
-			syslog(LOG_ERR, "initial stock curve apply failed on %s", nct.dir);
-	} else if (!uci_cfg.manual_mode) {
+	apply_fan1_min(&nct, cfg->fan1_min_rpm);
+
+	if (!uci_cfg.manual_mode) {
 		if (uci_cfg.has_curve) {
-			if (!apply_curve_fds(&nct, uci_cfg.point_temp_mc, uci_cfg.point_pwm))
+			if (!apply_curve_profile_fds(&nct, uci_cfg.point_temp_mc,
+						     uci_cfg.point_pwm, uci_cfg.profile))
 				syslog(LOG_ERR, "initial UCI curve apply failed on %s", nct.dir);
-		} else if (!apply_stock_curve(&nct)) {
-			syslog(LOG_ERR, "initial stock curve fallback failed on %s", nct.dir);
+		} else if (!apply_profile_curve(&nct, uci_cfg.profile, shift_mc)) {
+			if (!apply_stock_curve(&nct))
+				syslog(LOG_ERR, "initial profile/stock curve apply failed on %s", nct.dir);
 		}
 	}
 
@@ -1060,14 +1549,23 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 	struct sensor_slot slots[SENS_MAX];
 	struct fan_uci_cfg uci_cfg;
 	long samples = 0, status_last_written_sample = 0;
+	long last_curve_apply_sample;
 	int zero = 0, unstall = 0;
 	bool forced = false, manual_forced = false, manual_overtemp_forced = false;
 	bool ff_active = false, has_last_status = false;
-	int recover_cooldown = 0, in0_warn_cd = 0, in1_warn_cd = 0;
+	int recover_cooldown = 0, in0_warn_cd = 0, in1_warn_cd = 0, fan_alarm_warn_cd = 0;
 	bool reported_missing = false, late_bind_applied = false, tach_missing = false;
+	bool fan1_min_applied = false;
+	bool has_applied_curve = false, applied_has_curve = false, applied_has_ambient = false;
+	enum fan_profile applied_profile = PROFILE_BALANCED;
+	int applied_shift_mc = 0, applied_ambient_mc = AMBIENT_REF_MC;
 	struct status_snapshot last_status;
 
 	memset(&last_status, 0, sizeof(last_status));
+	memset(&uci_cfg, 0, sizeof(uci_cfg));
+	uci_cfg.profile = PROFILE_BALANCED;
+	uci_cfg.seasonal_adapt = true;
+	last_curve_apply_sample = -cfg->seasonal_cooldown_samples;
 
 	if (cfg->monitor_max_samples == 0)
 		return 0;
@@ -1079,9 +1577,11 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		bool healed = false, sample_valid = false;
 		int temp_mc = 0, enable = 0, pwm = 0, eff_temp_mc = 0;
 		int rpm = 0, auto_thr = 0, ff_pwm = 0;
-		int in0_mv = -1, in1_mv = -1;
+		int in0_mv = -1, in1_mv = -1, ambient_mc = -1, target_shift_mc = 0;
+		int fan1_alarm = -1;
 		bool has_rpm = false, skip_zero_confirm = false;
-		bool has_in0 = false, has_in1 = false;
+		bool has_in0 = false, has_in1 = false, has_ambient = false;
+		bool volt_ok = true;
 
 		samples++;
 		if (recover_cooldown > 0)
@@ -1090,6 +1590,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			in0_warn_cd--;
 		if (in1_warn_cd > 0)
 			in1_warn_cd--;
+		if (fan_alarm_warn_cd > 0)
+			fan_alarm_warn_cd--;
 
 		if (!nct.valid || has_missing_optional_sensors(slots)) {
 			discover_hwmon_devices(cfg, &nct, slots);
@@ -1104,13 +1606,33 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			goto next_sample;
 		}
 
+		if (!fan1_min_applied) {
+			apply_fan1_min(&nct, cfg->fan1_min_rpm);
+			fan1_min_applied = true;
+		}
+
 		if (reported_missing) {
 			reported_missing = false;
 			if (!late_bind_applied) {
+				int lb_shift = 0;
+				int lb_amb = -1;
+				bool lb_has_amb = (slots[SENS_NCT_INT].fd >= 0) &&
+					pread_int(slots[SENS_NCT_INT].fd, &lb_amb);
+
 				late_bind_applied = true;
 				healed = true;
 				load_fan_uci(cfg, &uci_cfg);
-				restore_fan_control(&nct, cfg, &uci_cfg, "late bind", 0, true);
+				lb_shift = uci_cfg.has_curve ? 0 :
+					compute_seasonal_shift_mc(uci_cfg.seasonal_adapt, lb_has_amb, lb_amb);
+				if (restore_fan_control(&nct, cfg, &uci_cfg, "late bind", 0, true,
+							lb_shift, &applied_shift_mc)) {
+					has_applied_curve = true;
+					applied_profile = uci_cfg.profile;
+					applied_has_curve = uci_cfg.has_curve;
+					applied_has_ambient = lb_has_amb;
+					applied_ambient_mc = lb_has_amb ? lb_amb : AMBIENT_REF_MC;
+					last_curve_apply_sample = samples;
+				}
 			}
 		}
 
@@ -1121,17 +1643,27 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 
 		read_voltage_rail_mv(nct.in0_fd, &has_in0, &in0_mv);
 		read_voltage_rail_mv(nct.in1_fd, &has_in1, &in1_mv);
-		if (has_in0 && (in0_mv < IN0_MIN_MV || in0_mv > IN0_MAX_MV) && in0_warn_cd == 0) {
-			syslog(LOG_WARNING, "nct7802 in0 (VCC 3.3V) out of range: %d mV [%d, %d]",
-			       in0_mv, IN0_MIN_MV, IN0_MAX_MV);
-			in0_warn_cd = VOLT_WARN_COOLDOWN_SAMPLES;
+		if (has_in0 && (in0_mv < IN0_MIN_MV || in0_mv > IN0_MAX_MV)) {
+			volt_ok = false;
+			if (in0_warn_cd == 0) {
+				syslog(LOG_WARNING, "nct7802 in0 (VCC 3.3V) out of range: %d mV [%d, %d]",
+				       in0_mv, IN0_MIN_MV, IN0_MAX_MV);
+				in0_warn_cd = VOLT_WARN_COOLDOWN_SAMPLES;
+			}
 		}
-		if (has_in1 && (in1_mv < IN1_MIN_MV || in1_mv > IN1_MAX_MV) && in1_warn_cd == 0) {
-			syslog(LOG_WARNING,
-			       "nct7802 in1 (static divider rail, not dynamic power) out of range: %d mV [%d, %d]",
-			       in1_mv, IN1_MIN_MV, IN1_MAX_MV);
-			in1_warn_cd = VOLT_WARN_COOLDOWN_SAMPLES;
+		if (has_in1 && (in1_mv < IN1_MIN_MV || in1_mv > IN1_MAX_MV)) {
+			volt_ok = false;
+			if (in1_warn_cd == 0) {
+				syslog(LOG_WARNING,
+				       "nct7802 in1 (static divider rail, not dynamic power) out of range: %d mV [%d, %d]",
+				       in1_mv, IN1_MIN_MV, IN1_MAX_MV);
+				in1_warn_cd = VOLT_WARN_COOLDOWN_SAMPLES;
+			}
 		}
+
+		fan1_alarm = read_fan1_alarm(nct.fan1_alarm_fd);
+		if (slots[SENS_NCT_INT].fd >= 0 && pread_int(slots[SENS_NCT_INT].fd, &ambient_mc))
+			has_ambient = true;
 
 		if (nct.fan1_fd < 0) {
 			if (!tach_missing) {
@@ -1153,10 +1685,19 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			}
 		}
 
+		if (fan1_alarm == 1 && has_rpm && rpm > 0 && fan_alarm_warn_cd == 0) {
+			syslog(LOG_WARNING,
+			       "nct7802 fan1_alarm asserted while spinning (fan1_input=%d rpm, fan1_min=%d)",
+			       rpm, cfg->fan1_min_rpm);
+			fan_alarm_warn_cd = FAN_ALARM_WARN_COOLDOWN_SAMPLES;
+		}
+
 		if (g_stop_requested)
 			break;
 
 		load_fan_uci(cfg, &uci_cfg);
+		target_shift_mc = uci_cfg.has_curve ? 0 :
+			compute_seasonal_shift_mc(uci_cfg.seasonal_adapt, has_ambient, ambient_mc);
 		eff_temp_mc = compute_feedforward_temp(slots, temp_mc);
 		auto_thr = get_auto_threshold(&nct, cfg, uci_cfg.manual_mode, temp_mc);
 		if (!(uci_cfg.manual_mode && enable == 1 && pwm == 255)) {
@@ -1176,7 +1717,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			    eff_temp_mc < (MANUAL_OVERTEMP_FORCE_MC - MANUAL_OVERTEMP_HYST_MC)) {
 				if (restore_fan_control(&nct, cfg, &uci_cfg,
 							"manual overtemp cooldown",
-							temp_mc, true)) {
+							temp_mc, true, target_shift_mc,
+							&applied_shift_mc)) {
 					manual_forced = false;
 					manual_overtemp_forced = false;
 					read_pwm_state(&nct, &enable, &pwm);
@@ -1208,7 +1750,16 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			syslog(LOG_WARNING,
 			       "curve not in effect (pwm1_enable=%d pwm1=%d temp1_input=%d), recovering",
 			       enable, pwm, temp_mc);
-			restore_fan_control(&nct, cfg, &uci_cfg, "curve recovery", temp_mc, false);
+			if (restore_fan_control(&nct, cfg, &uci_cfg, "curve recovery",
+						temp_mc, false, target_shift_mc,
+						&applied_shift_mc)) {
+				has_applied_curve = true;
+				applied_profile = uci_cfg.profile;
+				applied_has_curve = uci_cfg.has_curve;
+				applied_has_ambient = has_ambient;
+				applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
+				last_curve_apply_sample = samples;
+			}
 			read_pwm_state(&nct, &enable, &pwm);
 		}
 
@@ -1239,22 +1790,102 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		}
 
 		if (!forced && !manual_forced && !uci_cfg.manual_mode && !healed) {
-			ff_pwm = feedforward_pwm_for_temp(eff_temp_mc);
+			const struct fan_profile_spec *spec = &FAN_PROFILES[uci_cfg.profile];
+
+			ff_pwm = feedforward_pwm_for_profile(uci_cfg.profile, eff_temp_mc);
 			if (ff_pwm > 0 && (ff_active || ff_pwm > pwm)) {
 				if (write_fd_int(nct.pwm1_en_fd, 1) &&
 				    write_fd_int(nct.pwm1_fd, ff_pwm)) {
 					if (!ff_active)
 						syslog(LOG_INFO,
-						       "feedforward active (eff_temp=%d mC, nct_temp=%d mC, pwm=%d)",
-						       eff_temp_mc, temp_mc, ff_pwm);
+						       "feedforward active (profile=%s eff_temp=%d mC, nct_temp=%d mC, pwm=%d)",
+						       spec->name, eff_temp_mc, temp_mc, ff_pwm);
 					ff_active = true;
 					enable = 1;
 					pwm = ff_pwm;
 				}
-			} else if (ff_active && eff_temp_mc <= (FF_TEMP_LOW_MC - FF_HYST_MC)) {
-				if (restore_fan_control(&nct, cfg, &uci_cfg, "feedforward cooldown", temp_mc, false)) {
+			} else if (ff_active && eff_temp_mc <= (spec->ff_low_mc - FF_HYST_MC)) {
+				if (restore_fan_control(&nct, cfg, &uci_cfg, "feedforward cooldown",
+							temp_mc, false, target_shift_mc,
+							&applied_shift_mc)) {
 					ff_active = false;
+					has_applied_curve = true;
+					applied_profile = uci_cfg.profile;
+					applied_has_curve = uci_cfg.has_curve;
+					applied_has_ambient = has_ambient;
+					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
+					last_curve_apply_sample = samples;
 					read_pwm_state(&nct, &enable, &pwm);
+				}
+			}
+		}
+
+		/* CANON-111: profile switching & seasonal LTD temp4 adaptive curve update. */
+		if (!forced && !manual_forced && !ff_active && !healed &&
+		    !uci_cfg.manual_mode && enable == 2) {
+			bool profile_changed = !has_applied_curve ||
+				uci_cfg.profile != applied_profile ||
+				uci_cfg.has_curve != applied_has_curve;
+			bool need_apply = false;
+
+			if (profile_changed) {
+				if (!has_applied_curve && !uci_cfg.has_curve &&
+				    uci_cfg.profile == PROFILE_BALANCED && target_shift_mc == 0) {
+					apply_acoustic_ramp(&nct, uci_cfg.profile);
+					has_applied_curve = true;
+					applied_profile = uci_cfg.profile;
+					applied_has_curve = false;
+					applied_shift_mc = 0;
+					applied_has_ambient = has_ambient;
+					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
+					last_curve_apply_sample = samples;
+				} else {
+					need_apply = true;
+				}
+			} else if (!uci_cfg.has_curve && target_shift_mc != applied_shift_mc) {
+				if (!uci_cfg.seasonal_adapt) {
+					/* Immediate rollback to fixed curve when seasonal_adapt=0. */
+					need_apply = true;
+				} else {
+					int amb_delta = (has_ambient && applied_has_ambient) ?
+						(ambient_mc >= applied_ambient_mc ?
+						 (ambient_mc - applied_ambient_mc) :
+						 (applied_ambient_mc - ambient_mc)) :
+						SEASONAL_REAPPLY_HYST_MC;
+					bool hyst_ok = (!has_ambient || !applied_has_ambient ||
+							amb_delta >= SEASONAL_REAPPLY_HYST_MC);
+					bool cooldown_ok = (samples - last_curve_apply_sample) >=
+						cfg->seasonal_cooldown_samples;
+
+					if (hyst_ok && cooldown_ok)
+						need_apply = true;
+				}
+			}
+
+			if (need_apply) {
+				bool ok;
+
+				if (uci_cfg.has_curve)
+					ok = apply_curve_profile_fds(&nct, uci_cfg.point_temp_mc,
+								     uci_cfg.point_pwm,
+								     uci_cfg.profile);
+				else
+					ok = apply_profile_curve(&nct, uci_cfg.profile,
+								 target_shift_mc);
+				if (ok) {
+					has_applied_curve = true;
+					applied_profile = uci_cfg.profile;
+					applied_has_curve = uci_cfg.has_curve;
+					applied_shift_mc = target_shift_mc;
+					applied_has_ambient = has_ambient;
+					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
+					last_curve_apply_sample = samples;
+					read_pwm_state(&nct, &enable, &pwm);
+					syslog(LOG_INFO,
+					       "adaptive curve applied: profile=%s shift_mc=%d ambient_temp4_mc=%d",
+					       fan_profile_name(uci_cfg.profile),
+					       applied_shift_mc,
+					       has_ambient ? ambient_mc : -1);
 				}
 			}
 		}
@@ -1270,14 +1901,19 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		if (rpm == 0) {
 			unstall = 0;
 			if (!(enable == 1 && pwm == 0) &&
-			    (pwm > 0 || temp_mc > auto_thr))
-				zero++;
-			else
+			    (pwm > 0 || temp_mc > auto_thr)) {
+				int step = (fan1_alarm == 1) ? 2 : 1;
+
+				if (zero <= INT_MAX - step)
+					zero += step;
+			} else {
 				zero = 0;
+			}
 
 			if (zero >= cfg->failsafe_samples &&
 			    (!forced || enable != 1 || pwm != 255) &&
-			    force_full_pwm(&nct, "tach zero", temp_mc, 0, true, enable, pwm)) {
+			    force_full_pwm(&nct, fan1_alarm == 1 ? "tach zero+alarm" : "tach zero",
+					   temp_mc, 0, true, enable, pwm)) {
 				zero = 0;
 				unstall = 0;
 				forced = true;
@@ -1294,11 +1930,19 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			if (unstall >= cfg->unstall_samples) {
 				syslog(LOG_INFO, "fan unstalled (fan1_input=%d temp1_input=%d), restoring fan control",
 				       rpm, temp_mc);
-				if (restore_fan_control(&nct, cfg, &uci_cfg, "unstall", temp_mc, true)) {
+				if (restore_fan_control(&nct, cfg, &uci_cfg, "unstall", temp_mc,
+							true, target_shift_mc,
+							&applied_shift_mc)) {
 					forced = false;
 					ff_active = false;
 					unstall = 0;
 					zero = 0;
+					has_applied_curve = true;
+					applied_profile = uci_cfg.profile;
+					applied_has_curve = uci_cfg.has_curve;
+					applied_has_ambient = has_ambient;
+					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
+					last_curve_apply_sample = samples;
 					read_pwm_state(&nct, &enable, &pwm);
 				} else {
 					unstall = cfg->unstall_samples - 1;
@@ -1320,6 +1964,11 @@ next_sample:
 			cur.manual_forced = manual_forced;
 			cur.in0_mv = has_in0 ? in0_mv : -1;
 			cur.in1_mv = has_in1 ? in1_mv : -1;
+			cur.profile = uci_cfg.profile;
+			cur.ambient_temp4_mc = has_ambient ? ambient_mc : -1;
+			cur.seasonal_shift_mc = applied_shift_mc;
+			cur.fan1_alarm = fan1_alarm;
+			cur.volt_ok = volt_ok;
 
 			if (!has_last_status ||
 			    !status_snapshot_equal(&cur, &last_status) ||
