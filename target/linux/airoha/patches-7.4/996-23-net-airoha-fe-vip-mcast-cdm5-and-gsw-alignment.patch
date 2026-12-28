@@ -1,0 +1,261 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: enable FE PCE_MC_EN, control-plane VIP rules, and CDM5/PSE FC audit
+Origin: local, xr1710g wave-3 w3-t05 (CANON-003/047/050/052)
+
+Deepen wired 10G FE/PSE/PPE/GSW hardware alignment on EN7581 without adding
+any hot-path locks, allocations, or register writes:
+
+- CANON-003 (W3-08): Add read-only module parameter fe_pce_mc_en (default true)
+  to enable PCE_MC_EN_MASK in REG_FE_PCE_CFG alongside PCE_DPI_EN_MASK and
+  PCE_KA_EN_MASK during airoha_fe_init(), preserving REG_MC_VLAN_EN and
+  airoha_fe_mc_vlan_clear() with zero-code boot-param rollback.
+- CANON-050 (W3-14): Keep all 12 stock FE VIP slots intact and program
+  control-plane keepalive rules in disjoint free slots 13..15 (ARP EtherType
+  0x0806, DNS UDP dport 53, DNS UDP sport 53) gated by fe_ctrl_vip_en (default
+  true), plus opt-in BGP TCP/179 (slot 16, fe_bgp_vip_en=false) and SSH TCP/22
+  (slot 17, fe_ssh_vip_en=false) so bulk SSH/SCP/SFTP PPE offload is preserved
+  by default. Prove slot orthogonality and bounds (< 32) via BUILD_BUG_ON.
+- CANON-047 (W3-13): Preserve REG_PSE_FC_CFG bit23=0 (SOE/TDMA shared-buffer
+  flow-control guard) and append 3 backward-compatible read-only lines
+  (pce_mcast, fe_vip, pse_cdm5_fc with backpressure_state classification) to
+  fe_backbone_audit (0444) with zero MMIO writes.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -84,6 +84,26 @@
+ 		 "Static PSE OQ reserve pages for CDM4 q0..1 (Wi-Fi 7 WDMA NBQ 0..1; "
+ 		 "default: 128, 64=legacy, range: 64..256)");
+ 
++static bool fe_pce_mc_en = true;
++module_param(fe_pce_mc_en, bool, 0444);
++MODULE_PARM_DESC(fe_pce_mc_en,
++		 "Enable FE Packet Copy Engine multicast replication (PCE_MC_EN; default: true)");
++
++static bool fe_ctrl_vip_en = true;
++module_param(fe_ctrl_vip_en, bool, 0444);
++MODULE_PARM_DESC(fe_ctrl_vip_en,
++		 "Enable FE VIP control-plane protection for ARP and DNS UDP/53 (default: true)");
++
++static bool fe_bgp_vip_en;
++module_param(fe_bgp_vip_en, bool, 0444);
++MODULE_PARM_DESC(fe_bgp_vip_en,
++		 "Enable FE VIP rule for BGP TCP/179 (forces CPU path, bypasses PPE; default: false)");
++
++static bool fe_ssh_vip_en;
++module_param(fe_ssh_vip_en, bool, 0444);
++MODULE_PARM_DESC(fe_ssh_vip_en,
++		 "Enable FE VIP rule for SSH TCP/22 (forces CPU path, bypasses PPE bulk SCP/SFTP; default: false)");
++
+ static inline int airoha_qdma_tx_irq_bank_idx(void)
+ {
+ 	return qdma_tx_irq_bank1 ? 1 : 0;
+@@ -420,6 +440,23 @@
+ 	airoha_fe_set(eth, REG_FE_CPORT_CFG, FE_CPORT_PAD);
+ }
+ 
++#define AIROHA_FE_VIP_NUM_SLOTS		32U
++#define AIROHA_FE_VIP_STOCK_SLOT_MASK	(BIT(3) | BIT(4) | BIT(6) | BIT(7) | \
++					 BIT(8) | BIT(9) | BIT(10) | BIT(11) | \
++					 BIT(12) | BIT(19) | BIT(20) | BIT(21))
++#define AIROHA_FE_VIP_SLOT_ARP		13U
++#define AIROHA_FE_VIP_SLOT_DNS_DPORT	14U
++#define AIROHA_FE_VIP_SLOT_DNS_SPORT	15U
++#define AIROHA_FE_VIP_SLOT_BGP		16U
++#define AIROHA_FE_VIP_SLOT_SSH		17U
++#define AIROHA_FE_VIP_TYPE_ETHERTYPE	0U
++#define AIROHA_FE_VIP_TYPE_TCP		3U
++#define AIROHA_FE_VIP_TYPE_UDP		4U
++#define AIROHA_FE_VIP_PORT_DNS		53U
++#define AIROHA_FE_VIP_PORT_BGP		179U
++#define AIROHA_FE_VIP_PORT_SSH		22U
++#define AIROHA_CDM5_SPIKE_OQ_THD	0xfc00U
++
+ static void airoha_fe_vip_setup(struct airoha_eth *eth)
+ {
+ 	airoha_fe_wr(eth, REG_FE_VIP_PATN(3), ETH_P_PPP_DISC);
+@@ -482,6 +519,92 @@
+ 	airoha_fe_wr(eth, REG_FE_VIP_PATN(21), ETH_P_LLDP);
+ 	airoha_fe_wr(eth, REG_FE_VIP_EN(21),
+ 		     PATN_FCPU_EN_MASK | PATN_EN_MASK);
++
++	BUILD_BUG_ON(AIROHA_FE_VIP_SLOT_ARP >= AIROHA_FE_VIP_NUM_SLOTS);
++	BUILD_BUG_ON(AIROHA_FE_VIP_SLOT_DNS_DPORT >= AIROHA_FE_VIP_NUM_SLOTS);
++	BUILD_BUG_ON(AIROHA_FE_VIP_SLOT_DNS_SPORT >= AIROHA_FE_VIP_NUM_SLOTS);
++	BUILD_BUG_ON(AIROHA_FE_VIP_SLOT_BGP >= AIROHA_FE_VIP_NUM_SLOTS);
++	BUILD_BUG_ON(AIROHA_FE_VIP_SLOT_SSH >= AIROHA_FE_VIP_NUM_SLOTS);
++	BUILD_BUG_ON(AIROHA_FE_VIP_STOCK_SLOT_MASK &
++		     (BIT(AIROHA_FE_VIP_SLOT_ARP) |
++		      BIT(AIROHA_FE_VIP_SLOT_DNS_DPORT) |
++		      BIT(AIROHA_FE_VIP_SLOT_DNS_SPORT) |
++		      BIT(AIROHA_FE_VIP_SLOT_BGP) |
++		      BIT(AIROHA_FE_VIP_SLOT_SSH)));
++	BUILD_BUG_ON(AIROHA_FE_VIP_SLOT_ARP == AIROHA_FE_VIP_SLOT_DNS_DPORT ||
++		     AIROHA_FE_VIP_SLOT_ARP == AIROHA_FE_VIP_SLOT_DNS_SPORT ||
++		     AIROHA_FE_VIP_SLOT_ARP == AIROHA_FE_VIP_SLOT_BGP ||
++		     AIROHA_FE_VIP_SLOT_ARP == AIROHA_FE_VIP_SLOT_SSH ||
++		     AIROHA_FE_VIP_SLOT_DNS_DPORT == AIROHA_FE_VIP_SLOT_DNS_SPORT ||
++		     AIROHA_FE_VIP_SLOT_DNS_DPORT == AIROHA_FE_VIP_SLOT_BGP ||
++		     AIROHA_FE_VIP_SLOT_DNS_DPORT == AIROHA_FE_VIP_SLOT_SSH ||
++		     AIROHA_FE_VIP_SLOT_DNS_SPORT == AIROHA_FE_VIP_SLOT_BGP ||
++		     AIROHA_FE_VIP_SLOT_DNS_SPORT == AIROHA_FE_VIP_SLOT_SSH ||
++		     AIROHA_FE_VIP_SLOT_BGP == AIROHA_FE_VIP_SLOT_SSH);
++
++	if (fe_ctrl_vip_en) {
++		/* ARP (EtherType 0x0806) */
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_ARP),
++			     ETH_P_ARP);
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_ARP),
++			     PATN_FCPU_EN_MASK |
++			     FIELD_PREP(PATN_TYPE_MASK,
++					AIROHA_FE_VIP_TYPE_ETHERTYPE) |
++			     PATN_EN_MASK);
++
++		/* DNS UDP dst port 53 */
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_DNS_DPORT),
++			     FIELD_PREP(PATN_DP_MASK, AIROHA_FE_VIP_PORT_DNS));
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_DNS_DPORT),
++			     PATN_FCPU_EN_MASK | PATN_DP_EN_MASK |
++			     FIELD_PREP(PATN_TYPE_MASK,
++					AIROHA_FE_VIP_TYPE_UDP) |
++			     PATN_EN_MASK);
++
++		/* DNS UDP src port 53 */
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_DNS_SPORT),
++			     FIELD_PREP(PATN_SP_MASK, AIROHA_FE_VIP_PORT_DNS));
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_DNS_SPORT),
++			     PATN_FCPU_EN_MASK | PATN_SP_EN_MASK |
++			     FIELD_PREP(PATN_TYPE_MASK,
++					AIROHA_FE_VIP_TYPE_UDP) |
++			     PATN_EN_MASK);
++	} else {
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_ARP), 0);
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_ARP), 0);
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_DNS_DPORT), 0);
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_DNS_DPORT), 0);
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_DNS_SPORT), 0);
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_DNS_SPORT), 0);
++	}
++
++	if (fe_bgp_vip_en) {
++		/* Optional BGP TCP dst port 179 (off by default) */
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_BGP),
++			     FIELD_PREP(PATN_DP_MASK, AIROHA_FE_VIP_PORT_BGP));
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_BGP),
++			     PATN_FCPU_EN_MASK | PATN_DP_EN_MASK |
++			     FIELD_PREP(PATN_TYPE_MASK,
++					AIROHA_FE_VIP_TYPE_TCP) |
++			     PATN_EN_MASK);
++	} else {
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_BGP), 0);
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_BGP), 0);
++	}
++
++	if (fe_ssh_vip_en) {
++		/* Optional SSH TCP dst port 22 (off by default to protect bulk PPE) */
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_SSH),
++			     FIELD_PREP(PATN_DP_MASK, AIROHA_FE_VIP_PORT_SSH));
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_SSH),
++			     PATN_FCPU_EN_MASK | PATN_DP_EN_MASK |
++			     FIELD_PREP(PATN_TYPE_MASK,
++					AIROHA_FE_VIP_TYPE_TCP) |
++			     PATN_EN_MASK);
++	} else {
++		airoha_fe_wr(eth, REG_FE_VIP_EN(AIROHA_FE_VIP_SLOT_SSH), 0);
++		airoha_fe_wr(eth, REG_FE_VIP_PATN(AIROHA_FE_VIP_SLOT_SSH), 0);
++	}
+ }
+ 
+ static u32 airoha_fe_get_pse_queue_rsv_pages(struct airoha_eth *eth,
+@@ -1141,8 +1264,10 @@
+ 		      FIELD_PREP(PSE_IQ_RES2_P5_MASK, 0x40) |
+ 		      FIELD_PREP(PSE_IQ_RES2_P4_MASK, 0x34));
+ 
+-	/* enable FE copy engine for KA/DPI */
+-	airoha_fe_wr(eth, REG_FE_PCE_CFG, PCE_DPI_EN_MASK | PCE_KA_EN_MASK);
++	/* enable FE copy engine for KA/DPI and optionally multicast (PCE_MC_EN) */
++	airoha_fe_wr(eth, REG_FE_PCE_CFG,
++		     PCE_DPI_EN_MASK | PCE_KA_EN_MASK |
++		     (fe_pce_mc_en ? PCE_MC_EN_MASK : 0));
+ 	/* set vip queue selection to ring 1 */
+ 	airoha_fe_rmw(eth, REG_CDM_FWD_CFG(1), CDM_VIP_QSEL_MASK,
+ 		      FIELD_PREP(CDM_VIP_QSEL_MASK, 0x4));
+@@ -8037,6 +8162,77 @@
+ 		   eth->natt_ifc_ready ? 1U : 0U,
+ 		   (long long)atomic64_read(&eth->ppe_secpath_skips));
+ 
++	{
++		u32 pce_cfg = airoha_fe_rr(eth, REG_FE_PCE_CFG);
++		u32 mc_vlan_en = !!(airoha_fe_rr(eth, REG_MC_VLAN_EN) &
++				    MC_VLAN_EN_MASK);
++		u32 vip_port_en = airoha_fe_rr(eth, REG_FE_VIP_PORT_EN);
++		u32 cdm1_vip_q = airoha_fe_get(eth, REG_CDM_FWD_CFG(1),
++					       CDM_VIP_QSEL_MASK);
++		u32 cdm2_vip_q = airoha_fe_get(eth, REG_CDM_FWD_CFG(2),
++					       CDM_VIP_QSEL_MASK);
++		u32 vip_enabled = 0, slot;
++		u32 cdm5_q, cdm5_iq, cdm5_oq, cdm5_oq1_drops;
++		u32 fc_cfg, tdma_share_dis, port6_share_dis;
++		u32 share_buf, share_used, share_free;
++		u32 share_thd, share_hthd, share_mthd, share_lthd;
++		const char *bp_state;
++
++		seq_printf(s,
++			   "pce_mcast pce_cfg=0x%08x pce_mc_en=%u mc_vlan_en=%u param_pce_mc_en=%u\n",
++			   pce_cfg,
++			   !!(pce_cfg & PCE_MC_EN_MASK),
++			   mc_vlan_en,
++			   fe_pce_mc_en ? 1U : 0U);
++
++		for (slot = 0; slot < AIROHA_FE_VIP_NUM_SLOTS; slot++) {
++			if (airoha_fe_rr(eth, REG_FE_VIP_EN(slot)) & PATN_EN_MASK)
++				vip_enabled++;
++		}
++		seq_printf(s,
++			   "fe_vip vip_port_en=0x%08x cdm1_vip_q=%u cdm2_vip_q=%u enabled_slots=%u ctrl_vip_en=%u bgp_vip_en=%u ssh_vip_en=%u\n",
++			   vip_port_en, cdm1_vip_q, cdm2_vip_q, vip_enabled,
++			   fe_ctrl_vip_en ? 1U : 0U,
++			   fe_bgp_vip_en ? 1U : 0U,
++			   fe_ssh_vip_en ? 1U : 0U);
++
++		cdm5_q = airoha_fe_rr(eth, REG_PSE_PORT_QUEUE(FE_PSE_PORT_CDM5));
++		cdm5_iq = FIELD_GET(PSE_PORT_IQ_MASK, cdm5_q);
++		cdm5_oq = FIELD_GET(PSE_PORT_OQ_MASK, cdm5_q);
++		/* Note: REG_PSE_PORT_DROP(FE_PSE_PORT_CDM5) aliases REG_GDM_MISC_CFG
++		 * (0x0148); use REG_CDM5_RX_OQ1_DROP_CNT (0x29d4) as CDM5 drop counter.
++		 */
++		cdm5_oq1_drops = airoha_fe_rr(eth, REG_CDM5_RX_OQ1_DROP_CNT);
++		fc_cfg = airoha_fe_rr(eth, REG_PSE_FC_CFG);
++		tdma_share_dis = !!(fc_cfg & PSE_TDMA_SHARE_BUF_DIS_MASK);
++		port6_share_dis = !!(fc_cfg & PSE_PORT6_SHARE_DIS);
++		share_buf = airoha_fe_rr(eth, REG_PSE_SHARE_BUF);
++		share_used = FIELD_GET(PSE_USED_BUF_MASK, share_buf);
++		share_free = FIELD_GET(PSE_FREE_BUF_MASK, share_buf);
++		share_thd = airoha_fe_rr(eth, REG_PSE_SHARE_USED_THD);
++		share_hthd = FIELD_GET(PSE_SHARE_USED_HTHD_MASK, share_thd);
++		share_mthd = FIELD_GET(PSE_SHARE_USED_MTHD_MASK, share_thd);
++		share_lthd = airoha_fe_get(eth, REG_FE_PSE_BUF_SET,
++					   PSE_SHARE_USED_LTHD_MASK);
++
++		if (tdma_share_dis)
++			bp_state = "fc_guard_violation";
++		else if (share_mthd > 0 && share_used >= share_mthd)
++			bp_state = "shared_pool_pressure";
++		else if (cdm5_oq >= AIROHA_CDM5_SPIKE_OQ_THD &&
++			 share_used < share_lthd)
++			bp_state = "transient_cdm5_spike";
++		else
++			bp_state = "normal";
++
++		seq_printf(s,
++			   "pse_cdm5_fc cdm5_iq=%u cdm5_oq=%u cdm5_oq1_drops=%u fc_cfg=0x%08x tdma_share_dis=%u port6_share_dis=%u share_used=%u share_free=%u share_hthd=%u share_mthd=%u share_lthd=%u backpressure_state=%s\n",
++			   cdm5_iq, cdm5_oq, cdm5_oq1_drops,
++			   fc_cfg, tdma_share_dis, port6_share_dis,
++			   share_used, share_free, share_hthd, share_mthd,
++			   share_lthd, bp_state);
++	}
++
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_fe_backbone_audit);

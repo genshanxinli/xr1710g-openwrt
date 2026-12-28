@@ -194,6 +194,45 @@ struct TrackedHost {
     quiet_ticks: u32,
 }
 
+/// Bounded exponential backoff ladder (in 1 Hz ticks) for flows absent from the
+/// 16K PPE FoE table (W3-05 / CANON-044):
+/// - streak 1    -> +5 s   (short-lived handshake flows still binding in PPE)
+/// - streak 2    -> +15 s  (delayed NAT / offload establishment)
+/// - streak 3    -> +45 s  (long-lived local / non-PPE flows)
+/// - streak >= 4 -> +120 s (ceiling for permanent non-PPE control/SSH flows)
+const REWEIGHT_MISS_BACKOFF_TICKS: [u64; 4] = [5, 15, 45, 120];
+/// Short backoff after a transient Genl transport error (does not advance miss
+/// streak or freeze idle suppression).
+const REWEIGHT_ERR_BACKOFF_TICKS: u64 = 2;
+/// Hard entry cap for `reweight_miss` to guarantee bounded RSS under flow churn.
+const REWEIGHT_MISS_MAX_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReweightMissState {
+    until_tick: u64,
+    streak: u8,
+    /// Snapshot of `XrClassifiedFlow::last_seen_ns` at the time of the miss
+    /// (zero-ABI activity fingerprint from `xr_flow_stat.last_seen_ns`, updated
+    /// on every packet in TC-BPF). Unchanged `last_seen_ns` indicates zero new
+    /// packets arrived on this flow since the missed Genl attempt.
+    last_seen_ns: u64,
+    /// Target `(qid, target_ch, cached_dscp)` at the time of the miss.
+    last_spec: (u8, u8, u8),
+}
+
+impl ReweightMissState {
+    const fn backoff_ticks_for_streak(streak: u8) -> u64 {
+        let idx = if streak <= 1 {
+            0
+        } else if (streak as usize) >= REWEIGHT_MISS_BACKOFF_TICKS.len() {
+            REWEIGHT_MISS_BACKOFF_TICKS.len() - 1
+        } else {
+            (streak as usize) - 1
+        };
+        REWEIGHT_MISS_BACKOFF_TICKS[idx]
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AiQosTickSummary {
     pub tick: u64,
@@ -201,6 +240,8 @@ pub struct AiQosTickSummary {
     pub active_hosts: usize,
     pub isolated_hosts: usize,
     pub ppe_reweights: u64,
+    pub ppe_reweight_misses: u64,
+    pub ppe_reweight_suppressed: u64,
     pub ppe_migrations: u64,
     pub qdma_updates: u64,
     pub ppe_dscp_remark: bool,
@@ -223,9 +264,11 @@ pub struct AiQosController {
     hosts: BTreeMap<XrHostKey, TrackedHost>,
     used_chans: BTreeMap<u8, XrHostKey>,
     reweighted_flows: BTreeMap<XrFlowTupleKey, (u8, u8, u8, u64)>,
-    reweight_miss_until: BTreeMap<XrFlowTupleKey, u64>,
+    reweight_miss: BTreeMap<XrFlowTupleKey, ReweightMissState>,
     pub tick_count: u64,
     pub ppe_reweights: u64,
+    pub ppe_reweight_misses: u64,
+    pub ppe_reweight_suppressed: u64,
     pub ppe_migrations: u64,
     pub qdma_updates: u64,
     pub last_fe_drops: Option<u64>,
@@ -688,9 +731,11 @@ impl AiQosController {
             hosts: BTreeMap::new(),
             used_chans: BTreeMap::new(),
             reweighted_flows: BTreeMap::new(),
-            reweight_miss_until: BTreeMap::new(),
+            reweight_miss: BTreeMap::new(),
             tick_count: 0,
             ppe_reweights: 0,
+            ppe_reweight_misses: 0,
+            ppe_reweight_suppressed: 0,
             ppe_migrations: 0,
             qdma_updates: 0,
             last_fe_drops: None,
@@ -704,6 +749,66 @@ impl AiQosController {
             htb_ready: false,
             last_map_gen: 0,
         })
+    }
+
+    fn record_reweight_miss(
+        &mut self,
+        key: XrFlowTupleKey,
+        spec: (u8, u8, u8),
+        last_seen_ns: u64,
+    ) {
+        self.ppe_reweight_misses = self.ppe_reweight_misses.saturating_add(1);
+        let streak = match self.reweight_miss.get(&key) {
+            Some(prev) if prev.last_spec == spec => prev.streak.saturating_add(1),
+            _ => 1,
+        };
+        let backoff = ReweightMissState::backoff_ticks_for_streak(streak);
+        self.reweight_miss.insert(
+            key,
+            ReweightMissState {
+                until_tick: self.tick_count.saturating_add(backoff),
+                streak,
+                last_seen_ns,
+                last_spec: spec,
+            },
+        );
+    }
+
+    fn record_reweight_err(
+        &mut self,
+        key: XrFlowTupleKey,
+        spec: (u8, u8, u8),
+        last_seen_ns: u64,
+    ) {
+        // Transient Genl transport failure: short 2-tick retry without advancing
+        // miss streak or engaging idle suppression (streak == 0).
+        self.reweight_miss.insert(
+            key,
+            ReweightMissState {
+                until_tick: self.tick_count.saturating_add(REWEIGHT_ERR_BACKOFF_TICKS),
+                streak: 0,
+                last_seen_ns,
+                last_spec: spec,
+            },
+        );
+    }
+
+    fn prune_reweight_miss_if_oversized(&mut self) {
+        if self.reweight_miss.len() <= REWEIGHT_MISS_MAX_ENTRIES {
+            return;
+        }
+        let now_tick = self.tick_count;
+        self.reweight_miss.retain(|_, st| st.until_tick > now_tick);
+        while self.reweight_miss.len() > REWEIGHT_MISS_MAX_ENTRIES {
+            let Some((&oldest_key, _)) = self
+                .reweight_miss
+                .iter()
+                .min_by_key(|(_, st)| (st.until_tick, st.last_seen_ns))
+            else {
+                break;
+            };
+            self.reweight_miss.remove(&oldest_key);
+        }
     }
 
     fn sync_ringbuf_suppress_flag(&mut self) {
@@ -1103,16 +1208,11 @@ impl AiQosController {
             // that never creates a PPE entry) only backs off itself and cannot
             // starve other flows from being cached as reweighted.
             let mut batch: Vec<AirohaPpeReweightReq> = Vec::new();
-            let mut pending_marks: Vec<(XrFlowTupleKey, u8, u8, u8)> = Vec::new();
+            let mut pending_marks: Vec<(XrFlowTupleKey, (u8, u8, u8), u64)> = Vec::new();
             let mut sent = 0usize;
             for flow in flows {
                 if sent >= AIROHA_PPE_MAX_REWEIGHT_BATCH {
                     break;
-                }
-                if let Some(&until) = self.reweight_miss_until.get(&flow.key) {
-                    if self.tick_count < until {
-                        continue;
-                    }
                 }
                 let cls = TrafficClass::from_id(flow.cls_id).unwrap_or(TrafficClass::DefaultMixed);
                 let qid = cls.qid();
@@ -1132,8 +1232,28 @@ impl AiQosController {
                 // Kernel 996-02 Guardrail 4 / 996-07 preserve lower 2 ECN bits when F_SET_DSCP is set.
                 let set_dscp = !self.cfg.dry_run && self.cfg.ppe_dscp_remark && dscp <= 63;
                 let cached_dscp = if set_dscp { dscp } else { 0xff };
+                let target_spec = (qid, target_ch, cached_dscp);
                 if let Some(&(prev_qid, prev_ch, prev_dscp, _)) = self.reweighted_flows.get(&flow.key) {
                     if prev_qid == qid && prev_ch == target_ch && prev_dscp == cached_dscp {
+                        continue;
+                    }
+                }
+                if let Some(&miss) = self.reweight_miss.get(&flow.key) {
+                    if target_spec != miss.last_spec {
+                        // Target policy transitioned (class/DSCP/host-channel changed):
+                        // immediately clear backoff and resubmit on this tick.
+                        self.reweight_miss.remove(&flow.key);
+                    } else if miss.streak > 0 && flow.last_seen_ns == miss.last_seen_ns {
+                        // Idle suppression (CANON-044): zero new packets observed since
+                        // the previous miss with identical policy -> skip Genl batch to
+                        // avoid redundant 16K PPE FoE full-table scans.
+                        self.ppe_reweight_suppressed =
+                            self.ppe_reweight_suppressed.saturating_add(1);
+                        continue;
+                    } else if self.tick_count < miss.until_tick {
+                        // Active flow still inside its bounded exponential backoff window.
+                        self.ppe_reweight_suppressed =
+                            self.ppe_reweight_suppressed.saturating_add(1);
                         continue;
                     }
                 }
@@ -1159,19 +1279,19 @@ impl AiQosController {
                     daddr: flow.key.daddr,
                     reserved1: [0; 4],
                 });
-                pending_marks.push((flow.key, qid, target_ch, cached_dscp));
+                pending_marks.push((flow.key, target_spec, flow.last_seen_ns));
                 sent += 1;
             }
             if !batch.is_empty() {
                 // `pending_marks` is aligned 1:1 with `batch` (one request per
                 // flow).  Consume them pairwise so every flow gets its own
                 // applied/missed verdict.
-                let marked: Vec<(AirohaPpeReweightReq, XrFlowTupleKey, u8, u8, u8)> = batch
+                let marked: Vec<(AirohaPpeReweightReq, XrFlowTupleKey, (u8, u8, u8), u64)> = batch
                     .into_iter()
                     .enumerate()
                     .map(|(i, req)| {
-                        let (k, q, ch, d) = pending_marks[i];
-                        (req, k, q, ch, d)
+                        let (k, spec, last_seen_ns) = pending_marks[i];
+                        (req, k, spec, last_seen_ns)
                     })
                     .collect();
                 // One batched Genl request per tick (<= 32 entries) instead of
@@ -1180,12 +1300,10 @@ impl AiQosController {
                 // the cost of a 16K-entry table by 32.  The kernel reports a
                 // `matched_mask` bit per request index, so each flow still
                 // gets its own verdict: bit set -> cached as reweighted;
-                // bit clear -> that flow has no PPE entry yet, back off for
-                // 5 ticks so it cannot crowd out other flows.  Kernels without
-                // the MATCHED attribute return mask 0: fall back to per-flow
-                // submission only in that case.
+                // bit clear -> bounded exponential backoff (5->15->45->120 ticks)
+                // + idle zero-packet suppression.
                 let reqs: Vec<AirohaPpeReweightReq> =
-                    marked.iter().map(|(r, _, _, _, _)| *r).collect();
+                    marked.iter().map(|(r, _, _, _)| *r).collect();
                 match ppe.reweight_batch(&reqs) {
                     Ok(res) if res.matched_present => {
                         // Current kernel always sends AIROHA_PPE_ATTR_MATCHED,
@@ -1194,15 +1312,14 @@ impl AiQosController {
                         // off without re-submitting them one by one.
                         self.ppe_reweights =
                             self.ppe_reweights.saturating_add(res.applied as u64);
-                        for (i, (_req, k, q, ch, d)) in marked.iter().enumerate() {
+                        for (i, (_req, k, spec, last_seen_ns)) in marked.iter().enumerate() {
                             let matched = (res.matched_mask & (1u32 << i)) != 0;
                             if matched {
                                 self.reweighted_flows
-                                    .insert(*k, (*q, *ch, *d, self.tick_count));
-                                self.reweight_miss_until.remove(k);
+                                    .insert(*k, (spec.0, spec.1, spec.2, self.tick_count));
+                                self.reweight_miss.remove(k);
                             } else {
-                                self.reweight_miss_until
-                                    .insert(*k, self.tick_count.saturating_add(5));
+                                self.record_reweight_miss(*k, *spec, *last_seen_ns);
                             }
                         }
                     }
@@ -1212,31 +1329,28 @@ impl AiQosController {
                         // per flow to keep each verdict attributable (cost is
                         // bounded by the 32-entry batch and only applies to
                         // older kernels).
-                        for (req, k, q, ch, d) in marked {
+                        for (req, k, spec, last_seen_ns) in marked {
                             match ppe.reweight_batch(std::slice::from_ref(&req)) {
                                 Ok(r) => {
                                     self.ppe_reweights =
                                         self.ppe_reweights.saturating_add(r.applied as u64);
                                     if r.applied > 0 || r.matched_mask != 0 {
                                         self.reweighted_flows
-                                            .insert(k, (q, ch, d, self.tick_count));
-                                        self.reweight_miss_until.remove(&k);
+                                            .insert(k, (spec.0, spec.1, spec.2, self.tick_count));
+                                        self.reweight_miss.remove(&k);
                                     } else {
-                                        self.reweight_miss_until
-                                            .insert(k, self.tick_count.saturating_add(5));
+                                        self.record_reweight_miss(k, spec, last_seen_ns);
                                     }
                                 }
                                 Err(_) => {
-                                    self.reweight_miss_until
-                                        .insert(k, self.tick_count.saturating_add(2));
+                                    self.record_reweight_err(k, spec, last_seen_ns);
                                 }
                             }
                         }
                     }
                     Err(_) => {
-                        for (_req, k, _q, _ch, _d) in &marked {
-                            self.reweight_miss_until
-                                .insert(*k, self.tick_count.saturating_add(2));
+                        for (_req, k, spec, last_seen_ns) in &marked {
+                            self.record_reweight_err(*k, *spec, *last_seen_ns);
                         }
                     }
                 }
@@ -1245,10 +1359,7 @@ impl AiQosController {
                 let cutoff = self.tick_count.saturating_sub(120);
                 self.reweighted_flows.retain(|_, (_, _, _, t)| *t >= cutoff);
             }
-            if self.reweight_miss_until.len() > 2048 {
-                let now_tick = self.tick_count;
-                self.reweight_miss_until.retain(|_, until| *until > now_tick);
-            }
+            self.prune_reweight_miss_if_oversized();
         }
 
         // NPU Wi-Fi downlink congestion check -> single-writer MIB13 AQM toggle.
@@ -1283,6 +1394,8 @@ impl AiQosController {
             active_hosts,
             isolated_hosts: self.used_chans.len(),
             ppe_reweights: self.ppe_reweights,
+            ppe_reweight_misses: self.ppe_reweight_misses,
+            ppe_reweight_suppressed: self.ppe_reweight_suppressed,
             ppe_migrations: self.ppe_migrations,
             qdma_updates: self.qdma_updates,
             ppe_dscp_remark: self.cfg.ppe_dscp_remark,
@@ -1366,7 +1479,7 @@ pub fn write_status_json_atomic(
         .map(|(ch, k)| format!("{{\"chan\":{ch},\"ip\":\"{}\"}}", k.display_ip()))
         .collect();
     let body = format!(
-        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolation_pool_cap\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"trtcm_ack_sp_cir_mbit\": {},\n  \"trtcm_main_cir_mbit\": {},\n  \"mark_bit\": \"0x{:08x}\",\n  \"ppe_dscp_remark\": {},\n  \"experimental_qos15\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"fe_err_radar_events\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }}\n}}\n",
+        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolation_pool_cap\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"trtcm_ack_sp_cir_mbit\": {},\n  \"trtcm_main_cir_mbit\": {},\n  \"mark_bit\": \"0x{:08x}\",\n  \"ppe_dscp_remark\": {},\n  \"experimental_qos15\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"fe_err_radar_events\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }},\n  \"ppe_reweight_misses\": {},\n  \"ppe_reweight_suppressed\": {}\n}}\n",
         s.tick,
         s.heartbeat_ns,
         s.active_hosts,
@@ -1392,6 +1505,8 @@ pub fn write_status_json_atomic(
         s.metrics.failopen_bypass,
         s.metrics.rb_emitted,
         s.metrics.rb_drops,
+        s.ppe_reweight_misses,
+        s.ppe_reweight_suppressed,
     );
     let file_name = path
         .file_name()
@@ -1862,7 +1977,7 @@ mod tests {
 
     #[test]
     fn all_miss_batch_uses_matched_present_and_does_not_fall_back_per_flow() {
-        let tmp = std::env::temp_dir().join(format!("xr-aiqos-allmiss-{}", std::process::id()));
+        let tmp = unique_test_dir("xr-aiqos-allmiss");
         let _ = fs::remove_dir_all(&tmp);
         let _guard = TmpDirGuard(tmp.clone());
         let mut cfg = AiQosConfig::default();
@@ -1891,16 +2006,20 @@ mod tests {
                 last_seen_ns: 1_000_000_000,
             });
         }
-        let _ = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        let s1 = ctrl.tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
         // Current kernel answered with MATCHED present: exactly one batch of 5,
         // no per-flow single-entry fallback.
         assert_eq!(ppe.batches, 1);
         assert_eq!(ppe.reqs, 5);
         assert!(ctrl.reweighted_flows.is_empty());
-        assert_eq!(ctrl.reweight_miss_until.len(), 5);
-        // Backed-off flows are skipped on the next tick.
-        let _ = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
+        assert_eq!(ctrl.reweight_miss.len(), 5);
+        assert_eq!(s1.ppe_reweight_misses, 5);
+        assert_eq!(s1.ppe_reweight_suppressed, 0);
+        // Backed-off flows are skipped on the next tick and counted as suppressed.
+        let s2 = ctrl.tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu).unwrap();
         assert_eq!(ppe.batches, 1);
+        assert_eq!(s2.ppe_reweight_misses, 5);
+        assert_eq!(s2.ppe_reweight_suppressed, 5);
     }
 
     #[test]
@@ -2978,5 +3097,214 @@ mod tests {
         assert!(!maps.host_actions.contains_key(&heavy_new));
         assert!(ctrl.used_chans.values().any(|k| *k == victim));
         assert!(!ctrl.used_chans.values().any(|k| *k == heavy_new));
+    }
+
+    fn mk_test_flow(id: u16, cls: TrafficClass, last_seen_ns: u64) -> XrClassifiedFlow {
+        XrClassifiedFlow {
+            key: XrFlowTupleKey {
+                family: crate::bpf_maps::AF_INET,
+                proto: 6,
+                pad: 0,
+                saddr: XrHostKey::from_ipv4_octets([192, 168, 10, (id & 0xff) as u8]).ip,
+                daddr: XrHostKey::from_ipv4_octets([10, 0, ((id >> 8) & 0xff) as u8, 1]).ip,
+                sport: (40000u16.wrapping_add(id)).to_be(),
+                dport: 22u16.to_be(),
+                ..Default::default()
+            },
+            cls_id: cls as u8,
+            cls_dscp: cls.dscp(),
+            last_seen_ns,
+        }
+    }
+
+    #[test]
+    fn reweight_miss_exponential_backoff_ladder_5_15_45_120() {
+        let tmp = unique_test_dir("xr-aiqos-backoff-ladder");
+        let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = AllMissPpe::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        maps.classified_flows
+            .push(mk_test_flow(1, TrafficClass::InteractiveControl, 1_000_000_000));
+        let key = maps.classified_flows[0].key;
+
+        // Expected submission ticks for a continuously active flow that misses every time:
+        // tick 1 -> streak 1 (+5 => until 6)
+        // tick 6 -> streak 2 (+15 => until 21)
+        // tick 21 -> streak 3 (+45 => until 66)
+        // tick 66 -> streak 4 (+120 => until 186)
+        // tick 186 -> streak 5 (+120 => until 306)
+        let mut submit_ticks = Vec::new();
+        for t in 1..=200u64 {
+            // Flow stays active (last_seen_ns advances every tick).
+            maps.classified_flows[0].last_seen_ns = t * 1_000_000_000;
+            let prev_batches = ppe.batches;
+            let _ = ctrl
+                .tick(t * 1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+                .unwrap();
+            if ppe.batches > prev_batches {
+                submit_ticks.push(t);
+            }
+        }
+        assert_eq!(submit_ticks, vec![1, 6, 21, 66, 186]);
+        assert_eq!(ctrl.ppe_reweight_misses, 5);
+        assert_eq!(ctrl.ppe_reweight_suppressed, 195);
+        let st = ctrl.reweight_miss.get(&key).unwrap();
+        assert_eq!(st.streak, 5);
+        assert_eq!(st.until_tick, 306);
+    }
+
+    #[test]
+    fn reweight_miss_idle_zero_packet_growth_100pct_suppressed() {
+        let tmp = unique_test_dir("xr-aiqos-idle-suppress");
+        let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = AllMissPpe::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        // Flow becomes idle after tick 1 (last_seen_ns never changes).
+        maps.classified_flows
+            .push(mk_test_flow(2, TrafficClass::DefaultMixed, 1_000_000_000));
+
+        // Run 60 ticks (> 5s, > 15s, > 45s): zero extra Genl batches after tick 1!
+        for t in 1..=60u64 {
+            let _ = ctrl
+                .tick(t * 1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+                .unwrap();
+        }
+        assert_eq!(ppe.batches, 1);
+        assert_eq!(ctrl.ppe_reweight_misses, 1);
+        assert_eq!(ctrl.ppe_reweight_suppressed, 59);
+
+        // Once a new packet arrives (last_seen_ns advances) and backoff has expired,
+        // the controller immediately resumes probing on the next tick.
+        maps.classified_flows[0].last_seen_ns = 61_000_000_000;
+        let _ = ctrl
+            .tick(61_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(ppe.batches, 2);
+        assert_eq!(ctrl.ppe_reweight_misses, 2);
+    }
+
+    #[test]
+    fn reweight_miss_policy_change_immediately_lifts_backoff() {
+        let tmp = unique_test_dir("xr-aiqos-policy-lift");
+        let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut ppe = AllMissPpe::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::new();
+
+        maps.classified_flows
+            .push(mk_test_flow(3, TrafficClass::DefaultMixed, 1_000_000_000));
+        let key = maps.classified_flows[0].key;
+
+        // Tick 1: initial miss -> streak=1, until_tick=6.
+        let _ = ctrl
+            .tick(1_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(ppe.batches, 1);
+        assert_eq!(ctrl.reweight_miss.get(&key).unwrap().until_tick, 6);
+
+        // Tick 2: same policy -> suppressed.
+        let _ = ctrl
+            .tick(2_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(ppe.batches, 1);
+
+        // Tick 3: policy transitions DefaultMixed -> BulkElephant (even while inside
+        // backoff window and with unchanged last_seen_ns) -> immediately resubmits!
+        maps.classified_flows[0].cls_id = TrafficClass::BulkElephant as u8;
+        maps.classified_flows[0].cls_dscp = TrafficClass::BulkElephant.dscp();
+        let _ = ctrl
+            .tick(3_000_000_000, &mut maps, &mut ppe, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(ppe.batches, 2);
+        let st = ctrl.reweight_miss.get(&key).unwrap();
+        assert_eq!(st.streak, 1);
+        assert_eq!(st.until_tick, 8);
+        assert_eq!(st.last_spec.0, TrafficClass::BulkElephant.qid());
+    }
+
+    #[test]
+    fn reweight_miss_bounded_capacity_evicts_oldest_above_2048() {
+        let tmp = unique_test_dir("xr-aiqos-miss-cap");
+        let _ = fs::remove_dir_all(&tmp);
+        let _guard = TmpDirGuard(tmp.clone());
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = false;
+        cfg.status_path = tmp.join("status.json");
+        cfg.flowsense_sock_path = tmp.join("flow.sock");
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        ctrl.tick_count = 100;
+
+        // Insert 2060 unexpired entries with varying until_tick.
+        for i in 0..2060u16 {
+            let f = mk_test_flow(i, TrafficClass::DefaultMixed, 1_000_000_000 + i as u64);
+            ctrl.reweight_miss.insert(
+                f.key,
+                ReweightMissState {
+                    until_tick: 105 + (i as u64 % 50),
+                    streak: 1,
+                    last_seen_ns: f.last_seen_ns,
+                    last_spec: (1, 0, 0),
+                },
+            );
+        }
+        assert_eq!(ctrl.reweight_miss.len(), 2060);
+        ctrl.prune_reweight_miss_if_oversized();
+        assert_eq!(ctrl.reweight_miss.len(), REWEIGHT_MISS_MAX_ENTRIES);
+        // Oldest entry (id=0, until_tick=105, smallest last_seen_ns) must be evicted.
+        let oldest = mk_test_flow(0, TrafficClass::DefaultMixed, 1_000_000_000).key;
+        assert!(!ctrl.reweight_miss.contains_key(&oldest));
+    }
+
+    #[test]
+    fn reweight_miss_status_json_exports_counters_preserving_legacy_order() {
+        let tmp = unique_test_dir("xr-aiqos-status-miss");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let summary = AiQosTickSummary {
+            tick: 7,
+            ppe_reweights: 12,
+            ppe_reweight_misses: 3,
+            ppe_reweight_suppressed: 19,
+            ..Default::default()
+        };
+        let isolated = BTreeMap::new();
+        let out = tmp.join("status.json");
+        write_status_json_atomic(&out, &summary, &isolated).unwrap();
+        let body = fs::read_to_string(&out).unwrap();
+        let bpf_pos = body.find("\"bpf_metrics\"").expect("bpf_metrics present");
+        let miss_pos = body
+            .find("\"ppe_reweight_misses\": 3")
+            .expect("ppe_reweight_misses present");
+        let supp_pos = body
+            .find("\"ppe_reweight_suppressed\": 19")
+            .expect("ppe_reweight_suppressed present");
+        assert!(bpf_pos < miss_pos && miss_pos < supp_pos);
     }
 }

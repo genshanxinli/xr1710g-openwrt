@@ -26,6 +26,9 @@ FINGERPRINT_FILE="${PSTORE_REPORT_FINGERPRINT:-/run/xr-boot-fingerprint.json}"
 EXPECTED_RANGE="${PSTORE_REPORT_EXPECTED_RANGE:-86ff0000-86ffffff}"
 SHA256_CMD="${PSTORE_REPORT_SHA256SUM:-sha256sum}"
 NPU_WDT_MAX_EVENTS="${PSTORE_REPORT_NPU_WDT_MAX:-16}"
+SUBHEALTH_MAX_EVENTS="${PSTORE_REPORT_SUBHEALTH_MAX:-16}"
+VULN_DIR="${PSTORE_VULN_DIR:-/sys/devices/system/cpu/vulnerabilities}"
+CPUINFO_FILE="${PSTORE_CPUINFO:-/proc/cpuinfo}"
 
 # Print the DT `reg` window (2 address cells + 2 size cells, big-endian) as
 # normalized "start-end" hex, e.g. 86ff0000-86ffffff.
@@ -246,7 +249,12 @@ write_fingerprint() {
 	local crash_sha256="$8"
 	local npu_wdt_count="${9:-0}"
 	local npu_wdt_events_json="${10:-}"
+	local subhealth_count="${11:-0}"
+	local subhealth_events_json="${12:-}"
+	local cpu_mitigations_json="${13:-}"
 	local wdt_json tmp_file
+
+	[ -n "$cpu_mitigations_json" ] || cpu_mitigations_json='{"meltdown":"unavailable","spectre_v1":"unavailable","spectre_v2":"unavailable","spec_store_bypass":"unavailable","ce_absent":"unavailable","has_crc32":"unavailable","has_asimd":"unavailable"}'
 
 	fingerprint_path_is_safe "$FINGERPRINT_FILE" || return 0
 	[ -d "$FINGERPRINT_FILE" ] && return 0
@@ -278,7 +286,10 @@ write_fingerprint() {
 		printf '  "records": [%s],\n' "$records_json"
 		printf '  "crash_sha256": "%s",\n' "$(json_escape "$crash_sha256")"
 		printf '  "npu_wdt_count": %s,\n' "$npu_wdt_count"
-		printf '  "npu_wdt_events": [%s]\n' "$npu_wdt_events_json"
+		printf '  "npu_wdt_events": [%s],\n' "$npu_wdt_events_json"
+		printf '  "subhealth_count": %s,\n' "$subhealth_count"
+		printf '  "subhealth_events": [%s],\n' "$subhealth_events_json"
+		printf '  "cpu_mitigations": %s\n' "$cpu_mitigations_json"
 		printf '}\n'
 	} > "$tmp_file" 2>/dev/null || {
 		rm -f "$tmp_file" 2>/dev/null
@@ -309,11 +320,99 @@ extract_npu_wdt_lines() {
 	' "$file" 2>/dev/null
 }
 
+# CANON-120: extract bounded ASCII-sanitized XR1710G_SUBHEALTH blackbox lines.
+extract_subhealth_lines() {
+	local file="$1"
+	local max_lines="$2"
+
+	[ "$max_lines" -gt 0 ] 2>/dev/null || return 0
+	[ -L "$file" ] && return 0
+	[ -f "$file" ] && [ -r "$file" ] || return 0
+
+	LC_ALL=C tr -cd '\011\012\040-\176' < "$file" 2>/dev/null | LC_ALL=C awk -v max="$max_lines" '
+		/XR1710G_SUBHEALTH[ \t]/ {
+			line = $0
+			gsub(/\r/, "", line)
+			if (length(line) > 1536) line = substr(line, 1, 1536)
+			print line
+			n++
+			if (n >= max) exit
+		}
+	' 2>/dev/null
+}
+
+read_vuln_entry() {
+	local path="$1"
+	local val=""
+
+	if [ ! -L "$path" ] && [ -f "$path" ] && [ -r "$path" ]; then
+		val=$(head -n 1 "$path" 2>/dev/null | LC_ALL=C tr -cd '\040-\176' | LC_ALL=C cut -c 1-160)
+	fi
+	[ -n "$val" ] || val="unavailable"
+	printf '%s' "$val"
+}
+
+json_bool_or_str() {
+	case "$1" in
+	true|false) printf '%s' "$1" ;;
+	*) printf '"%s"' "$(json_escape "$1")" ;;
+	esac
+}
+
+# CANON-120: read-only CPU_ERRATUM / vulnerability mitigation & CE-absence snapshot.
+build_cpu_mitigations_json() {
+	local v_meltdown v_sv1 v_sv2 v_ssb
+	local cpu_flags ce_absent="unavailable" has_crc32="unavailable" has_asimd="unavailable"
+
+	v_meltdown=$(read_vuln_entry "$VULN_DIR/meltdown")
+	v_sv1=$(read_vuln_entry "$VULN_DIR/spectre_v1")
+	v_sv2=$(read_vuln_entry "$VULN_DIR/spectre_v2")
+	v_ssb=$(read_vuln_entry "$VULN_DIR/spec_store_bypass")
+
+	if [ ! -L "$CPUINFO_FILE" ] && [ -f "$CPUINFO_FILE" ] && [ -r "$CPUINFO_FILE" ]; then
+		cpu_flags=$(awk '
+			/^[ \t]*[Ff]eatures[ \t]*:/ {
+				sub(/^[^:]*:/, "")
+				n = split(tolower($0), toks, /[ \t\r]+/)
+				found = 1
+				for (i = 1; i <= n; i++) {
+					t = toks[i]
+					if (t == "aes" || t == "pmull" || t == "sha1" || t == "sha2") ce = 1
+					else if (t == "crc32") crc32 = 1
+					else if (t == "asimd") asimd = 1
+				}
+				exit
+			}
+			END {
+				if (!found) print "unavailable unavailable unavailable"
+				else printf "%s %s %s\n", (ce ? "false" : "true"), (crc32 ? "true" : "false"), (asimd ? "true" : "false")
+			}
+		' "$CPUINFO_FILE" 2>/dev/null)
+		if [ -n "$cpu_flags" ]; then
+			ce_absent="${cpu_flags%% *}"
+			cpu_flags="${cpu_flags#* }"
+			has_crc32="${cpu_flags%% *}"
+			has_asimd="${cpu_flags##* }"
+		fi
+	fi
+
+	printf '{"meltdown":"%s","spectre_v1":"%s","spectre_v2":"%s","spec_store_bypass":"%s","ce_absent":%s,"has_crc32":%s,"has_asimd":%s}' \
+		"$(json_escape "$v_meltdown")" \
+		"$(json_escape "$v_sv1")" \
+		"$(json_escape "$v_sv2")" \
+		"$(json_escape "$v_ssb")" \
+		"$(json_bool_or_str "$ce_absent")" \
+		"$(json_bool_or_str "$has_crc32")" \
+		"$(json_bool_or_str "$has_asimd")"
+}
+
 boot() {
 	local ramoops_status iomem_range boundary_ok="false" pstore_mounted="false"
 	local wdt_status="" waited=0 found=0 f name size line
 	local has_sha256=0 manifest="" records_json="" crash_sha256="clean" fhash sep=""
 	local npu_wdt_count=0 npu_wdt_events_json="" npu_wdt_sep="" npu_wdt_cap npu_wdt_rem ev ev_lines
+	local subhealth_count=0 subhealth_events_json="" subhealth_sep="" subhealth_cap subhealth_rem sh_lines
+	local cpu_mitigations_json=""
 	local prev_lc_all="${LC_ALL-}" prev_lc_all_set=0
 	local probe tag status dt_range param_range auth_range=""
 
@@ -324,6 +423,16 @@ boot() {
 	esac
 	[ "${#npu_wdt_cap}" -gt 3 ] && npu_wdt_cap=64
 	[ "$npu_wdt_cap" -gt 64 ] && npu_wdt_cap=64
+
+	subhealth_cap="$SUBHEALTH_MAX_EVENTS"
+	case "$subhealth_cap" in
+	''|*[!0-9]*) subhealth_cap=16 ;;
+	0[0-9]*) subhealth_cap=16 ;;
+	esac
+	[ "${#subhealth_cap}" -gt 3 ] && subhealth_cap=64
+	[ "$subhealth_cap" -gt 64 ] && subhealth_cap=64
+
+	cpu_mitigations_json=$(build_cpu_mitigations_json)
 
 	if [ "${LC_ALL+x}" = "x" ]; then
 		prev_lc_all_set=1
@@ -385,7 +494,7 @@ boot() {
 	if [ ! -d "$PSTORE_DIR" ] || ! pstore_is_mounted; then
 		logger -t pstore "warning: $PSTORE_DIR not mounted as pstore filesystem"
 		write_fingerprint "$ramoops_status" "$iomem_range" "$boundary_ok" "false" \
-			"$wdt_status" 0 "" "clean" 0 ""
+			"$wdt_status" 0 "" "clean" 0 "" 0 "" "$cpu_mitigations_json"
 		return 0
 	fi
 	pstore_mounted="true"
@@ -457,6 +566,28 @@ EOF_NPU_WDT
 			fi
 			;;
 		esac
+
+		# CANON-120: scan uncompressed pmsg/console ramoops records for XR1710G_SUBHEALTH.
+		case "$name" in
+		pmsg-ramoops-*|console-ramoops-*)
+			subhealth_rem=$((subhealth_cap - subhealth_count))
+			if [ "$subhealth_rem" -gt 0 ]; then
+				sh_lines=$(extract_subhealth_lines "$f" "$subhealth_rem")
+				if [ -n "$sh_lines" ]; then
+					while IFS= read -r ev; do
+						[ -n "$ev" ] || continue
+						[ "$subhealth_count" -lt "$subhealth_cap" ] || break
+						logger -t pstore "subhealth_blackbox: $name: $ev"
+						subhealth_events_json="${subhealth_events_json}${subhealth_sep}{\"source\":\"$(json_escape "$name")\",\"line\":\"$(json_escape "$ev")\"}"
+						subhealth_sep=","
+						subhealth_count=$((subhealth_count + 1))
+					done <<EOF_SUBHEALTH
+$sh_lines
+EOF_SUBHEALTH
+				fi
+			fi
+			;;
+		esac
 	done
 
 	if [ "$found" -eq 0 ]; then
@@ -474,7 +605,8 @@ EOF_NPU_WDT
 
 	write_fingerprint "$ramoops_status" "$iomem_range" "$boundary_ok" "$pstore_mounted" \
 		"$wdt_status" "$found" "$records_json" "$crash_sha256" \
-		"$npu_wdt_count" "$npu_wdt_events_json"
+		"$npu_wdt_count" "$npu_wdt_events_json" \
+		"$subhealth_count" "$subhealth_events_json" "$cpu_mitigations_json"
 
 	if [ "$prev_lc_all_set" -eq 1 ]; then
 		LC_ALL="$prev_lc_all"

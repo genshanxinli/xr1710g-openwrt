@@ -1,0 +1,354 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: program QDMA overhead, PSE estimate gate, RX L4 csum fix, and TX ctrl NO_DROP
+Origin: local, xr1710g wave-3 w3-t09 (CANON-059/060/061)
+
+Harden EN7581 QDMA QoS accounting, RX hardware checksum validation, and
+control-plane TX survivability with zero ABI churn to airoha_eth.h and
+zero hot-path overhead on 10G bulk flows:
+
+- CANON-059 (W3-15): Add read-only module parameter qdma_hw_fwd_overhead
+  (uint, default 24 = Ethernet Preamble+SFD 8B + FCS 4B + IFG 12B, clamped
+  to 0..64 with dev_warn_once, 0 = legacy rollback) and program
+  HW_FWD_PKTSIZE_OVERHEAD_MASK in REG_LMGR_INIT_CFG alongside
+  LMGR_INIT_START in airoha_qdma_init_hfwd_queues().
+- CANON-060 (W3-16): Preserve undocumented silicon non-zero bits [29:0] in
+  REG_TXQ_CNGST_CFG (0x10a0, 0x200700FA) via existing airoha_qdma_set(),
+  and add read-only opt-in module parameter qdma_pse_buf_estimate_en
+  (bool, default false) gating PSE_BUF_ESTIMATE_EN_MASK in
+  REG_PSE_BUF_USAGE_CFG (0x1028).
+- CANON-061 (W3-17): Fix unconditional CHECKSUM_UNNECESSARY across all 3
+  non-SOE RX paths (XSK XDP_PASS, paged RX, rx_coherent) by checking
+  QDMA_ETH_RXMSG_IP4F_MASK / QDMA_ETH_RXMSG_L4F_MASK /
+  QDMA_ETH_RXMSG_L4_VALID_MASK via airoha_qdma_rx_ip_summed() (gated by
+  qdma_rx_l4_csum_fix=true, leaving SOE CHECKSUM_NONE untouched). Protect
+  small (<=512B, non-GSO) control-plane TX frames (ARP/PPPoE-DISC/802.1X/
+  LLDP, IPv4 ICMP/DNS/DHCP/NTP, IPv6 ICMPv6/DNS/DHCPv6/NTP) with
+  QDMA_ETH_TXMSG_NO_DROP and QDMA_DESC_NO_DROP_MASK (gated by
+  qdma_tx_ctrl_nodrop_en=true, zero allocations, strict skb_headlen bounds).
+- Append a backward-compatible 10th read-only snapshot line
+  (qdma_cngst_ctrl) to fe_backbone_audit exposing QDMA0/1 LMGR, overhead,
+  CNGST + reserved bits, PSE estimate, Ingress TRTCM, and atomic64 counters
+  with zero MMIO writes.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -102,6 +102,155 @@
+ MODULE_PARM_DESC(fe_ssh_vip_en,
+ 		 "Enable FE VIP rule for SSH TCP/22 (forces CPU path, bypasses PPE bulk SCP/SFTP; default: false)");
+ 
++#define AIROHA_QDMA_HW_FWD_OVERHEAD_DEFAULT	24U
++#define AIROHA_QDMA_HW_FWD_OVERHEAD_MAX		64U
++#define AIROHA_TX_CTRL_NODROP_MAX_LEN		512U
++
++static unsigned int qdma_hw_fwd_overhead = AIROHA_QDMA_HW_FWD_OVERHEAD_DEFAULT;
++module_param(qdma_hw_fwd_overhead, uint, 0444);
++MODULE_PARM_DESC(qdma_hw_fwd_overhead,
++		 "QDMA HW forwarding per-packet framing overhead bytes for LMGR/QoS accounting "
++		 "(default: 24 = Ethernet Preamble+SFD+FCS+IFG, 36 = +PPPoE+VLAN, 0 = legacy, range: 0..64)");
++
++static bool qdma_pse_buf_estimate_en;
++module_param(qdma_pse_buf_estimate_en, bool, 0444);
++MODULE_PARM_DESC(qdma_pse_buf_estimate_en,
++		 "Enable QDMA PSE_BUF_ESTIMATE_EN (REG_PSE_BUF_USAGE_CFG bit29; default: false)");
++
++static bool qdma_rx_l4_csum_fix = true;
++module_param(qdma_rx_l4_csum_fix, bool, 0444);
++MODULE_PARM_DESC(qdma_rx_l4_csum_fix,
++		 "Honor QDMA RXMSG L4_VALID/L4F/IP4F checksum flags instead of unconditional CHECKSUM_UNNECESSARY (default: true)");
++
++static bool qdma_tx_ctrl_nodrop_en = true;
++module_param(qdma_tx_ctrl_nodrop_en, bool, 0444);
++MODULE_PARM_DESC(qdma_tx_ctrl_nodrop_en,
++		 "Set QDMA TXMSG_NO_DROP and DESC_NO_DROP on small (<=512B) control-plane frames (default: true)");
++
++static atomic64_t qdma_rx_csum_faults = ATOMIC64_INIT(0);
++static atomic64_t qdma_tx_ctrl_nodrop_pkts = ATOMIC64_INIT(0);
++
++static inline u8 airoha_qdma_rx_ip_summed(u32 msg1)
++{
++	if (unlikely(!qdma_rx_l4_csum_fix))
++		return CHECKSUM_UNNECESSARY;
++
++	if (unlikely(msg1 & (QDMA_ETH_RXMSG_IP4F_MASK |
++			     QDMA_ETH_RXMSG_L4F_MASK))) {
++		atomic64_inc(&qdma_rx_csum_faults);
++		return CHECKSUM_NONE;
++	}
++
++	if (likely(msg1 & QDMA_ETH_RXMSG_L4_VALID_MASK))
++		return CHECKSUM_UNNECESSARY;
++
++	return CHECKSUM_NONE;
++}
++
++static inline bool airoha_ctrl_udp_port_v4(__be16 port)
++{
++	u16 p = ntohs(port);
++
++	return p == 53 || p == 67 || p == 68 || p == 123;
++}
++
++static inline bool airoha_ctrl_udp_port_v6(__be16 port)
++{
++	u16 p = ntohs(port);
++
++	return p == 53 || p == 123 || p == 546 || p == 547;
++}
++
++static inline bool airoha_skb_is_ctrl_nodrop(const struct sk_buff *skb)
++{
++	unsigned int headlen, nh_off, l4_off;
++	__be16 proto;
++
++	if (likely(skb->len > AIROHA_TX_CTRL_NODROP_MAX_LEN ||
++		   skb_is_gso(skb)))
++		return false;
++
++	headlen = skb_headlen(skb);
++	proto = skb->protocol;
++
++	if (unlikely(eth_type_vlan(proto))) {
++		unsigned int off = ETH_HLEN;
++		int depth;
++
++		for (depth = 0; depth < 2 && eth_type_vlan(proto); depth++) {
++			const struct vlan_hdr *vhdr;
++
++			if (headlen < off + sizeof(*vhdr))
++				return false;
++			vhdr = (const struct vlan_hdr *)(skb->data + off);
++			proto = vhdr->h_vlan_encapsulated_proto;
++			off += sizeof(*vhdr);
++		}
++		nh_off = off;
++	} else {
++		int raw_nh = skb_network_offset(skb);
++
++		if (raw_nh < 0)
++			return false;
++		nh_off = (unsigned int)raw_nh;
++	}
++
++	switch (proto) {
++	case htons(ETH_P_ARP):
++	case htons(ETH_P_PPP_DISC):
++	case htons(ETH_P_PAE):
++	case htons(ETH_P_LLDP):
++		return true;
++	case htons(ETH_P_IP): {
++		const struct iphdr *iph;
++		const struct udphdr *uh;
++		unsigned int ihl;
++
++		if (nh_off > headlen || headlen - nh_off < sizeof(*iph))
++			return false;
++		iph = (const struct iphdr *)(skb->data + nh_off);
++		if (iph->version != 4 || iph->ihl < 5)
++			return false;
++		if (iph->frag_off & htons(IP_OFFSET))
++			return false;
++		if (iph->protocol == IPPROTO_ICMP)
++			return true;
++		if (iph->protocol != IPPROTO_UDP)
++			return false;
++		ihl = (unsigned int)iph->ihl * 4U;
++		l4_off = nh_off + ihl;
++		if (l4_off < nh_off || l4_off > headlen ||
++		    headlen - l4_off < sizeof(*uh))
++			return false;
++		uh = (const struct udphdr *)(skb->data + l4_off);
++		return airoha_ctrl_udp_port_v4(uh->dest) ||
++		       airoha_ctrl_udp_port_v4(uh->source);
++	}
++	case htons(ETH_P_IPV6): {
++		const struct ipv6hdr *ip6h;
++		const struct udphdr *uh;
++
++		if (nh_off > headlen || headlen - nh_off < sizeof(*ip6h))
++			return false;
++		ip6h = (const struct ipv6hdr *)(skb->data + nh_off);
++		if (ip6h->version != 6)
++			return false;
++		if (ip6h->nexthdr == NEXTHDR_ICMP)
++			return true;
++		if (ip6h->nexthdr != IPPROTO_UDP)
++			return false;
++		l4_off = nh_off + sizeof(*ip6h);
++		if (l4_off > headlen || headlen - l4_off < sizeof(*uh))
++			return false;
++		uh = (const struct udphdr *)(skb->data + l4_off);
++		return airoha_ctrl_udp_port_v6(uh->dest) ||
++		       airoha_ctrl_udp_port_v6(uh->source);
++	}
++	default:
++		return false;
++	}
++}
++
+ static inline int airoha_qdma_tx_irq_bank_idx(void)
+ {
+ 	return qdma_tx_irq_bank1 ? 1 : 0;
+@@ -2116,7 +2265,7 @@
+ 					skb_metadata_set(skb, metalen);
+ 				}
+ 				skb->dev = netdev;
+-				skb->ip_summed = CHECKSUM_UNNECESSARY;
++				skb->ip_summed = airoha_qdma_rx_ip_summed(msg1);
+ 				skb_record_rx_queue(skb, qid);
+ 				skb->protocol = eth_type_trans(skb, netdev);
+ 
+@@ -2403,7 +2552,7 @@
+ 					skb_metadata_set(q->skb, metalen);
+ 				skb_mark_for_recycle(q->skb);
+ 				q->skb->dev = netdev;
+-				q->skb->ip_summed = CHECKSUM_UNNECESSARY;
++				q->skb->ip_summed = airoha_qdma_rx_ip_summed(msg1);
+ 				skb_record_rx_queue(q->skb, qid);
+ 
+ 				if (airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
+@@ -2429,7 +2578,7 @@
+ 			} else {
+ 				if (q->rx_coherent) {
+ 					q->skb->dev = netdev;
+-					q->skb->ip_summed = CHECKSUM_UNNECESSARY;
++					q->skb->ip_summed = airoha_qdma_rx_ip_summed(msg1);
+ 					skb_record_rx_queue(q->skb, qid);
+ 					q->skb->protocol = eth_type_trans(q->skb, netdev);
+ 				}
+@@ -3580,11 +3729,26 @@
+ 			FIELD_PREP(HW_FWD_DSCP_PAYLOAD_SIZE_MASK, !!id));
+ 	airoha_qdma_rmw(qdma, REG_FWD_DSCP_LOW_THR, FWD_DSCP_LOW_THR_MASK,
+ 			FIELD_PREP(FWD_DSCP_LOW_THR_MASK, 128));
+-	airoha_qdma_rmw(qdma, REG_LMGR_INIT_CFG,
+-			LMGR_INIT_START | LMGR_SRAM_MODE_MASK |
+-			HW_FWD_DESC_NUM_MASK,
+-			FIELD_PREP(HW_FWD_DESC_NUM_MASK, num_desc) |
+-			LMGR_INIT_START | LMGR_SRAM_MODE_MASK);
++	{
++		u32 overhead = qdma_hw_fwd_overhead;
++
++		BUILD_BUG_ON(AIROHA_QDMA_HW_FWD_OVERHEAD_MAX >
++			     FIELD_MAX(HW_FWD_PKTSIZE_OVERHEAD_MASK));
++		if (overhead > AIROHA_QDMA_HW_FWD_OVERHEAD_MAX) {
++			dev_warn_once(eth->dev,
++				      "qdma_hw_fwd_overhead=%u exceeds max %u, clamping to %u\n",
++				      overhead, AIROHA_QDMA_HW_FWD_OVERHEAD_MAX,
++				      AIROHA_QDMA_HW_FWD_OVERHEAD_MAX);
++			overhead = AIROHA_QDMA_HW_FWD_OVERHEAD_MAX;
++		}
++		airoha_qdma_rmw(qdma, REG_LMGR_INIT_CFG,
++				LMGR_INIT_START | LMGR_SRAM_MODE_MASK |
++				HW_FWD_PKTSIZE_OVERHEAD_MASK |
++				HW_FWD_DESC_NUM_MASK,
++				FIELD_PREP(HW_FWD_PKTSIZE_OVERHEAD_MASK, overhead) |
++				FIELD_PREP(HW_FWD_DESC_NUM_MASK, num_desc) |
++				LMGR_INIT_START | LMGR_SRAM_MODE_MASK);
++	}
+ 
+ 	return read_poll_timeout(airoha_qdma_rr, status,
+ 				 !(status & LMGR_INIT_START), USEC_PER_MSEC,
+@@ -3597,8 +3760,12 @@
+ 	airoha_qdma_clear(qdma, REG_TXWRR_MODE_CFG, TWRR_WEIGHT_SCALE_MASK);
+ 	airoha_qdma_set(qdma, REG_TXWRR_MODE_CFG, TWRR_WEIGHT_BASE_MASK);
+ 
+-	airoha_qdma_clear(qdma, REG_PSE_BUF_USAGE_CFG,
+-			  PSE_BUF_ESTIMATE_EN_MASK);
++	if (qdma_pse_buf_estimate_en)
++		airoha_qdma_set(qdma, REG_PSE_BUF_USAGE_CFG,
++				PSE_BUF_ESTIMATE_EN_MASK);
++	else
++		airoha_qdma_clear(qdma, REG_PSE_BUF_USAGE_CFG,
++				  PSE_BUF_ESTIMATE_EN_MASK);
+ 
+ 	airoha_qdma_set(qdma, REG_EGRESS_RATE_METER_CFG,
+ 			EGRESS_RATE_METER_EN_MASK |
+@@ -5083,6 +5250,7 @@
+ 	dma_addr_t addr;
+ 	int i = 0, qid;
+ 	u16 raw_qid, index, htb_major;
++	bool ctrl_nodrop = false;
+ 	u8 fport, chan, queue;
+ 
+ 	rcu_read_lock();
+@@ -5139,6 +5307,10 @@
+ 	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
++	if (unlikely(qdma_tx_ctrl_nodrop_en && airoha_skb_is_ctrl_nodrop(skb))) {
++		ctrl_nodrop = true;
++		msg1 |= QDMA_ETH_TXMSG_NO_DROP;
++	}
+ 
+ 	q = &qdma->q_tx[qid];
+ 	if (WARN_ON_ONCE(!q->ndesc))
+@@ -5191,6 +5363,8 @@
+ 		val = FIELD_PREP(QDMA_DESC_LEN_MASK, len);
+ 		if (i < nr_frags - 1)
+ 			val |= FIELD_PREP(QDMA_DESC_MORE_MASK, 1);
++		if (unlikely(ctrl_nodrop))
++			val |= QDMA_DESC_NO_DROP_MASK;
+ 		WRITE_ONCE(desc->ctrl, cpu_to_le32(val));
+ 		WRITE_ONCE(desc->addr, cpu_to_le32(addr));
+ 		val = FIELD_PREP(QDMA_DESC_NEXT_ID_MASK, index);
+@@ -5236,6 +5410,8 @@
+ 	}
+ 
+ 	spin_unlock_bh(&q->lock);
++	if (unlikely(ctrl_nodrop))
++		atomic64_inc(&qdma_tx_ctrl_nodrop_pkts);
+ 	rcu_read_unlock();
+ 
+ 	return NETDEV_TX_OK;
+@@ -8232,6 +8408,50 @@
+ 			   share_lthd, bp_state);
+ 	}
+ 
++	{
++		u32 lmgr[2] = { 0, 0 };
++		u32 overhead[2] = { 0, 0 };
++		u32 cngst[2] = { 0, 0 };
++		u32 cngst_rsv[2] = { 0, 0 };
++		u32 pse_est[2] = { 0, 0 };
++		u32 ing_trtcm[2] = { 0, 0 };
++		unsigned int q;
++
++		BUILD_BUG_ON(ARRAY_SIZE(eth->qdma) < 2);
++		for (q = 0; q < 2; q++) {
++			struct airoha_qdma *qdma = &eth->qdma[q];
++
++			if (!qdma->regs)
++				continue;
++
++			lmgr[q] = airoha_qdma_rr(qdma, REG_LMGR_INIT_CFG);
++			overhead[q] = FIELD_GET(HW_FWD_PKTSIZE_OVERHEAD_MASK,
++						lmgr[q]);
++			cngst[q] = airoha_qdma_rr(qdma, REG_TXQ_CNGST_CFG);
++			cngst_rsv[q] = cngst[q] &
++				       ~(TXQ_CNGST_DROP_EN |
++					 TXQ_CNGST_DEI_DROP_EN);
++			pse_est[q] = !!(airoha_qdma_rr(qdma,
++						       REG_PSE_BUF_USAGE_CFG) &
++					PSE_BUF_ESTIMATE_EN_MASK);
++			ing_trtcm[q] = airoha_qdma_rr(qdma,
++						      REG_INGRESS_TRTCM_CFG);
++		}
++
++		seq_printf(s,
++			   "qdma_cngst_ctrl qdma0_lmgr=0x%08x qdma0_overhead=%u qdma0_cngst=0x%08x qdma0_cngst_rsv=0x%08x qdma0_pse_est=%u qdma0_ing_trtcm=0x%08x qdma1_lmgr=0x%08x qdma1_overhead=%u qdma1_cngst=0x%08x qdma1_cngst_rsv=0x%08x qdma1_pse_est=%u qdma1_ing_trtcm=0x%08x param_overhead=%u param_pse_est=%u rx_l4_csum_fix=%u rx_csum_faults=%lld tx_ctrl_nodrop=%u tx_ctrl_nodrop_pkts=%lld\n",
++			   lmgr[0], overhead[0], cngst[0], cngst_rsv[0],
++			   pse_est[0], ing_trtcm[0],
++			   lmgr[1], overhead[1], cngst[1], cngst_rsv[1],
++			   pse_est[1], ing_trtcm[1],
++			   qdma_hw_fwd_overhead,
++			   qdma_pse_buf_estimate_en ? 1U : 0U,
++			   qdma_rx_l4_csum_fix ? 1U : 0U,
++			   (long long)atomic64_read(&qdma_rx_csum_faults),
++			   qdma_tx_ctrl_nodrop_en ? 1U : 0U,
++			   (long long)atomic64_read(&qdma_tx_ctrl_nodrop_pkts));
++	}
++
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_fe_backbone_audit);

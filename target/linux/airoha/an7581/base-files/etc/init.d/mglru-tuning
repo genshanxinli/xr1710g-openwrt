@@ -1,14 +1,20 @@
 #!/bin/sh /etc/rc.common
 # shellcheck disable=SC2034
-# Enable full Multi-Gen LRU capabilities (0x0007) on Gemtek XR1710G.
+# Enable full Multi-Gen LRU capabilities (0x0007) and hot-page min_ttl_ms guard on Gemtek XR1710G.
 
 START=12
 
-EXTRA_COMMANDS="status selfcheck"
+EXTRA_COMMANDS="status selfcheck stats"
 EXTRA_HELP="        status       Show read-only MGLRU enabled mask and guard bits
-        selfcheck    Verify MGLRU core bit0 is active and full mask equals 0x0007"
+        selfcheck    Verify MGLRU core bit0 is active and full mask equals 0x0007
+        stats        Show bounded read-only MGLRU, min_ttl_ms, vmstat and page_pool summary"
 
 MGLRU_ENABLED="${XR1710G_MGLRU_ENABLED:-/sys/kernel/mm/lru_gen/enabled}"
+MGLRU_MIN_TTL="${XR1710G_MGLRU_MIN_TTL:-/sys/kernel/mm/lru_gen/min_ttl_ms}"
+MGLRU_MIN_TTL_MS="${XR1710G_MGLRU_MIN_TTL_MS:-1000}"
+MGLRU_DEBUGFS="${XR1710G_MGLRU_DEBUGFS:-/sys/kernel/debug/lru_gen}"
+PROC_VMSTAT="${XR1710G_PROC_VMSTAT:-/proc/vmstat}"
+PAGE_POOL_STATS="${XR1710G_PAGE_POOL_STATS:-}"
 
 _mglru_board_name() {
 	if [ -n "${XR1710G_BOARD_NAME:-}" ]; then
@@ -44,15 +50,42 @@ _mglru_parse_uint() {
 	esac
 }
 
+_mglru_sanitize_ttl_ms() {
+	local raw="$1"
+	case "$raw" in
+	""|*[!0-9]*)
+		printf '1000\n'
+		return 0
+		;;
+	esac
+	while [ "${#raw}" -gt 1 ] && [ "${raw#0}" != "$raw" ]; do
+		raw="${raw#0}"
+	done
+	if [ "${#raw}" -gt 5 ] || [ "$raw" -gt 60000 ]; then
+		printf '1000\n'
+		return 0
+	fi
+	printf '%s\n' "$raw"
+	return 0
+}
+
 start() {
+	local ttl_ms
 	case "$(_mglru_board_name)" in
 	gemtek,xr1710g*) ;;
 	*) return 0 ;;
 	esac
 
 	[ -L "$MGLRU_ENABLED" ] && return 0
-	[ -w "$MGLRU_ENABLED" ] || return 0
-	printf '0x0007\n' > "$MGLRU_ENABLED" 2>/dev/null || true
+	if [ -w "$MGLRU_ENABLED" ]; then
+		printf '0x0007\n' > "$MGLRU_ENABLED" 2>/dev/null || true
+	fi
+
+	if [ ! -L "$MGLRU_MIN_TTL" ] && [ -w "$MGLRU_MIN_TTL" ]; then
+		ttl_ms="$(_mglru_sanitize_ttl_ms "$MGLRU_MIN_TTL_MS")"
+		printf '%s\n' "$ttl_ms" > "$MGLRU_MIN_TTL" 2>/dev/null || true
+	fi
+	return 0
 }
 
 status() {
@@ -99,4 +132,74 @@ selfcheck() {
 	fi
 	echo "FAIL: mglru_enabled=$raw (expected 0x0007, core_bit_ok=$core_ok full_mask_ok=$full_ok)" >&2
 	return 1
+}
+
+stats() {
+	local p enabled_val="unavailable" ttl_val="unavailable"
+	local debugfs_state="unavailable" debugfs_nodes=0 debugfs_preview=""
+	local vmstat_summary="pgscan_total=unavailable pgsteal_total=unavailable"
+	local pp_state="kernel_kconfig_enabled" pp_lines=0
+
+	for p in "$MGLRU_ENABLED" "$MGLRU_MIN_TTL" "$MGLRU_DEBUGFS" "$PROC_VMSTAT" "$PAGE_POOL_STATS"; do
+		if [ -n "$p" ] && [ -L "$p" ]; then
+			printf 'mglru_stats=symlink_refused path=%s\n' "$p" >&2
+			return 2
+		fi
+	done
+
+	if [ -f "$MGLRU_ENABLED" ] && [ -r "$MGLRU_ENABLED" ]; then
+		enabled_val="$(tr -d ' \t\r\n' < "$MGLRU_ENABLED" 2>/dev/null || true)"
+		[ -n "$enabled_val" ] || enabled_val="empty"
+	fi
+
+	if [ -f "$MGLRU_MIN_TTL" ] && [ -r "$MGLRU_MIN_TTL" ]; then
+		ttl_val="$(tr -d ' \t\r\n' < "$MGLRU_MIN_TTL" 2>/dev/null || true)"
+		[ -n "$ttl_val" ] || ttl_val="empty"
+	fi
+
+	if [ -f "$MGLRU_DEBUGFS" ] && [ -r "$MGLRU_DEBUGFS" ]; then
+		debugfs_state="available"
+		debugfs_preview="$(awk '
+			NR > 1024 { exit }
+			/^[ \t]*node[ \t]+[0-9]+/ { n++ }
+			NR <= 16 { lines[++c] = "lru_gen_preview: " $0 }
+			END {
+				print n + 0
+				for (i = 1; i <= c; i++) print lines[i]
+			}
+		' "$MGLRU_DEBUGFS" 2>/dev/null || printf '0\n')"
+		debugfs_nodes="$(printf '%s\n' "$debugfs_preview" | sed -n '1p')"
+		debugfs_preview="$(printf '%s\n' "$debugfs_preview" | sed '1d')"
+	fi
+
+	if [ -f "$PROC_VMSTAT" ] && [ -r "$PROC_VMSTAT" ]; then
+		vmstat_summary="$(awk '
+			/^pgscan_/ { pgscan += $2 }
+			/^pgsteal_/ { pgsteal += $2 }
+			/^pgscan_kswapd / { pgscan_kswapd = $2 }
+			/^pgscan_direct / { pgscan_direct = $2 }
+			/^pgsteal_kswapd / { pgsteal_kswapd = $2 }
+			/^pgsteal_direct / { pgsteal_direct = $2 }
+			END {
+				printf "pgscan_total=%.0f pgsteal_total=%.0f pgscan_kswapd=%.0f pgscan_direct=%.0f pgsteal_kswapd=%.0f pgsteal_direct=%.0f",
+					pgscan + 0, pgsteal + 0, pgscan_kswapd + 0, pgscan_direct + 0, pgsteal_kswapd + 0, pgsteal_direct + 0
+			}
+		' "$PROC_VMSTAT" 2>/dev/null || printf 'pgscan_total=unavailable pgsteal_total=unavailable')"
+	fi
+
+	if [ -n "$PAGE_POOL_STATS" ]; then
+		if [ -f "$PAGE_POOL_STATS" ] && [ -r "$PAGE_POOL_STATS" ]; then
+			pp_lines="$(awk 'NR <= 64 { n++ } END { print n + 0 }' "$PAGE_POOL_STATS" 2>/dev/null || printf '0')"
+			pp_state="available(lines=${pp_lines})"
+		else
+			pp_state="unavailable"
+		fi
+	fi
+
+	printf 'mglru_enabled=%s min_ttl_ms=%s lru_gen_stats=%s lru_gen_nodes=%s %s page_pool_stats=%s\n' \
+		"$enabled_val" "$ttl_val" "$debugfs_state" "$debugfs_nodes" "$vmstat_summary" "$pp_state"
+	if [ -n "$debugfs_preview" ]; then
+		printf '%s\n' "$debugfs_preview"
+	fi
+	return 0
 }

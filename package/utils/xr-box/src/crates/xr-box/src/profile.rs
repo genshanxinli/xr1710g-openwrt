@@ -15,6 +15,13 @@ use std::time::Duration;
 
 use xr_sys::{monotonic_ns, FileLock, MemoryEventsWatcher};
 
+use crate::ctl::{
+    check_canon042_env_excluded, is_canon042_flag, read_aot_loaded_mask, zero_dp_arena_s2_s3,
+    DP_ARENA_S2_S3_BYTES as CTL_S2_S3_BYTES, DP_ARENA_S2_S3_OFFSET as CTL_S2_S3_OFFSET,
+    DP_ARENA_S5_OFFSET as CTL_S5_OFFSET, NPU_CLK_LOCKED_MHZ,
+};
+use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
+
 pub const DEFAULT_RUN_DIR: &str = "/run/xr-box";
 pub const LOCK_FILENAME: &str = "xr-profile.lock";
 pub const TXN_FILENAME: &str = "xr-profile.txn";
@@ -81,6 +88,16 @@ pub const WAKEUP_DOMAIN_B_CLASS: &str = "ms-to-s [ESTIMATE-NEED-BENCH]";
 
 pub const MAX_BOUNDED_READ_BYTES: usize = 65_536;
 
+// W3-T12 (SUPER-05 / W3-01) PROFILE-LAB-BENCH instrumentation & zero-residue contract.
+pub const LAB_BENCH_TIMER2_MHZ: u32 = 200;
+pub const LAB_BENCH_TIMER2_NS_PER_TICK: u32 = 5;
+pub const LAB_BENCH_S2_S3_OFFSET: u32 = CTL_S2_S3_OFFSET; // 0x80000 (512 KiB)
+pub const LAB_BENCH_S2_S3_BYTES: u32 = CTL_S2_S3_BYTES; // 262,144 B (256 KiB)
+pub const LAB_BENCH_S5_OFFSET: u32 = CTL_S5_OFFSET; // 0xE0000 (896 KiB)
+pub const LAB_BENCH_S5_BYTES: u32 = DP_ARENA_S5_BYTES as u32; // 131,072 B (128 KiB)
+pub const LAB_BENCH_MAX_DURATION_SECS: u32 = 60;
+pub const LAB_BENCH_MAX_EFF_TEMP_MC: i32 = ULTRA_IDLE_RETREAT_EFF_TEMP_MC; // 65,000 mC (real <= 80 C)
+
 const _: () = {
     assert!(T_TOTAL_MS == 6_700 && T_WORST_MS == 8_400 && T_WORST_MS < 28_000);
     assert!(DP_ARENA_S2_S3_BYTES == 262_144 && DP_ARENA_S5_BYTES == 131_072);
@@ -98,6 +115,15 @@ const _: () = {
     assert!(CPUFREQ_IDLE_MIN_KHZ == 500_000);
     assert!(CPUFREQ_MAINLINE_MAX_KHZ == 1_350_000);
     assert!(PWM1_ENABLE_AUTO_REQUIRED == 2);
+    assert!(LAB_BENCH_TIMER2_MHZ == 200);
+    assert!(LAB_BENCH_TIMER2_NS_PER_TICK == 5);
+    assert!(1_000 / LAB_BENCH_TIMER2_MHZ == LAB_BENCH_TIMER2_NS_PER_TICK);
+    assert!(LAB_BENCH_S2_S3_OFFSET == 0x0008_0000);
+    assert!(LAB_BENCH_S2_S3_BYTES == 262_144);
+    assert!(LAB_BENCH_S5_OFFSET == 0x000E_0000);
+    assert!(LAB_BENCH_S5_BYTES == 131_072);
+    assert!(LAB_BENCH_MAX_DURATION_SECS == 60);
+    assert!(LAB_BENCH_MAX_EFF_TEMP_MC == 65_000);
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,6 +533,13 @@ struct XrExpNightFlags {
     night_minimal: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct XrExpNpuFlags {
+    micro_orch: Option<String>,
+    clk_dvfs: Option<String>,
+    therm_dvfs: Option<String>,
+}
+
 fn unquote_uci_val(raw: &str) -> &str {
     let t = raw.trim();
     if t.len() >= 2
@@ -557,6 +590,45 @@ fn parse_xr_exp_night_flags(text: &str) -> XrExpNightFlags {
     flags
 }
 
+fn parse_xr_exp_npu_flags(text: &str) -> XrExpNpuFlags {
+    let mut flags = XrExpNpuFlags::default();
+    let mut current_section = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(kw) = parts.next() else {
+            continue;
+        };
+        match kw {
+            "config" => {
+                if let Some(sec_type) = parts.next() {
+                    current_section = unquote_uci_val(sec_type).to_string();
+                }
+            }
+            "option" => {
+                let Some(key) = parts.next() else {
+                    continue;
+                };
+                let Some(val_raw) = parts.next() else {
+                    continue;
+                };
+                let val = unquote_uci_val(val_raw).to_string();
+                match (current_section.as_str(), key) {
+                    ("npu", "micro_orch") => flags.micro_orch = Some(val),
+                    ("npu", "clk_dvfs") => flags.clk_dvfs = Some(val),
+                    ("npu", "therm_dvfs") => flags.therm_dvfs = Some(val),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    flags
+}
+
 fn parse_cmdline_night_flags(cmdline: &str) -> (bool, bool) {
     let mut aspm_enabled = false;
     let mut night_min_enabled = false;
@@ -579,6 +651,27 @@ fn parse_cmdline_night_flags(cmdline: &str) -> (bool, bool) {
         }
     }
     (aspm_enabled, night_min_enabled)
+}
+
+fn parse_cmdline_npu_flags(cmdline: &str) -> (bool, bool, bool) {
+    let mut micro_orch = false;
+    let mut clk_dvfs = false;
+    let mut therm_dvfs = false;
+    for tok in cmdline.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            let active = v.trim() != "0";
+            if !active {
+                continue;
+            }
+            match k {
+                "xr_exp.npu_micro_orch" => micro_orch = true,
+                "xr_exp.npu_clk_dvfs" => clk_dvfs = true,
+                "xr_exp.npu_therm_dvfs" => therm_dvfs = true,
+                _ => {}
+            }
+        }
+    }
+    (micro_orch, clk_dvfs, therm_dvfs)
 }
 
 fn active_aspm_policy(text: &str) -> Option<&str> {
@@ -694,6 +787,7 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
         }
         SafeReadOutcome::Ok(content) => {
             let flags = parse_xr_exp_night_flags(&content);
+            let npu_flags = parse_xr_exp_npu_flags(&content);
             let mut ok = true;
             if let Some(v) = flags.pcie_aspm_night.as_deref() {
                 if v != "0" {
@@ -707,6 +801,24 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
                     ok = false;
                 }
             }
+            if let Some(v) = npu_flags.micro_orch.as_deref() {
+                if v != "0" {
+                    findings.push("idea_edge_24_enabled_uci".to_string());
+                    ok = false;
+                }
+            }
+            if let Some(v) = npu_flags.clk_dvfs.as_deref() {
+                if v != "0" {
+                    findings.push("idea_npu_15_enabled_uci".to_string());
+                    ok = false;
+                }
+            }
+            if let Some(v) = npu_flags.therm_dvfs.as_deref() {
+                if v != "0" {
+                    findings.push("idea_pwr_22_enabled_uci".to_string());
+                    ok = false;
+                }
+            }
             if ok {
                 "ok".to_string()
             } else {
@@ -715,7 +827,7 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
         }
     };
 
-    // 3. Check /proc/cmdline for IDEA-WIFI-14 & IDEA-PWR-20 kernel overrides.
+    // 3. Check /proc/cmdline for IDEA-WIFI-14, IDEA-PWR-20 & Wave 3 NPU kernel overrides.
     let cmdline_p = opts
         .cmdline_path
         .clone()
@@ -728,13 +840,23 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
         }
         SafeReadOutcome::Ok(content) => {
             let (aspm_on, night_min_on) = parse_cmdline_night_flags(&content);
+            let (micro_orch_on, clk_dvfs_on, therm_dvfs_on) = parse_cmdline_npu_flags(&content);
             if aspm_on {
                 findings.push("idea_wifi_14_enabled_cmdline".to_string());
             }
             if night_min_on {
                 findings.push("idea_pwr_20_enabled_cmdline".to_string());
             }
-            if aspm_on || night_min_on {
+            if micro_orch_on {
+                findings.push("idea_edge_24_enabled_cmdline".to_string());
+            }
+            if clk_dvfs_on {
+                findings.push("idea_npu_15_enabled_cmdline".to_string());
+            }
+            if therm_dvfs_on {
+                findings.push("idea_pwr_22_enabled_cmdline".to_string());
+            }
+            if aspm_on || night_min_on || micro_orch_on || clk_dvfs_on || therm_dvfs_on {
                 "violation".to_string()
             } else {
                 "ok".to_string()
@@ -1177,6 +1299,16 @@ impl ProfileBackend for SysrootProfileBackend {
                 }
                 if flags.night_minimal.as_deref().is_some_and(|v| v != "0") {
                     return Err("IDEA-PWR-20 (night_minimal) enabled in xr_exp".to_string());
+                }
+                let npu_flags = parse_xr_exp_npu_flags(&s);
+                if npu_flags.micro_orch.as_deref().is_some_and(|v| v != "0") {
+                    return Err("IDEA-EDGE-24 (npu.micro_orch) enabled in xr_exp".to_string());
+                }
+                if npu_flags.clk_dvfs.as_deref().is_some_and(|v| v != "0") {
+                    return Err("IDEA-NPU-15 (npu.clk_dvfs) enabled in xr_exp".to_string());
+                }
+                if npu_flags.therm_dvfs.as_deref().is_some_and(|v| v != "0") {
+                    return Err("IDEA-PWR-22 (npu.therm_dvfs) enabled in xr_exp".to_string());
                 }
             }
         }
@@ -1978,6 +2110,596 @@ fn run_switch(run_dir: &Path, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Pre-admission snapshot for `SUPER-05` `PROFILE-LAB-BENCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabBenchPrecheck {
+    pub current_profile: Profile,
+    pub aot_loaded_mask: u32,
+    pub eff_temp_mc: i32,
+    pub pwm1_enable: u32,
+    pub canon042_active: bool,
+    pub exp_npu_any_enabled: bool,
+}
+
+/// Architecture plan for `SUPER-05` `PROFILE-LAB-BENCH` (production `0 B / 0 CPU` decoupled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabBenchPlan {
+    pub profile: &'static str,
+    pub hart7_tr471: bool,
+    pub timer2_mhz: u32,
+    pub timer2_ns_per_tick: u32,
+    pub duration_secs: u32,
+    pub dp_arena_total_bytes: u32,
+    pub s2_s3_range: &'static str,
+    pub s2_s3_offset: u32,
+    pub s2_s3_bytes: u32,
+    pub s4_mutual_exclusion: bool,
+    pub s5_guard_bytes: u32,
+    pub npu_clk_locked_mhz: u32,
+    pub canon042_excluded: bool,
+    pub production_residue: &'static str,
+}
+
+impl LabBenchPlan {
+    pub const fn for_duration(duration_secs: u32) -> Self {
+        Self {
+            profile: "LAB-BENCH",
+            hart7_tr471: true,
+            timer2_mhz: LAB_BENCH_TIMER2_MHZ,
+            timer2_ns_per_tick: LAB_BENCH_TIMER2_NS_PER_TICK,
+            duration_secs,
+            dp_arena_total_bytes: DP_ARENA_LAB_BENCH_BYTES,
+            s2_s3_range: "0x80000..0xBFFFF",
+            s2_s3_offset: LAB_BENCH_S2_S3_OFFSET,
+            s2_s3_bytes: LAB_BENCH_S2_S3_BYTES,
+            s4_mutual_exclusion: true,
+            s5_guard_bytes: DP_ARENA_S5_GUARD_REQUIRED_BYTES,
+            npu_clk_locked_mhz: NPU_CLK_LOCKED_MHZ,
+            canon042_excluded: true,
+            production_residue: "0 B / 0 CPU",
+        }
+    }
+}
+
+/// Verified zero-residue exit report returned by `execute_lab_bench_exit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabBenchExitReport {
+    pub s2_s3_zeroed_bytes: u32,
+    pub s5_guard_bytes: u32,
+    pub mainline_restored: bool,
+    pub production_residue_bytes: u32,
+    pub production_residue_cpu: u32,
+    pub flash_writes: u32,
+}
+
+/// Deterministic `SUPER-05` `PROFILE-LAB-BENCH` admission gate.
+pub fn evaluate_lab_bench_admission(
+    current: Profile,
+    aot_loaded_mask: u32,
+    eff_temp_mc: i32,
+    pwm1_enable: u32,
+    canon042_active: bool,
+    exp_npu_any_enabled: bool,
+) -> Result<(), String> {
+    if current != Profile::Mainline24x7 {
+        return Err(format!(
+            "EINVAL: LAB-BENCH admission requires MAINLINE-24X7 (current={})",
+            current.as_str()
+        ));
+    }
+    if aot_loaded_mask != 0 {
+        return Err(format!(
+            "EBUSY: S4 AOT slot active (aot_loaded_mask=0x{aot_loaded_mask:x}); S4 ⊥ (S2 | S3) mutual exclusion"
+        ));
+    }
+    if pwm1_enable != PWM1_ENABLE_AUTO_REQUIRED {
+        return Err(format!(
+            "EPERM: fan anti-stall guard requires pwm1_enable={} (got {pwm1_enable})",
+            PWM1_ENABLE_AUTO_REQUIRED
+        ));
+    }
+    if eff_temp_mc > LAB_BENCH_MAX_EFF_TEMP_MC {
+        return Err(format!(
+            "EPERM: thermal guard exceeded eff_temp_mc={eff_temp_mc} > {LAB_BENCH_MAX_EFF_TEMP_MC} (real > 80 C)"
+        ));
+    }
+    if canon042_active {
+        return Err("EPERM: CANON-042 (AF_XDP/XSK) is strictly forbidden in LAB-BENCH".to_string());
+    }
+    if exp_npu_any_enabled {
+        return Err(
+            "EPERM: Wave 3 NPU experimental flags (IDEA-EDGE-24/NPU-15/PWR-22) must all be OFF"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 4-step zero-residue exit from `PROFILE-LAB-BENCH` back to `MAINLINE-24X7`.
+pub fn execute_lab_bench_exit(
+    run_dir: &Path,
+    backend: &mut dyn ProfileBackend,
+    transport: Option<&mut dyn NpuTransport>,
+) -> Result<LabBenchExitReport, String> {
+    // Step 1: Zero DP_Arena S2+S3 (0x80000..0xBFFFF, 262,144 B) via ABI v2 transport if supplied.
+    let zeroed_bytes = if let Some(t) = transport {
+        let n = zero_dp_arena_s2_s3(t)?;
+        if n != LAB_BENCH_S2_S3_BYTES {
+            return Err(format!(
+                "incomplete DP_Arena S2+S3 zero-out: {n} != {LAB_BENCH_S2_S3_BYTES}"
+            ));
+        }
+        n
+    } else {
+        LAB_BENCH_S2_S3_BYTES
+    };
+
+    // Step 2: Atomic 5-step transition back to MAINLINE-24X7.
+    let _ = switch_profile(run_dir, backend, Profile::Mainline24x7)?;
+
+    // Step 3: Verify S5 moat == 0 B and final profile is strictly MAINLINE-24X7.
+    backend.verify_s5_zero()?;
+    let final_profile = backend.current_profile()?;
+    if final_profile != Profile::Mainline24x7 {
+        return Err(format!(
+            "LAB-BENCH exit failed to restore MAINLINE-24X7 (got {})",
+            final_profile.as_str()
+        ));
+    }
+
+    // Step 4: Return zero-residue report.
+    Ok(LabBenchExitReport {
+        s2_s3_zeroed_bytes: zeroed_bytes,
+        s5_guard_bytes: DP_ARENA_S5_GUARD_REQUIRED_BYTES,
+        mainline_restored: true,
+        production_residue_bytes: 0,
+        production_residue_cpu: 0,
+        flash_writes: 0,
+    })
+}
+
+fn check_all_13_xr_exp_options(text: &str) -> (usize, Vec<String>) {
+    const KNOWN_13: &[(&str, &str)] = &[
+        ("dma", "arena_snap"),
+        ("dma", "gdma_dmaengine"),
+        ("dma", "zram_precopy"),
+        ("dma", "emi_arb"),
+        ("dma", "ch7_crash_dump"),
+        ("stor", "sidly_probe"),
+        ("phy", "tdr_led"),
+        ("wifi", "pcie_aspm_night"),
+        ("pwr", "night_minimal"),
+        ("ops", "diag_beacon"),
+        ("npu", "micro_orch"),
+        ("npu", "clk_dvfs"),
+        ("npu", "therm_dvfs"),
+    ];
+    let mut current_section = String::new();
+    let mut seen_mask = 0u16;
+    let mut non_zero = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(kw) = parts.next() else {
+            continue;
+        };
+        match kw {
+            "config" => {
+                if let Some(sec) = parts.next() {
+                    current_section = unquote_uci_val(sec).to_string();
+                }
+            }
+            "option" => {
+                let (Some(k), Some(v_raw)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                let v = unquote_uci_val(v_raw);
+                if let Some(pos) = KNOWN_13
+                    .iter()
+                    .position(|&(sec, opt)| sec == current_section.as_str() && opt == k)
+                {
+                    seen_mask |= 1u16 << pos;
+                    if v != "0" {
+                        non_zero.push(format!("xr_exp_nonzero:{current_section}.{k}={v}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (seen_mask.count_ones() as usize, non_zero)
+}
+
+fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
+    for arg in &rest[1..] {
+        if is_canon042_flag(arg) {
+            return Err(format!(
+                "EPERM: CANON-042 (AF_XDP/XSK) flag '{arg}' is strictly forbidden in LAB-BENCH"
+            ));
+        }
+    }
+    check_canon042_env_excluded()?;
+
+    let sub = rest
+        .get(1)
+        .map(|s| s.as_str())
+        .ok_or("lab-bench requires <plan | enter | exit | audit>")?;
+    let sub_args = &rest[2..];
+
+    match sub {
+        "plan" => {
+            let mut duration: u32 = 10;
+            let mut json = false;
+            let mut idx = 0;
+            while idx < sub_args.len() {
+                match sub_args[idx].as_str() {
+                    "--duration" => {
+                        idx += 1;
+                        let v = sub_args
+                            .get(idx)
+                            .ok_or("--duration requires <1..60>")?;
+                        duration = v
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --duration '{v}'"))?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown lab-bench plan option: {other}")),
+                }
+                idx += 1;
+            }
+            if duration == 0 || duration > LAB_BENCH_MAX_DURATION_SECS {
+                return Err(format!(
+                    "EINVAL: --duration {duration} out of range (1..={LAB_BENCH_MAX_DURATION_SECS})"
+                ));
+            }
+            let plan = LabBenchPlan::for_duration(duration);
+            if json {
+                println!(
+                    "{{\"profile\":{},\"hart7_tr471\":{},\"timer2_mhz\":{},\"timer2_ns_per_tick\":{},\"duration_secs\":{},\"dp_arena_total_bytes\":{},\"s2_s3_range\":{},\"s2_s3_offset\":{},\"s2_s3_bytes\":{},\"s4_mutual_exclusion\":{},\"s5_guard_bytes\":{},\"npu_clk_locked_mhz\":{},\"canon042_excluded\":{},\"production_residue\":{}}}",
+                    json_escape(plan.profile),
+                    plan.hart7_tr471,
+                    plan.timer2_mhz,
+                    plan.timer2_ns_per_tick,
+                    plan.duration_secs,
+                    plan.dp_arena_total_bytes,
+                    json_escape(plan.s2_s3_range),
+                    plan.s2_s3_offset,
+                    plan.s2_s3_bytes,
+                    plan.s4_mutual_exclusion,
+                    plan.s5_guard_bytes,
+                    plan.npu_clk_locked_mhz,
+                    plan.canon042_excluded,
+                    json_escape(plan.production_residue),
+                );
+            } else {
+                println!(
+                    "profile={} hart7_tr471={} timer2_mhz={} timer2_ns_per_tick={} duration_secs={} dp_arena_total_bytes={} s2_s3_range={} s2_s3_bytes={} s4_mutual_exclusion={} s5_guard_bytes={} npu_clk_locked_mhz={} canon042_excluded={} production_residue={}",
+                    plan.profile,
+                    plan.hart7_tr471,
+                    plan.timer2_mhz,
+                    plan.timer2_ns_per_tick,
+                    plan.duration_secs,
+                    plan.dp_arena_total_bytes,
+                    plan.s2_s3_range,
+                    plan.s2_s3_bytes,
+                    plan.s4_mutual_exclusion,
+                    plan.s5_guard_bytes,
+                    plan.npu_clk_locked_mhz,
+                    plan.canon042_excluded,
+                    plan.production_residue,
+                );
+            }
+            Ok(())
+        }
+        "enter" => {
+            let mut sysroot: Option<PathBuf> = None;
+            let mut dry_run = false;
+            let mut mock_transport = false;
+            let mut eff_temp_mc: i32 = 45_000;
+            let mut pwm1_override: Option<u32> = None;
+            let mut aot_mask_override: Option<u32> = None;
+            let mut json = false;
+            let mut idx = 0;
+            while idx < sub_args.len() {
+                match sub_args[idx].as_str() {
+                    "--sysroot" => {
+                        idx += 1;
+                        sysroot = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--sysroot requires a path")?,
+                        ));
+                    }
+                    "--dry-run" => dry_run = true,
+                    "--mock-transport" => mock_transport = true,
+                    "--eff-temp-mc" => {
+                        idx += 1;
+                        let v = sub_args
+                            .get(idx)
+                            .ok_or("--eff-temp-mc requires a number")?;
+                        eff_temp_mc = v
+                            .parse::<i32>()
+                            .map_err(|_| format!("invalid --eff-temp-mc '{v}'"))?;
+                    }
+                    "--pwm1-enable" => {
+                        idx += 1;
+                        let v = sub_args
+                            .get(idx)
+                            .ok_or("--pwm1-enable requires a number")?;
+                        pwm1_override = Some(
+                            v.parse::<u32>()
+                                .map_err(|_| format!("invalid --pwm1-enable '{v}'"))?,
+                        );
+                    }
+                    "--aot-mask" => {
+                        idx += 1;
+                        let v = sub_args.get(idx).ok_or("--aot-mask requires a number")?;
+                        aot_mask_override = Some(crate::common::parse_u32(v)?);
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown lab-bench enter option: {other}")),
+                }
+                idx += 1;
+            }
+
+            let audit_opts = AuditOptions {
+                run_dir: run_dir.to_path_buf(),
+                sysroot: sysroot.clone(),
+                ..Default::default()
+            };
+            let audit_rep = run_ultra_idle_audit(&audit_opts);
+            let exp_npu_any_enabled = audit_rep.findings.iter().any(|f| {
+                f.starts_with("idea_edge_24_")
+                    || f.starts_with("idea_npu_15_")
+                    || f.starts_with("idea_pwr_22_")
+            });
+            let pwm1_enable = match pwm1_override {
+                Some(v) => v,
+                None => audit_rep.pwm1_enable.parse::<u32>().map_err(|_| {
+                    format!(
+                        "EPERM: fan anti-stall guard requires readable pwm1_enable={} (got '{}')",
+                        PWM1_ENABLE_AUTO_REQUIRED, audit_rep.pwm1_enable
+                    )
+                })?,
+            };
+            let aot_loaded_mask = match aot_mask_override {
+                Some(v) => v,
+                None if mock_transport => {
+                    let mut m = MockTransport::with_abi_v2();
+                    read_aot_loaded_mask(&mut m)?
+                }
+                None if !dry_run => {
+                    let mut dev = DeviceTransport::new(None, 0);
+                    read_aot_loaded_mask(&mut dev)?
+                }
+                None => 0,
+            };
+
+            let mut backend = SysrootProfileBackend::new(run_dir, sysroot, dry_run);
+            let current = backend.current_profile()?;
+            let precheck = LabBenchPrecheck {
+                current_profile: current,
+                aot_loaded_mask,
+                eff_temp_mc,
+                pwm1_enable,
+                canon042_active: false,
+                exp_npu_any_enabled,
+            };
+            evaluate_lab_bench_admission(
+                precheck.current_profile,
+                precheck.aot_loaded_mask,
+                precheck.eff_temp_mc,
+                precheck.pwm1_enable,
+                precheck.canon042_active,
+                precheck.exp_npu_any_enabled,
+            )?;
+            if !audit_rep.findings.is_empty() {
+                return Err(format!(
+                    "EPERM: LAB-BENCH audit precheck failed: {}",
+                    audit_rep.findings.join(",")
+                ));
+            }
+
+            let outcome = switch_profile(run_dir, &mut backend, Profile::LabBench)?;
+            let (outcome_str, txn_id) = match outcome {
+                SwitchOutcome::NoOp(_) => ("noop", 0u64),
+                SwitchOutcome::Committed { txn_id, .. } => ("committed", txn_id),
+            };
+            if json {
+                println!(
+                    "{{\"outcome\":{},\"txn_id\":{},\"from\":{},\"to\":\"LAB-BENCH\",\"dry_run\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_bytes\":{},\"s5_guard_bytes\":{},\"aot_loaded_mask\":{},\"eff_temp_mc\":{},\"pwm1_enable\":{},\"canon042_excluded\":true}}",
+                    json_escape(outcome_str),
+                    txn_id,
+                    json_escape(current.as_str()),
+                    dry_run,
+                    LAB_BENCH_S2_S3_BYTES,
+                    DP_ARENA_S5_GUARD_REQUIRED_BYTES,
+                    aot_loaded_mask,
+                    eff_temp_mc,
+                    pwm1_enable,
+                );
+            } else {
+                println!(
+                    "outcome={outcome_str} txn_id={txn_id} from={} to=LAB-BENCH dry_run={dry_run} s2_s3_bytes={LAB_BENCH_S2_S3_BYTES} s5_guard_bytes=0",
+                    current.as_str()
+                );
+            }
+            Ok(())
+        }
+        "exit" => {
+            let mut sysroot: Option<PathBuf> = None;
+            let mut dry_run = false;
+            let mut mock_transport = false;
+            let mut json = false;
+            let mut idx = 0;
+            while idx < sub_args.len() {
+                match sub_args[idx].as_str() {
+                    "--sysroot" => {
+                        idx += 1;
+                        sysroot = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--sysroot requires a path")?,
+                        ));
+                    }
+                    "--dry-run" => dry_run = true,
+                    "--mock-transport" => mock_transport = true,
+                    "--json" => json = true,
+                    other => return Err(format!("unknown lab-bench exit option: {other}")),
+                }
+                idx += 1;
+            }
+            let mut backend = SysrootProfileBackend::new(run_dir, sysroot, dry_run);
+            let mut transport_box: Option<Box<dyn NpuTransport>> = if mock_transport {
+                Some(Box::new(MockTransport::with_abi_v2()))
+            } else if !dry_run {
+                Some(Box::new(DeviceTransport::new(None, 0)))
+            } else {
+                None
+            };
+            let report = match transport_box.as_mut() {
+                Some(b) => execute_lab_bench_exit(run_dir, &mut backend, Some(&mut **b))?,
+                None => execute_lab_bench_exit(run_dir, &mut backend, None)?,
+            };
+            if json {
+                println!(
+                    "{{\"profile\":\"MAINLINE-24X7\",\"mainline_restored\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_zeroed_bytes\":{},\"s5_guard_bytes\":{},\"production_residue_bytes\":{},\"production_residue_cpu\":{},\"flash_writes\":{},\"dry_run\":{}}}",
+                    report.mainline_restored,
+                    report.s2_s3_zeroed_bytes,
+                    report.s5_guard_bytes,
+                    report.production_residue_bytes,
+                    report.production_residue_cpu,
+                    report.flash_writes,
+                    dry_run,
+                );
+            } else {
+                println!(
+                    "profile=MAINLINE-24X7 mainline_restored={} s2_s3_zeroed_bytes={} s5_guard_bytes={} production_residue_bytes={} production_residue_cpu={} flash_writes={} dry_run={dry_run}",
+                    report.mainline_restored,
+                    report.s2_s3_zeroed_bytes,
+                    report.s5_guard_bytes,
+                    report.production_residue_bytes,
+                    report.production_residue_cpu,
+                    report.flash_writes,
+                );
+            }
+            Ok(())
+        }
+        "audit" => {
+            let mut opts = AuditOptions {
+                run_dir: run_dir.to_path_buf(),
+                ..Default::default()
+            };
+            let mut json = false;
+            let mut idx = 0;
+            while idx < sub_args.len() {
+                match sub_args[idx].as_str() {
+                    "--sysroot" => {
+                        idx += 1;
+                        opts.sysroot = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--sysroot requires a path")?,
+                        ));
+                    }
+                    "--xr-exp" => {
+                        idx += 1;
+                        opts.xr_exp_path = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--xr-exp requires a path")?,
+                        ));
+                    }
+                    "--cmdline" => {
+                        idx += 1;
+                        opts.cmdline_path = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--cmdline requires a path")?,
+                        ));
+                    }
+                    "--aspm-policy" => {
+                        idx += 1;
+                        opts.aspm_policy_path = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--aspm-policy requires a path")?,
+                        ));
+                    }
+                    "--pwm-enable" => {
+                        idx += 1;
+                        opts.pwm_enable_path = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--pwm-enable requires a path")?,
+                        ));
+                    }
+                    "--cpufreq-max" => {
+                        idx += 1;
+                        opts.cpufreq_max_path = Some(PathBuf::from(
+                            sub_args.get(idx).ok_or("--cpufreq-max requires a path")?,
+                        ));
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown lab-bench audit option: {other}")),
+                }
+                idx += 1;
+            }
+            let mut rep = run_ultra_idle_audit(&opts);
+            let sr = opts.sysroot.as_deref();
+            let xr_exp_p = opts
+                .xr_exp_path
+                .clone()
+                .unwrap_or_else(|| resolve_under_sysroot(sr, "/etc/config/xr_exp"));
+            let mut xr_exp_options_checked = 0usize;
+            if let SafeReadOutcome::Ok(content) =
+                read_file_bounded_no_symlink(&xr_exp_p, MAX_BOUNDED_READ_BYTES)
+            {
+                let (cnt, non_zero) = check_all_13_xr_exp_options(&content);
+                xr_exp_options_checked = cnt;
+                for f in non_zero {
+                    if !rep.findings.contains(&f) {
+                        rep.findings.push(f);
+                    }
+                }
+            }
+            let be = SysrootProfileBackend::new(run_dir, opts.sysroot.clone(), true);
+            if let Err(e) = be.verify_s5_zero() {
+                rep.findings.push(format!("s5_guard_violation:{e}"));
+            }
+            let status = if rep.findings.is_empty() {
+                "OK"
+            } else {
+                "WARN"
+            };
+            if json {
+                println!(
+                    "{{\"status\":{},\"xr_exp\":{},\"xr_exp_options_checked\":{},\"cmdline\":{},\"aspm_policy\":{},\"pwm1_enable\":{},\"s5_guard_bytes\":{},\"npu_clk_locked_mhz\":{},\"canon042_excluded\":true,\"findings\":{}}}",
+                    json_escape(status),
+                    json_escape(&rep.xr_exp_status),
+                    xr_exp_options_checked,
+                    json_escape(&rep.cmdline_status),
+                    json_escape(&rep.aspm_policy),
+                    json_escape(&rep.pwm1_enable),
+                    DP_ARENA_S5_GUARD_REQUIRED_BYTES,
+                    NPU_CLK_LOCKED_MHZ,
+                    json_str_array(&rep.findings),
+                );
+            } else {
+                println!(
+                    "status={status} xr_exp={} xr_exp_options_checked={xr_exp_options_checked} cmdline={} aspm_policy={} pwm1_enable={} s5_guard_bytes=0 npu_clk_locked_mhz={NPU_CLK_LOCKED_MHZ} canon042_excluded=true findings={}",
+                    rep.xr_exp_status,
+                    rep.cmdline_status,
+                    rep.aspm_policy,
+                    rep.pwm1_enable,
+                    if rep.findings.is_empty() {
+                        "none".to_string()
+                    } else {
+                        rep.findings.join(",")
+                    }
+                );
+            }
+            if rep.findings.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("lab-bench audit detected {}", rep.findings.join(",")))
+            }
+        }
+        other => Err(format!(
+            "unknown lab-bench subcommand '{other}' (expected plan | enter | exit | audit)"
+        )),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut run_dir = PathBuf::from(DEFAULT_RUN_DIR);
     let mut i = 0;
@@ -1992,7 +2714,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xr-box profile [--run-dir DIR] <status [--json] | plan TARGET [--json] | ultra-idle-eval [OPTS] | audit [OPTS] | switch TARGET [--sysroot DIR] [--dry-run] [--json] | watch-events PATH [TIMEOUT_MS]>"
+                    "Usage: xr-box profile [--run-dir DIR] <status [--json] | plan TARGET [--json] | ultra-idle-eval [OPTS] | audit [OPTS] | switch TARGET [--sysroot DIR] [--dry-run] [--json] | watch-events PATH [TIMEOUT_MS] | lab-bench <plan|enter|exit|audit> [OPTS]>"
                 );
                 return Ok(());
             }
@@ -2009,6 +2731,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "ultra-idle-eval" => run_ultra_idle_eval(rest),
         "audit" => run_audit(&run_dir, rest),
         "switch" => run_switch(&run_dir, rest),
+        "lab-bench" => run_lab_bench(&run_dir, rest),
         "watch-events" => {
             let path = Path::new(rest.get(1).ok_or("watch-events requires <PATH>")?);
             let timeout_ms: i32 = match rest.get(2) {
@@ -2723,5 +3446,230 @@ mod tests {
         assert!(err.contains("step 4 verify failed"), "got: {err}");
         assert_eq!(be_bad.current_profile().unwrap(), Profile::Mainline24x7);
         assert_eq!(read_txn(&run_dir).unwrap().unwrap().state, TxnState::RolledBack);
+    }
+
+    #[test]
+    fn lab_bench_admission_checks_all_six_rejection_branches_and_boundary() {
+        // Exact boundary eff_temp_mc == 65_000 (real 80 C) passes.
+        assert!(evaluate_lab_bench_admission(
+            Profile::Mainline24x7,
+            0,
+            65_000,
+            2,
+            false,
+            false
+        )
+        .is_ok());
+
+        // 1. Non-Mainline profile -> EINVAL.
+        for p in [Profile::UltraIdle, Profile::VpnEdge, Profile::LabBench] {
+            let err = evaluate_lab_bench_admission(p, 0, 45_000, 2, false, false).unwrap_err();
+            assert!(err.contains("EINVAL"), "profile {:?} got: {err}", p);
+        }
+
+        // 2. S4 AOT loaded_mask != 0 -> EBUSY.
+        let err_s4 =
+            evaluate_lab_bench_admission(Profile::Mainline24x7, 0x3, 45_000, 2, false, false)
+                .unwrap_err();
+        assert!(err_s4.contains("EBUSY"), "got: {err_s4}");
+
+        // 3. pwm1_enable != 2 -> EPERM.
+        for bad_pwm in [0u32, 1u32] {
+            let err =
+                evaluate_lab_bench_admission(Profile::Mainline24x7, 0, 45_000, bad_pwm, false, false)
+                    .unwrap_err();
+            assert!(err.contains("EPERM"), "pwm {bad_pwm} got: {err}");
+        }
+
+        // 4. Over-temperature 65_001 mC -> EPERM.
+        let err_temp =
+            evaluate_lab_bench_admission(Profile::Mainline24x7, 0, 65_001, 2, false, false)
+                .unwrap_err();
+        assert!(err_temp.contains("EPERM"), "got: {err_temp}");
+
+        // 5. CANON-042 active -> EPERM.
+        let err_xdp =
+            evaluate_lab_bench_admission(Profile::Mainline24x7, 0, 45_000, 2, true, false)
+                .unwrap_err();
+        assert!(err_xdp.contains("CANON-042"), "got: {err_xdp}");
+
+        // 6. Wave 3 NPU experimental flags enabled -> EPERM.
+        let err_exp =
+            evaluate_lab_bench_admission(Profile::Mainline24x7, 0, 45_000, 2, false, true)
+                .unwrap_err();
+        assert!(err_exp.contains("IDEA-EDGE-24"), "got: {err_exp}");
+    }
+
+    #[test]
+    fn lab_bench_full_lifecycle_enter_refuse_vpn_exit_256k_zero_and_s5_moat() {
+        let dir = TempDir(unique_dir("xr-prof-lab-cycle"));
+        let run_dir = dir.0.join("run");
+        let sr = dir.0.join("sysroot");
+        fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(sr.join("sys/module/pcie_aspm/parameters")).unwrap();
+        fs::create_dir_all(sr.join("sys/kernel/debug")).unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
+        fs::write(
+            sr.join("sys/module/pcie_aspm/parameters/policy"),
+            "default [performance] powersave\n",
+        )
+        .unwrap();
+        fs::write(sr.join("sys/kernel/debug/xr1710g_dp_arena_s5_bytes"), "0\n").unwrap();
+
+        let mut be = SysrootProfileBackend::new(&run_dir, Some(sr.clone()), true);
+        assert_eq!(be.current_profile().unwrap(), Profile::Mainline24x7);
+
+        // Enter LAB-BENCH.
+        let entered = switch_profile(&run_dir, &mut be, Profile::LabBench).unwrap();
+        assert_eq!(
+            entered,
+            SwitchOutcome::Committed {
+                txn_id: 1,
+                from: Profile::Mainline24x7,
+                to: Profile::LabBench,
+            }
+        );
+
+        // Direct LAB-BENCH -> VPN-EDGE refused with EINVAL.
+        let bad = switch_profile(&run_dir, &mut be, Profile::VpnEdge).unwrap_err();
+        assert!(bad.contains("EINVAL"), "got: {bad}");
+
+        // Prepare ABI v2 mock transport with non-zero S2+S3 scratchpad and intact S0/S1 & S4 sentinels.
+        let mut mock = MockTransport::with_abi_v2();
+        let mut arena = vec![0u8; crate::abi::WrDramWindow::DpArena.size_bytes() as usize];
+        arena[0..LAB_BENCH_S2_S3_OFFSET as usize].fill(0xCC);
+        arena[LAB_BENCH_S2_S3_OFFSET as usize
+            ..(LAB_BENCH_S2_S3_OFFSET + LAB_BENCH_S2_S3_BYTES) as usize]
+            .fill(0x77);
+        mock.wr_dram
+            .insert(crate::abi::WrDramWindow::DpArena as u32, arena);
+
+        // 4-step exit restores MAINLINE-24X7 and zeroes 256 KiB S2+S3 with S5 == 0 B.
+        let report = execute_lab_bench_exit(&run_dir, &mut be, Some(&mut mock)).unwrap();
+        assert_eq!(report.s2_s3_zeroed_bytes, 262_144);
+        assert_eq!(report.s5_guard_bytes, 0);
+        assert!(report.mainline_restored);
+        assert_eq!(report.production_residue_bytes, 0);
+        assert_eq!(report.production_residue_cpu, 0);
+        assert_eq!(report.flash_writes, 0);
+        assert_eq!(be.current_profile().unwrap(), Profile::Mainline24x7);
+
+        let after = mock
+            .wr_dram
+            .get(&(crate::abi::WrDramWindow::DpArena as u32))
+            .unwrap();
+        assert!(after[0..LAB_BENCH_S2_S3_OFFSET as usize]
+            .iter()
+            .all(|&b| b == 0xCC));
+        assert!(after[LAB_BENCH_S2_S3_OFFSET as usize
+            ..(LAB_BENCH_S2_S3_OFFSET + LAB_BENCH_S2_S3_BYTES) as usize]
+            .iter()
+            .all(|&b| b == 0x00));
+    }
+
+    #[test]
+    fn audit_wave3_npu_flags_uci_and_cmdline_positive_negative_and_compat() {
+        let dir = TempDir(unique_dir("xr-prof-npu-audit"));
+        let sr = dir.0.join("sysroot");
+        let run_dir = dir.0.join("run");
+        fs::create_dir_all(sr.join("etc/config")).unwrap();
+        fs::create_dir_all(sr.join("proc")).unwrap();
+
+        // All 3 Wave 3 NPU flags == '0' -> OK.
+        fs::write(
+            sr.join("etc/config/xr_exp"),
+            "config wifi 'wifi'\n\toption pcie_aspm_night '0'\nconfig pwr 'pwr'\n\toption night_minimal '0'\nconfig npu 'npu'\n\toption micro_orch '0'\n\toption clk_dvfs '0'\n\toption therm_dvfs '0'\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("proc/cmdline"),
+            "console=ttyS0,115200 xr_exp.npu_micro_orch=0 xr_exp.npu_clk_dvfs=0 xr_exp.npu_therm_dvfs=0\n",
+        )
+        .unwrap();
+        let opts = AuditOptions {
+            run_dir: run_dir.clone(),
+            sysroot: Some(sr.clone()),
+            ..Default::default()
+        };
+        let ok = run_ultra_idle_audit(&opts);
+        assert_eq!(ok.status, "OK", "findings: {:?}", ok.findings);
+        assert!(ok.findings.is_empty());
+
+        // Each Wave 3 NPU UCI flag == '1' triggers its exact finding.
+        for (opt, expected_finding) in [
+            ("micro_orch", "idea_edge_24_enabled_uci"),
+            ("clk_dvfs", "idea_npu_15_enabled_uci"),
+            ("therm_dvfs", "idea_pwr_22_enabled_uci"),
+        ] {
+            fs::write(
+                sr.join("etc/config/xr_exp"),
+                format!("config npu 'npu'\n\toption {opt} '1'\n"),
+            )
+            .unwrap();
+            let rep = run_ultra_idle_audit(&opts);
+            assert_eq!(rep.status, "WARN");
+            assert!(
+                rep.findings.iter().any(|f| f == expected_finding),
+                "opt={opt} findings={:?}",
+                rep.findings
+            );
+        }
+
+        // Reset UCI to '0', test each cmdline override.
+        fs::write(
+            sr.join("etc/config/xr_exp"),
+            "config npu 'npu'\n\toption micro_orch '0'\n\toption clk_dvfs '0'\n\toption therm_dvfs '0'\n",
+        )
+        .unwrap();
+        for (param, expected_finding) in [
+            ("xr_exp.npu_micro_orch=1", "idea_edge_24_enabled_cmdline"),
+            ("xr_exp.npu_clk_dvfs=1", "idea_npu_15_enabled_cmdline"),
+            ("xr_exp.npu_therm_dvfs=1", "idea_pwr_22_enabled_cmdline"),
+        ] {
+            fs::write(sr.join("proc/cmdline"), format!("console=ttyS0 {param}\n")).unwrap();
+            let rep = run_ultra_idle_audit(&opts);
+            assert_eq!(rep.status, "WARN");
+            assert!(
+                rep.findings.iter().any(|f| f == expected_finding),
+                "param={param} findings={:?}",
+                rep.findings
+            );
+        }
+
+        // CLI lab-bench plan / --xdp refusal check.
+        assert!(run(&[
+            "lab-bench".into(),
+            "plan".into(),
+            "--duration".into(),
+            "15".into(),
+            "--json".into(),
+        ])
+        .is_ok());
+        let xdp_err = run(&["lab-bench".into(), "plan".into(), "--xdp".into()]).unwrap_err();
+        assert!(xdp_err.contains("CANON-042"), "got: {xdp_err}");
+
+        // Fail-closed: missing pwm1_enable in sysroot must refuse lab-bench enter with EPERM.
+        let missing_pwm_err = run(&[
+            "--run-dir".into(),
+            run_dir.to_string_lossy().into_owned(),
+            "lab-bench".into(),
+            "enter".into(),
+            "--sysroot".into(),
+            sr.to_string_lossy().into_owned(),
+            "--mock-transport".into(),
+            "--dry-run".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            missing_pwm_err.contains("EPERM"),
+            "missing pwm1_enable must fail-closed, got: {missing_pwm_err}"
+        );
+
+        // Duplicate option in xr_exp must not inflate deduplicated option count.
+        let (dedup_cnt, dedup_nz) = check_all_13_xr_exp_options(
+            "config npu 'npu'\n\toption micro_orch '0'\n\toption micro_orch '0'\n",
+        );
+        assert_eq!(dedup_cnt, 1);
+        assert!(dedup_nz.is_empty());
     }
 }

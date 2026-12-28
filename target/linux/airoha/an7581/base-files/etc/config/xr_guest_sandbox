@@ -1,0 +1,16 @@
+config sandbox 'guest'
+	# PROFILE-VPN-EDGE opt-in (CANON-125 / IDEA-EDGE-21): strictly OFF by default.
+	# Zero impact on mainline br-lan / fw4 / wireless until enabled='1' and applied.
+	option enabled '0'
+	option profile 'PROFILE-VPN-EDGE'
+	option vlan_id '20'
+	option bridge_dev 'br-guest'
+	option gsw_ports 'lan4'
+	option egress_rate_mbps '100'
+	option burst_kbit '16'
+	option latency_ms '50'
+	option guest_subnet '192.168.20.0/24'
+	option lan_subnet '192.168.1.0/24'
+	option twt_iot_link '1'
+	option twt_wifi_iface 'default_radio0'
+	option fw4_table 'xr_guest_sandbox'

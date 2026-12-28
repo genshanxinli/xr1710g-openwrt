@@ -34,6 +34,29 @@ enable_implicit_txbf() {
 
 enable_implicit_txbf
 
+# W3-07 (CANON-092): Read-only nohwcrypt check on HL-01 (no ARMv8 CE) SoC.
+# Zero parameter writes, zero subshell forks, 100% Fail-Open.
+check_hw_crypto_offload() {
+	for _hc_file in \
+		"${XR1710G_MT76_PARAM_DIR:-/sys/module/mt76/parameters}/nohwcrypt" \
+		"${XR1710G_MT7996_PARAM_DIR:-/sys/module/mt7996e/parameters}/nohwcrypt"; do
+		[ -f "$_hc_file" ] && [ -r "$_hc_file" ] && [ ! -L "$_hc_file" ] || continue
+		_hc_val=""
+		IFS= read -r _hc_val < "$_hc_file" || [ -n "$_hc_val" ] || continue
+		_hc_val="${_hc_val#"${_hc_val%%[! 	]*}"}"
+		_hc_val="${_hc_val%"${_hc_val##*[! 	]}"}"
+		case "$_hc_val" in
+		1|Y|y)
+			logger -t xr1710g-wifi "WARNING: nohwcrypt=1 detected on HL-01 no-CE SoC; WPA3-SAE GCMP-256 hardware offload degraded" 2>/dev/null || true
+			return 0
+			;;
+		esac
+	done
+	return 0
+}
+
+check_hw_crypto_offload
+
 [ -s "$WIRELESS_CFG" ] || exit 0
 [ "$(uci -q get wireless.radio0._xr1710g_tuned)" = "1" ] && exit 0
 
@@ -252,6 +275,40 @@ has_sae_key() {
 		fi
 		changed=1
 	fi
+
+	# W3-04 (CANON-083): Broadcast TWT (BTWT) + Unicast TWT Responder (MT7996E hardware).
+	# Single escape hatch: wireless.radio0.xr1710g_twt='0' disables all TWT defaults.
+	# Never sets he_twt_required=1 so non-TWT legacy stations stay 100% compatible.
+	if [ "$(uci -q get wireless.radio0.xr1710g_twt)" != "0" ]; then
+		for _tr in radio0 radio1 radio2; do
+			set_from "$_tr" he_twt_responder 1
+		done
+		# 2.4 GHz IoT BSS: enable BTWT + Demand BTWT by default (opt-out via xr1710g_btwt='0').
+		if uci -q get wireless.default_radio0 >/dev/null &&
+			[ "$(uci -q get wireless.default_radio0.xr1710g_btwt)" != "0" ]; then
+			set_from default_radio0 btwt 1
+			set_from default_radio0 btwt_demand 1
+		fi
+		# 5G / 6G / MLO low-latency BSS: do not force BTWT by default; opt-in via xr1710g_btwt='1'.
+		for _bsec in default_radio1 default_radio2 mlo0; do
+			uci -q get "wireless.$_bsec" >/dev/null || continue
+			if [ "$(uci -q get "wireless.$_bsec.xr1710g_btwt")" = "1" ]; then
+				set_from "$_bsec" btwt 1
+			fi
+		done
+	fi
+
+	# W3-07 (CANON-092): Hardware WPA3-SAE GCMP-256 on EHT Wi-Fi 7 SAE interfaces
+	# (6 GHz default_radio2 + 5G/6G mlo0). Opt-out via wireless.<sec>.xr1710g_gcmp256='0'.
+	for _gsec in default_radio2 mlo0; do
+		uci -q get "wireless.$_gsec" >/dev/null || continue
+		[ "$(uci -q get "wireless.$_gsec.xr1710g_gcmp256")" != "0" ] || continue
+		case "$(uci -q get "wireless.$_gsec.encryption")" in
+		sae|sae-mixed)
+			set_from "$_gsec" gcmp256 1
+			;;
+		esac
+	done
 
 	uci -q set wireless.radio0._xr1710g_tuned='1'
 	uci -q commit wireless

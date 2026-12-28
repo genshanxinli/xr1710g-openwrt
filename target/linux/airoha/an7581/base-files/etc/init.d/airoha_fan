@@ -25,6 +25,14 @@ start_service() {
 }
 
 reload_service() {
+	if type procd_send_signal >/dev/null 2>&1; then
+		if ! type procd_status >/dev/null 2>&1 ||
+		   procd_status airoha_fan >/dev/null 2>&1; then
+			if procd_send_signal airoha_fan '*' HUP 2>/dev/null; then
+				return 0
+			fi
+		fi
+	fi
 	stop
 	start
 }

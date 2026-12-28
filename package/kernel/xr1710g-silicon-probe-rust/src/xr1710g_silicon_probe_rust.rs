@@ -65,6 +65,21 @@ mod policy {
 
     pub(crate) const GDMA_BASE: u64 = 0x1fb3_0000;
     pub(crate) const GDMA_CH0_3_LOCKED_END: u32 = 0x040;
+    pub(crate) const SCU_PCIC_BASE: u64 = 0x1fb0_0080;
+    pub(crate) const SCU_RST_BASE: u64 = 0x1fb0_0830;
+
+    // CANON-116 / CNF-006 overlap guard coordinates.
+    pub(crate) const PBUS_CSR_BASE: u64 = 0x1fbe_3400;
+    pub(crate) const PBUS_CSR_WINDOW: u32 = 0x100;
+    pub(crate) const AFE_BASE: u64 = 0x1fbe_2200;
+    pub(crate) const AFE_WINDOW: u32 = 0x9000;
+
+    // CANON-038 RST_CTRL2 (0x1fb0_0830) & RST_CTRL1 (0x1fb0_0834) safety masks.
+    pub(crate) const RST_CTRL2_PROTECTED_MASK: u32 =
+        (1 << 6) | (1 << 27) | (1 << 28) | (1 << 30);
+    pub(crate) const RST_CTRL2_CANDIDATE_MASK: u32 = (1 << 21) | (1 << 22) | (1 << 29);
+    pub(crate) const RST_CTRL1_PROTECTED_MASK: u32 = (1 << 14) | (1 << 26) | (1 << 27);
+    pub(crate) const RST_CTRL1_CANDIDATE_MASK: u32 = 1 << 20;
 
     const HSDMA_REGS: &[ProbeReg] = &[
         ProbeReg { name: "glo_cfg", offset: 0x004 },
@@ -80,6 +95,16 @@ mod policy {
         ProbeReg { name: "ch6_len", offset: 0x068 },
         ProbeReg { name: "ch7_len", offset: 0x078 },
         ProbeReg { name: "gdma_status", offset: 0x204 },
+    ];
+
+    const SCU_PCIC_REGS: &[ProbeReg] = &[
+        ProbeReg { name: "pcic", offset: 0x008 },
+        ProbeReg { name: "ssr3", offset: 0x014 },
+    ];
+
+    const SCU_RST_REGS: &[ProbeReg] = &[
+        ProbeReg { name: "rst_ctrl2", offset: 0x000 },
+        ProbeReg { name: "rst_ctrl1", offset: 0x004 },
     ];
 
     pub(crate) const BLOCKS: &[ProbeBlock] = &[
@@ -107,7 +132,71 @@ mod policy {
             evidence: "Stage 4 S4-04/S4-05 verified: GDMA 0x1fb3_0000, GDMA_STATUS +0x204 = 0x00000000 (ch0..3 NPU-locked, ch4..7 partitioned)",
             regs: GDMA_REGS,
         },
+        ProbeBlock {
+            name: "SCU_PCIC",
+            base: SCU_PCIC_BASE,
+            window: 0x20,
+            confirmed: true,
+            evidence: "Stage 1 S1-20/S4-04 verified: SCU PCIC +0x008 (0x1fb0_0088) & SSR3 +0x014 (0x1fb0_0094) read-only status",
+            regs: SCU_PCIC_REGS,
+        },
+        ProbeBlock {
+            name: "SCU_RST",
+            base: SCU_RST_BASE,
+            window: 0x10,
+            confirmed: true,
+            evidence: "Stage 4 S4-04/S4-05 verified: SCU RST_CTRL2 +0x000 (0x1fb0_0830) & RST_CTRL1 +0x004 (0x1fb0_0834) read-only status",
+            regs: SCU_RST_REGS,
+        },
     ];
+
+    pub(crate) struct ScuSnapshot {
+        pub(crate) pcic: Option<u32>,
+        pub(crate) ssr3: Option<u32>,
+        pub(crate) rst_ctrl2: Option<u32>,
+        pub(crate) rst_ctrl1: Option<u32>,
+    }
+
+    impl ScuSnapshot {
+        pub(crate) const fn empty() -> Self {
+            Self {
+                pcic: None,
+                ssr3: None,
+                rst_ctrl2: None,
+                rst_ctrl1: None,
+            }
+        }
+
+        pub(crate) fn record(&mut self, base: u64, offset: u32, val: u32) {
+            match (base, offset) {
+                (SCU_PCIC_BASE, 0x008) => self.pcic = Some(val),
+                (SCU_PCIC_BASE, 0x014) => self.ssr3 = Some(val),
+                (SCU_RST_BASE, 0x000) => self.rst_ctrl2 = Some(val),
+                (SCU_RST_BASE, 0x004) => self.rst_ctrl1 = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) const fn bit_str(reg: Option<u32>, bit: u32) -> &'static str {
+        match reg {
+            Some(v) if (v >> bit) & 1 != 0 => "1",
+            Some(_) => "0",
+            None => "na",
+        }
+    }
+
+    pub(crate) const fn usxgmii_sel_str(ssr3: Option<u32>) -> &'static str {
+        match ssr3 {
+            Some(v) => match (v >> 13) & 0x3 {
+                0 => "0",
+                1 => "1",
+                2 => "2",
+                _ => "3",
+            },
+            None => "na",
+        }
+    }
 
     // Compile-time HL-07 proof: no entry in BLOCKS can overlap HL07_DENIED,
     // exceed its window, or use a non-4-byte-aligned register offset.
@@ -145,6 +234,17 @@ mod policy {
             i += 1;
         }
         assert!(gdma_found);
+    };
+
+    // Compile-time CANON-116 (CNF-006) & CANON-038 proof:
+    // 1. pbus_csr (0x1fbe_3400/0x100) and overlapping afe (0x1fbe_2200/0x9000)
+    //    are permanently rejected by HL07_DENIED.
+    // 2. Protected reset bits and idle-silicon candidate bits are 100% disjoint.
+    const _: () = {
+        assert!(block_denied(PBUS_CSR_BASE, PBUS_CSR_WINDOW));
+        assert!(block_denied(AFE_BASE, AFE_WINDOW));
+        assert!((RST_CTRL2_PROTECTED_MASK & RST_CTRL2_CANDIDATE_MASK) == 0);
+        assert!((RST_CTRL1_PROTECTED_MASK & RST_CTRL1_CANDIDATE_MASK) == 0);
     };
 }
 
@@ -201,6 +301,7 @@ impl Writer for ProbeStatus {
         let allow_raw = module_parameters::allow_raw.value();
         let mut ok: u32 = 0;
         let mut faulted: u32 = 0;
+        let mut scu = policy::ScuSnapshot::empty();
 
         writeln!(f, "XR-38 read-only AN7581 silicon probe (Rust)")?;
         writeln!(f, "no MMIO writes, no reset assertions, no GPIO/PCIe access\n")?;
@@ -233,6 +334,7 @@ impl Writer for ProbeStatus {
                     }
                     Ok(v) => {
                         ok += 1;
+                        scu.record(blk.base, reg.offset, v);
                         writeln!(f, "  +{:#05x} {:18} read {:#010x}", reg.offset, reg.name, v)?;
                     }
                 }
@@ -243,7 +345,30 @@ impl Writer for ProbeStatus {
         writeln!(f, "summary: {} reads completed, {} faulted", ok, faulted)?;
         writeln!(f, "gdma_partition: ch0..3=NPU_LOCKED ch4=NPU_ASYNC ch5=NPU_TELEM ch6=HOST_EXP_OFF ch7=REFUTED_CANON117")?;
         writeln!(f, "gdma_guards: w1c_status=0x1fb30204(SINGLE_BIT_ONLY_NO_RMW) cpu_neon_yield_lt_bytes=4096 hw_mutex_banned_slot=30")?;
-        writeln!(f, "gdma_exp_subitems: IDEA-NPU-14=OFF IDEA-DMA-06=OFF IDEA-DMA-08=OFF IDEA-DMA-16=OFF")
+        writeln!(f, "gdma_exp_subitems: IDEA-NPU-14=OFF IDEA-DMA-06=OFF IDEA-DMA-08=OFF IDEA-DMA-16=OFF")?;
+        writeln!(
+            f,
+            "scu_protected: i2c2_b6={} u3phy_b30={} pcie1_mux_off={} usxgmii_sel={}",
+            policy::bit_str(scu.rst_ctrl2, 6),
+            policy::bit_str(scu.rst_ctrl2, 30),
+            policy::bit_str(scu.pcic, 1),
+            policy::usxgmii_sel_str(scu.ssr3),
+        )?;
+        writeln!(
+            f,
+            "idle_silicon_candidates: usb1_b29={} woe0_b20={} woe1_b21={} hsdma_b22={} gdmp_c1_b20={}",
+            policy::bit_str(scu.rst_ctrl2, 29),
+            policy::bit_str(scu.rst_ctrl2, 20),
+            policy::bit_str(scu.rst_ctrl2, 21),
+            policy::bit_str(scu.rst_ctrl2, 22),
+            policy::bit_str(scu.rst_ctrl1, 20),
+        )?;
+        writeln!(
+            f,
+            "pbus_afe_guard: pbus_csr_denied={} afe_overlap_denied={}",
+            u8::from(policy::block_denied(policy::PBUS_CSR_BASE, policy::PBUS_CSR_WINDOW)),
+            u8::from(policy::block_denied(policy::AFE_BASE, policy::AFE_WINDOW)),
+        )
     }
 }
 
@@ -251,7 +376,7 @@ module! {
     type: Xr1710gSiliconProbeRust,
     name: "xr1710g_silicon_probe_rust",
     authors: ["genshanxinli <127909456+genshanxinli@users.noreply.github.com>"],
-    description: "XR-38 read-only AN7581 SOE/GDMA/HSDMA debugfs probe (Rust)",
+    description: "XR-38 read-only AN7581 SOE/GDMA/HSDMA/SCU debugfs probe (Rust)",
     license: "GPL",
     params: {
         allow_raw: bool {

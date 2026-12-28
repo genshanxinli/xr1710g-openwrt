@@ -11,11 +11,15 @@ STALL_MS_THRESH=500
 SW_TOKEN_PCT_THRESH=85
 HEALTH_FILE=""
 STATE_FILE=""
+DEBUGFS_DIR=""
+NOHWCRYPT_FILE=""
 USE_LOGGER=1
 MAX_CYCLES=0
+XR1710G_MT76_PARAM_DIR="${XR1710G_MT76_PARAM_DIR:-/sys/module/mt76/parameters}"
 XR1710G_MT7996_PARAM_DIR="${XR1710G_MT7996_PARAM_DIR:-/sys/module/mt7996e/parameters}"
 XR1710G_PROC_IRQ_DIR="${XR1710G_PROC_IRQ_DIR:-/proc/irq}"
 XR1710G_NPU_W3_STATUS="${XR1710G_NPU_W3_STATUS:-}"
+XR1710G_SER_STAT_FILE="${XR1710G_SER_STAT_FILE:-}"
 EXPECTED_NPU_TX_RING_SIZE=1024
 
 usage() {
@@ -23,11 +27,14 @@ usage() {
 Usage: xr1710g-wifi-plan-watchdog [OPTIONS]
   --once                    Run a single health check (default; exit 0=OK, 2=ALERT, 1=ERR)
   --watch                   Continuously monitor with 30s->120s->300s alert backoff
+  --diag-wa                 On-demand single read-only WA/SER/TWT/hwcrypto snapshot (exit 0=OK, 2=WARN, 1=ERR)
   --interval <sec>          Healthy polling interval for --watch (default: 15)
   --max-cycles <N>          Exit --watch after N cycles (0=infinite, default: 0)
   --stall-ms <ms>           Ring19/Ring9/Ring21 stall threshold in ms (default: 500)
   --sw-token-pct <pct>      Global SW token pool leak threshold in % (1..100, default: 85)
   --health-file <path>      Explicit plan2_health debugfs path (auto-discovered if omitted)
+  --debugfs-dir <path>      Explicit mt76 debugfs directory for --diag-wa (auto-discovered if omitted)
+  --nohwcrypt-file <path>   Optional explicit nohwcrypt parameter file override for --diag-wa
   --state-file <path>       Optional state file for delta/backoff tracking (tmpfs recommended)
   --no-logger               Do not invoke syslog logger (useful for offline tests)
   -h, --help                Show this help
@@ -85,6 +92,10 @@ while [ "$#" -gt 0 ]; do
 			MODE="watch"
 			shift
 			;;
+		--diag-wa)
+			MODE="diag-wa"
+			shift
+			;;
 		--interval)
 			require_arg "$1" "$#"
 			INTERVAL="$2"
@@ -108,6 +119,16 @@ while [ "$#" -gt 0 ]; do
 		--health-file)
 			require_arg "$1" "$#"
 			HEALTH_FILE="$2"
+			shift 2
+			;;
+		--debugfs-dir)
+			require_arg "$1" "$#"
+			DEBUGFS_DIR="$2"
+			shift 2
+			;;
+		--nohwcrypt-file)
+			require_arg "$1" "$#"
+			NOHWCRYPT_FILE="$2"
 			shift 2
 			;;
 		--state-file)
@@ -162,6 +183,14 @@ fi
 
 discover_health_file() {
 	if [ -n "$HEALTH_FILE" ]; then
+		if is_forbidden_debugfs_path "$HEALTH_FILE"; then
+			echo "ERROR: refusing forbidden write-side-effect debugfs path: $HEALTH_FILE" >&2
+			return 1
+		fi
+		if [ -L "$HEALTH_FILE" ]; then
+			echo "ERROR: refusing symlink health file: $HEALTH_FILE" >&2
+			return 1
+		fi
 		if [ -r "$HEALTH_FILE" ]; then
 			printf '%s\n' "$HEALTH_FILE"
 			return 0
@@ -169,7 +198,7 @@ discover_health_file() {
 		return 1
 	fi
 	for f in /sys/kernel/debug/ieee80211/phy*/mt76/plan2_health; do
-		if [ -r "$f" ]; then
+		if [ -r "$f" ] && [ ! -L "$f" ]; then
 			printf '%s\n' "$f"
 			return 0
 		fi
@@ -731,6 +760,354 @@ check_once() {
 	save_state || true
 	return 0
 }
+
+# Hard safety deny-list for mt76 debugfs nodes with kernel write/reset side effects.
+# These paths must NEVER be opened or read.
+is_forbidden_debugfs_path() {
+	_fp="${1:-}"
+	case "$_fp" in
+		fw_wm_info|*/fw_wm_info|*/fw_wm_info/*|fw_wm_info/*|\
+		ple_info|*/ple_info|*/ple_info/*|ple_info/*|\
+		pse_info|*/pse_info|*/pse_info/*|pse_info/*)
+			return 0
+			;;
+	esac
+	if [ -n "$_fp" ] && command -v readlink >/dev/null 2>&1; then
+		_freal="$(readlink -f "$_fp" 2>/dev/null || true)"
+		case "$_freal" in
+			fw_wm_info|*/fw_wm_info|*/fw_wm_info/*|\
+			ple_info|*/ple_info|*/ple_info/*|\
+			pse_info|*/pse_info|*/pse_info/*)
+				return 0
+				;;
+		esac
+	fi
+	return 1
+}
+
+# Validate a read-only file before opening.
+# Returns: 0=safe readable regular file, 1=not present, 2=forbidden/symlink/unreadable (Fail-Closed).
+check_safe_ro_file() {
+	_cf="$1"
+	_clabel="$2"
+	if [ -z "$_cf" ]; then
+		return 1
+	fi
+	if is_forbidden_debugfs_path "$_cf"; then
+		echo "ERROR: refusing forbidden write-side-effect debugfs path (${_clabel}): $_cf" >&2
+		return 2
+	fi
+	if [ -L "$_cf" ]; then
+		echo "ERROR: refusing symlink path (${_clabel}): $_cf" >&2
+		return 2
+	fi
+	if [ ! -e "$_cf" ]; then
+		return 1
+	fi
+	if [ ! -f "$_cf" ] || [ ! -r "$_cf" ]; then
+		echo "ERROR: refusing unreadable or non-regular path (${_clabel}): $_cf" >&2
+		return 2
+	fi
+	return 0
+}
+
+discover_debugfs_dir() {
+	if [ -n "$DEBUGFS_DIR" ]; then
+		if is_forbidden_debugfs_path "$DEBUGFS_DIR"; then
+			echo "ERROR: refusing forbidden debugfs path: $DEBUGFS_DIR" >&2
+			return 1
+		fi
+		if [ -L "$DEBUGFS_DIR" ]; then
+			echo "ERROR: refusing symlink debugfs dir: $DEBUGFS_DIR" >&2
+			return 1
+		fi
+		if [ ! -d "$DEBUGFS_DIR" ]; then
+			echo "ERROR: debugfs dir not found: $DEBUGFS_DIR" >&2
+			return 1
+		fi
+		printf '%s\n' "$DEBUGFS_DIR"
+		return 0
+	fi
+	for _dd in /sys/kernel/debug/ieee80211/phy*/mt76; do
+		if [ -d "$_dd" ] && [ ! -L "$_dd" ]; then
+			printf '%s\n' "$_dd"
+			return 0
+		fi
+	done
+	echo "ERROR: mt76 debugfs directory not found" >&2
+	return 1
+}
+
+# Pure-shell parser for fw_util_wa: extracts clean single-token utilization or idle_debug_off.
+_WA_UTIL_VAL="idle_debug_off"
+parse_wa_util_file() {
+	_WA_UTIL_VAL="idle_debug_off"
+	_wuf="$1"
+	_first=""
+	while IFS= read -r _wl || [ -n "$_wl" ]; do
+		while :; do
+			case "$_wl" in
+				' '*|'	'*) _wl="${_wl#?}" ;;
+				*' '|*'	') _wl="${_wl%?}" ;;
+				*) break ;;
+			esac
+		done
+		[ -n "$_wl" ] || continue
+		[ -n "$_first" ] || _first="$_wl"
+		for _tok in $_wl; do
+			_tok="${_tok%,}"
+			_tok="${_tok%;}"
+			case "$_tok" in
+				[0-9]*%)
+					_num="${_tok%%%}"
+					if is_uint "$_num"; then
+						_WA_UTIL_VAL="${_num}%"
+						return 0
+					fi
+					;;
+				cpu_util=*)
+					_v="${_tok#cpu_util=}"
+					[ -n "$_v" ] && { _WA_UTIL_VAL="$_v"; return 0; }
+					;;
+				util=*)
+					_v="${_tok#util=}"
+					[ -n "$_v" ] && { _WA_UTIL_VAL="$_v"; return 0; }
+					;;
+			esac
+		done
+		if is_uint "$_wl"; then
+			_WA_UTIL_VAL="${_wl}%"
+			return 0
+		fi
+	done < "$_wuf"
+	if [ -n "$_first" ]; then
+		_WA_UTIL_VAL="$(printf '%s' "$_first" | tr -cs 'A-Za-z0-9_.%/-' '_' | cut -c 1-32)"
+		[ -n "$_WA_UTIL_VAL" ] || _WA_UTIL_VAL="idle_debug_off"
+	fi
+	return 0
+}
+
+diag_wa_once() {
+	# Validate explicit caller-provided paths first (Fail-Closed against symlinks/blacklist).
+	if [ -n "$HEALTH_FILE" ]; then
+		_rc=0; check_safe_ro_file "$HEALTH_FILE" "health-file" || _rc=$?
+		if [ "$_rc" -ne 0 ]; then
+			[ "$_rc" -eq 1 ] && echo "ERROR: health file not found: $HEALTH_FILE" >&2
+			return 1
+		fi
+	fi
+	if [ -n "$NOHWCRYPT_FILE" ]; then
+		_rc=0; check_safe_ro_file "$NOHWCRYPT_FILE" "nohwcrypt-file" || _rc=$?
+		if [ "$_rc" -ne 0 ]; then
+			[ "$_rc" -eq 1 ] && echo "ERROR: nohwcrypt file not found: $NOHWCRYPT_FILE" >&2
+			return 1
+		fi
+	fi
+	if [ -n "$XR1710G_SER_STAT_FILE" ]; then
+		_rc=0; check_safe_ro_file "$XR1710G_SER_STAT_FILE" "ser-stat-file" || _rc=$?
+		if [ "$_rc" -eq 2 ]; then
+			return 1
+		fi
+	fi
+
+	_ddir="$(discover_debugfs_dir)" || return 1
+
+	# 1. WA MCU utilization (strictly read-only; NEVER writes fw_debug_wa).
+	_wa_debug="na"
+	_wa_util="idle_debug_off"
+	_fwd_file="$_ddir/fw_debug_wa"
+	_fwu_file="$_ddir/fw_util_wa"
+	_rc=0; check_safe_ro_file "$_fwd_file" "fw_debug_wa" || _rc=$?
+	if [ "$_rc" -eq 2 ]; then
+		return 1
+	elif [ "$_rc" -eq 0 ]; then
+		if read_sysfs_line "$_fwd_file"; then
+			case "$_SYSFS_LINE" in
+				0|N|n)
+					_wa_debug="0"
+					_wa_util="idle_debug_off"
+					;;
+				1|Y|y)
+					_wa_debug="1"
+					;;
+				*)
+					if is_uint "$_SYSFS_LINE"; then
+						parse_uint_or "$_SYSFS_LINE" 0
+						_wa_debug="$_UINT_VAL"
+						[ "$_wa_debug" -eq 0 ] && _wa_util="idle_debug_off"
+					else
+						_wa_debug="na"
+					fi
+					;;
+			esac
+		fi
+	fi
+
+	if [ "$_wa_debug" != "0" ]; then
+		_rc=0; check_safe_ro_file "$_fwu_file" "fw_util_wa" || _rc=$?
+		if [ "$_rc" -eq 2 ]; then
+			return 1
+		elif [ "$_rc" -eq 0 ]; then
+			parse_wa_util_file "$_fwu_file"
+			_wa_util="$_WA_UTIL_VAL"
+		elif [ "$_wa_debug" != "na" ]; then
+			_wa_util="na"
+		fi
+	fi
+
+	# 2. plan2_health correlated SER L1 / AER / bus_hung / SW token counters.
+	_l1_ser="na"
+	_l05_ser="na"
+	_aer="na"
+	_bus_hung="na"
+	_sw_used="na"
+	_sw_pool="na"
+	_hpath="${HEALTH_FILE:-$_ddir/plan2_health}"
+	_rc=0; check_safe_ro_file "$_hpath" "plan2_health" || _rc=$?
+	if [ "$_rc" -eq 2 ]; then
+		return 1
+	elif [ "$_rc" -eq 0 ]; then
+		while IFS= read -r _hl || [ -n "$_hl" ]; do
+			case "$_hl" in
+				*=*)
+					_hk="${_hl%%=*}"
+					_hv="${_hl#*=}"
+					case "$_hk" in
+						l1_ser_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _l1_ser="$_UINT_VAL"; } ;;
+						l05_ser|ser_l05|l05_ser_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _l05_ser="$_UINT_VAL"; } ;;
+						aer_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _aer="$_UINT_VAL"; } ;;
+						bus_hung_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _bus_hung="$_UINT_VAL"; } ;;
+						sw_token_used|sw_token_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _sw_used="$_UINT_VAL"; } ;;
+						sw_token_pool_size|sw_token_size) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _sw_pool="$_UINT_VAL"; } ;;
+					esac
+					;;
+			esac
+		done < "$_hpath"
+	fi
+
+	# 3. Optional read-only L0.5 SER counter from XR1710G_SER_STAT_FILE or <mt76_dir>/ser_stats.
+	_spath="${XR1710G_SER_STAT_FILE:-$_ddir/ser_stats}"
+	_rc=0; check_safe_ro_file "$_spath" "ser_stats" || _rc=$?
+	if [ "$_rc" -eq 2 ]; then
+		return 1
+	elif [ "$_rc" -eq 0 ]; then
+		while IFS= read -r _sl || [ -n "$_sl" ]; do
+			case "$_sl" in
+				*=*)
+					_sk="${_sl%%=*}"
+					_sv="${_sl#*=}"
+					case "$_sk" in
+						l05_ser|ser_l05|l05_ser_count)
+							is_uint "$_sv" && { parse_uint_or "$_sv" 0; _l05_ser="$_UINT_VAL"; }
+							;;
+					esac
+					;;
+			esac
+		done < "$_spath"
+	fi
+
+	# 4. Read-only twt_stats parsing (active unicast TWT entries + BTWT groups).
+	_twt_u="na"
+	_btwt_g="na"
+	_tpath="$_ddir/twt_stats"
+	_rc=0; check_safe_ro_file "$_tpath" "twt_stats" || _rc=$?
+	if [ "$_rc" -eq 2 ]; then
+		return 1
+	elif [ "$_rc" -eq 0 ]; then
+		_twt_u=0
+		_btwt_g=0
+		while IFS= read -r _tl || [ -n "$_tl" ]; do
+			case "$_tl" in
+				''|'Current TWT'*|'==='*|'---'*|'#'*) continue ;;
+				twt_unicast=*)
+					_tv="${_tl#twt_unicast=}"
+					is_uint "$_tv" && { parse_uint_or "$_tv" 0; _twt_u="$_UINT_VAL"; }
+					;;
+				btwt_groups=*)
+					_tv="${_tl#btwt_groups=}"
+					is_uint "$_tv" && { parse_uint_or "$_tv" 0; _btwt_g="$_UINT_VAL"; }
+					;;
+				*btwt*|*BTWT*|*broadcast*|*Broadcast*)
+					_btwt_g=$((_btwt_g + 1))
+					;;
+				*wcid=*|*flowid=*|*flow_id=*|*unicast*)
+					_twt_u=$((_twt_u + 1))
+					;;
+			esac
+		done < "$_tpath"
+	fi
+
+	# 5. Read-only nohwcrypt check (HL-01 no ARMv8 CE hardware crypto offload guard).
+	_hwcrypto="na"
+	if [ -n "$NOHWCRYPT_FILE" ]; then
+		if read_sysfs_line "$NOHWCRYPT_FILE"; then
+			case "$_SYSFS_LINE" in
+				1|Y|y) _hwcrypto="DEGRADED_SW" ;;
+				0|N|n) _hwcrypto="hw_offload" ;;
+			esac
+		fi
+	else
+		for _nhf in \
+			"${XR1710G_MT76_PARAM_DIR}/nohwcrypt" \
+			"${XR1710G_MT7996_PARAM_DIR}/nohwcrypt"; do
+			_rc=0; check_safe_ro_file "$_nhf" "nohwcrypt" || _rc=$?
+			if [ "$_rc" -eq 2 ]; then
+				return 1
+			elif [ "$_rc" -eq 0 ] && read_sysfs_line "$_nhf"; then
+				case "$_SYSFS_LINE" in
+					1|Y|y)
+						_hwcrypto="DEGRADED_SW"
+						break
+						;;
+					0|N|n)
+						_hwcrypto="hw_offload"
+						;;
+				esac
+			fi
+		done
+	fi
+
+	# 6. Format SW tokens and evaluate OK vs WARN status.
+	_diag_status="OK"
+	_sw_tok_str="na"
+	if is_uint "$_sw_used" && is_uint "$_sw_pool"; then
+		_sw_tok_str="${_sw_used}/${_sw_pool}"
+		if [ "$_sw_pool" -gt 0 ]; then
+			_sw_pct=$(( (_sw_used * 100) / _sw_pool ))
+			if [ "$_sw_pct" -ge "$SW_TOKEN_PCT_THRESH" ]; then
+				_diag_status="WARN"
+			fi
+		fi
+	fi
+	if [ "$_hwcrypto" = "DEGRADED_SW" ]; then
+		_diag_status="WARN"
+	fi
+	if is_uint "$_l1_ser" && [ "$_l1_ser" -gt 0 ]; then
+		_diag_status="WARN"
+	fi
+	if is_uint "$_l05_ser" && [ "$_l05_ser" -gt 0 ]; then
+		_diag_status="WARN"
+	fi
+	if is_uint "$_aer" && [ "$_aer" -gt 0 ]; then
+		_diag_status="WARN"
+	fi
+	if is_uint "$_bus_hung" && [ "$_bus_hung" -gt 0 ]; then
+		_diag_status="WARN"
+	fi
+
+	_diag_line="DIAG_WA=${_diag_status} wa_debug=${_wa_debug} wa_util=${_wa_util} l1_ser=${_l1_ser} l05_ser=${_l05_ser} aer=${_aer} bus_hung=${_bus_hung} sw_tokens=${_sw_tok_str} twt_unicast=${_twt_u} btwt_groups=${_btwt_g} hwcrypto=${_hwcrypto}"
+	printf '%s\n' "$_diag_line"
+	if [ "$_diag_status" = "WARN" ]; then
+		log_alert "$_diag_line"
+		return 2
+	fi
+	return 0
+}
+
+if [ "$MODE" = "diag-wa" ]; then
+	diag_wa_once
+	exit $?
+fi
 
 load_state
 

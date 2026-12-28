@@ -33,6 +33,20 @@ pub const OP_SLOT_COUNT: usize = regs::OP_SLOT_COUNT; // 4
 pub const OP_SLOT_WORDS: usize = (regs::OP_SLOT_SIZE as usize) / 4; // 8192 words = 32 KiB
 pub const MIB14_FAULT_HART6_BYPASS: u32 = 1 << 6;
 
+/// `IDEA-NPU-20` thermal feedforward guard constants (aligned 1:1 with `npu-abi-spec::mib`).
+///
+/// Effective temperature follows `eff_temp = real_temp - 15°C` (`THERMAL_FF_DELTA_MC = 15_000 mC`):
+/// - Pause non-critical operators at `eff_temp >= 75,000 mC` (real `90°C`, well below `95°C` passive).
+/// - Resume normal scheduling at `eff_temp <= 65,000 mC` (real `80°C`, `10°C` hysteresis band).
+/// - NPU clock stays permanently locked at `800 MHz` (`IDEA-NPU-15`/`IDEA-PWR-22` double-locked OFF).
+pub const THERMAL_FF_NPU_CLK_LOCKED_MHZ: u32 = 800;
+pub const THERMAL_FF_MIB15_MAGIC: u32 = 0x5733;
+pub const THERMAL_FF_MIB15_MAGIC_SHIFT: u32 = 16;
+pub const THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT: u32 = 1 << 6;
+pub const THERMAL_FF_DELTA_MC: i32 = 15_000;
+pub const THERMAL_FF_PAUSE_EFF_MC: i32 = 75_000;
+pub const THERMAL_FF_RESUME_EFF_MC: i32 = 65_000;
+
 /// NPU-private AOT operator execution slots (4 x 32 KiB = `0x841D_0000..0x841F_0000`),
 /// strictly isolated from host-writable shared `regs::OP_SLOT_BASE` (`0x8418_0000..0x841A_0000`)
 /// to eliminate post-verification TOCTOU.
@@ -65,7 +79,139 @@ const _: () = {
     assert!(OP_EXEC_PRIVATE_BASE >= DP_ARENA_END);
     assert!(NPU_BUFFER_SRAM_BUDGET_BYTES == 14_240);
     assert!(NPU_DATA_SRAM_BUDGET_BYTES == 14_208);
+    // W3-02 (`IDEA-NPU-20`) thermal feedforward & MIB15 alignment invariants.
+    assert!(THERMAL_FF_NPU_CLK_LOCKED_MHZ == 800);
+    assert!(THERMAL_FF_DELTA_MC == 15_000);
+    assert!(THERMAL_FF_PAUSE_EFF_MC == 75_000);
+    assert!(THERMAL_FF_RESUME_EFF_MC == 65_000);
+    assert!(THERMAL_FF_RESUME_EFF_MC < THERMAL_FF_PAUSE_EFF_MC);
+    assert!(THERMAL_FF_PAUSE_EFF_MC - THERMAL_FF_RESUME_EFF_MC == 10_000);
+    assert!(THERMAL_FF_MIB15_MAGIC == crate::w3::W3_MIB_MAGIC);
+    assert!((THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT & crate::w3::W3_MIB_VALID_FLAGS) == 0);
 };
+
+/// Thermal feedforward state for non-critical Hart 6/7 operators (`IDEA-NPU-20`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ThermalFeedforwardState {
+    Normal = 0,
+    PausedNonCritical = 1,
+}
+
+/// Pure-safe `IDEA-NPU-20` thermal feedforward guard.
+///
+/// Pauses only non-critical background operators (AOT micro-operators, TR-471 synthetic bench)
+/// when `eff_temp_mc >= 75,000 mC` or Host sets `MIB15` bit 6 (`magic = 0x5733`), and NEVER
+/// pauses the Wi-Fi 7 / 10G datapath cores (Harts 1..5). NPU clock remains locked at `800 MHz`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ThermalFeedforwardGuard {
+    state: ThermalFeedforwardState,
+    pause_entries: u32,
+    resume_count: u32,
+    host_mib15_paused: bool,
+    last_eff_temp_mc: i32,
+    npu_clk_mhz: u32,
+}
+
+impl ThermalFeedforwardGuard {
+    pub const fn new() -> Self {
+        Self {
+            state: ThermalFeedforwardState::Normal,
+            pause_entries: 0,
+            resume_count: 0,
+            host_mib15_paused: false,
+            last_eff_temp_mc: 0,
+            npu_clk_mhz: THERMAL_FF_NPU_CLK_LOCKED_MHZ,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn decode_host_mib15_pause(host_mib15_val: u32) -> bool {
+        ((host_mib15_val >> THERMAL_FF_MIB15_MAGIC_SHIFT) == THERMAL_FF_MIB15_MAGIC)
+            && ((host_mib15_val & THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT) != 0)
+    }
+
+    #[inline]
+    pub fn evaluate(&mut self, eff_temp_mc: i32, host_mib15_val: u32) -> ThermalFeedforwardState {
+        let host_pause = Self::decode_host_mib15_pause(host_mib15_val);
+        self.host_mib15_paused = host_pause;
+        self.last_eff_temp_mc = eff_temp_mc;
+        self.npu_clk_mhz = THERMAL_FF_NPU_CLK_LOCKED_MHZ;
+
+        match self.state {
+            ThermalFeedforwardState::Normal => {
+                if host_pause || eff_temp_mc >= THERMAL_FF_PAUSE_EFF_MC {
+                    self.state = ThermalFeedforwardState::PausedNonCritical;
+                    self.pause_entries = self.pause_entries.saturating_add(1);
+                }
+            }
+            ThermalFeedforwardState::PausedNonCritical => {
+                if !host_pause && eff_temp_mc <= THERMAL_FF_RESUME_EFF_MC {
+                    self.state = ThermalFeedforwardState::Normal;
+                    self.resume_count = self.resume_count.saturating_add(1);
+                }
+            }
+        }
+        self.state
+    }
+
+    /// Evaluate from raw junction temperature (`real_temp_mc`), applying `eff_temp = real_temp - 15°C`.
+    #[inline]
+    pub fn evaluate_real_temp(
+        &mut self,
+        real_temp_mc: i32,
+        host_mib15_val: u32,
+    ) -> ThermalFeedforwardState {
+        let eff_temp_mc = real_temp_mc.saturating_sub(THERMAL_FF_DELTA_MC);
+        self.evaluate(eff_temp_mc, host_mib15_val)
+    }
+
+    #[inline(always)]
+    pub const fn state(&self) -> ThermalFeedforwardState {
+        self.state
+    }
+
+    #[inline(always)]
+    pub const fn pause_entries(&self) -> u32 {
+        self.pause_entries
+    }
+
+    #[inline(always)]
+    pub const fn resume_count(&self) -> u32 {
+        self.resume_count
+    }
+
+    #[inline(always)]
+    pub const fn host_mib15_paused(&self) -> bool {
+        self.host_mib15_paused
+    }
+
+    #[inline(always)]
+    pub const fn last_eff_temp_mc(&self) -> i32 {
+        self.last_eff_temp_mc
+    }
+
+    #[inline(always)]
+    pub const fn npu_clk_mhz(&self) -> u32 {
+        self.npu_clk_mhz
+    }
+
+    #[inline(always)]
+    pub const fn allows_noncritical_aot(&self) -> bool {
+        matches!(self.state, ThermalFeedforwardState::Normal)
+    }
+
+    #[inline(always)]
+    pub const fn allows_tr471_bench(&self) -> bool {
+        matches!(self.state, ThermalFeedforwardState::Normal)
+    }
+
+    /// Wi-Fi 7 / 10G datapath cores (Harts 1..5) are permanently exempt from thermal pause.
+    #[inline(always)]
+    pub const fn allows_wifi7_10g_datapath(&self) -> bool {
+        true
+    }
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(u8)]
@@ -195,6 +341,8 @@ pub struct OperatorGovernance {
     cfg_target_in: [[RegState; 32]; MAX_CFG_JOIN_POINTS],
     /// Slot ID currently held in `staging` after successful verification.
     staged_slot: Option<u8>,
+    /// Number of operator ticks skipped cleanly due to `ThermalFeedforwardGuard::PausedNonCritical`.
+    thermal_pause_skips: u32,
 }
 
 #[inline]
@@ -1094,6 +1242,7 @@ impl OperatorGovernance {
             cfg_target_visited: [false; MAX_CFG_JOIN_POINTS],
             cfg_target_in: [[RegState::Unknown; 32]; MAX_CFG_JOIN_POINTS],
             staged_slot: None,
+            thermal_pause_skips: 0,
         }
     }
 
@@ -1116,6 +1265,7 @@ impl OperatorGovernance {
         self.state = BypassState::Normal;
         self.last_fault = None;
         self.staged_slot = None;
+        self.thermal_pause_skips = 0;
     }
 
     pub fn init<M: MmioOps, C: CacheOps>(&mut self, mmio: &M, cache: &C) {
@@ -2062,6 +2212,42 @@ impl OperatorGovernance {
         }
     }
 
+    /// Poll operator scheduling under `IDEA-NPU-20` thermal feedforward governance.
+    ///
+    /// When `thermal.evaluate(eff_temp_mc, host_mib15_val)` is `PausedNonCritical`, cleanly
+    /// skips non-critical operator execution (`Ok(None)`) without incrementing fault counters,
+    /// without tripping the `BYPASS` circuit breaker, and without unloading verified slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_tick_with_thermal_guard<
+        M: MmioOps,
+        C: CacheOps,
+        T: CycleCounter,
+        H: OperatorSandboxHook,
+    >(
+        &mut self,
+        mmio: &M,
+        cache: &C,
+        clock: &T,
+        tlm: &mut TlmRing,
+        sandbox: &mut H,
+        thermal: &mut ThermalFeedforwardGuard,
+        eff_temp_mc: i32,
+        host_mib15_val: u32,
+    ) -> Result<Option<(u8, u32)>, OperatorFault> {
+        if thermal.evaluate(eff_temp_mc, host_mib15_val)
+            == ThermalFeedforwardState::PausedNonCritical
+        {
+            self.thermal_pause_skips = self.thermal_pause_skips.saturating_add(1);
+            return Ok(None);
+        }
+        self.poll_tick(mmio, cache, clock, tlm, sandbox)
+    }
+
+    #[inline]
+    pub const fn thermal_pause_skips(&self) -> u32 {
+        self.thermal_pause_skips
+    }
+
     #[inline]
     pub fn slot_meta(&self, slot_id: u8) -> Option<OperatorSlotMeta> {
         self.slots.get(slot_id as usize).copied()
@@ -2519,5 +2705,146 @@ mod tests {
         gov.record_fault(&hal, &hal, &hal, &mut tlm, OperatorFault::CycleOverrun, false);
         assert!(gov.bypass_stats().state == BypassState::BypassActive);
         assert!(gov.is_bypass());
+    }
+
+    #[test]
+    fn test_w3_02_thermal_feedforward_guard_hysteresis_mib15_and_zero_bypass() {
+        struct CountingSandbox {
+            calls: u32,
+        }
+        impl OperatorSandboxHook for CountingSandbox {
+            fn run_sandbox(
+                &mut self,
+                _slot_id: u8,
+                _entry_addr: u32,
+                _max_cycles: u32,
+            ) -> Result<u32, OperatorFault> {
+                self.calls += 1;
+                Ok(50)
+            }
+        }
+
+        let hal = OpTestHal::new();
+        let mut gov = OperatorGovernance::new(2);
+        let mut tlm = TlmRing::new();
+        gov.init(&hal, &hal);
+        tlm.init(&hal, &hal);
+
+        let shared_uncached = regs::OP_SLOT_BASE - regs::NPU_ADDR_MASK;
+        write_opa2_slot(&hal, shared_uncached, &[RV32_NOP, RV32_RET], 128);
+        gov.load_and_verify_opa2_slot(&hal, &hal, 0, shared_uncached)
+            .expect("slot 0 load ok");
+
+        let mut guard = ThermalFeedforwardGuard::new();
+        let mut sb = CountingSandbox { calls: 0 };
+
+        // Exact boundary 74,999 mC -> stays Normal, executes slot 0.
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(&hal, &hal, &hal, &mut tlm, &mut sb, &mut guard, 74_999, 0),
+            Ok(Some((0, 50)))
+        );
+        assert_eq!(guard.state(), ThermalFeedforwardState::Normal);
+        assert!(guard.allows_noncritical_aot());
+        assert!(guard.allows_tr471_bench());
+        assert!(guard.allows_wifi7_10g_datapath());
+        assert_eq!(guard.npu_clk_mhz(), 800);
+        assert_eq!(sb.calls, 1);
+
+        // Bad magic with bit 6 set -> ignored (fail-open), stays Normal.
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(
+                &hal,
+                &hal,
+                &hal,
+                &mut tlm,
+                &mut sb,
+                &mut guard,
+                74_999,
+                0xDEAD_0040
+            ),
+            Ok(Some((0, 50)))
+        );
+        assert!(!guard.host_mib15_paused());
+        assert_eq!(sb.calls, 2);
+
+        // Exact boundary 75,000 mC -> enters PausedNonCritical, returns Ok(None), 0 faults, 0 BYPASS.
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(&hal, &hal, &hal, &mut tlm, &mut sb, &mut guard, 75_000, 0),
+            Ok(None)
+        );
+        assert_eq!(guard.state(), ThermalFeedforwardState::PausedNonCritical);
+        assert_eq!(guard.pause_entries(), 1);
+        assert!(!guard.allows_noncritical_aot());
+        assert!(!guard.allows_tr471_bench());
+        assert!(guard.allows_wifi7_10g_datapath());
+        assert_eq!(guard.npu_clk_mhz(), 800);
+        assert_eq!(gov.thermal_pause_skips(), 1);
+        assert_eq!(gov.bypass_stats().consecutive_faults, 0);
+        assert!(!gov.is_bypass());
+        assert!(gov.slot_meta(0).unwrap().verified, "slot must remain verified during pause");
+
+        // Hysteresis boundary 65,001 mC -> remains PausedNonCritical.
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(&hal, &hal, &hal, &mut tlm, &mut sb, &mut guard, 65_001, 0),
+            Ok(None)
+        );
+        assert_eq!(guard.state(), ThermalFeedforwardState::PausedNonCritical);
+        assert_eq!(guard.pause_entries(), 1);
+        assert_eq!(guard.resume_count(), 0);
+        assert_eq!(gov.thermal_pause_skips(), 2);
+
+        // Exact resume boundary 65,000 mC -> resumes Normal immediately and executes slot 0.
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(&hal, &hal, &hal, &mut tlm, &mut sb, &mut guard, 65_000, 0),
+            Ok(Some((0, 50)))
+        );
+        assert_eq!(guard.state(), ThermalFeedforwardState::Normal);
+        assert_eq!(guard.resume_count(), 1);
+        assert_eq!(sb.calls, 3);
+
+        // Host MIB15 bit 6 preemption at cool temperature (50,000 mC) -> PausedNonCritical.
+        let mib15_pause = (THERMAL_FF_MIB15_MAGIC << THERMAL_FF_MIB15_MAGIC_SHIFT)
+            | THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT;
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(
+                &hal,
+                &hal,
+                &hal,
+                &mut tlm,
+                &mut sb,
+                &mut guard,
+                50_000,
+                mib15_pause
+            ),
+            Ok(None)
+        );
+        assert_eq!(guard.state(), ThermalFeedforwardState::PausedNonCritical);
+        assert!(guard.host_mib15_paused());
+        assert_eq!(guard.pause_entries(), 2);
+        assert_eq!(gov.thermal_pause_skips(), 3);
+        assert!(guard.allows_wifi7_10g_datapath());
+        assert_eq!(guard.npu_clk_mhz(), 800);
+
+        // Clearing Host MIB15 bit 6 while cool (50,000 mC <= 65,000 mC) -> resumes Normal.
+        let mib15_clear = THERMAL_FF_MIB15_MAGIC << THERMAL_FF_MIB15_MAGIC_SHIFT;
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(
+                &hal,
+                &hal,
+                &hal,
+                &mut tlm,
+                &mut sb,
+                &mut guard,
+                50_000,
+                mib15_clear
+            ),
+            Ok(Some((0, 50)))
+        );
+        assert_eq!(guard.state(), ThermalFeedforwardState::Normal);
+        assert!(!guard.host_mib15_paused());
+        assert_eq!(guard.resume_count(), 2);
+        assert_eq!(sb.calls, 4);
+        assert_eq!(gov.bypass_stats().total_faults, 0);
+        assert!(!gov.is_bypass());
     }
 }

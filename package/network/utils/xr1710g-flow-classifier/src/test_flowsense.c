@@ -1230,6 +1230,227 @@ static void test_cross_language_differential_vectors(void)
 		assert(xr_eval_model_array(force_bulk, feat, 1500000ULL, &res) == 1);
 		assert(res.class_id == XR_AIQOS_CLS_BULK && res.dscp == 8);
 	}
+
+	/*
+	 * V27..V35: W3-18 (CANON-067) Micro-Tree V2 cross-language differential vectors
+	 * mirrored 1:1 in xr-box/src/micro_ml.rs (both 8-tree builtin V2 forest and
+	 * default rule tree).
+	 */
+	{
+		struct xr_tree_node v2[XR_AIQOS_MAX_MODEL_NODES];
+		__u16 hist_quic_bulk[4] = { 1, 0, 1, 14 };
+		__u32 i;
+
+		memset(v2, 0, sizeof(v2));
+		for (i = 0; i < XR_AIQOS_MAX_MODEL_NODES; i++) {
+			v2[i].is_leaf = 1;
+			v2[i].leaf_class = XR_AIQOS_CLS_DEFAULT;
+			v2[i].leaf_dscp = XR_AIQOS_DSCP_DEFAULT;
+		}
+		/* Tree 0 */
+		v2[0] = (struct xr_tree_node){ .feat_idx = XR_FEAT_PROTO, .threshold = 16, .left_idx = 1, .right_idx = 2 };
+		v2[1] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 260, .left_idx = 4, .right_idx = 5 };
+		v2[2] = (struct xr_tree_node){ .feat_idx = XR_FEAT_HIST_MTU_PM, .threshold = 150, .left_idx = 3, .right_idx = 6 };
+		v2[3] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 320, .left_idx = 7, .right_idx = 5 };
+		v2[4] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_CONTROL, .leaf_dscp = 34, .confidence_pm = 820 };
+		v2[5] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_DEFAULT, .leaf_dscp = 0, .confidence_pm = 550 };
+		v2[6] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_VIDEO, .leaf_dscp = 18, .confidence_pm = 780 };
+		v2[7] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_REALTIME, .leaf_dscp = 46, .confidence_pm = 880 };
+		/* Tree 1 */
+		v2[8] = (struct xr_tree_node){ .feat_idx = XR_FEAT_HIST_MTU_PM, .threshold = 650, .left_idx = 1, .right_idx = 2 };
+		v2[9] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 950, .left_idx = 3, .right_idx = 4 };
+		v2[10] = (struct xr_tree_node){ .feat_idx = XR_FEAT_BYTE_ASYM_PM, .threshold = 650, .left_idx = 5, .right_idx = 6 };
+		v2[11] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_DEFAULT, .leaf_dscp = 0, .confidence_pm = 520 };
+		v2[12] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_VIDEO, .leaf_dscp = 18, .confidence_pm = 760 };
+		v2[13] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_VIDEO, .leaf_dscp = 18, .confidence_pm = 720 };
+		v2[14] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_BULK, .leaf_dscp = 8, .confidence_pm = 920 };
+		/* Tree 2 */
+		v2[16] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MAX, .threshold = 320, .left_idx = 1, .right_idx = 2 };
+		v2[17] = (struct xr_tree_node){ .feat_idx = XR_FEAT_PROTO, .threshold = 16, .left_idx = 4, .right_idx = 3 };
+		v2[18] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_DEFAULT, .leaf_dscp = 0, .confidence_pm = 500 };
+		v2[19] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_REALTIME, .leaf_dscp = 46, .confidence_pm = 740 };
+		v2[20] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_CONTROL, .leaf_dscp = 34, .confidence_pm = 900 };
+		/* Tree 3 */
+		v2[24] = (struct xr_tree_node){ .feat_idx = XR_FEAT_PKT_SYM_PM, .threshold = 450, .left_idx = 1, .right_idx = 2 };
+		v2[25] = (struct xr_tree_node){ .feat_idx = XR_FEAT_HIST_MTU_PM, .threshold = 700, .left_idx = 3, .right_idx = 4 };
+		v2[26] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 300, .left_idx = 5, .right_idx = 6 };
+		v2[27] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_VIDEO, .leaf_dscp = 18, .confidence_pm = 720 };
+		v2[28] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_BULK, .leaf_dscp = 8, .confidence_pm = 880 };
+		v2[29] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_REALTIME, .leaf_dscp = 46, .confidence_pm = 840 };
+		v2[30] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_PROXY, .leaf_dscp = 26, .confidence_pm = 860 };
+		/* Tree 4 */
+		v2[32] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 650, .left_idx = 1, .right_idx = 2 };
+		v2[33] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 260, .left_idx = 3, .right_idx = 4 };
+		v2[34] = (struct xr_tree_node){ .feat_idx = XR_FEAT_IAT_MEAN_US, .threshold = 1200, .left_idx = 5, .right_idx = 6 };
+		v2[35] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_CONTROL, .leaf_dscp = 34, .confidence_pm = 760 };
+		v2[36] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_PROXY, .leaf_dscp = 26, .confidence_pm = 820 };
+		v2[37] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_BULK, .leaf_dscp = 8, .confidence_pm = 890 };
+		v2[38] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_VIDEO, .leaf_dscp = 18, .confidence_pm = 850 };
+		/* Tree 5 (V2): QUIC/HTTP3 Bulk vs Cloud Gaming / VoIP */
+		v2[40] = (struct xr_tree_node){ .feat_idx = XR_FEAT_PROTO, .threshold = 16, .left_idx = 1, .right_idx = 2 };
+		v2[41] = (struct xr_tree_node){ .feat_idx = XR_FEAT_BYTE_ASYM_PM, .threshold = 750, .left_idx = 5, .right_idx = 6 };
+		v2[42] = (struct xr_tree_node){ .feat_idx = XR_FEAT_IAT_MEAN_US, .threshold = 800, .left_idx = 3, .right_idx = 4 };
+		v2[43] = (struct xr_tree_node){ .feat_idx = XR_FEAT_HIST_MTU_PM, .threshold = 699, .left_idx = 5, .right_idx = 6 };
+		v2[44] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 250, .left_idx = 7, .right_idx = 5 };
+		v2[45] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_PROXY, .leaf_dscp = 26, .confidence_pm = 810 };
+		v2[46] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_BULK, .leaf_dscp = 8, .confidence_pm = 900 };
+		v2[47] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_REALTIME, .leaf_dscp = 46, .confidence_pm = 830 };
+		/* Tree 6 */
+		v2[48] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_SPAN, .threshold = 700, .left_idx = 1, .right_idx = 2 };
+		v2[49] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 260, .left_idx = 3, .right_idx = 4 };
+		v2[50] = (struct xr_tree_node){ .feat_idx = XR_FEAT_BYTE_ASYM_PM, .threshold = 720, .left_idx = 5, .right_idx = 6 };
+		v2[51] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_CONTROL, .leaf_dscp = 34, .confidence_pm = 800 };
+		v2[52] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_DEFAULT, .leaf_dscp = 0, .confidence_pm = 540 };
+		v2[53] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_PROXY, .leaf_dscp = 26, .confidence_pm = 870 };
+		v2[54] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_BULK, .leaf_dscp = 8, .confidence_pm = 820 };
+		/* Tree 7 */
+		v2[56] = (struct xr_tree_node){ .feat_idx = XR_FEAT_IAT_MEAN_US, .threshold = 800, .left_idx = 1, .right_idx = 2 };
+		v2[57] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 1050, .left_idx = 3, .right_idx = 4 };
+		v2[58] = (struct xr_tree_node){ .feat_idx = XR_FEAT_LEN_MEAN, .threshold = 280, .left_idx = 5, .right_idx = 6 };
+		v2[59] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_PROXY, .leaf_dscp = 26, .confidence_pm = 720 };
+		v2[60] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_BULK, .leaf_dscp = 8, .confidence_pm = 930 };
+		v2[61] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_REALTIME, .leaf_dscp = 46, .confidence_pm = 850 };
+		v2[62] = (struct xr_tree_node){ .is_leaf = 1, .leaf_class = XR_AIQOS_CLS_VIDEO, .leaf_dscp = 18, .confidence_pm = 780 };
+
+		/* V27: QUIC/HTTP3 large download -> BULK (5, 8) */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 17;
+		feat[XR_FEAT_LEN_MEAN] = 1333;
+		feat[XR_FEAT_LEN_MAX] = 1380;
+		feat[XR_FEAT_LEN_SPAN] = 1300;
+		feat[XR_FEAT_HIST_LARGE_PM] = 62;
+		feat[XR_FEAT_HIST_MTU_PM] = 875;
+		feat[XR_FEAT_IAT_MEAN_US] = 150;
+		feat[XR_FEAT_IAT_JITTER_PM] = 400;
+		feat[XR_FEAT_PKT_SYM_PM] = 66;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 980;
+		assert(xr_eval_model_array(v2, feat, 2000000ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_BULK && res.dscp == 8);
+		xr_default_rule_classify(feat, 50000, 443, 2000000ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_BULK && res.dscp == 8);
+
+		/* V28: QUIC streaming video -> VIDEO (3, 18) */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 17;
+		feat[XR_FEAT_LEN_MEAN] = 1200;
+		feat[XR_FEAT_LEN_MAX] = 1350;
+		feat[XR_FEAT_LEN_SPAN] = 1270;
+		feat[XR_FEAT_HIST_LARGE_PM] = 250;
+		feat[XR_FEAT_HIST_MTU_PM] = 625;
+		feat[XR_FEAT_IAT_MEAN_US] = 4000;
+		feat[XR_FEAT_IAT_JITTER_PM] = 400;
+		feat[XR_FEAT_PKT_SYM_PM] = 230;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 937;
+		assert(xr_eval_model_array(v2, feat, 19200ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+		xr_default_rule_classify(feat, 50000, 443, 19200ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+
+		/* V29: Cloud gaming low-jitter UDP -> PROXY (2, 26) */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 17;
+		feat[XR_FEAT_LEN_MEAN] = 900;
+		feat[XR_FEAT_LEN_MAX] = 1350;
+		feat[XR_FEAT_LEN_SPAN] = 1230;
+		feat[XR_FEAT_HIST_LARGE_PM] = 437;
+		feat[XR_FEAT_HIST_MTU_PM] = 312;
+		feat[XR_FEAT_IAT_MEAN_US] = 8000;
+		feat[XR_FEAT_IAT_JITTER_PM] = 200;
+		feat[XR_FEAT_PKT_SYM_PM] = 600;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 444;
+		assert(xr_eval_model_array(v2, feat, 14400ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+		xr_default_rule_classify(feat, 50000, 47998, 14400ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V30: WebRTC audio -> REALTIME (0, 46) */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 17;
+		feat[XR_FEAT_LEN_MEAN] = 180;
+		feat[XR_FEAT_LEN_MAX] = 200;
+		feat[XR_FEAT_LEN_SPAN] = 40;
+		feat[XR_FEAT_HIST_MED_PM] = 1000;
+		feat[XR_FEAT_IAT_MEAN_US] = 20000;
+		feat[XR_FEAT_IAT_JITTER_PM] = 200;
+		feat[XR_FEAT_PKT_SYM_PM] = 1000;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 0;
+		assert(xr_eval_model_array(v2, feat, 2880ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_REALTIME && res.dscp == 46);
+		xr_default_rule_classify(feat, 50000, 3478, 2880ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_REALTIME && res.dscp == 46);
+
+		/* V31: High-rate spoofed EF QUIC -> demoted non-SP VIDEO (3, 18) */
+		assert(xr_eval_flow_pipeline(v2, 17, 50000, 443, 46, 1380, 1380,
+					     16 * 1350, 16, 15 * 150000ULL, hist_quic_bulk,
+					     2, 14, 22000ULL, feat, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_VIDEO && res.dscp == 18);
+
+		/* V32: Interactive SSH (22) & Interactive RDP (3389) <= 32 KiB -> CONTROL (1, 34) */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 6;
+		feat[XR_FEAT_LEN_MEAN] = 120;
+		feat[XR_FEAT_LEN_MAX] = 160;
+		feat[XR_FEAT_LEN_SPAN] = 96;
+		feat[XR_FEAT_HIST_SMALL_PM] = 875;
+		feat[XR_FEAT_IAT_MEAN_US] = 30000;
+		feat[XR_FEAT_PKT_SYM_PM] = 1000;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 125;
+		assert(xr_eval_model_array(v2, feat, 1920ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+		xr_default_rule_classify(feat, 50000, 22, 1920ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+
+		/* V33a: High-byte SSH > 32 KiB -> demoted to PROXY (2, 26) */
+		assert(xr_eval_model_array(v2, feat, 40000ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+		xr_default_rule_classify(feat, 50000, 22, 40000ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V32b/V33b: Interactive RDP (3389) <= 32 KiB -> CONTROL; > 32 KiB -> PROXY */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 6;
+		feat[XR_FEAT_LEN_MEAN] = 220;
+		feat[XR_FEAT_LEN_MAX] = 300;
+		feat[XR_FEAT_LEN_SPAN] = 240;
+		feat[XR_FEAT_HIST_SMALL_PM] = 500;
+		feat[XR_FEAT_HIST_MED_PM] = 500;
+		feat[XR_FEAT_IAT_MEAN_US] = 25000;
+		feat[XR_FEAT_PKT_SYM_PM] = 800;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 200;
+		assert(xr_eval_model_array(v2, feat, 3520ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+		xr_default_rule_classify(feat, 50000, 3389, 3520ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_CONTROL && res.dscp == 34);
+		assert(xr_eval_model_array(v2, feat, 40000ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+		xr_default_rule_classify(feat, 50000, 3389, 40000ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_PROXY && res.dscp == 26);
+
+		/* V34: PT TCP elephant (51413) -> BULK (5, 8) */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 6;
+		feat[XR_FEAT_LEN_MEAN] = 1450;
+		feat[XR_FEAT_LEN_MAX] = 1500;
+		feat[XR_FEAT_LEN_SPAN] = 1434;
+		feat[XR_FEAT_HIST_MTU_PM] = 937;
+		feat[XR_FEAT_IAT_MEAN_US] = 120;
+		feat[XR_FEAT_PKT_SYM_PM] = 66;
+		feat[XR_FEAT_BYTE_ASYM_PM] = 980;
+		assert(xr_eval_model_array(v2, feat, 1740000ULL, &res) == 1);
+		assert(res.class_id == XR_AIQOS_CLS_BULK && res.dscp == 8);
+		xr_default_rule_classify(feat, 50000, 51413, 1740000ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_BULK && res.dscp == 8);
+
+		/* V35: High-jitter UDP small packet (jitter=2000 > 1500) -> DEFAULT (4, 0), NOT SP */
+		memset(feat, 0, sizeof(feat));
+		feat[XR_FEAT_PROTO] = 17;
+		feat[XR_FEAT_LEN_MEAN] = 180;
+		feat[XR_FEAT_IAT_MEAN_US] = 20000;
+		feat[XR_FEAT_IAT_JITTER_PM] = 2000;
+		feat[XR_FEAT_PKT_SYM_PM] = 1000;
+		xr_default_rule_classify(feat, 50000, 3478, 2880ULL, &res);
+		assert(res.class_id == XR_AIQOS_CLS_DEFAULT && res.dscp == 0);
+	}
 }
 
 static void test_l2_vlan_pppoe_key_isolation(void)

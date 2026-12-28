@@ -138,6 +138,10 @@ pub struct Ec3lStats {
     /// Count of valid reclaimed tokens dropped only when Q0+Q1+H3_CENTRAL AND the
     /// 32-slot emergency park buffer are simultaneously full (expected 0 under conservation).
     pub overflow_drops: u32,
+    /// W3-10 (`CANON-077`): count of Hart 3 PLIC `src=95` (`PPE->Wi-Fi`) event wakeups.
+    pub src95_wakeups: u32,
+    /// W3-10 (`CANON-077`): count of Hart 3 spurious / non-`src=95` wakeups.
+    pub src95_spurious: u32,
 }
 
 /// Compact read-only metadata passed by reference to TXDONE report helpers to keep
@@ -215,7 +219,28 @@ impl Ec3lState {
                 last_host_in_pkt_phys: 0,
                 last_rejected_addr: 0,
                 overflow_drops: 0,
+                src95_wakeups: 0,
+                src95_spurious: 0,
             },
+        }
+    }
+
+    /// Cold-path read of `PPE_WIFI_BUF_CNT & 0xFFFF` (`W3-10` / `CANON-077`).
+    /// Kept `#[cold] #[inline(never)]` so `poll_txdone` / `poll_hart3_ec3l` stay untouched.
+    #[cold]
+    #[inline(never)]
+    pub fn ppe_wifi_buf_pending<M: MmioOps>(hal: &M) -> u32 {
+        hal.read32(regs::PPE_WIFI_BUF_CNT) & 0xFFFF
+    }
+
+    /// Cold-path counter update for Hart 3 `PLIC src=95` wakeup outcomes (`W3-10` / `CANON-077`).
+    #[cold]
+    #[inline(never)]
+    pub fn record_src95_outcome(&mut self, woke_src95: bool) {
+        if woke_src95 {
+            self.stats.src95_wakeups = self.stats.src95_wakeups.wrapping_add(1);
+        } else {
+            self.stats.src95_spurious = self.stats.src95_spurious.wrapping_add(1);
         }
     }
 
@@ -2762,5 +2787,30 @@ mod tests {
         assert_eq!(ec3l.flush_emergency_to_pool(&hal, legacy), 10);
         assert_eq!(ec3l.emergency_parked_len(), 0);
         assert_eq!(elastic.available_total(&hal), 8_192);
+    }
+
+    #[test]
+    fn test_hart3_w3_10_src95_pending_and_outcome_counters() {
+        let hal = MockHal::new();
+        let mut ec3l = Ec3lState::new();
+        assert_eq!(ec3l.stats.src95_wakeups, 0);
+        assert_eq!(ec3l.stats.src95_spurious, 0);
+
+        // Upper 16 bits masked off: only low 16 bits count as pending FIFO entries
+        hal.write32(regs::PPE_WIFI_BUF_CNT, 0xABCD_0000);
+        assert_eq!(Ec3lState::ppe_wifi_buf_pending(&hal), 0);
+        hal.write32(regs::PPE_WIFI_BUF_CNT, 0xABCD_0007);
+        assert_eq!(Ec3lState::ppe_wifi_buf_pending(&hal), 7);
+
+        ec3l.record_src95_outcome(true);
+        ec3l.record_src95_outcome(true);
+        ec3l.record_src95_outcome(false);
+        assert_eq!(ec3l.stats.src95_wakeups, 2);
+        assert_eq!(ec3l.stats.src95_spurious, 1);
+
+        // Reset zeroes src95 counters
+        ec3l.reset_preserving_emergency();
+        assert_eq!(ec3l.stats.src95_wakeups, 0);
+        assert_eq!(ec3l.stats.src95_spurious, 0);
     }
 }

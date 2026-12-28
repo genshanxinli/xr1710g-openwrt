@@ -1,0 +1,721 @@
+#!/bin/sh
+# XR1710G Two-Stage RAM-Only Hardware Trust Anchor (W3-T11 / W3-22 / CANON-031)
+#
+# Reuses kernel-native airoha-trng (quality=900) + 996-22 continuous health IRQ
+# + CONFIG_NVMEM_AIROHA_SMC_EFUSES + CONFIG_ARM_SMCCC_SOC_ID.
+# Zero background daemons (REJ-CANON-027: no urngd/rng-tools), zero Flash writes
+# (NAND 0 B/day), zero plaintext eFuse/key leaks, DIFF-006 100% Fail-Open,
+# strict symlink refusal (rc=2), TRNG continuous-fault Fail-Closed (rc=3).
+
+set -eu
+
+PROG="xr1710g-hw-trust-anchor"
+
+# Locked production sysfs/procfs/run paths (zero env-hijack surface in production).
+RNG_CURRENT="/sys/class/misc/hw_random/rng_current"
+TRNG_HEALTH_GLOB="/sys/bus/platform/drivers/airoha-trng/*/health_status"
+ENTROPY_AVAIL="/proc/sys/kernel/random/entropy_avail"
+EFUSE_DIR="/sys/bus/nvmem/devices"
+SOC_DIR="/sys/devices/soc0"
+DT_MODEL="/proc/device-tree/model"
+DT_COMPAT="/proc/device-tree/compatible"
+URANDOM_DEV="/dev/urandom"
+TRUST_RUN_DIR="/var/run/xr1710g-trust"
+SYSCTL_SEC_CONF="/etc/sysctl.d/12-xr1710g-security.conf"
+
+TEST_MODE=0
+USE_MOCK_PS=0
+MOCK_PS=""
+
+if [ "${XR_TRUST_TEST_MODE:-0}" = "1" ]; then
+	TEST_MODE=1
+	RNG_CURRENT="${XR_TRUST_RNG_CURRENT:-$RNG_CURRENT}"
+	TRNG_HEALTH_GLOB="${XR_TRUST_TRNG_HEALTH_GLOB:-$TRNG_HEALTH_GLOB}"
+	ENTROPY_AVAIL="${XR_TRUST_ENTROPY_AVAIL:-$ENTROPY_AVAIL}"
+	EFUSE_DIR="${XR_TRUST_EFUSE_DIR:-$EFUSE_DIR}"
+	SOC_DIR="${XR_TRUST_SOC_DIR:-$SOC_DIR}"
+	DT_MODEL="${XR_TRUST_DT_MODEL:-$DT_MODEL}"
+	DT_COMPAT="${XR_TRUST_DT_COMPAT:-$DT_COMPAT}"
+	URANDOM_DEV="${XR_TRUST_URANDOM_DEV:-$URANDOM_DEV}"
+	TRUST_RUN_DIR="${XR_TRUST_RUN_DIR:-$TRUST_RUN_DIR}"
+	SYSCTL_SEC_CONF="${XR_TRUST_SYSCTL_SEC_CONF:-$SYSCTL_SEC_CONF}"
+	if [ "${XR_TRUST_MOCK_PS+set}" = "set" ]; then
+		USE_MOCK_PS=1
+		MOCK_PS="$XR_TRUST_MOCK_PS"
+	fi
+fi
+
+# Exit codes:
+#   0 = OK (including DIFF-006 eFuse unavailable Fail-Open degraded mode)
+#   1 = Runtime I/O error or required tool missing
+#   2 = Invalid argument, symlink/non-regular refusal, or non-RAM write path
+#   3 = Security redline violation (TRNG continuous fault, urngd/rngd running,
+#       forbidden flag, or missing security sysctl baseline)
+
+TMP_SALT=""
+
+cleanup_tmp() {
+	if [ -n "${TMP_SALT:-}" ] && [ -e "$TMP_SALT" ] && [ ! -L "$TMP_SALT" ]; then
+		rm -f "$TMP_SALT" 2>/dev/null || true
+	fi
+}
+trap cleanup_tmp EXIT HUP INT TERM
+
+err() {
+	printf '%s: %s\n' "$PROG" "$1" >&2
+}
+
+usage() {
+	cat <<'EOF'
+Usage: xr1710g-hw-trust-anchor <subcommand> [--json]
+Subcommands:
+  audit          Read-only audit of TRNG, health IRQ, CRNG entropy, eFuse, SoC ID, sysctl
+  fingerprint    Stage 1 read-only device identity SHA-256 hash (zero raw eFuse leak)
+  ephemeral-key  Stage 2 RAM-only per-boot salt derivation in /var/run/xr1710g-trust
+  status         Read-only summary of trust anchor & ephemeral key state
+Options:
+  --json         Emit compact JSON output
+  -h, --help     Show this help
+EOF
+}
+
+require_cmd() {
+	if ! command -v "$1" >/dev/null 2>&1; then
+		err "required tool missing: $1"
+		exit 1
+	fi
+}
+
+json_escape() {
+	printf '%s' "$1" | awk '
+		BEGIN { ORS=""; first=1 }
+		{
+			if (!first) printf "\\n"
+			first=0
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\r/, "")
+			gsub(/\t/, "\\t")
+			printf "%s", $0
+		}
+	'
+}
+
+check_no_traversal() {
+	case "$1" in
+	""|..|../*|*/..|*/../*)
+		err "refusing unsafe path: $1"
+		exit 2
+		;;
+	esac
+}
+
+refuse_symlink() {
+	if [ -n "$1" ] && [ -L "$1" ]; then
+		err "refusing symlink: $1"
+		exit 2
+	fi
+}
+
+refuse_symlink_or_nonregular() {
+	refuse_symlink "$1"
+	if [ -e "$1" ] && [ ! -f "$1" ]; then
+		err "refusing non-regular file: $1"
+		exit 2
+	fi
+}
+
+refuse_symlink_or_nondir() {
+	refuse_symlink "$1"
+	if [ -e "$1" ] && [ ! -d "$1" ]; then
+		err "refusing non-directory: $1"
+		exit 2
+	fi
+}
+
+read_first_line() {
+	_rfl_path="$1"
+	refuse_symlink_or_nonregular "$_rfl_path"
+	if [ ! -f "$_rfl_path" ] || [ ! -r "$_rfl_path" ]; then
+		return 1
+	fi
+	tr -d '\000\r' < "$_rfl_path" 2>/dev/null | head -n 1
+}
+
+read_dt_strings() {
+	_rdt_path="$1"
+	refuse_symlink_or_nonregular "$_rdt_path"
+	if [ ! -f "$_rdt_path" ] || [ ! -r "$_rdt_path" ]; then
+		return 1
+	fi
+	tr '\000' ',' < "$_rdt_path" 2>/dev/null | tr -d '\r\n' | sed 's/,*$//'
+}
+
+# --- Argument parsing (global redline flag rejection first) ---
+SUBCMD=""
+JSON_OUT=0
+
+for _arg in "$@"; do
+	case "$_arg" in
+	--export-lan-entropy|--export-lan-entropy=*|--lan-entropy|--lan-entropy=*|--persist-flash|--persist-flash=*|--dump-efuse-raw|--dump-efuse-raw=*)
+		err "security redline violation: forbidden option '$_arg'"
+		exit 3
+		;;
+	esac
+done
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	audit|fingerprint|ephemeral-key|status)
+		if [ -n "$SUBCMD" ]; then
+			err "duplicate subcommand '$1'"
+			exit 2
+		fi
+		SUBCMD="$1"
+		shift
+		;;
+	--json)
+		JSON_OUT=1
+		shift
+		;;
+	-h|--help)
+		usage
+		exit 0
+		;;
+	*)
+		err "invalid argument '$1'"
+		exit 2
+		;;
+	esac
+done
+
+if [ -z "$SUBCMD" ]; then
+	usage >&2
+	exit 2
+fi
+
+require_cmd sha256sum
+require_cmd dd
+require_cmd awk
+require_cmd tr
+require_cmd sed
+
+# --- Probe helpers ---
+
+TRNG_CURRENT_VAL="unavailable"
+TRNG_ACTIVE="false"
+TRNG_HEALTH_FILE=""
+TRNG_HEALTH_STATE="unavailable"
+TRNG_STARTUP_DONE=-1
+TRNG_CONTINUOUS_FAULT=0
+TRNG_HEALTH_FAILS=0
+TRNG_CONTINUOUS_IRQ_EN=-1
+ENTROPY_AVAIL_VAL=-1
+ENTROPY_OK="false"
+
+probe_trng() {
+	if _rc=$(read_first_line "$RNG_CURRENT"); then
+		if [ -n "$_rc" ]; then
+			TRNG_CURRENT_VAL="$_rc"
+			case "$_rc" in
+			*airoha-trng*|*trng*)
+				TRNG_ACTIVE="true"
+				;;
+			esac
+		fi
+	fi
+
+	TRNG_HEALTH_FILE=""
+	# Intentional word-splitting for glob expansion in POSIX sh.
+	for _hp in $TRNG_HEALTH_GLOB; do
+		if [ -L "$_hp" ]; then
+			err "refusing symlink: $_hp"
+			exit 2
+		fi
+		if [ -e "$_hp" ] && [ ! -f "$_hp" ]; then
+			err "refusing non-regular file: $_hp"
+			exit 2
+		fi
+		if [ -f "$_hp" ]; then
+			TRNG_HEALTH_FILE="$_hp"
+			break
+		fi
+	done
+
+	if [ -n "$TRNG_HEALTH_FILE" ] && [ -r "$TRNG_HEALTH_FILE" ]; then
+		_raw_health=$(tr -d '\000\r' < "$TRNG_HEALTH_FILE" 2>/dev/null | tr '\n' ' ')
+		_ap_fail=0
+		_rc_fail=0
+		for _tok in $_raw_health; do
+			case "$_tok" in
+			startup_done=*)
+				_v="${_tok#startup_done=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				*) TRNG_STARTUP_DONE="$_v" ;;
+				esac
+				;;
+			continuous_fault=*)
+				_v="${_tok#continuous_fault=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				0) ;;
+				*) TRNG_CONTINUOUS_FAULT=1 ;;
+				esac
+				;;
+			fault_latched=*)
+				_v="${_tok#fault_latched=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				0) ;;
+				*) TRNG_CONTINUOUS_FAULT=1 ;;
+				esac
+				;;
+			ap_fail=*)
+				_v="${_tok#ap_fail=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				0) ;;
+				*) _ap_fail=1 ;;
+				esac
+				;;
+			rc_fail=*)
+				_v="${_tok#rc_fail=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				0) ;;
+				*) _rc_fail=1 ;;
+				esac
+				;;
+			continuous_health_fails=*)
+				_v="${_tok#continuous_health_fails=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				*) TRNG_HEALTH_FAILS="$_v" ;;
+				esac
+				;;
+			fault_count=*)
+				_v="${_tok#fault_count=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				*) TRNG_HEALTH_FAILS="$_v" ;;
+				esac
+				;;
+			continuous_irq_en=*)
+				_v="${_tok#continuous_irq_en=}"
+				case "$_v" in
+				""|*[!0-9]*) ;;
+				*) TRNG_CONTINUOUS_IRQ_EN="$_v" ;;
+				esac
+				;;
+			esac
+		done
+		if [ "$_ap_fail" -ne 0 ] || [ "$_rc_fail" -ne 0 ]; then
+			TRNG_CONTINUOUS_FAULT=1
+		fi
+		if [ "$TRNG_CONTINUOUS_FAULT" -ne 0 ]; then
+			TRNG_HEALTH_STATE="fault"
+		elif [ "$TRNG_STARTUP_DONE" -eq 1 ]; then
+			TRNG_HEALTH_STATE="ok"
+		else
+			TRNG_HEALTH_STATE="degraded"
+		fi
+	fi
+
+	if _ent=$(read_first_line "$ENTROPY_AVAIL"); then
+		case "$_ent" in
+		""|*[!0-9]*) ;;
+		*)
+			ENTROPY_AVAIL_VAL="$_ent"
+			if [ "$ENTROPY_AVAIL_VAL" -ge 256 ]; then
+				ENTROPY_OK="true"
+			fi
+			;;
+		esac
+	fi
+}
+
+LEGACY_RNG_VIOLATION="false"
+LEGACY_RNG_MATCH=""
+
+probe_legacy_rng_daemons() {
+	if [ "$USE_MOCK_PS" -eq 1 ]; then
+		_m=$(printf '%s\n' "$MOCK_PS" | awk '
+			{
+				for (i = 1; i <= NF; i++) {
+					w = $i
+					sub(/^.*\//, "", w)
+					if (w == "urngd" || w == "rngd") {
+						print w
+						exit 0
+					}
+				}
+			}
+		')
+		if [ -n "$_m" ]; then
+			LEGACY_RNG_VIOLATION="true"
+			LEGACY_RNG_MATCH="$_m"
+		fi
+		return 0
+	fi
+
+	for _comm in /proc/[0-9]*/comm; do
+		[ -f "$_comm" ] && [ -r "$_comm" ] || continue
+		_pname=$(head -n 1 "$_comm" 2>/dev/null || true)
+		case "$_pname" in
+		urngd|rngd)
+			LEGACY_RNG_VIOLATION="true"
+			LEGACY_RNG_MATCH="$_pname"
+			return 0
+			;;
+		esac
+	done
+}
+
+EFUSE_STATUS="unavailable_fail_open"
+EFUSE_NVMEM_PATH=""
+ANCHOR_MODE="soc_trng_degraded"
+
+# Probing eFuse NEVER stores raw eFuse bytes in any shell variable.
+probe_efuse() {
+	refuse_symlink_or_nondir "$EFUSE_DIR"
+	if [ ! -d "$EFUSE_DIR" ]; then
+		EFUSE_STATUS="unavailable_fail_open"
+		ANCHOR_MODE="soc_trng_degraded"
+		return 0
+	fi
+
+	for _nv in "$EFUSE_DIR"/airoha-efuse-*/nvmem; do
+		if [ -L "$_nv" ]; then
+			err "refusing symlink: $_nv"
+			exit 2
+		fi
+		if [ -e "$_nv" ] && [ ! -f "$_nv" ]; then
+			err "refusing non-regular file: $_nv"
+			exit 2
+		fi
+		if [ -f "$_nv" ]; then
+			EFUSE_NVMEM_PATH="$_nv"
+			break
+		fi
+	done
+
+	if [ -z "$EFUSE_NVMEM_PATH" ] || [ ! -r "$EFUSE_NVMEM_PATH" ]; then
+		EFUSE_STATUS="unavailable_fail_open"
+		ANCHOR_MODE="soc_trng_degraded"
+		return 0
+	fi
+
+	# Bounded <=512 B read straight into pipeline; verify >0 non-zero bytes without capturing content.
+	_nz_count=$(dd if="$EFUSE_NVMEM_PATH" bs=1 count=512 2>/dev/null | tr -d '\000' | wc -c | tr -d ' \t\r\n')
+	case "$_nz_count" in
+	""|*[!0-9]*|0)
+		EFUSE_STATUS="unavailable_fail_open"
+		ANCHOR_MODE="soc_trng_degraded"
+		;;
+	*)
+		EFUSE_STATUS="available"
+		ANCHOR_MODE="efuse_soc_trng"
+		;;
+	esac
+}
+
+SOC_ID="unavailable"
+SOC_REVISION="unavailable"
+SOC_FAMILY="unavailable"
+SOC_MACHINE="unavailable"
+DT_MODEL_VAL="unavailable"
+DT_COMPAT_VAL="unavailable"
+
+probe_soc_and_dt() {
+	refuse_symlink_or_nondir "$SOC_DIR"
+	if [ -d "$SOC_DIR" ]; then
+		_v=$(read_first_line "$SOC_DIR/soc_id" || true)
+		[ -n "$_v" ] && SOC_ID="$_v"
+		_v=$(read_first_line "$SOC_DIR/revision" || true)
+		[ -n "$_v" ] && SOC_REVISION="$_v"
+		_v=$(read_first_line "$SOC_DIR/family" || true)
+		[ -n "$_v" ] && SOC_FAMILY="$_v"
+		_v=$(read_first_line "$SOC_DIR/machine" || true)
+		[ -n "$_v" ] && SOC_MACHINE="$_v"
+	fi
+	_v=$(read_dt_strings "$DT_MODEL" || true)
+	[ -n "$_v" ] && DT_MODEL_VAL="$_v"
+	_v=$(read_dt_strings "$DT_COMPAT" || true)
+	[ -n "$_v" ] && DT_COMPAT_VAL="$_v"
+}
+
+SYSCTL_BASELINE_OK="false"
+SYSCTL_SUID_DUMPABLE_OK="false"
+SYSCTL_RP_FILTER_LOOSE_OK="false"
+SYSCTL_STRICT_RP_FILTER_FOUND="false"
+
+probe_sysctl_baseline() {
+	refuse_symlink_or_nonregular "$SYSCTL_SEC_CONF"
+	if [ ! -f "$SYSCTL_SEC_CONF" ] || [ ! -r "$SYSCTL_SEC_CONF" ]; then
+		return 0
+	fi
+	_res=$(awk '
+		/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+		{
+			line = $0
+			gsub(/[[:space:]]+/, "", line)
+			if (line == "fs.suid_dumpable=0") suid = 1
+			if (line == "net.ipv4.conf.all.rp_filter=2") rpa = 1
+			if (line == "net.ipv4.conf.default.rp_filter=2") rpd = 1
+			if (line ~ /rp_filter=1$/) strict_rp = 1
+		}
+		END {
+			printf "%d %d %d\n", suid + 0, (rpa && rpd) ? 1 : 0, strict_rp + 0
+		}
+	' "$SYSCTL_SEC_CONF")
+	set -- $_res
+	[ "${1:-0}" -eq 1 ] && SYSCTL_SUID_DUMPABLE_OK="true"
+	[ "${2:-0}" -eq 1 ] && SYSCTL_RP_FILTER_LOOSE_OK="true"
+	[ "${3:-0}" -eq 1 ] && SYSCTL_STRICT_RP_FILTER_FOUND="true"
+
+	if [ "$SYSCTL_SUID_DUMPABLE_OK" = "true" ] && [ "$SYSCTL_STRICT_RP_FILTER_FOUND" = "false" ]; then
+		SYSCTL_BASELINE_OK="true"
+	fi
+}
+
+validate_trust_run_dir() {
+	check_no_traversal "$TRUST_RUN_DIR"
+	if [ "$TEST_MODE" -ne 1 ]; then
+		case "$TRUST_RUN_DIR" in
+		/var/run/*|/run/*) ;;
+		*)
+			err "refusing non-RAM trust run dir: $TRUST_RUN_DIR"
+			exit 2
+			;;
+		esac
+	fi
+	refuse_symlink_or_nondir "$TRUST_RUN_DIR"
+	refuse_symlink_or_nonregular "$TRUST_RUN_DIR/boot-salt.sha256"
+}
+
+compute_fingerprint_sha256() {
+	# Single pipeline: domain separator + SoC/DT identity + bounded <=512 B eFuse -> sha256sum.
+	# Raw eFuse bytes never enter a shell variable, argv, temp file, or stdout.
+	{
+		printf 'xr1710g-hw-trust-anchor-v1:%s:%s:%s:' "$SOC_ID" "$SOC_REVISION" "$DT_COMPAT_VAL"
+		if [ "$EFUSE_STATUS" = "available" ] && [ -n "$EFUSE_NVMEM_PATH" ]; then
+			dd if="$EFUSE_NVMEM_PATH" bs=1 count=512 2>/dev/null || true
+		fi
+	} | sha256sum | awk '{print tolower($1)}'
+}
+
+get_file_mode_octal() {
+	_gfm_path="$1"
+	if command -v stat >/dev/null 2>&1; then
+		_m=$(stat -c '%a' "$_gfm_path" 2>/dev/null || true)
+		if [ -n "$_m" ]; then
+			case "${#_m}" in
+			3) printf '0%s' "$_m" ;;
+			*) printf '%s' "$_m" ;;
+			esac
+			return 0
+		fi
+	fi
+	printf 'unknown'
+}
+
+compute_key_id() {
+	# Secondary SHA-256 of boot-salt.sha256 (first 16 hex chars); never outputs salt content.
+	sha256sum < "$1" 2>/dev/null | awk '{print substr(tolower($1), 1, 16)}'
+}
+
+# --- Subcommands ---
+
+cmd_audit() {
+	probe_trng
+	probe_legacy_rng_daemons
+	probe_efuse
+	probe_soc_and_dt
+	probe_sysctl_baseline
+
+	_rc=0
+	if [ "$TRNG_CONTINUOUS_FAULT" -ne 0 ] || [ "$LEGACY_RNG_VIOLATION" = "true" ] || [ "$SYSCTL_BASELINE_OK" != "true" ]; then
+		_rc=3
+	fi
+
+	if [ "$JSON_OUT" -eq 1 ]; then
+		printf '{"subcommand":"audit","trng_current":"%s","trng_active":%s,"trng_health":"%s","startup_done":%d,"continuous_fault":%d,"continuous_health_fails":%d,"continuous_irq_en":%d,"entropy_avail":%d,"entropy_ok":%s,"legacy_rng_daemon_violation":%s,"efuse_status":"%s","anchor_mode":"%s","soc_id":"%s","soc_revision":"%s","sysctl_baseline_ok":%s,"sysctl_suid_dumpable_ok":%s,"sysctl_rp_filter_loose_ok":%s,"lan_entropy_export":"disabled","flash_writes":0,"status":"%s"}\n' \
+			"$(json_escape "$TRNG_CURRENT_VAL")" \
+			"$TRNG_ACTIVE" \
+			"$TRNG_HEALTH_STATE" \
+			"$TRNG_STARTUP_DONE" \
+			"$TRNG_CONTINUOUS_FAULT" \
+			"$TRNG_HEALTH_FAILS" \
+			"$TRNG_CONTINUOUS_IRQ_EN" \
+			"$ENTROPY_AVAIL_VAL" \
+			"$ENTROPY_OK" \
+			"$LEGACY_RNG_VIOLATION" \
+			"$EFUSE_STATUS" \
+			"$ANCHOR_MODE" \
+			"$(json_escape "$SOC_ID")" \
+			"$(json_escape "$SOC_REVISION")" \
+			"$SYSCTL_BASELINE_OK" \
+			"$SYSCTL_SUID_DUMPABLE_OK" \
+			"$SYSCTL_RP_FILTER_LOOSE_OK" \
+			"$( [ "$_rc" -eq 0 ] && printf 'ok' || printf 'violation' )"
+	else
+		printf 'trng_current=%s trng_active=%s trng_health=%s startup_done=%d continuous_fault=%d continuous_health_fails=%d\n' \
+			"$TRNG_CURRENT_VAL" "$TRNG_ACTIVE" "$TRNG_HEALTH_STATE" "$TRNG_STARTUP_DONE" "$TRNG_CONTINUOUS_FAULT" "$TRNG_HEALTH_FAILS"
+		printf 'entropy_avail=%d entropy_ok=%s legacy_rng_daemon_violation=%s\n' \
+			"$ENTROPY_AVAIL_VAL" "$ENTROPY_OK" "$LEGACY_RNG_VIOLATION"
+		printf 'efuse_status=%s anchor_mode=%s soc_id=%s soc_revision=%s\n' \
+			"$EFUSE_STATUS" "$ANCHOR_MODE" "$SOC_ID" "$SOC_REVISION"
+		printf 'sysctl_baseline_ok=%s lan_entropy_export=disabled flash_writes=0\n' \
+			"$SYSCTL_BASELINE_OK"
+	fi
+	return "$_rc"
+}
+
+cmd_fingerprint() {
+	probe_trng
+	if [ "$TRNG_CONTINUOUS_FAULT" -ne 0 ]; then
+		err "TRNG continuous health fault latched; refusing to issue device fingerprint"
+		exit 3
+	fi
+	probe_efuse
+	probe_soc_and_dt
+
+	_fp=$(compute_fingerprint_sha256)
+	if [ "${#_fp}" -ne 64 ]; then
+		err "failed to compute 64-hex SHA-256 fingerprint"
+		exit 1
+	fi
+
+	if [ "$JSON_OUT" -eq 1 ]; then
+		printf '{"subcommand":"fingerprint","device_fingerprint_sha256":"%s","anchor_mode":"%s","efuse_status":"%s","trng_health":"%s","lan_entropy_export":"disabled","flash_writes":0}\n' \
+			"$_fp" "$ANCHOR_MODE" "$EFUSE_STATUS" "$TRNG_HEALTH_STATE"
+	else
+		printf 'device_fingerprint_sha256=%s\nanchor_mode=%s\nefuse_status=%s\nlan_entropy_export=disabled\nflash_writes=0\n' \
+			"$_fp" "$ANCHOR_MODE" "$EFUSE_STATUS"
+	fi
+}
+
+cmd_ephemeral_key() {
+	require_cmd mktemp
+	require_cmd chmod
+	require_cmd mv
+
+	probe_trng
+	if [ "$TRNG_CONTINUOUS_FAULT" -ne 0 ]; then
+		err "TRNG continuous health fault latched; refusing ephemeral key derivation"
+		exit 3
+	fi
+
+	validate_trust_run_dir
+	refuse_symlink "$URANDOM_DEV"
+	if [ ! -e "$URANDOM_DEV" ]; then
+		err "random source missing: $URANDOM_DEV"
+		exit 1
+	fi
+	if [ ! -c "$URANDOM_DEV" ]; then
+		if [ "$TEST_MODE" -ne 1 ] || [ ! -f "$URANDOM_DEV" ]; then
+			err "refusing non-character random source: $URANDOM_DEV"
+			exit 2
+		fi
+	fi
+	if [ ! -r "$URANDOM_DEV" ]; then
+		err "random source unreadable: $URANDOM_DEV"
+		exit 1
+	fi
+
+	# Verify full 32 bytes (256 bits) can be read without storing raw bytes in variables.
+	_ur_bytes=$(dd if="$URANDOM_DEV" bs=1 count=32 2>/dev/null | wc -c | tr -d ' \t\r\n')
+	if [ "$_ur_bytes" != "32" ]; then
+		err "short read from random source ($URANDOM_DEV)"
+		exit 1
+	fi
+
+	probe_efuse
+	probe_soc_and_dt
+	_fp=$(compute_fingerprint_sha256)
+	if [ "${#_fp}" -ne 64 ]; then
+		err "failed to compute device fingerprint"
+		exit 1
+	fi
+
+	umask 077
+	if [ ! -d "$TRUST_RUN_DIR" ]; then
+		mkdir -p "$TRUST_RUN_DIR" || exit 1
+	fi
+	refuse_symlink_or_nondir "$TRUST_RUN_DIR"
+	chmod 0700 "$TRUST_RUN_DIR" || exit 1
+
+	_salt_file="$TRUST_RUN_DIR/boot-salt.sha256"
+	refuse_symlink_or_nonregular "$_salt_file"
+
+	TMP_SALT=$(mktemp "$TRUST_RUN_DIR/.boot-salt.XXXXXX") || exit 1
+	chmod 0600 "$TMP_SALT" || exit 1
+
+	# Derived salt flows directly from pipeline to 0600 RAM tmpfile; never enters shell variables or stdout.
+	{
+		printf 'xr1710g-ephemeral-salt-v1:%s:' "$_fp"
+		dd if="$URANDOM_DEV" bs=32 count=1 2>/dev/null
+	} | sha256sum | awk '{print tolower($1)}' > "$TMP_SALT"
+
+	_salt_len=$(tr -d '\r\n' < "$TMP_SALT" | wc -c | tr -d ' \t\r\n')
+	if [ "$_salt_len" != "64" ]; then
+		err "ephemeral salt derivation produced invalid length"
+		exit 1
+	fi
+
+	chmod 0600 "$TMP_SALT" || exit 1
+	mv -f "$TMP_SALT" "$_salt_file" || exit 1
+	TMP_SALT=""
+
+	_key_id=$(compute_key_id "$_salt_file")
+	_mode=$(get_file_mode_octal "$_salt_file")
+
+	if [ "$JSON_OUT" -eq 1 ]; then
+		printf '{"subcommand":"ephemeral-key","key_id":"%s","anchor_mode":"%s","efuse_status":"%s","ephemeral_key_mode":"%s","storage":"ram_tmpfs","lan_entropy_export":"disabled","flash_writes":0}\n' \
+			"$_key_id" "$ANCHOR_MODE" "$EFUSE_STATUS" "$_mode"
+	else
+		printf 'key_id=%s\nanchor_mode=%s\nefuse_status=%s\nephemeral_key_mode=%s\nstorage=ram_tmpfs\nlan_entropy_export=disabled\nflash_writes=0\n' \
+			"$_key_id" "$ANCHOR_MODE" "$EFUSE_STATUS" "$_mode"
+	fi
+}
+
+cmd_status() {
+	probe_trng
+	probe_efuse
+	validate_trust_run_dir
+
+	_salt_file="$TRUST_RUN_DIR/boot-salt.sha256"
+	_present="false"
+	_mode="none"
+	_key_id=""
+
+	if [ -f "$_salt_file" ]; then
+		_present="true"
+		_mode=$(get_file_mode_octal "$_salt_file")
+		if [ -r "$_salt_file" ]; then
+			_key_id=$(compute_key_id "$_salt_file")
+		fi
+	fi
+
+	if [ "$JSON_OUT" -eq 1 ]; then
+		printf '{"subcommand":"status","trng_current":"%s","trng_health":"%s","efuse_status":"%s","anchor_mode":"%s","ephemeral_key_present":%s,"ephemeral_key_mode":"%s","key_id":"%s","lan_entropy_export":"disabled","flash_writes":0}\n' \
+			"$(json_escape "$TRNG_CURRENT_VAL")" \
+			"$TRNG_HEALTH_STATE" \
+			"$EFUSE_STATUS" \
+			"$ANCHOR_MODE" \
+			"$_present" \
+			"$_mode" \
+			"$_key_id"
+	else
+		printf 'trng_current=%s\ntrng_health=%s\nefuse_status=%s\nanchor_mode=%s\nephemeral_key_present=%s\nephemeral_key_mode=%s\nkey_id=%s\nlan_entropy_export=disabled\nflash_writes=0\n' \
+			"$TRNG_CURRENT_VAL" "$TRNG_HEALTH_STATE" "$EFUSE_STATUS" "$ANCHOR_MODE" "$_present" "$_mode" "$_key_id"
+	fi
+}
+
+case "$SUBCMD" in
+audit)         cmd_audit ;;
+fingerprint)   cmd_fingerprint ;;
+ephemeral-key) cmd_ephemeral_key ;;
+status)        cmd_status ;;
+esac

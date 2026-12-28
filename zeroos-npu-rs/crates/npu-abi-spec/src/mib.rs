@@ -89,6 +89,58 @@ pub const AQM_MIB_VALID_FLAGS_MASK: u32 = AQM_MIB_FLAG_EN
     | AQM_MIB_FLAG_CLASSIC_ECN
     | AQM_MIB_FLAG_DEBUG;
 
+/// Locked NPU operating clock in MHz (`IDEA-NPU-15` / `IDEA-PWR-22` double-locked OFF on mainline).
+pub const NPU_CLK_LOCKED_MHZ: u32 = 800;
+/// Experimental `IDEA-NPU-15` clock DVFS default flag (strictly `false` on mainline).
+pub const IDEA_NPU_15_CLK_DVFS_DEFAULT: bool = false;
+/// Experimental `IDEA-PWR-22` thermal DVFS default flag (strictly `false` on mainline).
+pub const IDEA_PWR_22_THERM_DVFS_DEFAULT: bool = false;
+
+/// Double-lock gate for NPU DVFS: mainline permanently returns `false` regardless of caller flags.
+#[inline(always)]
+pub const fn npu_dvfs_allowed(_clk_dvfs_cfg: bool, _therm_dvfs_cfg: bool) -> bool {
+    false
+}
+
+/// Effective NPU clock in MHz: mainline permanently locks at `NPU_CLK_LOCKED_MHZ` (`800 MHz`),
+/// ignoring any requested frequency (`600`/`720`/`800`) or DVFS config flags.
+#[inline(always)]
+pub const fn effective_npu_clk_mhz(
+    _requested_mhz: u32,
+    _clk_dvfs_cfg: bool,
+    _therm_dvfs_cfg: bool,
+) -> u32 {
+    NPU_CLK_LOCKED_MHZ
+}
+
+/// `IDEA-NPU-20` `MIB15` (`W3_SELFHEAL_CTL`) thermal feedforward non-critical pause signaling.
+/// Reuses already-whitelisted `MIB15` (bit 6, strictly orthogonal to `w3.rs` bits `0..=5`).
+pub const MIB15_IDX: u32 = 15;
+pub const MIB15_W3_MAGIC: u32 = 0x5733;
+pub const MIB15_MAGIC_SHIFT: u32 = 16;
+pub const MIB15_FLAG_THERMAL_PAUSE_NONCRIT: u32 = 1 << 6;
+
+/// Encode a `MIB15` (`W3_SELFHEAL_CTL`) register word carrying `base_flags` and the
+/// `IDEA-NPU-20` thermal feedforward non-critical pause flag (bit 6).
+#[inline(always)]
+pub const fn encode_mib15_thermal_pause(base_flags: u16, pause_noncrit: bool) -> u32 {
+    let cleared = (base_flags as u32) & !MIB15_FLAG_THERMAL_PAUSE_NONCRIT;
+    let flags = if pause_noncrit {
+        cleared | MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+    } else {
+        cleared
+    };
+    (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | flags
+}
+
+/// Decode the `IDEA-NPU-20` thermal feedforward non-critical pause flag from a `MIB15` word.
+/// Fail-open on magic mismatch: returns `false` if `(val >> MIB15_MAGIC_SHIFT) != MIB15_W3_MAGIC`.
+#[inline(always)]
+pub const fn decode_mib15_thermal_pause(val: u32) -> bool {
+    ((val >> MIB15_MAGIC_SHIFT) == MIB15_W3_MAGIC)
+        && ((val & MIB15_FLAG_THERMAL_PAUSE_NONCRIT) != 0)
+}
+
 /// Compile-time security proofs for MIB masks.
 const _: () = {
     assert!((MIB_READ_MASK & MIB_BLACKLIST_MASK) == 0);
@@ -115,6 +167,22 @@ const _: () = {
             == 0xFFFF_FFFF
     );
     assert!((AQM_MIB_RESERVED_MASK & AQM_MIB_VALID_FLAGS_MASK) == 0);
+    // W3-02 (`IDEA-NPU-15`/`IDEA-PWR-22` double-lock OFF & `IDEA-NPU-20` MIB15 thermal pause) proofs.
+    assert!(NPU_CLK_LOCKED_MHZ == 800);
+    assert!(!IDEA_NPU_15_CLK_DVFS_DEFAULT);
+    assert!(!IDEA_PWR_22_THERM_DVFS_DEFAULT);
+    assert!(!npu_dvfs_allowed(false, false));
+    assert!(!npu_dvfs_allowed(false, true));
+    assert!(!npu_dvfs_allowed(true, false));
+    assert!(!npu_dvfs_allowed(true, true));
+    assert!(effective_npu_clk_mhz(600, true, true) == 800);
+    assert!(effective_npu_clk_mhz(720, true, true) == 800);
+    assert!(effective_npu_clk_mhz(800, true, true) == 800);
+    assert!((MIB_READ_MASK & (1u32 << MIB15_IDX)) != 0);
+    assert!((MIB_WRITE_MASK & (1u32 << MIB15_IDX)) != 0);
+    assert!((MIB_BLACKLIST_MASK & (1u32 << MIB15_IDX)) == 0);
+    assert!(MIB15_FLAG_THERMAL_PAUSE_NONCRIT == 0x40);
+    assert!((MIB15_FLAG_THERMAL_PAUSE_NONCRIT & 0x3F) == 0);
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -357,5 +425,42 @@ mod tests {
             check_mib_write(13, 0xA501_0040),
             Err(MibError::BadMib13ReservedBits)
         );
+    }
+
+    #[test]
+    fn dvfs_double_lock_off_and_mib15_thermal_pause_contract() {
+        // IDEA-NPU-15 & IDEA-PWR-22 strictly default OFF and double-locked to 800 MHz.
+        assert_eq!(NPU_CLK_LOCKED_MHZ, 800);
+        assert!(!IDEA_NPU_15_CLK_DVFS_DEFAULT);
+        assert!(!IDEA_PWR_22_THERM_DVFS_DEFAULT);
+        for clk_cfg in [false, true] {
+            for therm_cfg in [false, true] {
+                assert!(!npu_dvfs_allowed(clk_cfg, therm_cfg));
+                for req in [0u32, 600, 720, 800, 1000, u32::MAX] {
+                    assert_eq!(effective_npu_clk_mhz(req, clk_cfg, therm_cfg), 800);
+                }
+            }
+        }
+
+        // MIB15 thermal feedforward pause signaling (bit 6, magic 0x5733).
+        assert_eq!(check_mib_read(MIB15_IDX), Ok(()));
+        assert_eq!(check_mib_write(MIB15_IDX, encode_mib15_thermal_pause(0x0001, true)), Ok(()));
+        let paused = encode_mib15_thermal_pause(0x0015, true);
+        assert_eq!(paused, (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | 0x0055);
+        assert!(decode_mib15_thermal_pause(paused));
+
+        // Explicit false clears bit 6 even if caller passed bit 6 inside base_flags.
+        let cleared = encode_mib15_thermal_pause(0x0055, false);
+        assert_eq!(cleared, (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | 0x0015);
+        assert!(!decode_mib15_thermal_pause(cleared));
+
+        // Bad magic fails open (returns false).
+        assert!(!decode_mib15_thermal_pause(0));
+        assert!(!decode_mib15_thermal_pause(MIB15_FLAG_THERMAL_PAUSE_NONCRIT));
+        assert!(!decode_mib15_thermal_pause(0xDEAD_0040));
+        assert!(!decode_mib15_thermal_pause(0xFFFF_FFFF));
+
+        // W1-T12 MIB30 contract remains strictly untouched.
+        assert_eq!(MIB30_VALID_FLAGS_MASK, 0x000F);
     }
 }

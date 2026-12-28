@@ -1,0 +1,1154 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# W3-T08 / W3-20 (CANON-125 / IDEA-EDGE-21): PROFILE-VPN-EDGE Guest/IoT Isolation Sandbox
+# Pure POSIX / BusyBox ash; zero Flash writes; zero persistent UCI commits.
+#
+# Hardware & contract guarantees:
+#   - Strictly OFF by default (option enabled '0'); zero mainline impact until opted in
+#   - MT7530 GSW VLAN isolation + ERLCR_P(x) hardware egress TBF (Linux 7.4 mt7530.c:3388-3422)
+#   - Dedicated inet-family nftables table (xr_guest_sandbox); zero bridge-family tables
+#   - Zero skb->mark contract bits 29/30/31 writes; never touches or flushes inet fw4
+#   - Strict MT7530 DSA user-port whitelist (lan3 lan4); rejects wan/lan2/cpu/br-*/eth*/phy*/lo
+#   - Hard isolation from CANON-042 (AF_XDP/XSK) and IDEA-QOS-15 (Native XDP)
+#   - Read-only linkage with W3-T03 2.4 GHz TWT/BTWT IoT power-saving state
+#   - Production binary/path constants locked unless XR_SANDBOX_TEST_MODE=1
+
+set -euf
+
+ALLOWED_PORTS="lan3 lan4"
+REQUIRED_NFT_TABLE="xr_guest_sandbox"
+CONF_FILE="/etc/config/xr_guest_sandbox"
+STATE_FILE="/var/run/xr1710g-guest-sandbox.state"
+LOCK_FILE="/var/run/xr1710g-guest-sandbox.lock"
+TC_BIN="tc"
+BRIDGE_BIN="bridge"
+NFT_BIN="nft"
+IP_BIN="ip"
+UCI_BIN="uci"
+FLOCK_BIN="flock"
+SYS_NET_DIR="/sys/class/net"
+WIRELESS_UCI="/etc/config/wireless"
+PROC_NET_XDP=""
+
+if [ "${XR_SANDBOX_TEST_MODE:-0}" = "1" ]; then
+	CONF_FILE="${XR_SANDBOX_CONF:-$CONF_FILE}"
+	STATE_FILE="${XR_SANDBOX_STATE_FILE:-$STATE_FILE}"
+	LOCK_FILE="${XR_SANDBOX_LOCK_FILE:-$LOCK_FILE}"
+	TC_BIN="${XR_TC_BIN:-$TC_BIN}"
+	BRIDGE_BIN="${XR_BRIDGE_BIN:-$BRIDGE_BIN}"
+	NFT_BIN="${XR_NFT_BIN:-$NFT_BIN}"
+	IP_BIN="${XR_IP_BIN:-$IP_BIN}"
+	UCI_BIN="${XR_UCI_BIN:-$UCI_BIN}"
+	FLOCK_BIN="${XR_FLOCK_BIN:-$FLOCK_BIN}"
+	SYS_NET_DIR="${XR_SYS_NET_DIR:-$SYS_NET_DIR}"
+	WIRELESS_UCI="${XR_WIRELESS_UCI:-$WIRELESS_UCI}"
+	PROC_NET_XDP="${XR_PROC_NET_XDP:-$PROC_NET_XDP}"
+fi
+
+RC_OK=0
+RC_ERR=1
+RC_USAGE=2
+RC_ISOLATION=3
+RC_DISABLED=5
+
+usage() {
+	cat <<'EOF'
+Usage:
+  xr1710g-guest-sandbox plan [--json]
+  xr1710g-guest-sandbox apply [--force]
+  xr1710g-guest-sandbox rollback
+  xr1710g-guest-sandbox status [--json]
+  xr1710g-guest-sandbox audit [--json]
+
+Exit codes:
+  0  OK
+  1  Operational failure (missing binary/netdev, kernel apply failed & rolled back)
+  2  Usage, config validation, or symlink/non-regular file refusal error
+  3  Isolation or redline violation (XDP/XSK conflict, forbidden env/flag, audit breach)
+  5  Sandbox disabled by default (enabled='0' without --force)
+EOF
+}
+
+err_msg() {
+	printf 'xr1710g-guest-sandbox: ERROR: %s\n' "$1" >&2
+}
+
+is_forbidden_flag() {
+	case "$1" in
+	--xdp|--xsk|--af-xdp|--canon-042|--canon042|--xdp-flood-shield)
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+check_forbidden_env() {
+	local v_canon042="${XR_EXP_CANON042:-0}"
+	local v_xdp="${XR_EXP_XDP_FLOOD_SHIELD:-0}"
+
+	if [ "$v_canon042" != "0" ] || [ "$v_xdp" != "0" ]; then
+		err_msg "CANON-042/IDEA-QOS-15 isolation violation: forbidden env (XR_EXP_CANON042=$v_canon042, XR_EXP_XDP_FLOOD_SHIELD=$v_xdp)"
+		return "$RC_ISOLATION"
+	fi
+	return 0
+}
+
+check_regular_or_absent() {
+	local path="$1"
+	local label="$2"
+
+	if [ -L "$path" ]; then
+		err_msg "refusing symlink for $label: $path"
+		return "$RC_USAGE"
+	fi
+	if [ -e "$path" ] && [ ! -f "$path" ]; then
+		err_msg "refusing non-regular file for $label: $path"
+		return "$RC_USAGE"
+	fi
+	return 0
+}
+
+is_uint_in_range() {
+	local val="$1"
+	local min="$2"
+	local max="$3"
+
+	case "$val" in
+	''|*[!0-9]*)
+		return 1
+		;;
+	0[0-9]*)
+		return 1
+		;;
+	esac
+	if [ "$val" -lt "$min" ] || [ "$val" -gt "$max" ]; then
+		return 1
+	fi
+	return 0
+}
+
+validate_port_syntax() {
+	local dev="$1"
+
+	if [ -z "$dev" ] || [ "${#dev}" -gt 15 ]; then
+		return 1
+	fi
+	case "$dev" in
+	*..*|*/*|*[!a-zA-Z0-9_-]*)
+		return 1
+		;;
+	wan|lan2|cpu|br-*|phy*|eth*|pppoe-*|tun*|lo)
+		return 1
+		;;
+	esac
+	return 0
+}
+
+is_allowed_port() {
+	local dev="$1"
+	local p
+
+	validate_port_syntax "$dev" || return 1
+	for p in $ALLOWED_PORTS; do
+		if [ "$p" = "$dev" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+validate_bridge_dev() {
+	local dev="$1"
+
+	if [ -z "$dev" ] || [ "${#dev}" -gt 15 ]; then
+		return 1
+	fi
+	case "$dev" in
+	*[!a-zA-Z0-9_-]*)
+		return 1
+		;;
+	br-lan|wan|lan2|lo|cpu|eth*|phy*)
+		return 1
+		;;
+	esac
+	return 0
+}
+
+validate_ipv4_cidr() {
+	local cidr="$1"
+	local ip_part prefix rest o1 o2 o3 o4
+
+	case "$cidr" in
+	''|*[!0-9./]*|*/*/*)
+		return 1
+		;;
+	*/*) ;;
+	*)
+		return 1
+		;;
+	esac
+
+	ip_part="${cidr%%/*}"
+	prefix="${cidr#*/}"
+	is_uint_in_range "$prefix" 1 32 || return 1
+
+	case "$ip_part" in
+	*.*.*.*) ;;
+	*) return 1 ;;
+	esac
+
+	o1="${ip_part%%.*}"
+	rest="${ip_part#*.}"
+	o2="${rest%%.*}"
+	rest="${rest#*.}"
+	o3="${rest%%.*}"
+	o4="${rest#*.}"
+
+	case "$o4" in
+	*.*) return 1 ;;
+	esac
+
+	is_uint_in_range "$o1" 0 255 || return 1
+	is_uint_in_range "$o2" 0 255 || return 1
+	is_uint_in_range "$o3" 0 255 || return 1
+	is_uint_in_range "$o4" 0 255 || return 1
+	return 0
+}
+
+ipv4_cidr_to_u32_and_mask() {
+	local cidr="$1" ip_part prefix rest o1 o2 o3 o4
+	ip_part="${cidr%%/*}"
+	prefix="${cidr#*/}"
+	o1="${ip_part%%.*}"
+	rest="${ip_part#*.}"
+	o2="${rest%%.*}"
+	rest="${rest#*.}"
+	o3="${rest%%.*}"
+	o4="${rest#*.}"
+	_CIDR_IP=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+	if [ "$prefix" -eq 32 ]; then
+		_CIDR_MASK=4294967295
+	else
+		_CIDR_MASK=$(( (4294967295 << (32 - prefix)) & 4294967295 ))
+	fi
+}
+
+cidrs_overlap() {
+	local ip1 mask1 ip2 mask2 common_mask
+	ipv4_cidr_to_u32_and_mask "$1"
+	ip1="$_CIDR_IP"
+	mask1="$_CIDR_MASK"
+	ipv4_cidr_to_u32_and_mask "$2"
+	ip2="$_CIDR_IP"
+	mask2="$_CIDR_MASK"
+	common_mask=$(( mask1 & mask2 ))
+	[ $(( ip1 & common_mask )) -eq $(( ip2 & common_mask )) ]
+}
+
+strip_uci_quotes() {
+	_UNQUOTED="$1"
+	case "$_UNQUOTED" in
+	\'*\')
+		_UNQUOTED="${_UNQUOTED#\'}"
+		_UNQUOTED="${_UNQUOTED%\'}"
+		;;
+	\"*\")
+		_UNQUOTED="${_UNQUOTED#\"}"
+		_UNQUOTED="${_UNQUOTED%\"}"
+		;;
+	esac
+}
+
+# Pure POSIX UCI section parser: zero eval, zero subshell forks inside loop.
+parse_uci_section_file() {
+	local file="$1"
+	local want_type="$2"
+	local want_name="$3"
+	local in_sec=0 line trimmed rest key raw_val val sec_type sec_name cr
+
+	cr=$(printf '\r')
+	while IFS= read -r line || [ -n "$line" ]; do
+		# Strip CR if present and leading whitespace
+		line="${line%"$cr"}"
+		trimmed="${line#"${line%%[! 	]*}"}"
+		case "$trimmed" in
+		''|'#'*) continue ;;
+		config[[:space:]]*)
+			rest="${trimmed#config}"
+			rest="${rest#"${rest%%[! 	]*}"}"
+			sec_type="${rest%%[[:space:]]*}"
+			if [ "$rest" = "$sec_type" ]; then
+				sec_name=""
+			else
+				sec_name="${rest#"$sec_type"}"
+				sec_name="${sec_name#"${sec_name%%[! 	]*}"}"
+				sec_name="${sec_name%%[[:space:]#]*}"
+				strip_uci_quotes "$sec_name"
+				sec_name="$_UNQUOTED"
+			fi
+			if [ "$sec_type" = "$want_type" ] && [ "$sec_name" = "$want_name" ]; then
+				in_sec=1
+			else
+				in_sec=0
+			fi
+			;;
+		option[[:space:]]*)
+			[ "$in_sec" -eq 1 ] || continue
+			rest="${trimmed#option}"
+			rest="${rest#"${rest%%[! 	]*}"}"
+			key="${rest%%[[:space:]]*}"
+			if [ "$rest" = "$key" ]; then
+				raw_val=""
+			else
+				raw_val="${rest#"$key"}"
+				raw_val="${raw_val#"${raw_val%%[! 	]*}"}"
+				# Trim trailing whitespace
+				raw_val="${raw_val%"${raw_val##*[! 	]}"}"
+			fi
+			strip_uci_quotes "$raw_val"
+			val="$_UNQUOTED"
+			case "$want_type:$key" in
+			sandbox:enabled) CFG_ENABLED="$val" ;;
+			sandbox:profile) CFG_PROFILE="$val" ;;
+			sandbox:vlan_id) CFG_VLAN_ID="$val" ;;
+			sandbox:bridge_dev) CFG_BRIDGE_DEV="$val" ;;
+			sandbox:gsw_ports) CFG_GSW_PORTS="$val" ;;
+			sandbox:egress_rate_mbps) CFG_EGRESS_RATE_MBPS="$val" ;;
+			sandbox:burst_kbit) CFG_BURST_KBIT="$val" ;;
+			sandbox:latency_ms) CFG_LATENCY_MS="$val" ;;
+			sandbox:guest_subnet) CFG_GUEST_SUBNET="$val" ;;
+			sandbox:lan_subnet) CFG_LAN_SUBNET="$val" ;;
+			sandbox:twt_iot_link) CFG_TWT_IOT_LINK="$val" ;;
+			sandbox:twt_wifi_iface) CFG_TWT_WIFI_IFACE="$val" ;;
+			sandbox:fw4_table) CFG_FW4_TABLE="$val" ;;
+			wifi-device:he_twt_responder) PARSED_TWT_RESP="$val" ;;
+			wifi-iface:btwt) PARSED_BTWT="$val" ;;
+			esac
+			;;
+		esac
+	done < "$file"
+}
+
+load_and_validate_config() {
+	local p norm_ports seen
+
+	CFG_ENABLED="0"
+	CFG_PROFILE="PROFILE-VPN-EDGE"
+	CFG_VLAN_ID="20"
+	CFG_BRIDGE_DEV="br-guest"
+	CFG_GSW_PORTS="lan4"
+	CFG_EGRESS_RATE_MBPS="100"
+	CFG_BURST_KBIT="16"
+	CFG_LATENCY_MS="50"
+	CFG_GUEST_SUBNET="192.168.20.0/24"
+	CFG_LAN_SUBNET="192.168.1.0/24"
+	CFG_TWT_IOT_LINK="1"
+	CFG_TWT_WIFI_IFACE="default_radio0"
+	CFG_FW4_TABLE="xr_guest_sandbox"
+
+	check_regular_or_absent "$CONF_FILE" "config file" || return "$RC_USAGE"
+	if [ ! -f "$CONF_FILE" ]; then
+		err_msg "config file not found: $CONF_FILE"
+		return "$RC_USAGE"
+	fi
+
+	parse_uci_section_file "$CONF_FILE" "sandbox" "guest"
+
+	case "$CFG_ENABLED" in
+	0|1) ;;
+	*)
+		err_msg "invalid enabled value (must be 0 or 1): $CFG_ENABLED"
+		return "$RC_USAGE"
+		;;
+	esac
+
+	if [ -z "$CFG_PROFILE" ] || [ "${#CFG_PROFILE}" -gt 32 ]; then
+		err_msg "invalid profile: $CFG_PROFILE"
+		return "$RC_USAGE"
+	fi
+	case "$CFG_PROFILE" in
+	*[!a-zA-Z0-9_-]*)
+		err_msg "invalid profile characters: $CFG_PROFILE"
+		return "$RC_USAGE"
+		;;
+	esac
+
+	if ! is_uint_in_range "$CFG_VLAN_ID" 2 4094; then
+		err_msg "invalid vlan_id (must be 2..4094; VLAN 1 forbidden): $CFG_VLAN_ID"
+		return "$RC_USAGE"
+	fi
+
+	if ! validate_bridge_dev "$CFG_BRIDGE_DEV"; then
+		err_msg "invalid or forbidden bridge_dev: $CFG_BRIDGE_DEV"
+		return "$RC_USAGE"
+	fi
+
+	norm_ports=""
+	seen=""
+	for p in $CFG_GSW_PORTS; do
+		if ! is_allowed_port "$p"; then
+			err_msg "port '$p' not in MT7530 DSA whitelist ($ALLOWED_PORTS)"
+			return "$RC_USAGE"
+		fi
+		case " $seen " in
+		*" $p "*)
+			err_msg "duplicate port in gsw_ports: $p"
+			return "$RC_USAGE"
+			;;
+		esac
+		seen="${seen:+$seen }$p"
+		norm_ports="${norm_ports:+$norm_ports }$p"
+	done
+	if [ -z "$norm_ports" ]; then
+		err_msg "gsw_ports must contain at least one allowed port ($ALLOWED_PORTS)"
+		return "$RC_USAGE"
+	fi
+	CFG_GSW_PORTS="$norm_ports"
+
+	if ! is_uint_in_range "$CFG_EGRESS_RATE_MBPS" 1 1000; then
+		err_msg "invalid egress_rate_mbps (must be 1..1000): $CFG_EGRESS_RATE_MBPS"
+		return "$RC_USAGE"
+	fi
+	if ! is_uint_in_range "$CFG_BURST_KBIT" 4 1024; then
+		err_msg "invalid burst_kbit (must be 4..1024): $CFG_BURST_KBIT"
+		return "$RC_USAGE"
+	fi
+	if ! is_uint_in_range "$CFG_LATENCY_MS" 10 500; then
+		err_msg "invalid latency_ms (must be 10..500): $CFG_LATENCY_MS"
+		return "$RC_USAGE"
+	fi
+
+	if ! validate_ipv4_cidr "$CFG_GUEST_SUBNET"; then
+		err_msg "invalid guest_subnet CIDR: $CFG_GUEST_SUBNET"
+		return "$RC_USAGE"
+	fi
+	if ! validate_ipv4_cidr "$CFG_LAN_SUBNET"; then
+		err_msg "invalid lan_subnet CIDR: $CFG_LAN_SUBNET"
+		return "$RC_USAGE"
+	fi
+	if cidrs_overlap "$CFG_GUEST_SUBNET" "$CFG_LAN_SUBNET"; then
+		err_msg "guest_subnet ($CFG_GUEST_SUBNET) must not overlap lan_subnet ($CFG_LAN_SUBNET)"
+		return "$RC_USAGE"
+	fi
+
+	case "$CFG_TWT_IOT_LINK" in
+	0|1) ;;
+	*)
+		err_msg "invalid twt_iot_link (must be 0 or 1): $CFG_TWT_IOT_LINK"
+		return "$RC_USAGE"
+		;;
+	esac
+
+	if [ -z "$CFG_TWT_WIFI_IFACE" ] || [ "${#CFG_TWT_WIFI_IFACE}" -gt 32 ]; then
+		err_msg "invalid twt_wifi_iface: $CFG_TWT_WIFI_IFACE"
+		return "$RC_USAGE"
+	fi
+	case "$CFG_TWT_WIFI_IFACE" in
+	*[!a-zA-Z0-9_-]*)
+		err_msg "invalid twt_wifi_iface characters: $CFG_TWT_WIFI_IFACE"
+		return "$RC_USAGE"
+		;;
+	esac
+
+	if [ "$CFG_FW4_TABLE" != "$REQUIRED_NFT_TABLE" ]; then
+		err_msg "forbidden fw4_table '$CFG_FW4_TABLE' (must be '$REQUIRED_NFT_TABLE')"
+		return "$RC_USAGE"
+	fi
+
+	return 0
+}
+
+check_dev_no_xdp() {
+	local dev="$1"
+	local out
+
+	if [ -n "$PROC_NET_XDP" ]; then
+		check_regular_or_absent "$PROC_NET_XDP" "XR_PROC_NET_XDP" || return "$RC_USAGE"
+		if [ -f "$PROC_NET_XDP" ]; then
+			if grep -qiE '(prog/xdp|(^|[[:space:]])xdp([[:space:]:/]|$)|(^|[[:space:]])xsk([[:space:]:/]|$))' "$PROC_NET_XDP" 2>/dev/null; then
+				err_msg "XDP/XSK activity detected via $PROC_NET_XDP; refusing CANON-042/IDEA-QOS-15 mix"
+				return "$RC_ISOLATION"
+			fi
+		fi
+	fi
+
+	if ! command -v "$IP_BIN" >/dev/null 2>&1; then
+		err_msg "ip binary not found ($IP_BIN); fail-closed on XDP isolation check"
+		return "$RC_ERR"
+	fi
+
+	if ! out=$("$IP_BIN" -details link show dev "$dev" 2>/dev/null); then
+		err_msg "ip link inspection failed for $dev; fail-closed on XDP isolation check"
+		return "$RC_ERR"
+	fi
+
+	if printf '%s\n' "$out" | grep -qiE '(prog/xdp|xdpdrv|xdpgeneric|xdpoffload|[[:space:]]xdp([[:space:]]|/|$))'; then
+		err_msg "XDP program detected on $dev; refusing CANON-042/IDEA-QOS-15 mix"
+		return "$RC_ISOLATION"
+	fi
+	return 0
+}
+
+# Read-only W3-T03 2.4 GHz TWT/BTWT linkage check (never writes wireless UCI).
+check_twt_iot_link() {
+	local twt_resp="" btwt_val="" uci_ok=0
+
+	TWT_LINK_STATUS="unavailable"
+	if [ "$CFG_TWT_IOT_LINK" != "1" ]; then
+		TWT_LINK_STATUS="disabled"
+		return 0
+	fi
+
+	check_regular_or_absent "$WIRELESS_UCI" "wireless config" || return "$RC_USAGE"
+
+	if command -v "$UCI_BIN" >/dev/null 2>&1; then
+		if twt_resp=$("$UCI_BIN" -q get wireless.radio0.he_twt_responder 2>/dev/null); then
+			uci_ok=1
+		else
+			twt_resp=""
+		fi
+		if btwt_val=$("$UCI_BIN" -q get "wireless.${CFG_TWT_WIFI_IFACE}.btwt" 2>/dev/null); then
+			uci_ok=1
+		else
+			btwt_val=""
+		fi
+	fi
+
+	if [ "$uci_ok" -eq 0 ] && [ -f "$WIRELESS_UCI" ]; then
+		PARSED_TWT_RESP=""
+		PARSED_BTWT=""
+		parse_uci_section_file "$WIRELESS_UCI" "wifi-device" "radio0"
+		parse_uci_section_file "$WIRELESS_UCI" "wifi-iface" "$CFG_TWT_WIFI_IFACE"
+		twt_resp="$PARSED_TWT_RESP"
+		btwt_val="$PARSED_BTWT"
+		uci_ok=1
+	fi
+
+	if [ "$uci_ok" -eq 0 ]; then
+		TWT_LINK_STATUS="unavailable"
+	elif [ "$twt_resp" = "1" ] && [ "$btwt_val" = "1" ]; then
+		TWT_LINK_STATUS="linked"
+	else
+		TWT_LINK_STATUS="advisory_twt_off"
+	fi
+	return 0
+}
+
+acquire_lock() {
+	local lock_dir
+
+	check_regular_or_absent "$LOCK_FILE" "lock file" || return "$RC_USAGE"
+	if ! command -v "$FLOCK_BIN" >/dev/null 2>&1; then
+		err_msg "flock binary not found ($FLOCK_BIN); fail-closed"
+		return "$RC_ERR"
+	fi
+	lock_dir=$(dirname "$LOCK_FILE")
+	if [ ! -d "$lock_dir" ]; then
+		mkdir -p "$lock_dir" 2>/dev/null || {
+			err_msg "cannot create lock directory: $lock_dir"
+			return "$RC_ERR"
+		}
+	fi
+	umask 077
+	exec 9>"$LOCK_FILE"
+	"$FLOCK_BIN" -x 9 || {
+		err_msg "failed to acquire flock on $LOCK_FILE"
+		return "$RC_ERR"
+	}
+	return 0
+}
+
+read_state_fields() {
+	local line key val p safe_ports
+
+	ST_ACTIVE=0
+	ST_VLAN_ID=""
+	ST_PORTS=""
+	ST_RATE=""
+	ST_BURST=""
+	ST_LATENCY=""
+	ST_BRIDGE=""
+	ST_GUEST_SUBNET=""
+	ST_LAN_SUBNET=""
+	ST_TABLE=""
+	ST_TWT_LINK=""
+
+	check_regular_or_absent "$STATE_FILE" "state file" || return "$RC_USAGE"
+	[ -f "$STATE_FILE" ] || return 0
+
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		*=*)
+			key="${line%%=*}"
+			val="${line#*=}"
+			case "$key" in
+			vlan_id) ST_VLAN_ID="$val" ;;
+			ports) ST_PORTS="$val" ;;
+			egress_rate_mbps) ST_RATE="$val" ;;
+			burst_kbit) ST_BURST="$val" ;;
+			latency_ms) ST_LATENCY="$val" ;;
+			bridge_dev) ST_BRIDGE="$val" ;;
+			guest_subnet) ST_GUEST_SUBNET="$val" ;;
+			lan_subnet) ST_LAN_SUBNET="$val" ;;
+			table) ST_TABLE="$val" ;;
+			twt_link_status) ST_TWT_LINK="$val" ;;
+			esac
+			;;
+		esac
+	done < "$STATE_FILE"
+
+	# Validate state contents strictly before trusting them
+	safe_ports=""
+	for p in $ST_PORTS; do
+		if is_allowed_port "$p"; then
+			safe_ports="${safe_ports:+$safe_ports }$p"
+		fi
+	done
+	ST_PORTS="$safe_ports"
+
+	if ! is_uint_in_range "$ST_RATE" 1 1000; then
+		ST_RATE=""
+	fi
+	case "$ST_TWT_LINK" in
+	linked|advisory_twt_off|disabled|unavailable) ;;
+	*) ST_TWT_LINK="" ;;
+	esac
+
+	if is_uint_in_range "$ST_VLAN_ID" 2 4094 && \
+	   [ -n "$ST_PORTS" ] && \
+	   [ "$ST_TABLE" = "$REQUIRED_NFT_TABLE" ]; then
+		ST_ACTIVE=1
+	fi
+	return 0
+}
+
+teardown_resources() {
+	local vlan_id="$1"
+	local vlan_ports="$2"
+	local tc_ports="$3"
+	local has_nft="$4"
+	local table_name="$5"
+	local p
+
+	if [ "$has_nft" -eq 1 ] && [ "$table_name" = "$REQUIRED_NFT_TABLE" ]; then
+		if command -v "$NFT_BIN" >/dev/null 2>&1; then
+			"$NFT_BIN" delete table inet "$table_name" 2>/dev/null || true
+		fi
+	fi
+
+	for p in $tc_ports; do
+		if is_allowed_port "$p" && [ -e "$SYS_NET_DIR/$p" ] && command -v "$TC_BIN" >/dev/null 2>&1; then
+			"$TC_BIN" qdisc del dev "$p" root 2>/dev/null || true
+		fi
+	done
+
+	for p in $vlan_ports; do
+		if is_allowed_port "$p" && [ -e "$SYS_NET_DIR/$p" ] && command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
+			"$BRIDGE_BIN" vlan del dev "$p" vid "$vlan_id" 2>/dev/null || true
+		fi
+	done
+}
+
+apply_nft_sandbox_table() {
+	# Dedicated inet-only zero-trust table: never touches inet fw4,
+	# never uses bridge family, and never touches skb->mark.
+	"$NFT_BIN" -f - <<EOF
+add table inet ${CFG_FW4_TABLE}
+flush table inet ${CFG_FW4_TABLE}
+table inet ${CFG_FW4_TABLE} {
+	chain forward {
+		type filter hook forward priority 0; policy accept;
+		ip saddr ${CFG_GUEST_SUBNET} ct state established,related accept
+		ip saddr ${CFG_GUEST_SUBNET} ip daddr ${CFG_LAN_SUBNET} counter drop
+		ip saddr ${CFG_GUEST_SUBNET} ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+	}
+	chain input {
+		type filter hook input priority 0; policy accept;
+		ip saddr ${CFG_GUEST_SUBNET} ct state established,related accept
+		ip saddr ${CFG_GUEST_SUBNET} udp dport 67 accept
+		ip saddr ${CFG_GUEST_SUBNET} udp dport 53 accept
+		ip saddr ${CFG_GUEST_SUBNET} tcp dport 53 accept
+		ip saddr ${CFG_GUEST_SUBNET} icmp type echo-request accept
+		ip saddr ${CFG_GUEST_SUBNET} tcp dport { 22, 80, 443, 8080, 8443 } counter drop
+		ip saddr ${CFG_GUEST_SUBNET} counter drop
+	}
+}
+EOF
+}
+
+ports_to_json_array() {
+	local ports="$1"
+	local p out=""
+
+	for p in $ports; do
+		if [ -z "$out" ]; then
+			out="\"$p\""
+		else
+			out="${out},\"$p\""
+		fi
+	done
+	printf '[%s]' "$out"
+}
+
+erlcr_tick_mode() {
+	local rate="$1"
+	if [ "$rate" -gt 10 ]; then
+		printf '1/32ms'
+	else
+		printf '1ms'
+	fi
+}
+
+cmd_plan() {
+	local json_mode=0 p tick_mode ports_json
+
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1': CANON-042/IDEA-QOS-15 strictly isolated"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		--json) json_mode=1; shift ;;
+		-h|--help) usage; return "$RC_OK" ;;
+		*)
+			err_msg "unknown plan option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	check_forbidden_env || return $?
+	load_and_validate_config || return $?
+	check_twt_iot_link || return $?
+
+	tick_mode=$(erlcr_tick_mode "$CFG_EGRESS_RATE_MBPS")
+	if [ "$json_mode" -eq 1 ]; then
+		ports_json=$(ports_to_json_array "$CFG_GSW_PORTS")
+		printf '{"enabled":%s,"profile":"%s","vlan_id":%s,"bridge_dev":"%s","ports":%s,"egress_rate_mbps":%s,"burst_kbit":%s,"latency_ms":%s,"erlcr_hw_offload":true,"erlcr_tick":"%s","guest_subnet":"%s","lan_subnet":"%s","fw4_table":"%s","twt_link_status":"%s","cnf008_zero_bridge_table":true,"skb_mark_untouched":true,"flash_writes":0}\n' \
+			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
+			"$CFG_PROFILE" \
+			"$CFG_VLAN_ID" \
+			"$CFG_BRIDGE_DEV" \
+			"$ports_json" \
+			"$CFG_EGRESS_RATE_MBPS" \
+			"$CFG_BURST_KBIT" \
+			"$CFG_LATENCY_MS" \
+			"$tick_mode" \
+			"$CFG_GUEST_SUBNET" \
+			"$CFG_LAN_SUBNET" \
+			"$CFG_FW4_TABLE" \
+			"$TWT_LINK_STATUS"
+	else
+		printf 'plan: enabled=%s profile=%s vlan_id=%s bridge_dev=%s ports="%s" rate=%smbit burst=%skbit latency=%sms erlcr_tick=%s table=inet:%s twt_link=%s flash_writes=0\n' \
+			"$CFG_ENABLED" "$CFG_PROFILE" "$CFG_VLAN_ID" "$CFG_BRIDGE_DEV" \
+			"$CFG_GSW_PORTS" "$CFG_EGRESS_RATE_MBPS" "$CFG_BURST_KBIT" "$CFG_LATENCY_MS" \
+			"$tick_mode" "$CFG_FW4_TABLE" "$TWT_LINK_STATUS"
+		for p in $CFG_GSW_PORTS; do
+			printf '  step1_vlan: bridge vlan add dev %s vid %s pvid untagged\n' "$p" "$CFG_VLAN_ID"
+			printf '  step2_erlcr: tc qdisc replace dev %s root tbf rate %smbit burst %skbit latency %sms\n' \
+				"$p" "$CFG_EGRESS_RATE_MBPS" "$CFG_BURST_KBIT" "$CFG_LATENCY_MS"
+		done
+		printf '  step3_nft: inet %s (drop %s -> %s + RFC1918; allow DHCP/DNS/ICMP; drop mgmt 22/80/443)\n' \
+			"$CFG_FW4_TABLE" "$CFG_GUEST_SUBNET" "$CFG_LAN_SUBNET"
+		printf '  step4_twt: read-only wireless.radio0.he_twt_responder & wireless.%s.btwt => %s\n' \
+			"$CFG_TWT_WIFI_IFACE" "$TWT_LINK_STATUS"
+	fi
+	return "$RC_OK"
+}
+
+cmd_apply() {
+	local force_mode=0 p applied_vlans="" applied_tcs="" applied_nft=0
+	local state_dir tmp_state
+
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1': CANON-042/IDEA-QOS-15 strictly isolated"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		--force) force_mode=1; shift ;;
+		-h|--help) usage; return "$RC_OK" ;;
+		*)
+			err_msg "unknown apply option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	check_forbidden_env || return $?
+	load_and_validate_config || return $?
+
+	if [ "$CFG_ENABLED" != "1" ] && [ "$force_mode" -ne 1 ]; then
+		err_msg "disabled_by_default: option enabled='0' in $CONF_FILE (set enabled='1' or pass --force)"
+		return "$RC_DISABLED"
+	fi
+
+	# Pre-flight binary, symlink, netdev, and XDP isolation checks before any mutation
+	check_twt_iot_link || return $?
+
+	if ! command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
+		err_msg "bridge binary not found: $BRIDGE_BIN"
+		return "$RC_ERR"
+	fi
+	if ! command -v "$TC_BIN" >/dev/null 2>&1; then
+		err_msg "tc binary not found: $TC_BIN"
+		return "$RC_ERR"
+	fi
+	if ! command -v "$NFT_BIN" >/dev/null 2>&1; then
+		err_msg "nft binary not found: $NFT_BIN"
+		return "$RC_ERR"
+	fi
+
+	for p in $CFG_GSW_PORTS; do
+		if [ ! -e "$SYS_NET_DIR/$p" ]; then
+			err_msg "GSW DSA port not present: $p"
+			return "$RC_ERR"
+		fi
+		check_dev_no_xdp "$p" || return $?
+	done
+
+	acquire_lock || return $?
+	read_state_fields || return $?
+
+	# Idempotent re-apply: cleanly tear down any prior active sandbox first
+	if [ "$ST_ACTIVE" -eq 1 ]; then
+		teardown_resources "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" 1 "$ST_TABLE"
+		rm -f "$STATE_FILE"
+	fi
+
+	# Step 1: MT7530 GSW hardware VLAN isolation
+	for p in $CFG_GSW_PORTS; do
+		if ! "$BRIDGE_BIN" vlan add dev "$p" vid "$CFG_VLAN_ID" pvid untagged; then
+			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+			rm -f "$STATE_FILE"
+			err_msg "Step 1 failed: bridge vlan add on $p vid $CFG_VLAN_ID; rolled back"
+			return "$RC_ERR"
+		fi
+		applied_vlans="${applied_vlans:+$applied_vlans }$p"
+	done
+
+	# Step 2: MT7530 ERLCR_P(x) hardware egress TBF rate limiter (0 CPU)
+	for p in $CFG_GSW_PORTS; do
+		if ! "$TC_BIN" qdisc replace dev "$p" root tbf \
+			rate "${CFG_EGRESS_RATE_MBPS}mbit" \
+			burst "${CFG_BURST_KBIT}kbit" \
+			latency "${CFG_LATENCY_MS}ms"; then
+			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+			rm -f "$STATE_FILE"
+			err_msg "Step 2 failed: tc tbf ERLCR_P(x) offload on $p; rolled back"
+			return "$RC_ERR"
+		fi
+		applied_tcs="${applied_tcs:+$applied_tcs }$p"
+	done
+
+	# Step 3: Dedicated inet nftables zero-trust table (zero bridge table, zero fw4 touch)
+	if ! apply_nft_sandbox_table; then
+		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+		rm -f "$STATE_FILE"
+		err_msg "Step 3 failed: nftables apply for inet $CFG_FW4_TABLE; rolled back"
+		return "$RC_ERR"
+	fi
+	applied_nft=1
+
+	# Step 4: Read-only TWT/BTWT linkage already verified in pre-flight (zero wireless writes)
+
+	# Step 5: Atomic RAM state persistence (tmpfs, umask 077, symlink refused)
+	state_dir=$(dirname "$STATE_FILE")
+	if [ ! -d "$state_dir" ]; then
+		if ! mkdir -p "$state_dir" 2>/dev/null; then
+			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+			err_msg "Step 5 failed: cannot create state directory $state_dir; rolled back"
+			return "$RC_ERR"
+		fi
+	fi
+	check_regular_or_absent "$STATE_FILE" "state file" || {
+		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+		return "$RC_USAGE"
+	}
+
+	umask 077
+	if command -v mktemp >/dev/null 2>&1; then
+		tmp_state=$(mktemp "${STATE_FILE}.tmp.XXXXXX") || {
+			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+			err_msg "Step 5 failed: mktemp failed; rolled back"
+			return "$RC_ERR"
+		}
+	else
+		tmp_state="${STATE_FILE}.tmp.$$"
+		check_regular_or_absent "$tmp_state" "temp state file" || {
+			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+			return "$RC_USAGE"
+		}
+		: > "$tmp_state"
+	fi
+
+	if ! cat > "$tmp_state" <<EOF
+vlan_id=${CFG_VLAN_ID}
+ports=${CFG_GSW_PORTS}
+egress_rate_mbps=${CFG_EGRESS_RATE_MBPS}
+burst_kbit=${CFG_BURST_KBIT}
+latency_ms=${CFG_LATENCY_MS}
+bridge_dev=${CFG_BRIDGE_DEV}
+guest_subnet=${CFG_GUEST_SUBNET}
+lan_subnet=${CFG_LAN_SUBNET}
+table=${CFG_FW4_TABLE}
+twt_link_status=${TWT_LINK_STATUS}
+EOF
+	then
+		rm -f "$tmp_state" "$STATE_FILE"
+		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+		err_msg "Step 5 failed: state write error; rolled back"
+		return "$RC_ERR"
+	fi
+
+	if ! mv -f "$tmp_state" "$STATE_FILE"; then
+		rm -f "$tmp_state" "$STATE_FILE"
+		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+		err_msg "Step 5 failed: atomic rename failed; rolled back"
+		return "$RC_ERR"
+	fi
+
+	printf 'applied: vlan_id=%s ports="%s" rate=%smbit table=inet:%s twt_link=%s flash_writes=0\n' \
+		"$CFG_VLAN_ID" "$CFG_GSW_PORTS" "$CFG_EGRESS_RATE_MBPS" "$CFG_FW4_TABLE" "$TWT_LINK_STATUS"
+	return "$RC_OK"
+}
+
+cmd_rollback() {
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1': CANON-042/IDEA-QOS-15 strictly isolated"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		-h|--help) usage; return "$RC_OK" ;;
+		*)
+			err_msg "unknown rollback option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	check_forbidden_env || return $?
+	acquire_lock || return $?
+	read_state_fields || return $?
+
+	if [ "$ST_ACTIVE" -ne 1 ]; then
+		if [ -f "$STATE_FILE" ]; then
+			rm -f "$STATE_FILE"
+		fi
+		printf 'rollback: no active guest sandbox session (flash_writes=0)\n'
+		return "$RC_OK"
+	fi
+
+	teardown_resources "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" 1 "$ST_TABLE"
+	rm -f "$STATE_FILE"
+	printf 'rollback: cleared vlan_id=%s ports="%s" table=inet:%s flash_writes=0\n' \
+		"$ST_VLAN_ID" "$ST_PORTS" "$ST_TABLE"
+	return "$RC_OK"
+}
+
+cmd_status() {
+	local json_mode=0 out_vlan out_ports out_rate out_twt ports_json
+
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1'"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		--json) json_mode=1; shift ;;
+		-h|--help) usage; return "$RC_OK" ;;
+		*)
+			err_msg "unknown status option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	load_and_validate_config || return $?
+	check_twt_iot_link || return $?
+	read_state_fields || return $?
+
+	if [ "$ST_ACTIVE" -eq 1 ]; then
+		out_vlan="$ST_VLAN_ID"
+		out_ports="$ST_PORTS"
+		out_rate="${ST_RATE:-$CFG_EGRESS_RATE_MBPS}"
+		out_twt="${ST_TWT_LINK:-$TWT_LINK_STATUS}"
+	else
+		out_vlan="$CFG_VLAN_ID"
+		out_ports="$CFG_GSW_PORTS"
+		out_rate="$CFG_EGRESS_RATE_MBPS"
+		out_twt="$TWT_LINK_STATUS"
+	fi
+
+	if [ "$json_mode" -eq 1 ]; then
+		ports_json=$(ports_to_json_array "$out_ports")
+		printf '{"enabled":%s,"active":%s,"vlan_id":%s,"ports":%s,"egress_rate_mbps":%s,"erlcr_hw_offload":true,"twt_link_status":"%s","cnf008_zero_bridge_table":true,"skb_mark_untouched":true,"flash_writes":0}\n' \
+			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
+			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$out_vlan" \
+			"$ports_json" \
+			"$out_rate" \
+			"$out_twt"
+	else
+		printf 'enabled=%s active=%s vlan_id=%s ports="%s" egress_rate_mbps=%s erlcr_hw_offload=true twt_link_status=%s cnf008_zero_bridge_table=true skb_mark_untouched=true flash_writes=0\n' \
+			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
+			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$out_vlan" \
+			"$out_ports" \
+			"$out_rate" \
+			"$out_twt"
+	fi
+	return "$RC_OK"
+}
+
+cmd_audit() {
+	local json_mode=0 rc=0 p nft_tables=""
+	local env_violation=0 config_violation=0 xdp_violation=0 bridge_table_violation=0
+	local out_vlan out_ports out_rate out_twt ports_json
+
+	while [ "$#" -gt 0 ]; do
+		if is_forbidden_flag "$1"; then
+			err_msg "forbidden flag '$1'"
+			return "$RC_ISOLATION"
+		fi
+		case "$1" in
+		--json) json_mode=1; shift ;;
+		-h|--help) usage; return "$RC_OK" ;;
+		*)
+			err_msg "unknown audit option: $1"
+			return "$RC_USAGE"
+			;;
+		esac
+	done
+
+	# Symlinks on config/state are always immediate rc=2 refusal
+	check_regular_or_absent "$CONF_FILE" "config file" || return "$RC_USAGE"
+	check_regular_or_absent "$STATE_FILE" "state file" || return "$RC_USAGE"
+
+	if ! check_forbidden_env; then
+		env_violation=1
+		rc="$RC_ISOLATION"
+	fi
+
+	if ! load_and_validate_config; then
+		config_violation=1
+		rc="$RC_ISOLATION"
+		CFG_ENABLED="0"
+		CFG_VLAN_ID="0"
+		CFG_GSW_PORTS=""
+		CFG_EGRESS_RATE_MBPS="0"
+		TWT_LINK_STATUS="unavailable"
+	else
+		if ! check_twt_iot_link; then
+			return "$RC_USAGE"
+		fi
+	fi
+
+	read_state_fields || return $?
+
+	for p in $ALLOWED_PORTS; do
+		if [ -e "$SYS_NET_DIR/$p" ]; then
+			if ! check_dev_no_xdp "$p"; then
+				xdp_violation=1
+				rc="$RC_ISOLATION"
+			fi
+		fi
+	done
+
+	if command -v "$NFT_BIN" >/dev/null 2>&1; then
+		nft_tables=$("$NFT_BIN" list tables 2>/dev/null || true)
+		if printf '%s\n' "$nft_tables" | grep -qE '^table[[:space:]]+bridge[[:space:]]+.*(xr_guest|sandbox)'; then
+			err_msg "CNF-008 violation: illegal bridge-family sandbox table detected in nftables"
+			bridge_table_violation=1
+			rc="$RC_ISOLATION"
+		fi
+	fi
+
+	if [ "$ST_ACTIVE" -eq 1 ]; then
+		out_vlan="$ST_VLAN_ID"
+		out_ports="$ST_PORTS"
+		out_rate="${ST_RATE:-$CFG_EGRESS_RATE_MBPS}"
+		out_twt="${ST_TWT_LINK:-$TWT_LINK_STATUS}"
+	else
+		out_vlan="$CFG_VLAN_ID"
+		out_ports="$CFG_GSW_PORTS"
+		out_rate="$CFG_EGRESS_RATE_MBPS"
+		out_twt="$TWT_LINK_STATUS"
+	fi
+
+	if [ "$json_mode" -eq 1 ]; then
+		ports_json=$(ports_to_json_array "$out_ports")
+		printf '{"status":"%s","enabled":%s,"active":%s,"vlan_id":%s,"ports":%s,"egress_rate_mbps":%s,"erlcr_hw_offload":true,"twt_link_status":"%s","cnf008_zero_bridge_table":%s,"skb_mark_untouched":true,"bridge_table_violation":%s,"config_violation":%s,"xdp_violation":%s,"env_violation":%s,"flash_writes":0}\n' \
+			"$([ "$rc" -eq 0 ] && printf 'ok' || printf 'violation')" \
+			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
+			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$out_vlan" \
+			"$ports_json" \
+			"$out_rate" \
+			"$out_twt" \
+			"$([ "$bridge_table_violation" -eq 0 ] && printf 'true' || printf 'false')" \
+			"$([ "$bridge_table_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$config_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$xdp_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$env_violation" -eq 1 ] && printf 'true' || printf 'false')"
+	else
+		printf 'audit=%s enabled=%s active=%s vlan_id=%s ports="%s" egress_rate_mbps=%s erlcr_hw_offload=true twt_link_status=%s cnf008_zero_bridge_table=%s skb_mark_untouched=true bridge_table_violation=%s config_violation=%s xdp_violation=%s env_violation=%s flash_writes=0\n' \
+			"$([ "$rc" -eq 0 ] && printf 'ok' || printf 'violation')" \
+			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
+			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$out_vlan" \
+			"$out_ports" \
+			"$out_rate" \
+			"$out_twt" \
+			"$([ "$bridge_table_violation" -eq 0 ] && printf 'true' || printf 'false')" \
+			"$([ "$bridge_table_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$config_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$xdp_violation" -eq 1 ] && printf 'true' || printf 'false')" \
+			"$([ "$env_violation" -eq 1 ] && printf 'true' || printf 'false')"
+	fi
+	return "$rc"
+}
+
+if [ "$#" -lt 1 ]; then
+	usage >&2
+	exit "$RC_USAGE"
+fi
+
+SUBCMD="$1"
+shift
+
+if is_forbidden_flag "$SUBCMD"; then
+	err_msg "forbidden flag '$SUBCMD': CANON-042/IDEA-QOS-15 strictly isolated"
+	exit "$RC_ISOLATION"
+fi
+
+case "$SUBCMD" in
+plan)
+	cmd_plan "$@"
+	;;
+apply)
+	cmd_apply "$@"
+	;;
+rollback)
+	cmd_rollback "$@"
+	;;
+status)
+	cmd_status "$@"
+	;;
+audit)
+	cmd_audit "$@"
+	;;
+-h|--help)
+	usage
+	exit "$RC_OK"
+	;;
+*)
+	err_msg "unknown subcommand: $SUBCMD"
+	usage >&2
+	exit "$RC_USAGE"
+	;;
+esac

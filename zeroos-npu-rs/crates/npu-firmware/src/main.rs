@@ -1856,6 +1856,9 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
     let mut beats = [0u32; 8];
     let mut safe = [false; 8];
     let mut last_cyc = hal.mcycle();
+    let mut mbq8_mon = npu_plic_timer::Mbq8HeartbeatMonitor::new(boot_cpu_clk_mhz(), last_cyc);
+    let mut mbq8_l3_alerts = 0u32;
+    let mut mbq8_was_alerted = false;
     let mut acc_busy = 0u32;
     let mut acc_total = 0u32;
     let mut acc_iters = 0u32;
@@ -1871,6 +1874,8 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
         if had_mail {
             mail_streak = mail_streak.wrapping_add(1);
             idle_delay = HART0_IDLE_BASE;
+            mbq8_mon.record_host_ack(p0);
+            mbq8_was_alerted = false;
         } else {
             mail_streak = 0;
         }
@@ -1879,6 +1884,15 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
         // Prevent continuous mailbox bursts from starving W3 supervision.
         if !had_mail || mail_streak >= MAX_MBOX_STREAK_BEFORE_W3 {
             mail_streak = 0;
+            let mbq8_state = mbq8_mon.poll_heartbeat(p0, had_mail);
+            if mbq8_state == npu_plic_timer::Mbq8LivenessState::L3CheckEscalated {
+                if !mbq8_was_alerted {
+                    mbq8_l3_alerts = mbq8_l3_alerts.wrapping_add(1);
+                    mbq8_was_alerted = true;
+                }
+            } else {
+                mbq8_was_alerted = false;
+            }
             let mut h = 0usize;
             while h < 8 {
                 unsafe {
@@ -1890,6 +1904,15 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                 h += 1;
             }
             let ticked = unsafe {
+                let hot = sram_hot::sram_hot_ptr();
+                write_volatile(
+                    &raw mut (*hot).shared.hot_counters[sram_hot::HOT_CNT_H0_HEARTBEAT],
+                    mbq8_mon.heartbeat_seq,
+                );
+                write_volatile(
+                    &raw mut (*hot).shared.hot_counters[sram_hot::HOT_CNT_MBQ8_L3_ALERTS],
+                    mbq8_l3_alerts,
+                );
                 let _ = (*cluster).rt.w3.sync_mib30_v2(&hal);
                 let tlm_summary = read_tlm_summary_uncached(&hal, TLM_CTL_UNCACHED_BASE);
                 let ticked = (*cluster)
@@ -3233,5 +3256,79 @@ mod tests {
                 (1, PLIC_CLAIM_REG, 22),
             ]
         );
+    }
+
+    #[test]
+    fn w3_t06_stage1_sram_hot_layout_mbq8_and_hart3_src95_integration() {
+        use core::mem::{offset_of, size_of};
+        use npu_plic_timer::{
+            An7581Plic, Hart3PlicSrc95Gate, Hart3Src95Decision, Mbq8HeartbeatMonitor,
+            Mbq8LivenessState, HART3_SRC95_DEFAULT_ENABLED, IDEA_EDGE_24_MICRO_ORCH_DEFAULT,
+            PLIC_CLAIM_REG,
+        };
+
+        // 1. .sram_hot layout & CANON-071 headroom (100% safe, zero new unsafe)
+        let total = size_of::<sram_hot::HotDatapathSram>();
+        assert!(total <= sram_hot::SRAM_HOT_BUDGET_BYTES);
+        assert_eq!(total as u32, sram_hot::SRAM_HOT_LAYOUT_META[0]);
+        assert_eq!(
+            (sram_hot::DATA_SRAM_GLOBALS_LIMIT - sram_hot::DATA_SRAM_HOT_MIN_BASE) >=
+                total + sram_hot::DATA_SRAM_LOW_FREE_HEADROOM_MIN,
+            true
+        );
+        assert_eq!(offset_of!(sram_hot::SharedHotRo, rro_addr_elem_bases) & 63, 0);
+        assert_eq!(offset_of!(sram_hot::SharedHotRo, emlsr_hot_idx) & 63, 0);
+        assert_eq!(offset_of!(sram_hot::SharedHotRo, fasttab_hash_heads) & 63, 0);
+        assert_eq!(offset_of!(sram_hot::SharedHotRo, hot_counters) & 63, 0);
+
+        // 2. Hart 3 src=95 cold helpers + gate integration
+        struct Src95Hal {
+            buf_cnt: Cell<u32>,
+            claim_val: Cell<u32>,
+        }
+        impl MmioOps for Src95Hal {
+            fn read32(&self, addr: u32) -> u32 {
+                if addr == regs::PPE_WIFI_BUF_CNT {
+                    self.buf_cnt.get()
+                } else if addr == PLIC_CLAIM_REG {
+                    let v = self.claim_val.get();
+                    self.claim_val.set(0);
+                    v
+                } else {
+                    0
+                }
+            }
+            fn write32(&self, _addr: u32, _val: u32) {}
+        }
+        impl CacheOps for Src95Hal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+
+        let hal = Src95Hal {
+            buf_cnt: Cell::new(0),
+            claim_val: Cell::new(96), // HW 96 -> SW src=95
+        };
+        let plic = An7581Plic::new();
+        let gate = Hart3PlicSrc95Gate::new();
+        let mut ec3l = npu_eagle_wifi::Ec3lState::new();
+        assert!(!HART3_SRC95_DEFAULT_ENABLED);
+        assert_eq!(npu_eagle_wifi::Ec3lState::ppe_wifi_buf_pending(&hal), 0);
+        let dec = gate.step_src95_wait_or_poll(&plic, &hal, true, 0, boot::cpu_wfi_meie_masked);
+        assert_eq!(dec, Hart3Src95Decision::WokeOnSrc95);
+        ec3l.record_src95_outcome(dec == Hart3Src95Decision::WokeOnSrc95);
+        assert_eq!(ec3l.stats.src95_wakeups, 1);
+        assert_eq!(ec3l.stats.src95_spurious, 0);
+
+        // 3. MBQ8 heartbeat monitor & IDEA-EDGE-24 lock
+        let mut mon = Mbq8HeartbeatMonitor::new(DEFAULT_CPU_CLK_MHZ, 0);
+        assert_eq!(mon.poll_heartbeat(1_000, false), Mbq8LivenessState::Healthy);
+        assert_eq!(
+            mon.poll_heartbeat(2_400_000_001, false),
+            Mbq8LivenessState::L3CheckEscalated
+        );
+        assert_eq!(mon.poll_heartbeat(2_400_000_010, true), Mbq8LivenessState::Healthy);
+        assert!(!IDEA_EDGE_24_MICRO_ORCH_DEFAULT);
+        assert!(!npu_plic_timer::micro_orchestrator_allowed(true, true));
     }
 }

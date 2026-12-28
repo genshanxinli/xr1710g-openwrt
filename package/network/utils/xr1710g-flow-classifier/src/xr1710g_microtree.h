@@ -403,9 +403,9 @@ XR_INLINE void xr_apply_guardrails(const __s32 feat[XR_AIQOS_NUM_FEATURES],
 }
 
 /*
- * Built-in safe default rule tree (used when xr_model_nodes is all-zero).
+ * Built-in safe default rule tree V2 (used when xr_model_nodes is all-zero).
  * Strictly honors the 6-class WRR4 mapping (Proxy/Video stay in WRR Q3/Q2,
- * never SP Q4..Q7).
+ * never SP Q4..Q7) and mirrors Rust `micro_ml::default_rule_classify()` 1:1.
  */
 XR_INLINE void xr_default_rule_classify_raw(const __s32 feat[XR_AIQOS_NUM_FEATURES],
 					    __u16 sport_host, __u16 dport_host,
@@ -417,40 +417,52 @@ XR_INLINE void xr_default_rule_classify_raw(const __s32 feat[XR_AIQOS_NUM_FEATUR
 	__s32 h_mtu = feat[XR_FEAT_HIST_MTU_PM];
 	__s32 large_mtu_pm = h_large + h_mtu;
 	__s32 iat_us = feat[XR_FEAT_IAT_MEAN_US];
+	__s32 iat_jitter = feat[XR_FEAT_IAT_JITTER_PM];
 	__s32 pkt_sym = feat[XR_FEAT_PKT_SYM_PM];
 	__s32 byte_asym = feat[XR_FEAT_BYTE_ASYM_PM];
 
-	/* 1. Small-packet symmetric steady UDP -> RealtimeGamingVoip (Q7 SP) */
+	/* 1. Small-packet symmetric steady low-jitter UDP -> RealtimeGamingVoip (Q7 SP) */
 	if (proto == 17 && len_mean <= 250 && large_mtu_pm < 400 &&
-		 pkt_sym >= 400 && iat_us >= 2000 && iat_us <= 100000) {
+	    pkt_sym >= 400 && iat_us >= 2000 && iat_us <= 100000 &&
+	    iat_jitter <= 1500) {
 		res->class_id = XR_AIQOS_CLS_REALTIME;
 	}
-	/* 2. Small interactive TCP (SSH / control / handshake) -> Q6 SP */
+	/* 2. Small interactive TCP (SSH 22 / RDP 3389 / control / handshake) -> Q6 SP
+	 *    (bytes > 32 KiB is auto-demoted to Proxy Q3 WRR in xr_apply_guardrails). */
 	else if (proto == 6 &&
 		 ((len_mean <= 200 && feat[XR_FEAT_LEN_SPAN] <= 450) ||
-		  ((sport_host == 22U || dport_host == 22U) && len_mean <= 300))) {
+		  ((sport_host == 22U || dport_host == 22U ||
+		    sport_host == 3389U || dport_host == 3389U) &&
+		   len_mean <= 300))) {
 		res->class_id = XR_AIQOS_CLS_CONTROL;
 	}
-	/* 3. Interactive proxy / cloud gaming / video conf -> Q3 WRR (never SP) */
+	/* 3. High-rate full-load QUIC/HTTP3 bulk download or PT UDP -> BulkElephant (Q0 WRR) */
+	else if (proto == 17 && h_mtu >= 700 && byte_asym >= 750 &&
+		 pkt_sym <= 350 && iat_us > 0 && iat_us <= 800) {
+		res->class_id = XR_AIQOS_CLS_BULK;
+	}
+	/* 4. Interactive proxy / cloud gaming / WebRTC video conf -> Q3 WRR (never SP) */
 	else if ((proto == 17 && len_mean > 250 && len_mean <= 950 &&
 		  pkt_sym >= 350) ||
+		 (proto == 17 && len_mean > 250 && iat_jitter <= 800 &&
+		  iat_us >= 4000 && pkt_sym >= 250) ||
 		 (proto == 6 && len_mean > 200 && len_mean <= 700 &&
 		  pkt_sym >= 500)) {
 		res->class_id = XR_AIQOS_CLS_PROXY;
 	}
-	/* 4. Streaming video / QUIC video -> Q2 WRR (prevents bulk misclassification) */
+	/* 5. Streaming video / QUIC video -> Q2 WRR (prevents bulk misclassification) */
 	else if ((proto == 17 && large_mtu_pm >= 400) ||
 		 (proto == 6 && len_mean > 700 && len_mean < 1100 &&
 		  byte_asym >= 500)) {
 		res->class_id = XR_AIQOS_CLS_VIDEO;
 	}
-	/* 5. Sustained bulk elephant AFTER proxy/video so high-MTU asymmetric
+	/* 6. Sustained bulk elephant AFTER proxy/video so high-MTU asymmetric
 	 *    QUIC video / cloud gaming is not misclassified as bulk. */
 	else if ((h_mtu >= 600 && byte_asym >= 700) ||
 		 (len_mean >= 1100 && pkt_sym <= 400 && byte_asym >= 650)) {
 		res->class_id = XR_AIQOS_CLS_BULK;
 	}
-	/* 6. Default mixed baseline -> Q1 WRR */
+	/* 7. Default mixed baseline -> Q1 WRR */
 	else {
 		res->class_id = XR_AIQOS_CLS_DEFAULT;
 	}

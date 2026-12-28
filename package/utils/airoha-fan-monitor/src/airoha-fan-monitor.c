@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,7 +196,22 @@ static const struct fan_profile_spec FAN_PROFILES[PROFILE_COUNT] = {
 };
 
 #define DEFAULT_STATUS_PATH "/run/airoha-fan-monitor.status"
+#define DEFAULT_SUBHEALTH_PATH "/run/airoha-fan-monitor.subhealth"
+#define DEFAULT_PMSG_PATH "/dev/pmsg0"
 #define STATUS_HEARTBEAT_SAMPLES 4
+
+/* CANON-120 (W3-25): 60s in-RAM subhealth ring & ramoops pmsg blackbox limits. */
+#define SUBHEALTH_RING_SLOTS 8
+#define SUBHEALTH_DUMP_COOLDOWN_SAMPLES 38 /* ~304s at 8s default interval */
+#define SUBHEALTH_RECORD_MAX_BYTES 1536    /* strict ceiling inside 64 KiB ramoops */
+
+#define SUBHEALTH_VOLT_RAIL (1U << 0)
+#define SUBHEALTH_OVERTEMP  (1U << 1)
+#define SUBHEALTH_FAN_STALL (1U << 2)
+
+#define SUBHEALTH_FLAG_FF_ACTIVE       (1U << 0)
+#define SUBHEALTH_FLAG_FORCED          (1U << 1)
+#define SUBHEALTH_FLAG_MANUAL_OVERTEMP (1U << 2)
 
 enum sensor_id {
 	SENS_NCT_EXT = 0,
@@ -324,7 +340,60 @@ struct status_snapshot {
 	int seasonal_shift_mc;
 	int fan1_alarm;
 	bool volt_ok;
+	unsigned long uci_reloads;
+	unsigned long subhealth_dumps;
 } XR_CACHELINE_ALIGNED;
+
+/* CANON-106 (W3-06): zero-alloc stat() + env snapshot for on-demand UCI reload. */
+struct uci_watch_state {
+	bool initialized;
+	bool exists;
+	dev_t st_dev;
+	ino_t st_ino;
+	off_t st_size;
+	time_t mtime_sec;
+	long mtime_nsec;
+	bool env_prof_set;
+	size_t env_prof_len;
+	uint64_t env_prof_hash;
+	bool env_adapt_set;
+	size_t env_adapt_len;
+	uint64_t env_adapt_hash;
+	unsigned long uci_reload_count;
+};
+
+/* CANON-120 (W3-25): fixed-size in-RAM 60s subhealth trajectory ring (0 malloc). */
+struct subhealth_sample {
+	unsigned long sample_seq;
+	long mono_sec;
+	int temp1_mc;
+	int eff_temp_mc;
+	int max_zone_idx;
+	int ambient_mc;
+	int in0_mv;
+	int in1_mv;
+	int rpm;
+	int pwm1;
+	int pwm1_enable;
+	int fan1_alarm;
+	unsigned char volt_ok;
+	unsigned char flags;
+};
+
+struct subhealth_ring {
+	struct subhealth_sample slots[SUBHEALTH_RING_SLOTS];
+	unsigned int head;
+	unsigned int count;
+};
+
+_Static_assert(SUBHEALTH_RING_SLOTS == 8,
+	       "SUBHEALTH_RING_SLOTS must be 8 (>=60s at 8s default interval)");
+_Static_assert(sizeof(struct subhealth_ring) <= 2048,
+	       "struct subhealth_ring must stay <= 2048 bytes");
+_Static_assert(SUBHEALTH_RECORD_MAX_BYTES <= 1536,
+	       "subhealth record must stay <= 1536 bytes for 64 KiB ramoops");
+_Static_assert(SUBHEALTH_DUMP_COOLDOWN_SAMPLES >= 30,
+	       "subhealth dump cooldown must prevent pmsg flooding");
 
 _Static_assert(_Alignof(struct nct_fds) == XR_CACHELINE_BYTES,
 	       "struct nct_fds must be 64B cacheline-aligned");
@@ -351,6 +420,8 @@ struct monitor_cfg {
 	const char *thermal_root;
 	const char *uci_confdir;
 	const char *status_path;
+	const char *subhealth_path;
+	const char *pmsg_path;
 	int failsafe_temp_mc;
 	int failsafe_samples;
 	int unstall_samples;
@@ -361,10 +432,12 @@ struct monitor_cfg {
 	int recover_cooldown;
 	int fan1_min_rpm;
 	int seasonal_cooldown_samples;
+	int subhealth_cooldown_samples;
 	long monitor_max_samples;
 };
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_reload_requested = 0;
 
 #ifdef AIROHA_FAN_MONITOR_UNDER_TEST
 static void (*g_test_after_sample_cb)(long sample, void *ctx) = NULL;
@@ -373,8 +446,10 @@ static void *g_test_after_sample_ctx = NULL;
 
 static void handle_signal(int sig)
 {
-	(void)sig;
-	g_stop_requested = 1;
+	if (sig == SIGHUP)
+		g_reload_requested = 1;
+	else
+		g_stop_requested = 1;
 }
 
 static void install_signals(void)
@@ -420,6 +495,8 @@ static void load_monitor_cfg(struct monitor_cfg *cfg)
 {
 	const char *confdir = getenv("AIROHA_FAN_UCI_CONFDIR");
 	const char *status_path = getenv("AIROHA_FAN_STATUS_PATH");
+	const char *subhealth_path = getenv("AIROHA_FAN_SUBHEALTH_PATH");
+	const char *pmsg_path = getenv("AIROHA_FAN_PMSG_PATH");
 
 	if (!confdir || !*confdir)
 		confdir = getenv("UCI_CONFIG_DIR");
@@ -427,8 +504,10 @@ static void load_monitor_cfg(struct monitor_cfg *cfg)
 	cfg->hwmon_root = env_str("AIROHA_FAN_HWMON_ROOT", "/sys/class/hwmon");
 	cfg->thermal_root = env_str("AIROHA_FAN_THERMAL_ROOT", "/sys/class/thermal");
 	cfg->uci_confdir = (confdir && *confdir) ? confdir : "/etc/config";
-	/* Unset -> default tmpfs path; explicitly empty "" -> disabled. */
+	/* Unset -> default path; explicitly empty "" -> disabled. */
 	cfg->status_path = status_path ? status_path : DEFAULT_STATUS_PATH;
+	cfg->subhealth_path = subhealth_path ? subhealth_path : DEFAULT_SUBHEALTH_PATH;
+	cfg->pmsg_path = pmsg_path ? pmsg_path : DEFAULT_PMSG_PATH;
 	cfg->failsafe_temp_mc = (int)env_long("AIROHA_FAN_FAILSAFE_TEMP", 45000, 0, 150000);
 	cfg->failsafe_samples = (int)env_long("AIROHA_FAN_FAILSAFE_SAMPLES", 5, 1, 1000);
 	cfg->unstall_samples = (int)env_long("AIROHA_FAN_UNSTALL_SAMPLES", 3, 1, 1000);
@@ -443,6 +522,9 @@ static void load_monitor_cfg(struct monitor_cfg *cfg)
 	cfg->seasonal_cooldown_samples = (int)env_long("AIROHA_FAN_SEASONAL_COOLDOWN",
 						       SEASONAL_COOLDOWN_SAMPLES_DEFAULT,
 						       1, 10000);
+	cfg->subhealth_cooldown_samples = (int)env_long("AIROHA_FAN_SUBHEALTH_COOLDOWN",
+							SUBHEALTH_DUMP_COOLDOWN_SAMPLES,
+							1, 10000);
 	cfg->monitor_max_samples = env_long("AIROHA_FAN_MONITOR_MAX_SAMPLES", -1, 0, LONG_MAX);
 }
 
@@ -450,12 +532,12 @@ static void sleep_interruptible(int sec)
 {
 	struct timespec req, rem;
 
-	if (sec <= 0 || g_stop_requested)
+	if (sec <= 0 || g_stop_requested || g_reload_requested)
 		return;
 	req.tv_sec = sec;
 	req.tv_nsec = 0;
 	while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
-		if (g_stop_requested)
+		if (g_stop_requested || g_reload_requested)
 			return;
 		req = rem;
 	}
@@ -977,6 +1059,111 @@ static void load_fan_uci(const struct monitor_cfg *cfg, struct fan_uci_cfg *out)
 	apply_env_fan_overrides(out);
 }
 
+static uint64_t fnv1a_str(const char *s, size_t *out_len)
+{
+	uint64_t h = 14695981039346656037ULL;
+	size_t n = 0;
+
+	if (!s) {
+		*out_len = 0;
+		return 0;
+	}
+	while (s[n] != '\0') {
+		h ^= (unsigned char)s[n];
+		h *= 1099511628211ULL;
+		n++;
+	}
+	*out_len = n;
+	return h;
+}
+
+static bool maybe_reload_fan_uci(const struct monitor_cfg *cfg,
+				 struct uci_watch_state *watch,
+				 struct fan_uci_cfg *out,
+				 bool force,
+				 bool *out_sighup_reloaded)
+{
+	const char *confdir = (cfg->uci_confdir && *cfg->uci_confdir) ?
+		cfg->uci_confdir : "/etc/config";
+	const char *env_prof = getenv("AIROHA_FAN_PROFILE");
+	const char *env_adapt = getenv("AIROHA_FAN_SEASONAL_ADAPT");
+	char path[PATH_MAX];
+	struct stat st;
+	bool cur_exists = false;
+	bool stat_changed = false;
+	bool env_changed = false;
+	bool sighup = false;
+	bool prof_set = (env_prof != NULL);
+	bool adapt_set = (env_adapt != NULL);
+	size_t prof_len = 0, adapt_len = 0;
+	uint64_t prof_hash = fnv1a_str(env_prof, &prof_len);
+	uint64_t adapt_hash = fnv1a_str(env_adapt, &adapt_len);
+	int n;
+
+	if (out_sighup_reloaded)
+		*out_sighup_reloaded = false;
+
+	if (g_reload_requested) {
+		g_reload_requested = 0;
+		sighup = true;
+		syslog(LOG_INFO, "SIGHUP received, reloading fan UCI config");
+	}
+
+	n = snprintf(path, sizeof(path), "%s/fan", confdir);
+	if (n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0)
+		cur_exists = true;
+
+	if (watch->initialized) {
+		if (cur_exists != watch->exists) {
+			stat_changed = true;
+		} else if (cur_exists) {
+			if (st.st_dev != watch->st_dev ||
+			    st.st_ino != watch->st_ino ||
+			    st.st_size != watch->st_size ||
+			    st.st_mtim.tv_sec != watch->mtime_sec ||
+			    st.st_mtim.tv_nsec != watch->mtime_nsec)
+				stat_changed = true;
+		}
+		if (prof_set != watch->env_prof_set ||
+		    prof_len != watch->env_prof_len ||
+		    prof_hash != watch->env_prof_hash ||
+		    adapt_set != watch->env_adapt_set ||
+		    adapt_len != watch->env_adapt_len ||
+		    adapt_hash != watch->env_adapt_hash)
+			env_changed = true;
+	}
+
+	if (!force && watch->initialized && !sighup && !stat_changed && !env_changed)
+		return false;
+
+	load_fan_uci(cfg, out);
+	watch->initialized = true;
+	watch->exists = cur_exists;
+	if (cur_exists) {
+		watch->st_dev = st.st_dev;
+		watch->st_ino = st.st_ino;
+		watch->st_size = st.st_size;
+		watch->mtime_sec = st.st_mtim.tv_sec;
+		watch->mtime_nsec = st.st_mtim.tv_nsec;
+	} else {
+		watch->st_dev = 0;
+		watch->st_ino = 0;
+		watch->st_size = 0;
+		watch->mtime_sec = 0;
+		watch->mtime_nsec = 0;
+	}
+	watch->env_prof_set = prof_set;
+	watch->env_prof_len = prof_len;
+	watch->env_prof_hash = prof_hash;
+	watch->env_adapt_set = adapt_set;
+	watch->env_adapt_len = adapt_len;
+	watch->env_adapt_hash = adapt_hash;
+	watch->uci_reload_count++;
+	if (out_sighup_reloaded)
+		*out_sighup_reloaded = sighup;
+	return true;
+}
+
 static int compute_seasonal_shift_mc(bool enabled, bool has_ambient, int ambient_mc)
 {
 	int diff, shift;
@@ -1297,9 +1484,12 @@ static bool restore_fan_control(struct nct_fds *nct, const struct monitor_cfg *c
 	return false;
 }
 
-static int compute_feedforward_temp(struct sensor_slot slots[SENS_MAX], int fallback_nct_mc)
+static int compute_feedforward_temp_zone(struct sensor_slot slots[SENS_MAX],
+					 int fallback_nct_mc,
+					 int *out_max_zone)
 {
 	int max_eff = fallback_nct_mc;
+	int max_zone = SENS_NCT_EXT;
 	size_t i;
 
 	for (i = 0; i < SENS_MAX; i++) {
@@ -1312,11 +1502,22 @@ static int compute_feedforward_temp(struct sensor_slot slots[SENS_MAX], int fall
 		if (val < INT_MIN + slots[i].delta_mc)
 			continue;
 		eff = val - slots[i].delta_mc;
-		if (eff > max_eff)
+		if (eff > max_eff) {
 			max_eff = eff;
+			max_zone = (int)i;
+		}
 	}
+	if (out_max_zone)
+		*out_max_zone = max_zone;
 	return max_eff;
 }
+
+#ifdef AIROHA_FAN_MONITOR_UNDER_TEST
+static int compute_feedforward_temp(struct sensor_slot slots[SENS_MAX], int fallback_nct_mc)
+{
+	return compute_feedforward_temp_zone(slots, fallback_nct_mc, NULL);
+}
+#endif
 
 static int feedforward_pwm_for_profile(enum fan_profile profile, int eff_temp_mc)
 {
@@ -1387,11 +1588,158 @@ static bool write_all(int fd, const char *buf, size_t len)
 	return true;
 }
 
+static void subhealth_ring_init(struct subhealth_ring *ring)
+{
+	memset(ring, 0, sizeof(*ring));
+}
+
+static void subhealth_ring_push(struct subhealth_ring *ring, const struct subhealth_sample *s)
+{
+	ring->slots[ring->head] = *s;
+	ring->head = (ring->head + 1U) % SUBHEALTH_RING_SLOTS;
+	if (ring->count < SUBHEALTH_RING_SLOTS)
+		ring->count++;
+}
+
+static int format_subhealth_record(const struct subhealth_ring *ring,
+				   const struct sensor_slot slots[SENS_MAX],
+				   unsigned int reason_mask,
+				   char *out, size_t out_sz)
+{
+	const struct subhealth_sample *cur;
+	const char *zone_name = "unknown";
+	size_t limit, pos = 0;
+	unsigned int latest_idx, start_idx, i;
+	int n;
+
+	if (!ring || ring->count == 0 || !out || out_sz < 128)
+		return -1;
+
+	limit = out_sz - 1;
+	if (limit > SUBHEALTH_RECORD_MAX_BYTES)
+		limit = SUBHEALTH_RECORD_MAX_BYTES;
+
+	latest_idx = (ring->head + SUBHEALTH_RING_SLOTS - 1U) % SUBHEALTH_RING_SLOTS;
+	cur = &ring->slots[latest_idx];
+	if (cur->max_zone_idx >= 0 && cur->max_zone_idx < SENS_MAX &&
+	    slots[cur->max_zone_idx].label)
+		zone_name = slots[cur->max_zone_idx].label;
+
+	n = snprintf(out, limit,
+		     "XR1710G_SUBHEALTH reason=0x%x mono_s=%ld eff_mc=%d max_zone=%s "
+		     "in0_mv=%d in1_static_mv=%d rpm=%d pwm=%d en=%d alarm=%d volt_ok=%u "
+		     "hist_n=%u hist=",
+		     reason_mask,
+		     cur->mono_sec,
+		     cur->eff_temp_mc,
+		     zone_name,
+		     cur->in0_mv,
+		     cur->in1_mv,
+		     cur->rpm,
+		     cur->pwm1,
+		     cur->pwm1_enable,
+		     cur->fan1_alarm,
+		     (unsigned int)cur->volt_ok,
+		     ring->count);
+	if (n <= 0 || (size_t)n >= limit - 1)
+		return -1;
+	pos = (size_t)n;
+
+	start_idx = (ring->count < SUBHEALTH_RING_SLOTS) ? 0U : ring->head;
+	for (i = 0; i < ring->count; i++) {
+		const struct subhealth_sample *s =
+			&ring->slots[(start_idx + i) % SUBHEALTH_RING_SLOTS];
+		char item[96];
+		int ilen = snprintf(item, sizeof(item), "%s%lu:%d:%d:%d:%d",
+				    i == 0 ? "" : ",",
+				    s->sample_seq,
+				    s->eff_temp_mc,
+				    s->in0_mv,
+				    s->in1_mv,
+				    s->rpm);
+
+		if (ilen <= 0 || (size_t)ilen >= sizeof(item))
+			return -1;
+		/* Reserve 1 byte for trailing newline. */
+		if (pos + (size_t)ilen >= limit)
+			break;
+		memcpy(out + pos, item, (size_t)ilen);
+		pos += (size_t)ilen;
+	}
+
+	out[pos++] = '\n';
+	out[pos] = '\0';
+	return (int)pos;
+}
+
+static bool write_subhealth_blackbox(const struct monitor_cfg *cfg,
+				     const struct subhealth_ring *ring,
+				     const struct sensor_slot slots[SENS_MAX],
+				     unsigned int reason_mask)
+{
+	char rec[SUBHEALTH_RECORD_MAX_BYTES + 1];
+	int rec_len;
+	bool wrote_any = false;
+
+	rec_len = format_subhealth_record(ring, slots, reason_mask, rec, sizeof(rec));
+	if (rec_len <= 0 || rec_len > SUBHEALTH_RECORD_MAX_BYTES)
+		return false;
+
+	if (cfg->subhealth_path && *cfg->subhealth_path) {
+		struct stat st;
+		char tmp_path[PATH_MAX];
+		int path_len;
+
+		if (lstat(cfg->subhealth_path, &st) == 0 && !S_ISREG(st.st_mode)) {
+			syslog(LOG_WARNING,
+			       "subhealth path %s is not a regular file (symlink/special refused)",
+			       cfg->subhealth_path);
+		} else {
+			path_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld",
+					    cfg->subhealth_path, (long)getpid());
+			if (path_len > 0 && (size_t)path_len < sizeof(tmp_path)) {
+				int fd = open(tmp_path,
+					      O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+					      0644);
+				if (fd >= 0) {
+					bool ok = write_all(fd, rec, (size_t)rec_len);
+
+					if (close(fd) != 0)
+						ok = false;
+					if (ok && rename(tmp_path, cfg->subhealth_path) == 0) {
+						wrote_any = true;
+					} else {
+						(void)unlink(tmp_path);
+					}
+				}
+			}
+		}
+	}
+
+	if (cfg->pmsg_path && *cfg->pmsg_path) {
+		int pfd = open(cfg->pmsg_path,
+			       O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+		if (pfd >= 0) {
+			ssize_t wn;
+
+			do {
+				wn = write(pfd, rec, (size_t)rec_len);
+			} while (wn == -1 && errno == EINTR);
+			if (wn == rec_len)
+				wrote_any = true;
+			close(pfd);
+		}
+	}
+
+	return wrote_any;
+}
+
 static int write_status_snapshot(const char *status_path, const struct status_snapshot *st)
 {
 	struct timespec ts;
 	char tmp_path[PATH_MAX];
-	char buf[640];
+	char buf[1024];
 	int path_len, buf_len, fd;
 	bool ok;
 
@@ -1421,7 +1769,9 @@ static int write_status_snapshot(const char *status_path, const struct status_sn
 			   "ambient_temp4_mc=%d\n"
 			   "seasonal_shift_mc=%d\n"
 			   "fan1_alarm=%d\n"
-			   "volt_ok=%d\n",
+			   "volt_ok=%d\n"
+			   "uci_reloads=%lu\n"
+			   "subhealth_dumps=%lu\n",
 			   (long)ts.tv_sec,
 			   st->pwm1_enable,
 			   st->pwm1,
@@ -1437,7 +1787,9 @@ static int write_status_snapshot(const char *status_path, const struct status_sn
 			   st->ambient_temp4_mc,
 			   st->seasonal_shift_mc,
 			   st->fan1_alarm,
-			   st->volt_ok ? 1 : 0);
+			   st->volt_ok ? 1 : 0,
+			   st->uci_reloads,
+			   st->subhealth_dumps);
 	if (buf_len <= 0 || (size_t)buf_len >= sizeof(buf))
 		return -1;
 
@@ -1470,7 +1822,9 @@ static bool status_snapshot_equal(const struct status_snapshot *a, const struct 
 	       a->ambient_temp4_mc == b->ambient_temp4_mc &&
 	       a->seasonal_shift_mc == b->seasonal_shift_mc &&
 	       a->fan1_alarm == b->fan1_alarm &&
-	       a->volt_ok == b->volt_ok;
+	       a->volt_ok == b->volt_ok &&
+	       a->uci_reloads == b->uci_reloads &&
+	       a->subhealth_dumps == b->subhealth_dumps;
 }
 
 static int init_fan(const struct monitor_cfg *cfg)
@@ -1543,26 +1897,51 @@ static void restore_hw_auto_on_exit(struct nct_fds *nct)
 	}
 }
 
+static void sync_applied_curve_points(const struct fan_uci_cfg *uci_cfg,
+				      int applied_temp[STOCK_POINT_COUNT],
+				      int applied_pwm[STOCK_POINT_COUNT - 1])
+{
+	if (uci_cfg->has_curve) {
+		memcpy(applied_temp, uci_cfg->point_temp_mc,
+		       sizeof(uci_cfg->point_temp_mc));
+		memcpy(applied_pwm, uci_cfg->point_pwm,
+		       sizeof(uci_cfg->point_pwm));
+	}
+}
+
 static int monitor_fan(const struct monitor_cfg *cfg)
 {
 	struct nct_fds nct;
 	struct sensor_slot slots[SENS_MAX];
 	struct fan_uci_cfg uci_cfg;
+	struct uci_watch_state uci_watch;
+	struct subhealth_ring sh_ring;
 	long samples = 0, status_last_written_sample = 0;
 	long last_curve_apply_sample;
 	int zero = 0, unstall = 0;
 	bool forced = false, manual_forced = false, manual_overtemp_forced = false;
 	bool ff_active = false, has_last_status = false;
 	int recover_cooldown = 0, in0_warn_cd = 0, in1_warn_cd = 0, fan_alarm_warn_cd = 0;
+	int subhealth_dump_cd = 0;
+	int sh_cooldown = (cfg->subhealth_cooldown_samples > 0) ?
+		cfg->subhealth_cooldown_samples : SUBHEALTH_DUMP_COOLDOWN_SAMPLES;
+	unsigned int last_dumped_reason = 0;
+	unsigned long subhealth_dumps = 0;
 	bool reported_missing = false, late_bind_applied = false, tach_missing = false;
 	bool fan1_min_applied = false;
 	bool has_applied_curve = false, applied_has_curve = false, applied_has_ambient = false;
 	enum fan_profile applied_profile = PROFILE_BALANCED;
 	int applied_shift_mc = 0, applied_ambient_mc = AMBIENT_REF_MC;
+	int applied_point_temp_mc[STOCK_POINT_COUNT];
+	int applied_point_pwm[STOCK_POINT_COUNT - 1];
 	struct status_snapshot last_status;
 
 	memset(&last_status, 0, sizeof(last_status));
 	memset(&uci_cfg, 0, sizeof(uci_cfg));
+	memset(&uci_watch, 0, sizeof(uci_watch));
+	memset(applied_point_temp_mc, 0, sizeof(applied_point_temp_mc));
+	memset(applied_point_pwm, 0, sizeof(applied_point_pwm));
+	subhealth_ring_init(&sh_ring);
 	uci_cfg.profile = PROFILE_BALANCED;
 	uci_cfg.seasonal_adapt = true;
 	last_curve_apply_sample = -cfg->seasonal_cooldown_samples;
@@ -1575,7 +1954,9 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 
 	while (!g_stop_requested) {
 		bool healed = false, sample_valid = false;
+		bool sighup_reloaded = false;
 		int temp_mc = 0, enable = 0, pwm = 0, eff_temp_mc = 0;
+		int max_zone_idx = SENS_NCT_EXT;
 		int rpm = 0, auto_thr = 0, ff_pwm = 0;
 		int in0_mv = -1, in1_mv = -1, ambient_mc = -1, target_shift_mc = 0;
 		int fan1_alarm = -1;
@@ -1592,6 +1973,11 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			in1_warn_cd--;
 		if (fan_alarm_warn_cd > 0)
 			fan_alarm_warn_cd--;
+		if (subhealth_dump_cd > 0) {
+			subhealth_dump_cd--;
+			if (subhealth_dump_cd == 0)
+				last_dumped_reason = 0;
+		}
 
 		if (!nct.valid || has_missing_optional_sensors(slots)) {
 			discover_hwmon_devices(cfg, &nct, slots);
@@ -1618,10 +2004,13 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 				int lb_amb = -1;
 				bool lb_has_amb = (slots[SENS_NCT_INT].fd >= 0) &&
 					pread_int(slots[SENS_NCT_INT].fd, &lb_amb);
+				bool lb_sighup = false;
 
 				late_bind_applied = true;
 				healed = true;
-				load_fan_uci(cfg, &uci_cfg);
+				(void)maybe_reload_fan_uci(cfg, &uci_watch, &uci_cfg, true, &lb_sighup);
+				if (lb_sighup)
+					sighup_reloaded = true;
 				lb_shift = uci_cfg.has_curve ? 0 :
 					compute_seasonal_shift_mc(uci_cfg.seasonal_adapt, lb_has_amb, lb_amb);
 				if (restore_fan_control(&nct, cfg, &uci_cfg, "late bind", 0, true,
@@ -1629,6 +2018,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					has_applied_curve = true;
 					applied_profile = uci_cfg.profile;
 					applied_has_curve = uci_cfg.has_curve;
+					sync_applied_curve_points(&uci_cfg, applied_point_temp_mc,
+								  applied_point_pwm);
 					applied_has_ambient = lb_has_amb;
 					applied_ambient_mc = lb_has_amb ? lb_amb : AMBIENT_REF_MC;
 					last_curve_apply_sample = samples;
@@ -1695,10 +2086,16 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		if (g_stop_requested)
 			break;
 
-		load_fan_uci(cfg, &uci_cfg);
+		{
+			bool s_tmp = false;
+
+			(void)maybe_reload_fan_uci(cfg, &uci_watch, &uci_cfg, false, &s_tmp);
+			if (s_tmp)
+				sighup_reloaded = true;
+		}
 		target_shift_mc = uci_cfg.has_curve ? 0 :
 			compute_seasonal_shift_mc(uci_cfg.seasonal_adapt, has_ambient, ambient_mc);
-		eff_temp_mc = compute_feedforward_temp(slots, temp_mc);
+		eff_temp_mc = compute_feedforward_temp_zone(slots, temp_mc, &max_zone_idx);
 		auto_thr = get_auto_threshold(&nct, cfg, uci_cfg.manual_mode, temp_mc);
 		if (!(uci_cfg.manual_mode && enable == 1 && pwm == 255)) {
 			manual_forced = false;
@@ -1756,6 +2153,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 				has_applied_curve = true;
 				applied_profile = uci_cfg.profile;
 				applied_has_curve = uci_cfg.has_curve;
+				sync_applied_curve_points(&uci_cfg, applied_point_temp_mc,
+							  applied_point_pwm);
 				applied_has_ambient = has_ambient;
 				applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
 				last_curve_apply_sample = samples;
@@ -1812,6 +2211,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					has_applied_curve = true;
 					applied_profile = uci_cfg.profile;
 					applied_has_curve = uci_cfg.has_curve;
+					sync_applied_curve_points(&uci_cfg, applied_point_temp_mc,
+								  applied_point_pwm);
 					applied_has_ambient = has_ambient;
 					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
 					last_curve_apply_sample = samples;
@@ -1820,15 +2221,20 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			}
 		}
 
-		/* CANON-111: profile switching & seasonal LTD temp4 adaptive curve update. */
+		/* CANON-111 + CANON-106: profile switching, SIGHUP immediate apply, & seasonal adaptation. */
 		if (!forced && !manual_forced && !ff_active && !healed &&
 		    !uci_cfg.manual_mode && enable == 2) {
 			bool profile_changed = !has_applied_curve ||
 				uci_cfg.profile != applied_profile ||
 				uci_cfg.has_curve != applied_has_curve;
+			bool custom_curve_changed = uci_cfg.has_curve && applied_has_curve &&
+				(memcmp(uci_cfg.point_temp_mc, applied_point_temp_mc,
+					sizeof(applied_point_temp_mc)) != 0 ||
+				 memcmp(uci_cfg.point_pwm, applied_point_pwm,
+					sizeof(applied_point_pwm)) != 0);
 			bool need_apply = false;
 
-			if (profile_changed) {
+			if (profile_changed || custom_curve_changed) {
 				if (!has_applied_curve && !uci_cfg.has_curve &&
 				    uci_cfg.profile == PROFILE_BALANCED && target_shift_mc == 0) {
 					apply_acoustic_ramp(&nct, uci_cfg.profile);
@@ -1843,8 +2249,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					need_apply = true;
 				}
 			} else if (!uci_cfg.has_curve && target_shift_mc != applied_shift_mc) {
-				if (!uci_cfg.seasonal_adapt) {
-					/* Immediate rollback to fixed curve when seasonal_adapt=0. */
+				if (!uci_cfg.seasonal_adapt || sighup_reloaded) {
+					/* Immediate apply on seasonal_adapt=0 rollback or SIGHUP reload. */
 					need_apply = true;
 				} else {
 					int amb_delta = (has_ambient && applied_has_ambient) ?
@@ -1876,6 +2282,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					has_applied_curve = true;
 					applied_profile = uci_cfg.profile;
 					applied_has_curve = uci_cfg.has_curve;
+					sync_applied_curve_points(&uci_cfg, applied_point_temp_mc,
+								  applied_point_pwm);
 					applied_shift_mc = target_shift_mc;
 					applied_has_ambient = has_ambient;
 					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
@@ -1940,6 +2348,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					has_applied_curve = true;
 					applied_profile = uci_cfg.profile;
 					applied_has_curve = uci_cfg.has_curve;
+					sync_applied_curve_points(&uci_cfg, applied_point_temp_mc,
+								  applied_point_pwm);
 					applied_has_ambient = has_ambient;
 					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
 					last_curve_apply_sample = samples;
@@ -1951,6 +2361,48 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		}
 
 next_sample:
+		if (sample_valid) {
+			struct timespec sh_ts;
+			struct subhealth_sample sh;
+			unsigned int reason_mask = 0;
+
+			if (clock_gettime(CLOCK_MONOTONIC, &sh_ts) != 0) {
+				sh_ts.tv_sec = 0;
+				sh_ts.tv_nsec = 0;
+			}
+			sh.sample_seq = (unsigned long)samples;
+			sh.mono_sec = (long)sh_ts.tv_sec;
+			sh.temp1_mc = temp_mc;
+			sh.eff_temp_mc = eff_temp_mc;
+			sh.max_zone_idx = max_zone_idx;
+			sh.ambient_mc = has_ambient ? ambient_mc : -1;
+			sh.in0_mv = has_in0 ? in0_mv : -1;
+			sh.in1_mv = has_in1 ? in1_mv : -1;
+			sh.rpm = has_rpm ? rpm : -1;
+			sh.pwm1 = pwm;
+			sh.pwm1_enable = enable;
+			sh.fan1_alarm = fan1_alarm;
+			sh.volt_ok = volt_ok ? 1U : 0U;
+			sh.flags = (unsigned char)((ff_active ? SUBHEALTH_FLAG_FF_ACTIVE : 0U) |
+						   (forced ? SUBHEALTH_FLAG_FORCED : 0U) |
+						   (manual_overtemp_forced ? SUBHEALTH_FLAG_MANUAL_OVERTEMP : 0U));
+			subhealth_ring_push(&sh_ring, &sh);
+
+			if (!volt_ok)
+				reason_mask |= SUBHEALTH_VOLT_RAIL;
+			if (eff_temp_mc >= MANUAL_OVERTEMP_FORCE_MC)
+				reason_mask |= SUBHEALTH_OVERTEMP;
+			if (forced || fan1_alarm == 1)
+				reason_mask |= SUBHEALTH_FAN_STALL;
+
+			if (reason_mask != 0 &&
+			    (subhealth_dump_cd == 0 || (reason_mask & ~last_dumped_reason) != 0)) {
+				if (write_subhealth_blackbox(cfg, &sh_ring, slots, reason_mask))
+					subhealth_dumps++;
+				subhealth_dump_cd = sh_cooldown;
+				last_dumped_reason |= reason_mask;
+			}
+		}
 		if (sample_valid && cfg->status_path && *cfg->status_path) {
 			struct status_snapshot cur;
 
@@ -1969,6 +2421,8 @@ next_sample:
 			cur.seasonal_shift_mc = applied_shift_mc;
 			cur.fan1_alarm = fan1_alarm;
 			cur.volt_ok = volt_ok;
+			cur.uci_reloads = uci_watch.uci_reload_count;
+			cur.subhealth_dumps = subhealth_dumps;
 
 			if (!has_last_status ||
 			    !status_snapshot_equal(&cur, &last_status) ||

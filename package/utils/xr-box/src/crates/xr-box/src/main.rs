@@ -14,6 +14,7 @@ mod netlink_qos;
 mod npud;
 mod pcs;
 mod plugin;
+mod pmu;
 mod profile;
 mod soe_ipsec;
 mod transport;
@@ -38,6 +39,7 @@ fn applet_from_argv0(argv0: &str) -> Option<&'static str> {
         "xr-hotplug" => Some("hotplug"),
         "xr-ai-qos" => Some("ai-qos"),
         "xr-plugin" => Some("plugin"),
+        "xr-pmu" => Some("pmu"),
         "xr-profile" => Some("profile"),
         _ => None,
     }
@@ -55,6 +57,7 @@ fn dispatch(applet: &str, args: &[String]) -> Result<(), String> {
         "hotplug" => hotplug::run(args),
         "ai-qos" => ai_qos::run(args),
         "plugin" => plugin::run(args),
+        "pmu" => pmu::run(args),
         "profile" => profile::run(args),
         "version" | "--version" | "-V" => {
             println!(
@@ -77,6 +80,7 @@ fn dispatch(applet: &str, args: &[String]) -> Result<(), String> {
                    fan        (airoha_fan / airoha-fan-monitor)\n\
                    hotplug    (etc/hotplug.d unified 10-script handler)\n\
                    plugin     (xr-plugin <status|check>)\n\
+                   pmu        (xr-pmu <audit|status> [--duration <1..30>] [--json])\n\
                    profile    (xr-profile <status|plan|ultra-idle-eval|audit|switch|watch-events>)"
             );
             Ok(())
@@ -122,6 +126,7 @@ mod tests {
         assert_eq!(applet_from_argv0("/usr/sbin/xr-fan"), Some("fan"));
         assert_eq!(applet_from_argv0("/usr/sbin/xr-hotplug"), Some("hotplug"));
         assert_eq!(applet_from_argv0("/usr/sbin/xr-plugin"), Some("plugin"));
+        assert_eq!(applet_from_argv0("/usr/sbin/xr-pmu"), Some("pmu"));
         assert_eq!(applet_from_argv0("/usr/sbin/xr-profile"), Some("profile"));
         assert_eq!(applet_from_argv0("/usr/bin/xr-box"), None);
     }

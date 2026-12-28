@@ -30,3 +30,13 @@ config pwr 'pwr'
 config ops 'ops'
 	# IDEA-OPS-14 (SUPER-10): extended diagnostic LED beacon default OFF
 	option diag_beacon '0'
+
+config npu 'npu'
+	# GRILL-05 B / S3-16 §3.3 #16..#18 Wave 3 NPU experimental sub-items (ALL default OFF):
+	# IDEA-EDGE-24 (CANON-020): Hart 0/6/7 micro-orchestrator default OFF (zero CSI)
+	option micro_orch '0'
+	# IDEA-NPU-15 (CANON-025): EN7523_CLK_NPU dynamic DVFS default OFF (locked 800 MHz)
+	option clk_dvfs '0'
+	# IDEA-PWR-22 (CANON-025): NPU thermal DVFS default OFF (locked 800 MHz)
+	option therm_dvfs '0'
+

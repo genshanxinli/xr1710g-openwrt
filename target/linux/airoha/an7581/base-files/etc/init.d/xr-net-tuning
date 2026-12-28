@@ -9,8 +9,11 @@
 #    for mainline (low-jitter 10G) or ultra-idle (idle wakeup reduction).
 
 START=40
-EXTRA_COMMANDS="apply_coalesce"
-EXTRA_HELP="	apply_coalesce [profile]	Apply RAM-only QDMA ethtool -C coalesce profile (mainline|ultra-idle)"
+EXTRA_COMMANDS="apply_coalesce apply_ingress_shield clear_ingress_shield status_ingress_shield"
+EXTRA_HELP="	apply_coalesce [profile]	Apply RAM-only QDMA ethtool -C coalesce profile (mainline|ultra-idle)
+	apply_ingress_shield		Attach HW Ingress TRTCM (0x0070) skip_sw matchall police shield
+	clear_ingress_shield		Remove HW Ingress TRTCM shield filter (preserves clsact qdisc)
+	status_ingress_shield		Show read-only HW Ingress TRTCM shield status"
 
 SYS_NET="${XR_NET_TUNING_SYS_NET:-/sys/class/net}"
 ETHTOOL_BIN="${XR_ETHTOOL_BIN:-ethtool}"
@@ -18,6 +21,11 @@ TC_BIN="${XR_TC_BIN:-tc}"
 WAN_DEV="${XR_WAN_DEV:-wan}"
 FQ_CODEL_DEVS="${XR_FQ_CODEL_DEVS:-${WAN_DEV} lan2 cpu}"
 COALESCE_DEVS="${XR_QDMA_COALESCE_DEVS:-${WAN_DEV} lan2}"
+INGRESS_SHIELD_EN="${XR_INGRESS_SHIELD_EN:-0}"
+INGRESS_SHIELD_DEVS="${XR_INGRESS_SHIELD_DEVS:-${WAN_DEV} lan2}"
+INGRESS_SHIELD_PREF="${XR_INGRESS_SHIELD_PREF:-100}"
+INGRESS_SHIELD_PKTS_RATE="${XR_INGRESS_SHIELD_PKTS_RATE:-100000}"
+INGRESS_SHIELD_PKTS_BURST="${XR_INGRESS_SHIELD_PKTS_BURST:-4096}"
 LOCK_FILE="${XR_NET_TUNING_LOCK:-/var/run/xr-net-tuning.lock}"
 LOG_TAG="xr-net-tuning"
 
@@ -190,21 +198,118 @@ tune_qdma_coalesce() {
 	return 0
 }
 
+tune_ingress_shield() {
+	local pref pps burst dev
+
+	command -v "$TC_BIN" >/dev/null 2>&1 || return 0
+	pref="$(clamp_uint "$INGRESS_SHIELD_PREF" 1 65535 100)"
+	pps="$(clamp_uint "$INGRESS_SHIELD_PKTS_RATE" 1000 500000 100000)"
+	burst="$(clamp_uint "$INGRESS_SHIELD_PKTS_BURST" 64 16384 4096)"
+
+	for dev in $INGRESS_SHIELD_DEVS; do
+		valid_ifname "$dev" || continue
+		[ -d "$SYS_NET/$dev" ] || continue
+		if ! "$TC_BIN" qdisc show dev "$dev" 2>/dev/null | grep -q 'qdisc clsact'; then
+			if ! "$TC_BIN" qdisc replace dev "$dev" clsact >/dev/null 2>&1; then
+				log_info "ingress shield clsact unsupported on $dev; fail-open"
+				continue
+			fi
+		fi
+		if "$TC_BIN" filter replace dev "$dev" ingress pref "$pref" protocol all \
+			matchall skip_sw action police pkts_rate "$pps" pkts_burst "$burst" \
+			conform-exceed drop/ok >/dev/null 2>&1; then
+			log_info "applied HW ingress TRTCM shield dev=$dev pref=$pref pkts_rate=$pps pkts_burst=$burst"
+		else
+			log_info "HW ingress TRTCM shield unsupported on $dev (pref=$pref); fail-open"
+		fi
+	done
+	return 0
+}
+
+remove_ingress_shield() {
+	local pref dev
+
+	command -v "$TC_BIN" >/dev/null 2>&1 || return 0
+	pref="$(clamp_uint "$INGRESS_SHIELD_PREF" 1 65535 100)"
+
+	for dev in $INGRESS_SHIELD_DEVS; do
+		valid_ifname "$dev" || continue
+		[ -d "$SYS_NET/$dev" ] || continue
+		"$TC_BIN" filter del dev "$dev" ingress pref "$pref" >/dev/null 2>&1 || true
+		log_info "cleared HW ingress TRTCM shield dev=$dev pref=$pref"
+	done
+	return 0
+}
+
+status_ingress_shield() {
+	local pref dev out state
+
+	board_supported || return 0
+	pref="$(clamp_uint "$INGRESS_SHIELD_PREF" 1 65535 100)"
+	if ! command -v "$TC_BIN" >/dev/null 2>&1; then
+		printf 'ingress_shield tc=unavailable\n'
+		return 0
+	fi
+	for dev in $INGRESS_SHIELD_DEVS; do
+		valid_ifname "$dev" || continue
+		if [ ! -d "$SYS_NET/$dev" ]; then
+			printf 'ingress_shield dev=%s pref=%s state=absent\n' "$dev" "$pref"
+			continue
+		fi
+		out="$("$TC_BIN" filter show dev "$dev" ingress 2>/dev/null || true)"
+		state="$(printf '%s\n' "$out" | awk -v p="$pref" '
+			/^filter / {
+				in_block = 0
+				for (i = 1; i < NF; i++) {
+					if ($i == "pref" && $(i + 1) == p) {
+						in_block = 1
+						break
+					}
+				}
+			}
+			in_block {
+				if ($0 ~ /skip_sw/) has_skip_sw = 1
+				if ($0 ~ /in_hw/) has_in_hw = 1
+				if ($0 ~ /police/) has_police = 1
+			}
+			END {
+				if (has_police && (has_in_hw || has_skip_sw))
+					print "active_hw"
+				else if (has_police)
+					print "active_sw_unexpected"
+				else
+					print "inactive"
+			}
+		')"
+		printf 'ingress_shield dev=%s pref=%s state=%s\n' "$dev" "$pref" "$state"
+	done
+	return 0
+}
+
 apply_all_steps() {
 	enable_udp_gro
 	tune_wan_fq_codel
 	tune_qdma_coalesce
+	[ "$INGRESS_SHIELD_EN" = "1" ] && tune_ingress_shield
+	return 0
+}
+
+run_action() {
+	local action="$1" arg="${2:-}"
+
+	case "$action" in
+	coalesce) tune_qdma_coalesce "$arg" ;;
+	ingress_shield_apply) tune_ingress_shield ;;
+	ingress_shield_clear) remove_ingress_shield ;;
+	*) apply_all_steps ;;
+	esac
 }
 
 run_serialized() {
 	local action="$1" arg="${2:-}" lock_dir
 
 	if [ "${XR_NET_TUNING_LOCKED:-0}" = "1" ]; then
-		if [ "$action" = "coalesce" ]; then
-			tune_qdma_coalesce "$arg"
-		else
-			apply_all_steps
-		fi
+		run_action "$action" "$arg"
 		return 0
 	fi
 	if command -v flock >/dev/null 2>&1; then
@@ -223,18 +328,10 @@ run_serialized() {
 				[ "$_tries" -ge 10 ] && exit 0
 				sleep 1
 			done
-			if [ "$action" = "coalesce" ]; then
-				tune_qdma_coalesce "$arg"
-			else
-				apply_all_steps
-			fi
+			run_action "$action" "$arg"
 		)
 	else
-		if [ "$action" = "coalesce" ]; then
-			tune_qdma_coalesce "$arg"
-		else
-			apply_all_steps
-		fi
+		run_action "$action" "$arg"
 	fi
 }
 
@@ -245,6 +342,16 @@ apply_locked() {
 apply_coalesce() {
 	board_supported || return 0
 	run_serialized coalesce "${1:-}"
+}
+
+apply_ingress_shield() {
+	board_supported || return 0
+	run_serialized ingress_shield_apply
+}
+
+clear_ingress_shield() {
+	board_supported || return 0
+	run_serialized ingress_shield_clear
 }
 
 start() {

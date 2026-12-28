@@ -1,11 +1,15 @@
 #!/bin/sh
-# Reload fw4 once br-lan membership settles at boot, plus one conditional DFS recheck.
+# Reload fw4 once br-lan membership settles at boot, plus one conditional DFS recheck,
+# and align br-lan FDB ageing_time floor with airoha_eth PPE binding ageing.
+
+XR_HOTPLUG_BIN="${XR_HOTPLUG_BIN:-/usr/sbin/xr-hotplug}"
+XR_HOTPLUG_HOOK="${XR_HOTPLUG_HOOK:-/etc/hotplug.d/iface/51-xr-hotplug}"
 
 # F23: yield to unified Rust xr-hotplug (iface/51-xr-hotplug) when installed
 # to eliminate duplicate firewall reload spikes and lock contention.
 if [ "${XR_LEGACY_HOTPLUG_FORCE:-0}" != "1" ] &&
-	[ -x /usr/sbin/xr-hotplug ] &&
-	[ -f /etc/hotplug.d/iface/51-xr-hotplug ]; then
+	[ -x "$XR_HOTPLUG_BIN" ] &&
+	[ -f "$XR_HOTPLUG_HOOK" ]; then
 	exit 0
 fi
 
@@ -14,6 +18,8 @@ fi
 
 BRIDGE="${BR_HW_BRIDGE:-br-lan}"
 SYS_NET="${BR_HW_SYS_NET:-/sys/class/net}"
+PPE_PARAM_DIR="${BR_HW_PPE_PARAM_DIR:-/sys/module/airoha_eth/parameters}"
+FIREWALL_BIN="${BR_HW_FIREWALL_BIN:-/etc/init.d/firewall}"
 SETTLE_TIMEOUT="${BR_HW_SETTLE_TIMEOUT:-120}"
 SETTLE_INTERVAL="${BR_HW_SETTLE_INTERVAL:-5}"
 SETTLE_STABLE="${BR_HW_SETTLE_STABLE:-3}"
@@ -22,7 +28,65 @@ LOCK_FILE="${BRIDGE_HW_OFFLOAD_LOCK:-/var/run/xr1710g-locks/bridge-hw-offload.lo
 DIRTY_FILE="${LOCK_FILE}.dirty"
 SETTLE_LOCK="${LOCK_FILE}.settle"
 
+# Keep read_ppe_age_sec()/align_bridge_fdb_ageing() in sync with /etc/hotplug.d/net/50-bridge-hw-offload.
+read_ppe_age_sec() {
+	_f="$1"
+	if [ -L "$PPE_PARAM_DIR" ] || [ -L "$_f" ] || [ ! -f "$_f" ] || [ ! -r "$_f" ]; then
+		printf '60'
+		return 0
+	fi
+	_v=$(cat "$_f" 2>/dev/null)
+	case "$_v" in
+	''|*[!0-9]*)
+		printf '60'
+		return 0
+		;;
+	esac
+	_v=$(printf '%s' "$_v" | sed 's/^0*\([0-9]\)/\1/')
+	if [ "${#_v}" -gt 5 ] || [ "$_v" -gt 32767 ]; then
+		printf '32767'
+	elif [ "$_v" -lt 1 ]; then
+		printf '60'
+	else
+		printf '%s' "$_v"
+	fi
+}
+
+align_bridge_fdb_ageing() {
+	_br_dir="${SYS_NET}/${BRIDGE}/bridge"
+	_age_file="${_br_dir}/ageing_time"
+	[ -L "$_br_dir" ] && return 0
+	[ -L "$_age_file" ] && return 0
+	[ -f "$_age_file" ] && [ -r "$_age_file" ] && [ -w "$_age_file" ] || return 0
+
+	_cur_cs=$(cat "$_age_file" 2>/dev/null)
+	case "$_cur_cs" in
+	''|*[!0-9]*) return 0 ;;
+	esac
+	_cur_cs=$(printf '%s' "$_cur_cs" | sed 's/^0*\([0-9]\)/\1/')
+	if [ "${#_cur_cs}" -gt 6 ] || [ "$_cur_cs" -ge 600000 ]; then
+		return 0
+	fi
+
+	_age_tcp=$(read_ppe_age_sec "${PPE_PARAM_DIR}/ppe_bnd_age_tcp")
+	_age_udp=$(read_ppe_age_sec "${PPE_PARAM_DIR}/ppe_bnd_age_udp")
+	_max_age="$_age_tcp"
+	[ "$_age_udp" -gt "$_max_age" ] && _max_age="$_age_udp"
+
+	_target_sec=$((_max_age + 60))
+	[ "$_target_sec" -lt 300 ] && _target_sec=300
+	_target_cs=$((_target_sec * 100))
+	[ "$_target_cs" -gt 600000 ] && _target_cs=600000
+
+	if [ "$_cur_cs" -lt "$_target_cs" ]; then
+		printf '%s\n' "$_target_cs" > "$_age_file" 2>/dev/null || true
+	fi
+	return 0
+}
+
 [ -d "${SYS_NET}/${BRIDGE}/bridge" ] || exit 0
+align_bridge_fdb_ageing
+
 LOCK_DIR="${LOCK_FILE%/*}"
 if [ "$LOCK_DIR" != "$LOCK_FILE" ] && [ -n "$LOCK_DIR" ]; then
 	while [ "$LOCK_DIR" != "/" ]; do
@@ -57,7 +121,7 @@ run_reload() {
 		[ "$_waits" -lt 10 ] || {
 			: > "$DIRTY_FILE"
 			exec 9>&-
-			logger -t bridge-hw-offload "reload already in progress, giving up"
+			logger -t bridge-hw-offload "reload already in progress, giving up" 2>/dev/null || true
 			return 0
 		}
 		_waits=$((_waits + 1))
@@ -67,7 +131,8 @@ run_reload() {
 	while :; do
 		while [ -e "$DIRTY_FILE" ]; do
 			rm -f "$DIRTY_FILE"
-			/etc/init.d/firewall reload 8>&- 9>&- >/dev/null 2>&1
+			align_bridge_fdb_ageing
+			"$FIREWALL_BIN" reload 8>&- 9>&- >/dev/null 2>&1
 		done
 		flock -u 9
 		[ -e "$DIRTY_FILE" ] || break
@@ -95,7 +160,7 @@ run_reload() {
 		waited=$((waited + SETTLE_INTERVAL))
 	done
 	if [ -z "$seen" ]; then
-		logger -t bridge-hw-offload "no bridge ports seen, skipping reload"
+		logger -t bridge-hw-offload "no bridge ports seen, skipping reload" 2>/dev/null || true
 		exit 0
 	fi
 	run_reload
@@ -103,7 +168,7 @@ run_reload() {
 	sleep "$RECHECK_DELAY"
 	now=$(list_brif)
 	[ "$now" = "$prev" ] && exit 0
-	logger -t bridge-hw-offload "bridge members changed, reloading again"
+	logger -t bridge-hw-offload "bridge members changed, reloading again" 2>/dev/null || true
 	run_reload
 ) </dev/null >/dev/null 2>&1 &
 

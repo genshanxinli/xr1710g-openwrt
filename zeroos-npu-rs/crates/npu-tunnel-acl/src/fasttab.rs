@@ -400,6 +400,30 @@ const fn pack_u32_le(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
     u32::from_le_bytes([b0, b1, b2, b3])
 }
 
+/// Data SRAM 512-bucket hot hash head table size (aligned 1:1 with `sram_hot::SRAM_HOT_FASTTAB_HEADS`).
+pub const FASTTAB_SRAM_HOT_HEADS: usize = 512;
+
+/// Branchless, division-free O(1) index into the 512-bucket Data SRAM hot hash heads.
+#[inline(always)]
+pub const fn sram_hot_bucket_index(hash: u32) -> usize {
+    (hash as usize) & (FASTTAB_SRAM_HOT_HEADS - 1)
+}
+
+/// Pure read-only, lockless congestion pressure snapshot exported from Hart 5 `FastTable`
+/// to `EmlsrLinkScorer` (zero division, zero heap, zero `HW_MUTEX`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct FastTabPressureSnapshot {
+    pub generation: u32,
+    pub active_entries: u32,
+    pub drops: u32,
+    pub bucket_full: u32,
+    pub collisions: u32,
+    pub egress_busy: u32,
+    pub egress_drop: u32,
+    /// Bounded congestion pressure score in `0..=100`.
+    pub pressure_score: u8,
+}
+
 /// Hart 5 FastTable 16 KiB CIDR/ACL + SYN-Cookie engine.
 /// Fits strictly within 16 KiB (`size_of::<FastTable>() <= 0x4000`).
 pub struct FastTable {
@@ -445,6 +469,8 @@ const _: () = {
             == FT_DEFAULT_V6_BUCKETS
     );
     assert!(core::mem::size_of::<FastTable>() <= regs::FASTTAB_SIZE as usize);
+    assert!(FASTTAB_SRAM_HOT_HEADS == 512);
+    assert!(FASTTAB_SRAM_HOT_HEADS.is_power_of_two());
 };
 
 impl FastTable {
@@ -506,6 +532,46 @@ impl FastTable {
             self.counters[idx]
         } else {
             0
+        }
+    }
+
+    /// Pure read-only, division-free, lockless congestion pressure snapshot for `EmlsrLinkScorer`.
+    ///
+    /// Computes a bounded `0..=100` pressure score strictly via bitwise shifts and saturating
+    /// integer arithmetic without mutating `FastTable` or acquiring any hardware mutex.
+    #[inline]
+    pub fn emlsr_pressure_hint(&self) -> FastTabPressureSnapshot {
+        let active_entries =
+            self.counters[FT_C_V4_ENTRIES].saturating_add(self.counters[FT_C_V6_ENTRIES]);
+        let drops = self.counters[FT_C_DROPS];
+        let bucket_full = self.counters[FT_C_BUCKET_FULL];
+        let collisions = self.counters[FT_C_COLLISIONS];
+        let egress_busy = self.counters[FT_C_EGRESS_BUSY];
+        let egress_drop = self.counters[FT_C_EGRESS_DROP];
+
+        let pressure_score = if (self.flags & FT_F_ENABLED) == 0 {
+            0u8
+        } else {
+            let drop_term = if drops > 20 { 20 } else { drops };
+            let full_term = (if bucket_full > 8 { 8 } else { bucket_full }) << 2;
+            let busy_term = (if egress_busy > 16 { 16 } else { egress_busy }) << 1;
+            let edrop_term = (if egress_drop > 8 { 8 } else { egress_drop }) << 2;
+            let total = drop_term
+                .saturating_add(full_term)
+                .saturating_add(busy_term)
+                .saturating_add(edrop_term);
+            if total > 100 { 100 } else { total as u8 }
+        };
+
+        FastTabPressureSnapshot {
+            generation: self.generation,
+            active_entries,
+            drops,
+            bucket_full,
+            collisions,
+            egress_busy,
+            egress_drop,
+            pressure_score,
         }
     }
 
@@ -1681,5 +1747,50 @@ mod tests {
         hal.write32(regs::NPU_MIB_FT_DOORBELL, 99);
         assert_eq!(ft.poll_mib(&hal, &hal), Some(Err(FastTabError::BadArg)));
         assert_eq!(hal.read32(regs::NPU_MIB_FT_ACK), prev_ack);
+    }
+
+    #[test]
+    fn fasttab_sram_hot_index_and_emlsr_pressure_hint_bounds() {
+        assert!(core::mem::size_of::<FastTable>() <= regs::FASTTAB_SIZE as usize);
+        assert_eq!(FASTTAB_SRAM_HOT_HEADS, 512);
+        for h in [0u32, 1, 511, 512, 513, 0x1234_5678, 0xFFFF_FFFF] {
+            let idx = sram_hot_bucket_index(h);
+            assert!(idx < FASTTAB_SRAM_HOT_HEADS);
+            assert_eq!(idx, (h as usize) & 511);
+        }
+
+        // Disabled table reports 0 pressure even if counters are non-zero.
+        let mut ft = FastTable::new();
+        ft.counters[FT_C_DROPS] = 50;
+        let snap_disabled = ft.emlsr_pressure_hint();
+        assert_eq!(snap_disabled.pressure_score, 0);
+        assert_eq!(snap_disabled.drops, 50);
+
+        // Enabled empty table reports 0 pressure.
+        ft.counters[FT_C_DROPS] = 0;
+        ft.set_enabled(1).unwrap();
+        let snap_empty = ft.emlsr_pressure_hint();
+        assert_eq!(snap_empty.pressure_score, 0);
+        assert_eq!(snap_empty.active_entries, 0);
+
+        // Moderate pressure: drops=10 (+10), bucket_full=2 (+8), egress_busy=5 (+10) -> 28.
+        ft.insert(FT_DOM_ACL_SRC, 4, &[0xC000_0201, 0, 0, 0], 32).unwrap();
+        ft.counters[FT_C_DROPS] = 10;
+        ft.counters[FT_C_BUCKET_FULL] = 2;
+        ft.counters[FT_C_COLLISIONS] = 3;
+        ft.counters[FT_C_EGRESS_BUSY] = 5;
+        ft.counters[FT_C_EGRESS_DROP] = 0;
+        let snap_mid = ft.emlsr_pressure_hint();
+        assert_eq!(snap_mid.active_entries, 1);
+        assert_eq!(snap_mid.collisions, 3);
+        assert_eq!(snap_mid.pressure_score, 28);
+
+        // Saturated / extreme counters clamp cleanly to 100 without overflow.
+        ft.counters[FT_C_DROPS] = u32::MAX;
+        ft.counters[FT_C_BUCKET_FULL] = u32::MAX;
+        ft.counters[FT_C_EGRESS_BUSY] = u32::MAX;
+        ft.counters[FT_C_EGRESS_DROP] = u32::MAX;
+        let snap_max = ft.emlsr_pressure_hint();
+        assert_eq!(snap_max.pressure_score, 100);
     }
 }

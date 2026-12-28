@@ -17,6 +17,26 @@ use npu_wifi_hooks::{npu_eagle_wifi, EagleWifiHooks};
 
 /// Maximum byte budget for `.sram_hot` inside Data SRAM (`0x3E90_00E0..0x3E90_3800`).
 pub const SRAM_HOT_BUDGET_BYTES: usize = 12 * 1024;
+/// Low Data SRAM globals ceiling (`npu_sram::DATA_SRAM_GLOBALS_LIMIT`).
+pub const DATA_SRAM_GLOBALS_LIMIT: usize = 0x3E90_4000;
+/// Low Data SRAM `.sram_hot` minimum base (`npu_sram::DATA_SRAM_HOT_MIN_BASE`).
+pub const DATA_SRAM_HOT_MIN_BASE: usize = 0x3E90_00E0;
+/// Minimum low Data SRAM free headroom (`npu_sram::DATA_SRAM_LOW_FREE_HEADROOM_MIN`).
+pub const DATA_SRAM_LOW_FREE_HEADROOM_MIN: usize = 1_920;
+/// O(1) WCID -> EMLSR slot hot index size (`npu_sram::SRAM_HOT_EMLSR_IDX_SLOTS`, 512 B).
+pub const SRAM_HOT_EMLSR_IDX_SLOTS: usize = 256;
+/// FastTable 512-bucket hash heads (`npu_sram::SRAM_HOT_FASTTAB_HEADS`, 1,024 B).
+pub const SRAM_HOT_FASTTAB_HEADS: usize = 512;
+/// Hot telemetry/heartbeat/src=95 counters (`npu_sram::SRAM_HOT_COUNTERS_COUNT`, 128 B).
+pub const SRAM_HOT_COUNTERS_COUNT: usize = 32;
+/// Sentinel value for empty EMLSR hot index and empty FastTable hash head (`WCID_SLOT_INVALID`).
+pub const SRAM_HOT_SLOT_INVALID: u16 = 0xFFFF;
+
+/// Hot counter slot indices in `SharedHotRo::hot_counters`.
+pub const HOT_CNT_H0_HEARTBEAT: usize = 0;
+pub const HOT_CNT_MBQ8_L3_ALERTS: usize = 1;
+pub const HOT_CNT_H3_SRC95_WAKEUPS: usize = 2;
+pub const HOT_CNT_H3_SRC95_SPURIOUS: usize = 3;
 
 /// Hart 1 (`ERXD`) exclusive 64-byte aligned hot state.
 #[repr(C, align(64))]
@@ -53,11 +73,18 @@ pub struct Hart5Hot {
     pub etxf_cfg: npu_eagle_wifi::EtxfConfig,
 }
 
-/// Read-mostly control/lookup table written by Hart 0 while worker harts are quiesced.
+/// Read-mostly control/lookup table written by Hart 0 while worker harts are quiesced,
+/// plus single-writer 64 B-aligned hot telemetry/heartbeat counters (`CANON-071`).
 #[repr(C, align(64))]
 pub struct SharedHotRo {
     /// Single authoritative copy of RRO v3 `addr_elem` group bases (512 B).
     pub rro_addr_elem_bases: [u32; 128],
+    /// O(1) WCID -> EMLSR slot hot index migrated from uncached DRAM (512 B, `0xFFFF` = invalid).
+    pub emlsr_hot_idx: [u16; SRAM_HOT_EMLSR_IDX_SLOTS],
+    /// FastTable 512-bucket hash heads migrated from uncached DRAM (1,024 B, `0xFFFF` = empty).
+    pub fasttab_hash_heads: [u16; SRAM_HOT_FASTTAB_HEADS],
+    /// 64 B-aligned hot telemetry / heartbeat / Hart 3 `src=95` counters (128 B).
+    pub hot_counters: [u32; SRAM_HOT_COUNTERS_COUNT],
 }
 
 /// Complete `.sram_hot` Data SRAM layout with 64 B cache-line isolation between harts.
@@ -74,12 +101,21 @@ pub struct HotDatapathSram {
 const _: () = {
     assert!(align_of::<HotDatapathSram>() == 64);
     assert!(size_of::<HotDatapathSram>() <= SRAM_HOT_BUDGET_BYTES);
+    assert!(
+        (DATA_SRAM_GLOBALS_LIMIT - DATA_SRAM_HOT_MIN_BASE)
+            >= size_of::<HotDatapathSram>() + DATA_SRAM_LOW_FREE_HEADROOM_MIN
+    );
     assert!((offset_of!(HotDatapathSram, h1) & 63) == 0);
     assert!((offset_of!(HotDatapathSram, h2) & 63) == 0);
     assert!((offset_of!(HotDatapathSram, h3) & 63) == 0);
     assert!((offset_of!(HotDatapathSram, h4) & 63) == 0);
     assert!((offset_of!(HotDatapathSram, h5) & 63) == 0);
     assert!((offset_of!(HotDatapathSram, shared) & 63) == 0);
+    assert!((offset_of!(SharedHotRo, rro_addr_elem_bases) & 63) == 0);
+    assert!((offset_of!(SharedHotRo, emlsr_hot_idx) & 63) == 0);
+    assert!((offset_of!(SharedHotRo, fasttab_hash_heads) & 63) == 0);
+    assert!((offset_of!(SharedHotRo, hot_counters) & 63) == 0);
+    assert!(HOT_CNT_H3_SRC95_SPURIOUS < SRAM_HOT_COUNTERS_COUNT);
 };
 
 /// Link-time `.rodata` descriptor of `HotDatapathSram` layout for ELF-level CI verification.
@@ -140,5 +176,20 @@ pub fn init_sram_hot() {
         (*p).h5.etxf1 = d.etxf1;
         (*p).h5.etxf_cfg = d.etxf_cfg;
         (*p).shared.rro_addr_elem_bases = [0; 128];
+        let mut i = 0usize;
+        while i < SRAM_HOT_EMLSR_IDX_SLOTS {
+            (*p).shared.emlsr_hot_idx[i] = SRAM_HOT_SLOT_INVALID;
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < SRAM_HOT_FASTTAB_HEADS {
+            (*p).shared.fasttab_hash_heads[j] = SRAM_HOT_SLOT_INVALID;
+            j += 1;
+        }
+        let mut k = 0usize;
+        while k < SRAM_HOT_COUNTERS_COUNT {
+            (*p).shared.hot_counters[k] = 0;
+            k += 1;
+        }
     }
 }

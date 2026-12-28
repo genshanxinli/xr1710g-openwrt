@@ -57,6 +57,14 @@
 	 * reset. Batch 2 (serial: UART2/UART4/UART5, HSUART) is intentionally
 	 * left out here and will be enabled only after bench validation.
 	 *
+	 * Batch 3 (W3-T04 / CANON-038, gated pending RAM-Boot single-point bench;
+	 * DO NOT add to airoha,assert-resets without single-point bench proof):
+	 *   Step 1: EN7581_USB_HOST_P1_RST (RST_CTRL2 b29, distinct from protected
+	 *           U3_PHY b30 / DT ID 28)
+	 *   Step 2: EN7581_WOE1_RST (RST_CTRL2 b21; verify MT7996E/NPU coupling)
+	 *   Step 3: EN7581_GDMP_RST (RST_CTRL1 b20)
+	 *   Step 4: EN7581_HSDMA_RST (RST_CTRL2 b22; deferred pending CANON-024 kmod)
+	 *
 	 * PERMANENT HARDWARE SAFETY EXCLUSIONS (NEVER add to assert-resets):
 	 * - HL-07: EN7581_USB_HOST_P1_U3_PHY_RST (usb1_phy is the PCIe2 PHY).
 	 * - EN7581_I2C2_RST: upstream en7581.dtsi maps this reset to i2c0@1fbf8000,
@@ -263,4 +271,24 @@
 	 * Zero DRAM increase; preserves HL-03 sysupgrade ceiling and qdma0_buf@87000000 boundary.
 	 */
 	pmsg-size = <0x4000>;
+};
+
+&afe {
+	/*
+	 * CANON-116 / CNF-006 permanent board lock:
+	 * Shared an7581.dtsi declares afe@1fbe2200 with reg size 0x9000
+	 * (0x1fbe2200..0x1fbeb200), which overlaps pbus_csr@1fbe3400
+	 * (PCIe0/2 PBUS decoder). Keep &afe unconditionally disabled on
+	 * XR1710G so no driver can ever claim or disturb pbus_csr.
+	 */
+	status = "disabled";
+};
+
+&pcie1 {
+	/*
+	 * CANON-116 permanent board lock:
+	 * Keep unused PCIe1 controller unconditionally disabled on XR1710G
+	 * (PCIC bit 1 = 1 mux-off; 0x21000000/16 MiB window governance guard).
+	 */
+	status = "disabled";
 };

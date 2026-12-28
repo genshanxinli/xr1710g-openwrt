@@ -3,6 +3,7 @@
 //! 2. `AF_NETLINK` (`NETLINK_GENERIC` / `NETLINK_ROUTE`) sockets
 //! 3. Native Linux `bpf(2)` syscall for pinned maps (zero `libbpf`)
 //! 4. `clock_gettime(CLOCK_MONOTONIC)` & `SIGTERM`/`SIGINT` flag for clean teardown
+//! 5. Minimal RAII `PerfCounter` via `perf_event_open(2)` for bounded on-demand PMUv3 audits
 
 use std::ffi::CString;
 use std::io;
@@ -14,6 +15,25 @@ pub const NETLINK_ROUTE: i32 = 0;
 pub const NETLINK_GENERIC: i32 = 16;
 pub const BPF_ANY: u64 = 0;
 pub const BPF_F_LOCK: u64 = 4;
+
+pub const PERF_TYPE_HARDWARE: u32 = 0;
+pub const PERF_TYPE_HW_CACHE: u32 = 3;
+pub const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
+pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+pub const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
+pub const PERF_COUNT_HW_BUS_CYCLES: u64 = 6;
+/// `PERF_COUNT_HW_CACHE_L1D | (PERF_COUNT_HW_CACHE_OP_READ << 8) | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16)`
+pub const PERF_COUNT_HW_CACHE_L1D_READ_MISS: u64 = 0x0001_0000;
+/// `PERF_COUNT_HW_CACHE_LL | (PERF_COUNT_HW_CACHE_OP_READ << 8) | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16)`
+pub const PERF_COUNT_HW_CACHE_LL_READ_MISS: u64 = 0x0001_0002;
+
+pub const PERF_EVENT_IOC_ENABLE: usize = 0x2400;
+pub const PERF_EVENT_IOC_DISABLE: usize = 0x2401;
+pub const PERF_EVENT_IOC_RESET: usize = 0x2403;
+pub const PERF_FLAG_FD_CLOEXEC: usize = 8;
+
+const PERF_ATTR_FLAG_DISABLED: u64 = 1 << 0;
+const PERF_ATTR_FLAG_EXCLUDE_HV: u64 = 1 << 6;
 
 const AF_NETLINK: i32 = 16;
 const SOCK_RAW: i32 = 3;
@@ -29,9 +49,9 @@ const SIGTERM: i32 = 15;
 const ENOENT: i32 = 2;
 
 #[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
+pub const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
+pub const O_NOFOLLOW: i32 = 0o400000;
 
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
@@ -52,6 +72,11 @@ const BPF_OBJ_GET: u32 = 7;
 const SYS_BPF: isize = 280;
 #[cfg(target_arch = "x86_64")]
 const SYS_BPF: isize = 321;
+
+#[cfg(target_arch = "aarch64")]
+const SYS_PERF_EVENT_OPEN: isize = 241;
+#[cfg(target_arch = "x86_64")]
+const SYS_PERF_EVENT_OPEN: isize = 298;
 
 static TERM_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -78,6 +103,21 @@ struct EpollEvent { events: u32, data: u64 }
 #[derive(Clone, Copy)]
 struct EpollEvent { events: u32, data: u64 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PerfEventAttr {
+    pub type_: u32,
+    pub size: u32,
+    pub config: u64,
+    pub sample_period: u64,
+    pub sample_type: u64,
+    pub read_format: u64,
+    pub flags: u64,
+    pub _reserved: [u64; 10],
+}
+
+const _: () = assert!(size_of::<PerfEventAttr>() == 128);
+
 extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn epoll_create1(flags: i32) -> i32;
@@ -89,6 +129,7 @@ extern "C" {
     fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const u8, optlen: u32) -> i32;
     fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, dst: *const SockAddrNl, len2: u32) -> isize;
     fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn syscall(num: isize, ...) -> isize;
     fn clock_gettime(clk_id: i32, tp: *mut TimeSpec) -> i32;
@@ -369,6 +410,113 @@ impl Drop for MemoryEventsWatcher {
     }
 }
 
+/// RAII wrapper around a Linux `perf_event_open(2)` hardware counter FD.
+///
+/// Always opened with `PERF_FLAG_FD_CLOEXEC`, `disabled = 1`, `exclude_hv = 1`,
+/// and disabled + closed on `Drop` so counters never linger after completion or error.
+pub struct PerfCounter {
+    fd: RawFd,
+}
+
+impl PerfCounter {
+    fn open_raw(event_type: u32, config: u64, pid: i32, cpu: i32) -> io::Result<Self> {
+        let attr = PerfEventAttr {
+            type_: event_type,
+            size: size_of::<PerfEventAttr>() as u32,
+            config,
+            sample_period: 0,
+            sample_type: 0,
+            read_format: 0,
+            flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_HV,
+            _reserved: [0u64; 10],
+        };
+        // SAFETY: `attr` is a valid 128-byte `perf_event_attr` (`PERF_ATTR_SIZE_VER7`)
+        // with `attr.size` set to `size_of::<PerfEventAttr>()`; `group_fd = -1`,
+        // `flags = PERF_FLAG_FD_CLOEXEC`.
+        let fd = unsafe {
+            syscall(
+                SYS_PERF_EVENT_OPEN,
+                &attr as *const PerfEventAttr,
+                pid as isize,
+                cpu as isize,
+                -1isize,
+                PERF_FLAG_FD_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self { fd: fd as RawFd })
+        }
+    }
+
+    /// Open a system-wide per-CPU hardware counter (`pid = -1`, `cpu >= 0`).
+    pub fn open_system(event_type: u32, config: u64, cpu: i32) -> io::Result<Self> {
+        if cpu < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "perf_event_open system mode requires cpu >= 0",
+            ));
+        }
+        Self::open_raw(event_type, config, -1, cpu)
+    }
+
+    /// Open a self-process hardware counter (`pid = 0`, `cpu = -1`).
+    pub fn open_self(event_type: u32, config: u64) -> io::Result<Self> {
+        Self::open_raw(event_type, config, 0, -1)
+    }
+
+    /// Reset counter to 0 and enable counting.
+    pub fn reset_and_enable(&self) -> io::Result<()> {
+        retry_eintr(|| {
+            // SAFETY: `self.fd` is a valid perf_event FD; arg 0 means this event only.
+            let rc = unsafe { ioctl(self.fd, PERF_EVENT_IOC_RESET, 0usize) };
+            if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        })?;
+        retry_eintr(|| {
+            // SAFETY: `self.fd` is a valid perf_event FD; arg 0 means this event only.
+            let rc = unsafe { ioctl(self.fd, PERF_EVENT_IOC_ENABLE, 0usize) };
+            if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        })
+    }
+
+    /// Disable counting without closing the FD.
+    pub fn disable(&self) -> io::Result<()> {
+        retry_eintr(|| {
+            // SAFETY: `self.fd` is a valid perf_event FD; arg 0 means this event only.
+            let rc = unsafe { ioctl(self.fd, PERF_EVENT_IOC_DISABLE, 0usize) };
+            if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        })
+    }
+
+    /// Read the raw 64-bit hardware counter value.
+    pub fn read_u64(&self) -> io::Result<u64> {
+        let mut buf = [0u8; 8];
+        let n = retry_eintr(|| {
+            // SAFETY: `self.fd` is a valid perf_event FD and `buf` is 8 writable bytes.
+            let r = unsafe { read(self.fd, buf.as_mut_ptr().cast::<std::ffi::c_void>(), buf.len()) };
+            if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r as usize) }
+        })?;
+        if n != buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short read from perf_event FD",
+            ));
+        }
+        Ok(u64::from_ne_bytes(buf))
+    }
+}
+
+impl Drop for PerfCounter {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is exclusively owned by this `PerfCounter`.
+        unsafe {
+            let _ = ioctl(self.fd, PERF_EVENT_IOC_DISABLE, 0usize);
+            let _ = close(self.fd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +568,44 @@ mod tests {
     fn memory_events_watcher_rejects_empty_and_missing() {
         assert!(MemoryEventsWatcher::open("").is_err());
         assert!(MemoryEventsWatcher::open("/nonexistent/xr-sys-memory.events").is_err());
+    }
+
+    #[test]
+    fn perf_event_attr_layout_and_counter_lifecycle() {
+        assert_eq!(size_of::<PerfEventAttr>(), 128);
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_HARDWARE,
+            size: size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_HW_CPU_CYCLES,
+            sample_period: 0,
+            sample_type: 0,
+            read_format: 0,
+            flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_EXCLUDE_HV,
+            _reserved: [0u64; 10],
+        };
+        let base = (&attr as *const PerfEventAttr) as usize;
+        assert_eq!((&attr.type_ as *const u32) as usize - base, 0);
+        assert_eq!((&attr.size as *const u32) as usize - base, 4);
+        assert_eq!((&attr.config as *const u64) as usize - base, 8);
+        assert_eq!((&attr.flags as *const u64) as usize - base, 40);
+        assert_eq!(PERF_ATTR_FLAG_DISABLED, 0x1);
+        assert_eq!(PERF_ATTR_FLAG_EXCLUDE_HV, 0x40);
+
+        // Negative CPU must be rejected before syscall in system mode.
+        assert_eq!(
+            PerfCounter::open_system(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, -1)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+
+        // Opening a self counter either succeeds (and safely resets/enables/reads/drops)
+        // or returns an OS error (EACCES/EPERM/ENOENT/EOPNOTSUPP) without panicking.
+        if let Ok(counter) = PerfCounter::open_self(PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS) {
+            let _ = counter.reset_and_enable();
+            let _ = counter.disable();
+            let _ = counter.read_u64();
+            drop(counter);
+        }
     }
 }

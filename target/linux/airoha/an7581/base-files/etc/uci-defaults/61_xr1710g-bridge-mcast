@@ -1,35 +1,57 @@
 #!/bin/sh
-# Enable IGMP/MLD snooping and multicast querier on br-lan for XR1710G.
+# Enable IGMP/MLD snooping, multicast querier, and PPE-aligned FDB ageing on br-lan for XR1710G.
 
-# shellcheck disable=SC1090,SC1091
-. "${IPKG_INSTROOT:-}/lib/functions.sh"
+UCI_BIN="${BR_MCAST_UCI_BIN:-uci}"
+SYS_NET="${BR_MCAST_SYS_NET:-/sys/class/net}"
+NO_LOGGER="${BR_MCAST_NO_LOGGER:-0}"
 
-case "$(board_name)" in
+log_msg() {
+	[ "$NO_LOGGER" = "1" ] && return 0
+	logger -t bridge-mcast "$1" 2>/dev/null || true
+}
+
+if [ -n "${BR_MCAST_BOARD_NAME:-}" ]; then
+	_board="$BR_MCAST_BOARD_NAME"
+else
+	# shellcheck disable=SC1090,SC1091
+	[ -r "${IPKG_INSTROOT:-}/lib/functions.sh" ] && . "${IPKG_INSTROOT:-}/lib/functions.sh"
+	_board=$(board_name 2>/dev/null)
+fi
+
+case "$_board" in
 gemtek,xr1710g-ubi) ;;
 *) exit 0 ;;
 esac
 
-SYS_NET="${BR_MCAST_SYS_NET:-/sys/class/net}"
-snooping_file="$SYS_NET/br-lan/bridge/multicast_snooping"
-querier_file="$SYS_NET/br-lan/bridge/multicast_querier"
+AGEING_DEFAULT_SEC=300
+AGEING_DEFAULT_CS=30000
+IGMP_VER_DEFAULT=2
+
+bridge_dir="$SYS_NET/br-lan/bridge"
+snooping_file="$bridge_dir/multicast_snooping"
+querier_file="$bridge_dir/multicast_querier"
+ageing_file="$bridge_dir/ageing_time"
 
 find_br_lan_section() {
-	uci -q show network | sed -n "s/^network\.\([^.=']*\)\.name='br-lan'$/\1/p" | head -n 1
+	"$UCI_BIN" -q show network | sed -n "s/^network\.\([^.=']*\)\.name='br-lan'$/\1/p" | head -n 1
 }
 
 changed=0
 apply_snooping=0
 apply_querier=0
+apply_ageing=0
 
 br_lan_section=$(find_br_lan_section)
 
 if [ -n "$br_lan_section" ]; then
-	cur=$(uci -q get "network.$br_lan_section.igmp_snooping")
-	cur_querier=$(uci -q get "network.$br_lan_section.multicast_querier")
+	cur=$("$UCI_BIN" -q get "network.$br_lan_section.igmp_snooping")
+	cur_querier=$("$UCI_BIN" -q get "network.$br_lan_section.multicast_querier")
+	cur_igmp_ver=$("$UCI_BIN" -q get "network.$br_lan_section.multicast_igmp_version")
+	cur_ageing=$("$UCI_BIN" -q get "network.$br_lan_section.ageing_time")
 
 	case "$cur" in
 	"")
-		uci -q set "network.$br_lan_section.igmp_snooping=1"
+		"$UCI_BIN" -q set "network.$br_lan_section.igmp_snooping=1"
 		cur=1
 		changed=1
 		apply_snooping=1
@@ -38,14 +60,14 @@ if [ -n "$br_lan_section" ]; then
 		apply_snooping=1
 		;;
 	*)
-		logger -t bridge-mcast "br-lan igmp_snooping is '$cur', leaving it alone"
+		log_msg "br-lan igmp_snooping is '$cur', leaving it alone"
 		;;
 	esac
 
 	if [ "$cur" = "1" ]; then
 		case "$cur_querier" in
 		"")
-			uci -q set "network.$br_lan_section.multicast_querier=1"
+			"$UCI_BIN" -q set "network.$br_lan_section.multicast_querier=1"
 			changed=1
 			apply_querier=1
 			;;
@@ -53,37 +75,74 @@ if [ -n "$br_lan_section" ]; then
 			apply_querier=1
 			;;
 		*)
-			logger -t bridge-mcast "br-lan multicast_querier is '$cur_querier', leaving it alone"
+			log_msg "br-lan multicast_querier is '$cur_querier', leaving it alone"
+			;;
+		esac
+
+		case "$cur_igmp_ver" in
+		"")
+			"$UCI_BIN" -q set "network.$br_lan_section.multicast_igmp_version=$IGMP_VER_DEFAULT"
+			changed=1
+			;;
+		*)
 			;;
 		esac
 	fi
+
+	case "$cur_ageing" in
+	"")
+		"$UCI_BIN" -q set "network.$br_lan_section.ageing_time=$AGEING_DEFAULT_SEC"
+		changed=1
+		apply_ageing=1
+		;;
+	"$AGEING_DEFAULT_SEC")
+		apply_ageing=1
+		;;
+	*)
+		log_msg "br-lan ageing_time is '$cur_ageing', leaving it alone"
+		;;
+	esac
 else
-	logger -t bridge-mcast "br-lan has no device section, adding one"
-	uci -q batch <<-EOF
+	log_msg "br-lan has no device section, adding one"
+	"$UCI_BIN" -q batch <<-EOF
 		add network device
 		set network.@device[-1].name='br-lan'
 		set network.@device[-1].type='bridge'
 		set network.@device[-1].igmp_snooping='1'
 		set network.@device[-1].multicast_querier='1'
+		set network.@device[-1].multicast_igmp_version='$IGMP_VER_DEFAULT'
+		set network.@device[-1].ageing_time='$AGEING_DEFAULT_SEC'
 	EOF
 	changed=1
 	apply_snooping=1
 	apply_querier=1
+	apply_ageing=1
 fi
 
-[ "$changed" = 1 ] && uci commit network
+[ "$changed" = 1 ] && "$UCI_BIN" commit network
 
 apply_sysfs() {
-	if [ -e "$1" ]; then
-		[ "$(cat "$1" 2>/dev/null)" = 1 ] || \
-			echo 1 > "$1" 2>/dev/null || \
-			logger -t bridge-mcast "failed to set $1"
-	else
-		logger -t bridge-mcast "br-lan is not up yet, netifd will apply $2"
+	_path="$1"
+	_val="$2"
+	_label="$3"
+	if [ -L "$bridge_dir" ] || [ -L "$_path" ]; then
+		log_msg "refusing symlink sysfs target $_path"
+		return 0
 	fi
+	if [ -f "$_path" ] && [ -r "$_path" ] && [ -w "$_path" ]; then
+		_cur=$(cat "$_path" 2>/dev/null)
+		if [ "$_cur" != "$_val" ]; then
+			printf '%s\n' "$_val" > "$_path" 2>/dev/null || \
+				log_msg "failed to set $_path"
+		fi
+	elif [ ! -e "$_path" ]; then
+		log_msg "br-lan is not up yet, netifd will apply $_label"
+	fi
+	return 0
 }
 
-[ "$apply_snooping" = 1 ] && apply_sysfs "$snooping_file" igmp_snooping
-[ "$apply_querier" = 1 ] && apply_sysfs "$querier_file" multicast_querier
+[ "$apply_snooping" = 1 ] && apply_sysfs "$snooping_file" 1 igmp_snooping
+[ "$apply_querier" = 1 ] && apply_sysfs "$querier_file" 1 multicast_querier
+[ "$apply_ageing" = 1 ] && apply_sysfs "$ageing_file" "$AGEING_DEFAULT_CS" ageing_time
 
 exit 0

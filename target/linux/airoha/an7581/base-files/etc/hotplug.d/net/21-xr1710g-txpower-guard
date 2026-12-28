@@ -17,15 +17,50 @@ phy*-ap*|ap-mld*|phy*-mld*) ;;
 esac
 
 # shellcheck disable=SC1090,SC1091
-. "${IPKG_INSTROOT:-}/lib/functions.sh"
-[ "$(board_name)" = "gemtek,xr1710g-ubi" ] || exit 0
-command -v iw >/dev/null 2>&1 || exit 0
+if [ -n "${XR1710G_BOARD_NAME:-}" ]; then
+	_board_name="$XR1710G_BOARD_NAME"
+else
+	. "${IPKG_INSTROOT:-}/lib/functions.sh"
+	_board_name="$(board_name)"
+fi
+[ "$_board_name" = "gemtek,xr1710g-ubi" ] || exit 0
 
-_txp="$(iw dev "$IFNAME" info 2>/dev/null | sed -n 's/^[[:space:]]*txpower \([0-9.]*\) dBm.*/\1/p' | head -n 1)"
+log_wifi_msg() {
+	if [ "${XR1710G_NO_LOGGER:-0}" = "1" ]; then
+		printf 'xr1710g-wifi: %s\n' "$1" >&2
+	elif command -v logger >/dev/null 2>&1; then
+		logger -t xr1710g-wifi "$1" 2>/dev/null || true
+	fi
+}
+
+# W3-07 (CANON-092): Lightweight read-only nohwcrypt check (zero extra forks, zero EEPROM writes).
+for _hc_file in \
+	"${XR1710G_MT76_PARAM_DIR:-/sys/module/mt76/parameters}/nohwcrypt" \
+	"${XR1710G_MT7996_PARAM_DIR:-/sys/module/mt7996e/parameters}/nohwcrypt"; do
+	[ -f "$_hc_file" ] && [ -r "$_hc_file" ] && [ ! -L "$_hc_file" ] || continue
+	_hc_val=""
+	IFS= read -r _hc_val < "$_hc_file" || [ -n "$_hc_val" ] || continue
+	_hc_val="${_hc_val#"${_hc_val%%[! 	]*}"}"
+	_hc_val="${_hc_val%"${_hc_val##*[! 	]}"}"
+	case "$_hc_val" in
+	1|Y|y)
+		log_wifi_msg "WARNING: nohwcrypt=1 detected on HL-01 no-CE SoC ($IFNAME); WPA3-SAE GCMP-256 hardware offload degraded"
+		break
+		;;
+	esac
+done
+
+IW_BIN="${XR1710G_IW_BIN:-iw}"
+case "$IW_BIN" in
+*/*) [ -x "$IW_BIN" ] || exit 0 ;;
+*) command -v "$IW_BIN" >/dev/null 2>&1 || exit 0 ;;
+esac
+
+_txp="$("$IW_BIN" dev "$IFNAME" info 2>/dev/null | sed -n 's/^[[:space:]]*txpower \([0-9.]*\) dBm.*/\1/p' | head -n 1)"
 case "$_txp" in
 0|0.0|0.00)
-	logger -t xr1710g-wifi "cold-boot txpower=0 dBm on $IFNAME; refreshing auto power limit"
-	iw dev "$IFNAME" set txpower auto 2>/dev/null || true
+	log_wifi_msg "cold-boot txpower=0 dBm on $IFNAME; refreshing auto power limit"
+	"$IW_BIN" dev "$IFNAME" set txpower auto 2>/dev/null || true
 	;;
 esac
 

@@ -1,0 +1,307 @@
+#!/bin/sh
+# Zero-resident bounded ARMv8 PMUv3 + /proc/interrupts + fe_backbone_audit + MGLRU audit CLI.
+# Delegates to `xr-box pmu audit` when available; otherwise Fail-Open POSIX shell fallback.
+# Zero background daemons, zero Flash writes, strict symlink refusal (rc=2).
+
+set -eu
+
+DURATION=10
+JSON_OUT=0
+SHELL_FALLBACK=0
+PROC_INTERRUPTS="${XR1710G_PROC_INTERRUPTS:-/proc/interrupts}"
+BACKBONE_AUDIT="${XR1710G_BACKBONE_AUDIT:-/sys/kernel/debug/fe/fe_backbone_audit}"
+MGLRU_DIR="${XR1710G_MGLRU_DIR:-/sys/kernel/mm/lru_gen}"
+XR_BOX_BIN="${XR1710G_XR_BOX_BIN:-xr-box}"
+
+usage() {
+	cat <<'EOF'
+Usage: xr1710g-pmu-audit [options]
+  --duration <1..30>          Sampling window in seconds (default: 10)
+  --json                      Emit compact JSON output
+  --shell-fallback            Force POSIX shell fallback (no perf_event_open)
+  --proc-interrupts <path>    Override /proc/interrupts path
+  --backbone-audit <path>     Override fe_backbone_audit path
+  --mglru-dir <path>          Override /sys/kernel/mm/lru_gen directory
+  -h, --help                  Show this help
+EOF
+}
+
+validate_duration() {
+	raw="$1"
+	case "$raw" in
+	""|*[!0-9]*)
+		echo "xr1710g-pmu-audit: invalid --duration '$raw' (expected integer 1..30)" >&2
+		exit 1
+		;;
+	esac
+	while [ "${#raw}" -gt 1 ] && [ "${raw#0}" != "$raw" ]; do
+		raw="${raw#0}"
+	done
+	if [ "${#raw}" -gt 2 ] || [ "$raw" -lt 1 ] || [ "$raw" -gt 30 ]; then
+		echo "xr1710g-pmu-audit: --duration '$1' out of range (allowed 1..30)" >&2
+		exit 1
+	fi
+	DURATION="$raw"
+}
+
+check_no_symlink() {
+	p="$1"
+	if [ -n "$p" ] && [ -L "$p" ]; then
+		echo "xr1710g-pmu-audit: refusing symlink $p" >&2
+		exit 2
+	fi
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--duration)
+		[ "$#" -ge 2 ] || { echo "xr1710g-pmu-audit: missing value for --duration" >&2; exit 1; }
+		validate_duration "$2"
+		shift 2
+		;;
+	--json)
+		JSON_OUT=1
+		shift
+		;;
+	--shell-fallback)
+		SHELL_FALLBACK=1
+		shift
+		;;
+	--proc-interrupts)
+		[ "$#" -ge 2 ] || { echo "xr1710g-pmu-audit: missing value for --proc-interrupts" >&2; exit 1; }
+		[ -n "$2" ] || { echo "xr1710g-pmu-audit: empty --proc-interrupts" >&2; exit 1; }
+		PROC_INTERRUPTS="$2"
+		shift 2
+		;;
+	--backbone-audit)
+		[ "$#" -ge 2 ] || { echo "xr1710g-pmu-audit: missing value for --backbone-audit" >&2; exit 1; }
+		[ -n "$2" ] || { echo "xr1710g-pmu-audit: empty --backbone-audit" >&2; exit 1; }
+		BACKBONE_AUDIT="$2"
+		shift 2
+		;;
+	--mglru-dir)
+		[ "$#" -ge 2 ] || { echo "xr1710g-pmu-audit: missing value for --mglru-dir" >&2; exit 1; }
+		[ -n "$2" ] || { echo "xr1710g-pmu-audit: empty --mglru-dir" >&2; exit 1; }
+		MGLRU_DIR="$2"
+		shift 2
+		;;
+	-h|--help)
+		usage
+		exit 0
+		;;
+	*)
+		echo "xr1710g-pmu-audit: unknown option '$1'" >&2
+		exit 1
+		;;
+	esac
+done
+
+# Strict symlink refusal before delegation or shell sampling.
+check_no_symlink "$PROC_INTERRUPTS"
+check_no_symlink "$BACKBONE_AUDIT"
+check_no_symlink "$MGLRU_DIR"
+check_no_symlink "$MGLRU_DIR/enabled"
+check_no_symlink "$MGLRU_DIR/min_ttl_ms"
+
+if [ "$SHELL_FALLBACK" -eq 0 ] && command -v "$XR_BOX_BIN" >/dev/null 2>&1; then
+	set -- pmu audit --duration "$DURATION" \
+		--proc-interrupts "$PROC_INTERRUPTS" \
+		--backbone-audit "$BACKBONE_AUDIT" \
+		--mglru-dir "$MGLRU_DIR"
+	if [ "$JSON_OUT" -eq 1 ]; then
+		set -- "$@" --json
+	fi
+	exec "$XR_BOX_BIN" "$@"
+fi
+
+# Pure POSIX shell Fail-Open fallback (no ERE {m,n} quantifiers in awk).
+sample_interrupts() {
+	f="$1"
+	if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+		printf 'na na na 0\n'
+		return 0
+	fi
+	awk '
+		BEGIN {
+			ncpu = 0
+			ipi1_seen = 0; ipi1 = 0
+			timer_seen = 0; timer = 0
+			pmu_seen = 0; pmu = 0
+		}
+		/^[ \t]*CPU0/ {
+			for (i = 1; i <= NF; i++) {
+				if (substr($i, 1, 3) == "CPU") ncpu++
+			}
+			next
+		}
+		{
+			idx = index($0, ":")
+			if (idx <= 0) next
+			label = substr($0, 1, idx - 1)
+			gsub(/^[ \t]+|[ \t]+$/, "", label)
+			rest = substr($0, idx + 1)
+			n = split(rest, tok, /[ \t]+/)
+			s = 0; cols = 0; desc = ""
+			limit = (ncpu > 0) ? ncpu : n
+			for (i = 1; i <= n; i++) {
+				if (tok[i] == "") continue
+				if (cols < limit && tok[i] ~ /^[0-9]+$/) {
+					s += tok[i] + 0
+					cols++
+				} else {
+					desc = (desc == "") ? tok[i] : (desc " " tok[i])
+				}
+			}
+			if (cols == 0) next
+			dlow = tolower(desc)
+			if (label == "IPI1" || index(dlow, "rescheduling interrupts") > 0) {
+				ipi1_seen = 1; ipi1 += s
+			}
+			if (index(dlow, "arch_timer") > 0) {
+				timer_seen = 1; timer += s
+			}
+			if (index(dlow, "arm-pmu") > 0 || index(dlow, "armv8-pmu") > 0 || index(dlow, "arm_pmu") > 0) {
+				pmu_seen = 1; pmu += s
+			}
+		}
+		END {
+			printf "%s %s %s %d\n",
+				(ipi1_seen ? sprintf("%.0f", ipi1) : "na"),
+				(timer_seen ? sprintf("%.0f", timer) : "na"),
+				(pmu_seen ? sprintf("%.0f", pmu) : "na"),
+				pmu_seen
+		}
+	' "$f" 2>/dev/null || printf 'na na na 0\n'
+}
+
+sample_backbone() {
+	f="$1"
+	if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+		printf 'na na\n'
+		return 0
+	fi
+	awk '
+		BEGIN { c4_seen = 0; c4 = 0; c5_seen = 0; c5 = 0 }
+		{
+			has4 = 0; has5 = 0; gd_seen = 0; gd = 0
+			for (i = 1; i <= NF; i++) {
+				if ($i == "cdm4") has4 = 1
+				else if ($i == "cdm5") has5 = 1
+				else if (index($i, "cdm4_drops=") == 1) {
+					v = substr($i, 12)
+					if (v ~ /^[0-9]+$/) { c4_seen = 1; c4 = v + 0 }
+				} else if (index($i, "cdm5_drops=") == 1) {
+					v = substr($i, 12)
+					if (v ~ /^[0-9]+$/) { c5_seen = 1; c5 = v + 0 }
+				} else if (index($i, "drops=") == 1) {
+					v = substr($i, 7)
+					if (v ~ /^[0-9]+$/) { gd_seen = 1; gd = v + 0 }
+				}
+			}
+			if (!c4_seen && has4 && gd_seen) { c4_seen = 1; c4 = gd }
+			if (!c5_seen && has5 && gd_seen) { c5_seen = 1; c5 = gd }
+		}
+		END {
+			printf "%s %s\n",
+				(c4_seen ? sprintf("%.0f", c4) : "na"),
+				(c5_seen ? sprintf("%.0f", c5) : "na")
+		}
+	' "$f" 2>/dev/null || printf 'na na\n'
+}
+
+calc_delta() {
+	b="$1"; a="$2"
+	if [ "$b" = "na" ] || [ "$a" = "na" ]; then
+		printf 'na\n'
+		return 0
+	fi
+	awk -v b="$b" -v a="$a" 'BEGIN { d = a - b; if (d < 0) d = 0; printf "%.0f\n", d }'
+}
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+json_num_or_null() {
+	if [ "$1" = "na" ] || [ -z "$1" ]; then
+		printf 'null'
+	else
+		printf '%s' "$1"
+	fi
+}
+
+INTERRUPTED=0
+trap 'INTERRUPTED=1' INT TERM
+
+intr_b="$(sample_interrupts "$PROC_INTERRUPTS")"
+bb_b="$(sample_backbone "$BACKBONE_AUDIT")"
+
+sleep "$DURATION" || INTERRUPTED=1
+
+intr_a="$(sample_interrupts "$PROC_INTERRUPTS")"
+bb_a="$(sample_backbone "$BACKBONE_AUDIT")"
+
+set -- $intr_b
+ipi1_b="$1"; timer_b="$2"; pmu_b="$3"; pmu_on_b="$4"
+set -- $intr_a
+ipi1_a="$1"; timer_a="$2"; pmu_a="$3"; pmu_on_a="$4"
+
+set -- $bb_b
+c4_b="$1"; c5_b="$2"
+set -- $bb_a
+c4_a="$1"; c5_a="$2"
+
+ipi1_d="$(calc_delta "$ipi1_b" "$ipi1_a")"
+timer_d="$(calc_delta "$timer_b" "$timer_a")"
+pmu_d="$(calc_delta "$pmu_b" "$pmu_a")"
+c4_d="$(calc_delta "$c4_b" "$c4_a")"
+c5_d="$(calc_delta "$c5_b" "$c5_a")"
+
+pmu_online="false"
+if [ "$pmu_on_b" = "1" ] || [ "$pmu_on_a" = "1" ]; then
+	pmu_online="true"
+fi
+
+mglru_en="unavailable"
+if [ -f "$MGLRU_DIR/enabled" ] && [ -r "$MGLRU_DIR/enabled" ]; then
+	raw_en="$(tr -d ' \t\r\n' < "$MGLRU_DIR/enabled" 2>/dev/null || true)"
+	[ -n "$raw_en" ] && mglru_en="$raw_en"
+fi
+
+mglru_ttl="na"
+if [ -f "$MGLRU_DIR/min_ttl_ms" ] && [ -r "$MGLRU_DIR/min_ttl_ms" ]; then
+	raw_ttl="$(tr -d ' \t\r\n' < "$MGLRU_DIR/min_ttl_ms" 2>/dev/null || true)"
+	case "$raw_ttl" in
+	""|*[!0-9]*) ;;
+	*) mglru_ttl="$raw_ttl" ;;
+	esac
+fi
+
+if [ "$JSON_OUT" -eq 1 ]; then
+	if [ "$mglru_en" = "unavailable" ]; then
+		mglru_en_json="null"
+	else
+		mglru_en_json="\"$(json_escape "$mglru_en")\""
+	fi
+	interrupted_json="false"
+	[ "$INTERRUPTED" -eq 1 ] && interrupted_json="true"
+	printf '{"mode":"shell_fallback","duration_requested_secs":%s,"interrupted":%s,"pmu_counters":"unavailable","interrupts":{"ipi1_delta":%s,"arch_timer_delta":%s,"arm_pmu_online":%s,"arm_pmu_delta":%s},"backbone":{"cdm4_drops_delta":%s,"cdm5_drops_delta":%s},"mglru":{"enabled":%s,"min_ttl_ms":%s}}\n' \
+		"$DURATION" \
+		"$interrupted_json" \
+		"$(json_num_or_null "$ipi1_d")" \
+		"$(json_num_or_null "$timer_d")" \
+		"$pmu_online" \
+		"$(json_num_or_null "$pmu_d")" \
+		"$(json_num_or_null "$c4_d")" \
+		"$(json_num_or_null "$c5_d")" \
+		"$mglru_en_json" \
+		"$(json_num_or_null "$mglru_ttl")"
+else
+	printf 'pmu_audit mode=shell_fallback duration_s=%s interrupted=%s pmu_counters=unavailable\n' \
+		"$DURATION" "$INTERRUPTED"
+	printf 'interrupts ipi1_delta=%s arch_timer_delta=%s arm_pmu_online=%s arm_pmu_delta=%s\n' \
+		"$ipi1_d" "$timer_d" "$pmu_online" "$pmu_d"
+	printf 'backbone cdm4_drops_delta=%s cdm5_drops_delta=%s mglru_enabled=%s mglru_min_ttl_ms=%s\n' \
+		"$c4_d" "$c5_d" "$mglru_en" "$mglru_ttl"
+fi
+exit 0

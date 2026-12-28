@@ -255,14 +255,14 @@ fn split(feat_idx: usize, threshold: i32, left: u8, right: u8) -> XrTreeNode {
     }
 }
 
-/// Built-in calibrated 8-tree fixed-point forest (64 nodes = 8 trees × 8 slots, depth <= 3).
-/// Designed to align identically with Contract C BPF `xr_model_nodes` evaluation.
+/// Built-in calibrated 8-tree fixed-point forest V2 (64 nodes = 8 trees × 8 slots, depth <= 3).
+/// Designed to align identically with Contract C BPF `xr_model_nodes` evaluation (W3-18 / CANON-067).
 pub fn builtin_calibrated_forest() -> [XrTreeNode; XR_MODEL_NODE_COUNT] {
     let mut n = [leaf(TrafficClass::DefaultMixed, 0); XR_MODEL_NODE_COUNT];
 
-    // Tree 0: Realtime VoIP / Gaming (UDP small/medium packets, steady cadence)
+    // Tree 0: Realtime VoIP / Gaming (UDP small/medium) & Interactive SSH/RDP TCP (<=260B)
     n[0] = split(FEAT_PROTO, 16, 1, 2); // <=16 TCP else UDP
-    n[1] = split(FEAT_LEN_MEAN, 140, 4, 5);
+    n[1] = split(FEAT_LEN_MEAN, 260, 4, 5);
     n[2] = split(FEAT_HIST_MTU_PM, 150, 3, 6);
     n[3] = split(FEAT_LEN_MEAN, 320, 7, 5);
     n[4] = leaf(TrafficClass::InteractiveControl, 820);
@@ -280,10 +280,10 @@ pub fn builtin_calibrated_forest() -> [XrTreeNode; XR_MODEL_NODE_COUNT] {
     n[b + 5] = leaf(TrafficClass::StreamingVideo, 720);
     n[b + 6] = leaf(TrafficClass::BulkElephant, 920);
 
-    // Tree 2: Interactive Control (DNS / SSH / ACKs: small frames, low span)
+    // Tree 2: Interactive Control (SSH/RDP/TCP ACKs <=320B) vs UDP small realtime
     let b = 16;
-    n[b] = split(FEAT_LEN_MAX, 240, 1, 2);
-    n[b + 1] = split(FEAT_HIST_SMALL_PM, 600, 3, 4);
+    n[b] = split(FEAT_LEN_MAX, 320, 1, 2);
+    n[b + 1] = split(FEAT_PROTO, 16, 4, 3);
     n[b + 2] = leaf(TrafficClass::DefaultMixed, 500);
     n[b + 3] = leaf(TrafficClass::RealtimeGamingVoip, 740);
     n[b + 4] = leaf(TrafficClass::InteractiveControl, 900);
@@ -308,20 +308,24 @@ pub fn builtin_calibrated_forest() -> [XrTreeNode; XR_MODEL_NODE_COUNT] {
     n[b + 5] = leaf(TrafficClass::BulkElephant, 890);
     n[b + 6] = leaf(TrafficClass::StreamingVideo, 850);
 
-    // Tree 5: Cloud Gaming vs Bulk differentiator (UDP + low IAT jitter + large/MTU frames -> Video/Proxy, NOT Bulk!)
+    // Tree 5 (V2): QUIC/HTTP3 Bulk vs Cloud Gaming / VoIP differentiator
+    //   - TCP: byte_asym > 750 -> Bulk (900), else InteractiveProxy (810)
+    //   - UDP fast burst (iat_us <= 800) & h_mtu >= 700 -> Bulk (900), else InteractiveProxy (810)
+    //   - UDP paced (iat_us > 800): len_mean <= 250 -> RealtimeGamingVoip (830), else InteractiveProxy (810)
     let b = 40;
     n[b] = split(FEAT_PROTO, 16, 1, 2);
-    n[b + 1] = split(FEAT_BYTE_ASYM_PM, 750, 3, 4);
-    n[b + 2] = split(FEAT_HIST_LARGE_PM, 250, 5, 6);
-    n[b + 3] = leaf(TrafficClass::InteractiveProxy, 790);
-    n[b + 4] = leaf(TrafficClass::BulkElephant, 860);
-    n[b + 5] = leaf(TrafficClass::RealtimeGamingVoip, 820);
-    n[b + 6] = leaf(TrafficClass::StreamingVideo, 830);
+    n[b + 1] = split(FEAT_BYTE_ASYM_PM, 750, 5, 6);
+    n[b + 2] = split(FEAT_IAT_MEAN_US, 800, 3, 4);
+    n[b + 3] = split(FEAT_HIST_MTU_PM, 699, 5, 6);
+    n[b + 4] = split(FEAT_LEN_MEAN, 250, 7, 5);
+    n[b + 5] = leaf(TrafficClass::InteractiveProxy, 810);
+    n[b + 6] = leaf(TrafficClass::BulkElephant, 900);
+    n[b + 7] = leaf(TrafficClass::RealtimeGamingVoip, 830);
 
-    // Tree 6: Bimodal / Proxy Multiplexed Tunnel (wide len_span + high std -> WRR InteractiveProxy Q3)
+    // Tree 6: Bimodal / Proxy Multiplexed Tunnel (wide len_span -> WRR InteractiveProxy Q3; <=260B -> Control)
     let b = 48;
     n[b] = split(FEAT_LEN_SPAN, 700, 1, 2);
-    n[b + 1] = split(FEAT_LEN_MEAN, 180, 3, 4);
+    n[b + 1] = split(FEAT_LEN_MEAN, 260, 3, 4);
     n[b + 2] = split(FEAT_BYTE_ASYM_PM, 720, 5, 6);
     n[b + 3] = leaf(TrafficClass::InteractiveControl, 800);
     n[b + 4] = leaf(TrafficClass::DefaultMixed, 540);
@@ -620,6 +624,89 @@ pub fn predict_forest(
     RawPrediction {
         class,
         confidence_pm,
+        guardrail_applied,
+    }
+}
+
+/// Built-in safe default rule classifier V2 mirrored 1:1 with C
+/// `xr_default_rule_classify()` in `xr1710g_microtree.h` (used when
+/// `xr_model_nodes` is all-zero and for C↔Rust differential verification).
+#[allow(dead_code)]
+pub fn default_rule_classify(feat: &FlowFeatures) -> RawPrediction {
+    let proto = feat.v[FEAT_PROTO];
+    let len_mean = feat.v[FEAT_LEN_MEAN];
+    let len_span = feat.v[FEAT_LEN_SPAN];
+    let h_large = feat.v[FEAT_HIST_LARGE_PM];
+    let h_mtu = feat.v[FEAT_HIST_MTU_PM];
+    let large_mtu_pm = h_large + h_mtu;
+    let iat_us = feat.v[FEAT_IAT_MEAN_US];
+    let iat_jitter = feat.v[FEAT_IAT_JITTER_PM];
+    let pkt_sym = feat.v[FEAT_PKT_SYM_PM];
+    let byte_asym = feat.v[FEAT_BYTE_ASYM_PM];
+
+    let mut class = if proto == 17
+        && len_mean <= 250
+        && large_mtu_pm < 400
+        && pkt_sym >= 400
+        && (2000..=100_000).contains(&iat_us)
+        && iat_jitter <= 1500
+    {
+        TrafficClass::RealtimeGamingVoip
+    } else if proto == 6
+        && ((len_mean <= 200 && len_span <= 450)
+            || ((feat.sport_host == 22
+                || feat.dport_host == 22
+                || feat.sport_host == 3389
+                || feat.dport_host == 3389)
+                && len_mean <= 300))
+    {
+        TrafficClass::InteractiveControl
+    } else if proto == 17
+        && h_mtu >= 700
+        && byte_asym >= 750
+        && pkt_sym <= 350
+        && iat_us > 0
+        && iat_us <= 800
+    {
+        TrafficClass::BulkElephant
+    } else if (proto == 17 && len_mean > 250 && len_mean <= 950 && pkt_sym >= 350)
+        || (proto == 17 && len_mean > 250 && iat_jitter <= 800 && iat_us >= 4000 && pkt_sym >= 250)
+        || (proto == 6 && len_mean > 200 && len_mean <= 700 && pkt_sym >= 500)
+    {
+        TrafficClass::InteractiveProxy
+    } else if (proto == 17 && large_mtu_pm >= 400)
+        || (proto == 6 && len_mean > 700 && len_mean < 1100 && byte_asym >= 500)
+    {
+        TrafficClass::StreamingVideo
+    } else if (h_mtu >= 600 && byte_asym >= 700)
+        || (len_mean >= 1100 && pkt_sym <= 400 && byte_asym >= 650)
+    {
+        TrafficClass::BulkElephant
+    } else {
+        TrafficClass::DefaultMixed
+    };
+
+    let mut guardrail_applied = false;
+    if class == TrafficClass::RealtimeGamingVoip {
+        if proto == 17 && large_mtu_pm >= 400 {
+            guardrail_applied = true;
+            class = if pkt_sym >= 500 {
+                TrafficClass::InteractiveProxy
+            } else {
+                TrafficClass::StreamingVideo
+            };
+        } else if len_mean > 400 || (iat_us > 0 && iat_us < 1000) {
+            guardrail_applied = true;
+            class = TrafficClass::InteractiveProxy;
+        }
+    } else if class == TrafficClass::InteractiveControl && feat.total_bytes > CONTROL_MAX_BYTES {
+        guardrail_applied = true;
+        class = TrafficClass::InteractiveProxy;
+    }
+
+    RawPrediction {
+        class,
+        confidence_pm: 850,
         guardrail_applied,
     }
 }
@@ -1502,6 +1589,151 @@ leaf 0 5 4 0 500
         f_bulk.v[FEAT_BYTE_ASYM_PM] = 950;
         assert_eq!(predict_forest(&force_bulk, &f_bulk).class, TrafficClass::BulkElephant);
         assert_eq!(predict_forest(&force_bulk, &f_bulk).class.dscp(), 8);
+
+        // V27..V35: W3-18 (CANON-067) Micro-Tree V2 cross-language differential vectors
+        // mirrored 1:1 in test_flowsense.c (both 8-tree builtin V2 forest & default rules).
+        // V27: QUIC/HTTP3 large download (UDP 443, h_mtu=875, byte_asym=980, pkt_sym=66, iat_us=150) -> BULK (5, 8)
+        let mut f_qbulk = FlowFeatures { dport_host: 443, total_bytes: 2_000_000, ..Default::default() };
+        f_qbulk.v[FEAT_PROTO] = 17;
+        f_qbulk.v[FEAT_LEN_MEAN] = 1333;
+        f_qbulk.v[FEAT_LEN_MAX] = 1380;
+        f_qbulk.v[FEAT_LEN_SPAN] = 1300;
+        f_qbulk.v[FEAT_HIST_LARGE_PM] = 62;
+        f_qbulk.v[FEAT_HIST_MTU_PM] = 875;
+        f_qbulk.v[FEAT_IAT_MEAN_US] = 150;
+        f_qbulk.v[FEAT_IAT_JITTER_PM] = 400;
+        f_qbulk.v[FEAT_PKT_SYM_PM] = 66;
+        f_qbulk.v[FEAT_BYTE_ASYM_PM] = 980;
+        assert_eq!(predict_forest(&nodes, &f_qbulk).class, TrafficClass::BulkElephant);
+        assert_eq!(predict_forest(&nodes, &f_qbulk).class.dscp(), 8);
+        assert_eq!(default_rule_classify(&f_qbulk).class, TrafficClass::BulkElephant);
+        assert_eq!(default_rule_classify(&f_qbulk).class.dscp(), 8);
+
+        // V28: QUIC streaming video (UDP 443, paced iat_us=4000, pkt_sym=230) -> VIDEO (3, 18)
+        let mut f_qvid = FlowFeatures { dport_host: 443, total_bytes: 19_200, ..Default::default() };
+        f_qvid.v[FEAT_PROTO] = 17;
+        f_qvid.v[FEAT_LEN_MEAN] = 1200;
+        f_qvid.v[FEAT_LEN_MAX] = 1350;
+        f_qvid.v[FEAT_LEN_SPAN] = 1270;
+        f_qvid.v[FEAT_HIST_LARGE_PM] = 250;
+        f_qvid.v[FEAT_HIST_MTU_PM] = 625;
+        f_qvid.v[FEAT_IAT_MEAN_US] = 4000;
+        f_qvid.v[FEAT_IAT_JITTER_PM] = 400;
+        f_qvid.v[FEAT_PKT_SYM_PM] = 230;
+        f_qvid.v[FEAT_BYTE_ASYM_PM] = 937;
+        assert_eq!(predict_forest(&nodes, &f_qvid).class, TrafficClass::StreamingVideo);
+        assert_eq!(predict_forest(&nodes, &f_qvid).class.dscp(), 18);
+        assert_eq!(default_rule_classify(&f_qvid).class, TrafficClass::StreamingVideo);
+        assert_eq!(default_rule_classify(&f_qvid).class.dscp(), 18);
+
+        // V29: Cloud gaming low-jitter UDP (UDP 47998, len_mean=900, pkt_sym=600, iat_us=8000, jitter=200) -> PROXY (2, 26)
+        let mut f_cg = FlowFeatures { dport_host: 47998, total_bytes: 14_400, ..Default::default() };
+        f_cg.v[FEAT_PROTO] = 17;
+        f_cg.v[FEAT_LEN_MEAN] = 900;
+        f_cg.v[FEAT_LEN_MAX] = 1350;
+        f_cg.v[FEAT_LEN_SPAN] = 1230;
+        f_cg.v[FEAT_HIST_LARGE_PM] = 437;
+        f_cg.v[FEAT_HIST_MTU_PM] = 312;
+        f_cg.v[FEAT_IAT_MEAN_US] = 8000;
+        f_cg.v[FEAT_IAT_JITTER_PM] = 200;
+        f_cg.v[FEAT_PKT_SYM_PM] = 600;
+        f_cg.v[FEAT_BYTE_ASYM_PM] = 444;
+        assert_eq!(predict_forest(&nodes, &f_cg).class, TrafficClass::InteractiveProxy);
+        assert_eq!(predict_forest(&nodes, &f_cg).class.dscp(), 26);
+        assert_eq!(default_rule_classify(&f_cg).class, TrafficClass::InteractiveProxy);
+        assert_eq!(default_rule_classify(&f_cg).class.dscp(), 26);
+
+        // V30: WebRTC audio (UDP 3478, len_mean=180, large_mtu=0, pkt_sym=1000, iat_us=20000, jitter=200) -> REALTIME (0, 46)
+        let mut f_wrtc = FlowFeatures { dport_host: 3478, total_bytes: 2_880, ..Default::default() };
+        f_wrtc.v[FEAT_PROTO] = 17;
+        f_wrtc.v[FEAT_LEN_MEAN] = 180;
+        f_wrtc.v[FEAT_LEN_MAX] = 200;
+        f_wrtc.v[FEAT_LEN_SPAN] = 40;
+        f_wrtc.v[FEAT_HIST_MED_PM] = 1000;
+        f_wrtc.v[FEAT_IAT_MEAN_US] = 20_000;
+        f_wrtc.v[FEAT_IAT_JITTER_PM] = 200;
+        f_wrtc.v[FEAT_PKT_SYM_PM] = 1000;
+        f_wrtc.v[FEAT_BYTE_ASYM_PM] = 0;
+        assert_eq!(predict_forest(&nodes, &f_wrtc).class, TrafficClass::RealtimeGamingVoip);
+        assert_eq!(predict_forest(&nodes, &f_wrtc).class.dscp(), 46);
+        assert_eq!(default_rule_classify(&f_wrtc).class, TrafficClass::RealtimeGamingVoip);
+        assert_eq!(default_rule_classify(&f_wrtc).class.dscp(), 46);
+
+        // V31: High-rate spoofed EF QUIC (dscp=46, UDP 443, len_max=1380, h_mtu=875, pkt_sym=142) -> demoted non-SP VIDEO (3, 18)
+        let mut f_ef_quic = FlowFeatures { dscp: 46, dport_host: 443, total_bytes: 22_000, ..Default::default() };
+        f_ef_quic.v[FEAT_PROTO] = 17;
+        f_ef_quic.v[FEAT_LEN_MEAN] = 1350;
+        f_ef_quic.v[FEAT_LEN_MAX] = 1380;
+        f_ef_quic.v[FEAT_HIST_MTU_PM] = 875;
+        f_ef_quic.v[FEAT_IAT_MEAN_US] = 150;
+        f_ef_quic.v[FEAT_PKT_SYM_PM] = 142;
+        assert_eq!(predict_forest(&nodes, &f_ef_quic).class, TrafficClass::StreamingVideo);
+        assert_eq!(predict_forest(&nodes, &f_ef_quic).class.dscp(), 18);
+
+        // V32: Interactive SSH (TCP 22) & Interactive RDP (TCP 3389, len_mean=220, bytes<=32KiB) -> CONTROL (1, 34)
+        let mut f_ssh = FlowFeatures { dport_host: 22, total_bytes: 1_920, ..Default::default() };
+        f_ssh.v[FEAT_PROTO] = 6;
+        f_ssh.v[FEAT_LEN_MEAN] = 120;
+        f_ssh.v[FEAT_LEN_MAX] = 160;
+        f_ssh.v[FEAT_LEN_SPAN] = 96;
+        f_ssh.v[FEAT_HIST_SMALL_PM] = 875;
+        f_ssh.v[FEAT_IAT_MEAN_US] = 30_000;
+        f_ssh.v[FEAT_PKT_SYM_PM] = 1000;
+        f_ssh.v[FEAT_BYTE_ASYM_PM] = 125;
+        assert_eq!(predict_forest(&nodes, &f_ssh).class, TrafficClass::InteractiveControl);
+        assert_eq!(predict_forest(&nodes, &f_ssh).class.dscp(), 34);
+        assert_eq!(default_rule_classify(&f_ssh).class, TrafficClass::InteractiveControl);
+        assert_eq!(default_rule_classify(&f_ssh).class.dscp(), 34);
+
+        let mut f_rdp = FlowFeatures { dport_host: 3389, total_bytes: 3_520, ..Default::default() };
+        f_rdp.v[FEAT_PROTO] = 6;
+        f_rdp.v[FEAT_LEN_MEAN] = 220;
+        f_rdp.v[FEAT_LEN_MAX] = 300;
+        f_rdp.v[FEAT_LEN_SPAN] = 240;
+        f_rdp.v[FEAT_HIST_SMALL_PM] = 500;
+        f_rdp.v[FEAT_HIST_MED_PM] = 500;
+        f_rdp.v[FEAT_IAT_MEAN_US] = 25_000;
+        f_rdp.v[FEAT_PKT_SYM_PM] = 800;
+        f_rdp.v[FEAT_BYTE_ASYM_PM] = 200;
+        assert_eq!(predict_forest(&nodes, &f_rdp).class, TrafficClass::InteractiveControl);
+        assert_eq!(predict_forest(&nodes, &f_rdp).class.dscp(), 34);
+        assert_eq!(default_rule_classify(&f_rdp).class, TrafficClass::InteractiveControl);
+        assert_eq!(default_rule_classify(&f_rdp).class.dscp(), 34);
+
+        // V33: High-byte SSH / RDP (> 32 KiB) -> demoted by hard guardrail to PROXY (2, 26)
+        f_ssh.total_bytes = 40_000;
+        f_rdp.total_bytes = 40_000;
+        assert_eq!(predict_forest(&nodes, &f_ssh).class, TrafficClass::InteractiveProxy);
+        assert_eq!(predict_forest(&nodes, &f_ssh).class.dscp(), 26);
+        assert_eq!(default_rule_classify(&f_ssh).class, TrafficClass::InteractiveProxy);
+        assert_eq!(predict_forest(&nodes, &f_rdp).class, TrafficClass::InteractiveProxy);
+        assert_eq!(predict_forest(&nodes, &f_rdp).class.dscp(), 26);
+        assert_eq!(default_rule_classify(&f_rdp).class, TrafficClass::InteractiveProxy);
+
+        // V34: PT TCP elephant (TCP 51413, len_mean=1450, h_mtu=937, byte_asym=980, iat_us=120) -> BULK (5, 8)
+        let mut f_pt = FlowFeatures { dport_host: 51413, total_bytes: 1_740_000, ..Default::default() };
+        f_pt.v[FEAT_PROTO] = 6;
+        f_pt.v[FEAT_LEN_MEAN] = 1450;
+        f_pt.v[FEAT_LEN_MAX] = 1500;
+        f_pt.v[FEAT_LEN_SPAN] = 1434;
+        f_pt.v[FEAT_HIST_MTU_PM] = 937;
+        f_pt.v[FEAT_IAT_MEAN_US] = 120;
+        f_pt.v[FEAT_PKT_SYM_PM] = 66;
+        f_pt.v[FEAT_BYTE_ASYM_PM] = 980;
+        assert_eq!(predict_forest(&nodes, &f_pt).class, TrafficClass::BulkElephant);
+        assert_eq!(predict_forest(&nodes, &f_pt).class.dscp(), 8);
+        assert_eq!(default_rule_classify(&f_pt).class, TrafficClass::BulkElephant);
+        assert_eq!(default_rule_classify(&f_pt).class.dscp(), 8);
+
+        // V35: High-jitter UDP small packet (jitter=2000 > 1500) must NOT enter SP in default rules
+        let mut f_jitter = FlowFeatures { dport_host: 3478, total_bytes: 2_880, ..Default::default() };
+        f_jitter.v[FEAT_PROTO] = 17;
+        f_jitter.v[FEAT_LEN_MEAN] = 180;
+        f_jitter.v[FEAT_IAT_MEAN_US] = 20_000;
+        f_jitter.v[FEAT_IAT_JITTER_PM] = 2000;
+        f_jitter.v[FEAT_PKT_SYM_PM] = 1000;
+        assert_eq!(default_rule_classify(&f_jitter).class, TrafficClass::DefaultMixed);
+        assert_eq!(default_rule_classify(&f_jitter).class.dscp(), 0);
     }
 
     #[test]

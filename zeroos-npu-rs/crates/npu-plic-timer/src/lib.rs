@@ -422,6 +422,304 @@ pub const CTRL_TIMER_ENABLE_MASK_NO_AOT: u32 =
 /// (prevents unbounded spurious-interrupt spin loops).
 pub const CTRL_WFI_MAX_DRAIN_CLAIMS: u32 = 4;
 
+// ============================================================================
+// W3-10 (CANON-077): Hart 3 x PLIC src=95 PPE->Wi-Fi RX Buf Event Wakeup Gate
+// ============================================================================
+
+/// PLIC 0-indexed source ID for `PPE->Wi-Fi` RX Buf FIFO wakeup on Hart 3 (`CANON-077`).
+pub const PLIC_SRC_PPE_WIFI_BUF: u32 = 95;
+/// Elevated PLIC priority for `PPE->Wi-Fi` RX Buf FIFO (`17 > PLIC_DEFAULT_PRIORITY = 16`).
+pub const PLIC_PRIO_PPE_WIFI_BUF: u8 = PLIC_SRC95_PRIORITY;
+/// Cold-boot default for Hart 3 `src=95` WFI gating: conservative Fail-Open polling.
+pub const HART3_SRC95_DEFAULT_ENABLED: bool = false;
+
+/// Outcome of one `Hart3PlicSrc95Gate::step_src95_wait_or_poll` decision step.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Hart3Src95Decision {
+    /// `PPE_WIFI_BUF_CNT & 0xFFFF != 0`: drain immediately with zero WFI latency.
+    DrainNow,
+    /// Gate is disarmed (cold-boot default): 100% Fail-Open polling.
+    FallbackPoll,
+    /// Woke from WFI and claimed `PLIC_SRC_PPE_WIFI_BUF` (`src = 95`).
+    WokeOnSrc95,
+    /// Woke from WFI without claiming `src = 95` (spurious or unrelated interrupt).
+    WokeSpurious,
+}
+
+/// Pure-safe Hart 3 `PLIC src=95` event wakeup gate (`CANON-077` / `IDEA-NPU-12`).
+///
+/// Cold-path only (`#[cold] #[inline(never)]`) so Hart 3's `H3_hot` steady-state
+/// L1 I-Cache working set stays strictly untouched.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Hart3PlicSrc95Gate;
+
+impl Hart3PlicSrc95Gate {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Configure Hart 3's PLIC for `src=95 (prio 17)` while explicitly ensuring
+    /// Hart 6's reserved AOT watchdog `Timer 1 (src=19)` stays disabled on Hart 3.
+    #[cold]
+    #[inline(never)]
+    pub fn configure_hart3_src95<M: MmioOps>(
+        &self,
+        plic: &An7581Plic,
+        mmio: &M,
+        threshold: u8,
+    ) -> bool {
+        plic.set_threshold(mmio, threshold);
+        let t1_irq = AN7581_TIMERS[AOT_SANDBOX_TIMER_ID as usize].irq;
+        let t1_off = plic.disable(mmio, t1_irq);
+        let prio_ok = plic.set_priority(mmio, PLIC_SRC_PPE_WIFI_BUF, PLIC_PRIO_PPE_WIFI_BUF);
+        let en_ok = plic.enable(mmio, PLIC_SRC_PPE_WIFI_BUF);
+        t1_off && prio_ok && en_ok
+    }
+
+    /// Execute one Hart 3 `src=95` event-wakeup or Fail-Open poll step:
+    /// 1. `buf_cnt & 0xFFFF != 0` -> immediate `DrainNow` (zero WFI latency).
+    /// 2. `!armed` -> immediate `FallbackPoll` (100% Fail-Open cold-boot default).
+    /// 3. `armed && (buf_cnt & 0xFFFF) == 0` -> `wait_fn()`, `hal.fence_rw()`, then
+    ///    bounded (`<= CTRL_WFI_MAX_DRAIN_CLAIMS`) `plic.claim()` + `plic.complete()`
+    ///    without ever touching `NPU_TIMER0_BASE` (never acks `Timer 1 irq=19`).
+    #[cold]
+    #[inline(never)]
+    pub fn step_src95_wait_or_poll<H, FWait>(
+        &self,
+        plic: &An7581Plic,
+        hal: &H,
+        armed: bool,
+        buf_cnt: u32,
+        wait_fn: FWait,
+    ) -> Hart3Src95Decision
+    where
+        H: MmioOps + npu_hal_iface::CacheOps,
+        FWait: FnOnce(),
+    {
+        if (buf_cnt & 0xFFFF) != 0 {
+            return Hart3Src95Decision::DrainNow;
+        }
+        if !armed {
+            return Hart3Src95Decision::FallbackPoll;
+        }
+        wait_fn();
+        hal.fence_rw();
+
+        let mut saw_src95 = false;
+        let mut drained = 0u32;
+        while drained < CTRL_WFI_MAX_DRAIN_CLAIMS {
+            let Some(src) = plic.claim(hal) else {
+                break;
+            };
+            if src == PLIC_SRC_PPE_WIFI_BUF {
+                saw_src95 = true;
+            }
+            // Never acknowledge `NPU_TIMER0_BASE` from Hart 3 (preserves Timer 1 AOT isolation).
+            hal.fence_rw();
+            let _ = plic.complete(hal, src);
+            drained += 1;
+        }
+        if saw_src95 {
+            Hart3Src95Decision::WokeOnSrc95
+        } else {
+            Hart3Src95Decision::WokeSpurious
+        }
+    }
+}
+
+// ============================================================================
+// W3-12 (CANON-020): Bank A Timer 0/2/3 Primitives, MBQ8 Monitor & IDEA-EDGE-24
+// ============================================================================
+
+/// Nominal AN7581 Bank A timer bus clock (`800 MHz / 4 = 200 MHz`, `5 ns/tick`).
+pub const BANK_A_TIMER_NOMINAL_MHZ: u32 = 200;
+/// Nanoseconds per Bank A timer tick at nominal `200 MHz`.
+pub const BANK_A_TIMER_NS_PER_TICK: u32 = 5;
+/// `MBQ8` Host ack stale window (`> 3,000 ms` escalates to L3 diagnostic alert only).
+pub const MBQ8_STALE_TIMEOUT_MS: u32 = 3_000;
+
+/// Strict dual-lock default for experimental `IDEA-EDGE-24` micro-orchestrator:
+/// permanently OFF on trunk (`GRILL-05 B` + `GRILL-07 B`, zero CSI, zero `DP_Arena`).
+pub const IDEA_EDGE_24_MICRO_ORCH_DEFAULT: bool = false;
+
+/// Compile-time/runtime dual-lock gate for `IDEA-EDGE-24`: permanently returns `false`
+/// on trunk regardless of caller flags.
+#[inline(always)]
+pub const fn micro_orchestrator_allowed(_cfg_flag: bool, _csi_enabled: bool) -> bool {
+    false
+}
+
+/// Canonical Bank A 4-Timer ownership allocation (`CANON-020` / `S305-F05`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BankATimerAllocation {
+    /// Timer 0 (`irq=18`): Hart 0 heterogeneous heartbeat & MBQ8 liveness monitor.
+    Hart0HeartbeatTimer0,
+    /// Timer 1 (`irq=19`): Hart 6 AOT sandbox watchdog (PERMANENTLY RESERVED).
+    AotSandboxWatchdogTimer1Reserved,
+    /// Timer 2 (`irq=20`): Hart 7 `TR-471` sub-µs pacing & idle wakeup.
+    Hart7Tr471PacingTimer2,
+    /// Timer 3 (`irq=21`): Hart 6 idle wakeup (only while `!hart6_op_active`).
+    Hart6IdleTimer3,
+}
+
+impl BankATimerAllocation {
+    #[inline(always)]
+    pub const fn timer_id(self) -> u8 {
+        match self {
+            Self::Hart0HeartbeatTimer0 => CTRL_HART0_TIMER_ID,
+            Self::AotSandboxWatchdogTimer1Reserved => AOT_SANDBOX_TIMER_ID,
+            Self::Hart7Tr471PacingTimer2 => CTRL_HART7_TIMER_ID,
+            Self::Hart6IdleTimer3 => CTRL_HART6_IDLE_TIMER_ID,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn desc(self) -> &'static HwTimerDesc {
+        &AN7581_TIMERS[self.timer_id() as usize]
+    }
+
+    #[inline(always)]
+    pub const fn is_reserved_aot(self) -> bool {
+        matches!(self, Self::AotSandboxWatchdogTimer1Reserved)
+    }
+
+    #[inline(always)]
+    pub const fn from_timer_id(id: u8) -> Option<Self> {
+        match id {
+            CTRL_HART0_TIMER_ID => Some(Self::Hart0HeartbeatTimer0),
+            AOT_SANDBOX_TIMER_ID => Some(Self::AotSandboxWatchdogTimer1Reserved),
+            CTRL_HART7_TIMER_ID => Some(Self::Hart7Tr471PacingTimer2),
+            CTRL_HART6_IDLE_TIMER_ID => Some(Self::Hart6IdleTimer3),
+            _ => None,
+        }
+    }
+}
+
+/// Zero-division millisecond-to-tick conversion (`clk_div4_mhz * 1000 * period_ms`, saturating).
+#[inline(always)]
+pub const fn timer_ticks_for_ms(clk_div4_mhz: u32, period_ms: u32) -> u32 {
+    clk_div4_mhz.saturating_mul(1_000).saturating_mul(period_ms)
+}
+
+/// Zero-division microsecond-to-tick conversion for `Timer 2` Hart 7 `TR-471` pacing
+/// (`clk_div4_mhz * period_us`, saturating, clamped `>= 1`).
+#[inline(always)]
+pub const fn timer_ticks_for_us(clk_div4_mhz: u32, period_us: u32) -> u32 {
+    let ticks = clk_div4_mhz.saturating_mul(period_us);
+    if ticks == 0 {
+        1
+    } else {
+        ticks
+    }
+}
+
+/// Liveness state reported by `Mbq8HeartbeatMonitor` (`CANON-020` / `IDEA-OPS-11`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Mbq8LivenessState {
+    /// Host ack is within `MBQ8_STALE_TIMEOUT_MS` (or cold-boot grace window).
+    Healthy,
+    /// Host ack exceeded `MBQ8_STALE_TIMEOUT_MS`: L3 diagnostic alert raised,
+    /// strictly Fail-Open (never triggers a hardware reset).
+    L3CheckEscalated,
+}
+
+/// Pure-safe Hart 0 heterogeneous heartbeat & `MBQ8` stale-link monitor (`CANON-020`).
+///
+/// Uses `Timer 0` (`CTRL_HART0_TIMER_ID = 0`, `irq = 18`) as Hart 0's independent
+/// hardware heartbeat source with zero `HW_MUTEX` and zero `Timer 1` contact.
+/// Accumulates elapsed ticks with saturating `u32` arithmetic so 32-bit counter
+/// wraparound can never clear an active stale-link condition.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Mbq8HeartbeatMonitor {
+    pub heartbeat_seq: u32,
+    pub last_ack_ticks: u32,
+    pub miss_streak: u16,
+    pub l3_alert_raised: bool,
+    last_poll_ticks: u32,
+    stale_elapsed_ticks: u32,
+    stale_threshold_ticks: u32,
+}
+
+impl Mbq8HeartbeatMonitor {
+    /// Create a monitor anchored at `initial_ticks` with tick clock `tick_mhz`
+    /// (falls back to `BANK_A_TIMER_NOMINAL_MHZ = 200` if `tick_mhz == 0`).
+    #[inline(always)]
+    pub const fn new(tick_mhz: u32, initial_ticks: u32) -> Self {
+        let eff_mhz = if tick_mhz == 0 {
+            BANK_A_TIMER_NOMINAL_MHZ
+        } else {
+            tick_mhz
+        };
+        Self {
+            heartbeat_seq: 0,
+            last_ack_ticks: initial_ticks,
+            miss_streak: 0,
+            l3_alert_raised: false,
+            last_poll_ticks: initial_ticks,
+            stale_elapsed_ticks: 0,
+            stale_threshold_ticks: timer_ticks_for_ms(eff_mhz, MBQ8_STALE_TIMEOUT_MS),
+        }
+    }
+
+    /// Hardware timer ID owned by Hart 0 (`CTRL_HART0_TIMER_ID = 0`, never `Timer 1`).
+    #[inline(always)]
+    pub const fn timer_id(&self) -> u8 {
+        CTRL_HART0_TIMER_ID
+    }
+
+    /// Configured stale timeout threshold in ticks.
+    #[inline(always)]
+    pub const fn stale_threshold_ticks(&self) -> u32 {
+        self.stale_threshold_ticks
+    }
+
+    /// Arm Hart 0's dedicated `Timer 0` (`irq = 18`) with `period_ms` at `clk_div4_mhz`.
+    /// Strictly touches `Timer 0` only (zero `HW_MUTEX`, zero `Timer 1`).
+    #[cold]
+    #[inline(never)]
+    pub fn arm_hart0_timer0<M: MmioOps>(
+        &self,
+        timer: &An7581Timer,
+        mmio: &M,
+        clk_div4_mhz: u32,
+        period_ms: u32,
+    ) -> bool {
+        let ticks = timer_ticks_for_ms(clk_div4_mhz, period_ms);
+        timer.arm_raw(mmio, CTRL_HART0_TIMER_ID, ticks)
+    }
+
+    /// Record a valid Host ack at `now_ticks`, clearing any L3 alert (100% self-healing).
+    #[inline(always)]
+    pub fn record_host_ack(&mut self, now_ticks: u32) {
+        self.last_ack_ticks = now_ticks;
+        self.last_poll_ticks = now_ticks;
+        self.stale_elapsed_ticks = 0;
+        self.miss_streak = 0;
+        self.l3_alert_raised = false;
+    }
+
+    /// Advance Hart 0's monotonic heartbeat and evaluate `MBQ8` liveness at `now_ticks`.
+    /// Never triggers a hardware reset; strictly returns `L3CheckEscalated` when stale.
+    #[inline(always)]
+    pub fn poll_heartbeat(&mut self, now_ticks: u32, host_acked: bool) -> Mbq8LivenessState {
+        self.heartbeat_seq = self.heartbeat_seq.wrapping_add(1);
+        if host_acked {
+            self.record_host_ack(now_ticks);
+            return Mbq8LivenessState::Healthy;
+        }
+        let delta = now_ticks.wrapping_sub(self.last_poll_ticks);
+        self.last_poll_ticks = now_ticks;
+        self.stale_elapsed_ticks = self.stale_elapsed_ticks.saturating_add(delta);
+        if self.stale_elapsed_ticks > self.stale_threshold_ticks {
+            self.miss_streak = self.miss_streak.saturating_add(1);
+            self.l3_alert_raised = true;
+            Mbq8LivenessState::L3CheckEscalated
+        } else {
+            Mbq8LivenessState::Healthy
+        }
+    }
+}
+
 const _: () = {
     let t0 = &AN7581_TIMERS[CTRL_HART0_TIMER_ID as usize];
     let t1 = &AN7581_TIMERS[AOT_SANDBOX_TIMER_ID as usize];
@@ -441,6 +739,25 @@ const _: () = {
             == 0
     );
     assert!((CTRL_TIMER_ENABLE_MASK_NO_AOT & (1u32 << t1.enable_bit)) == 0);
+    // W3-10 (CANON-077): PLIC src=95 bounds, timer IRQ orthogonality, priority & cold-boot default
+    assert!(PLIC_SRC_PPE_WIFI_BUF < PLIC_MAX_SOURCE);
+    assert!(PLIC_SRC_PPE_WIFI_BUF != t0.irq);
+    assert!(PLIC_SRC_PPE_WIFI_BUF != t1.irq);
+    assert!(PLIC_SRC_PPE_WIFI_BUF != t2.irq);
+    assert!(PLIC_SRC_PPE_WIFI_BUF != t3.irq);
+    assert!(PLIC_PRIO_PPE_WIFI_BUF > PLIC_DEFAULT_PRIORITY);
+    assert!(PLIC_PRIO_PPE_WIFI_BUF <= PLIC_PRIORITY_MASK);
+    assert!(!HART3_SRC95_DEFAULT_ENABLED);
+    // W3-12 (CANON-020): 200 MHz / 5 ns arithmetic & IDEA-EDGE-24 strict dual-lock OFF
+    assert!(BANK_A_TIMER_NOMINAL_MHZ * BANK_A_TIMER_NS_PER_TICK == 1_000);
+    assert!(timer_ticks_for_ms(BANK_A_TIMER_NOMINAL_MHZ, 1) == 200_000);
+    assert!(timer_ticks_for_us(BANK_A_TIMER_NOMINAL_MHZ, 1) == 200);
+    assert!(timer_ticks_for_us(BANK_A_TIMER_NOMINAL_MHZ, 0) == 1);
+    assert!(!IDEA_EDGE_24_MICRO_ORCH_DEFAULT);
+    assert!(!micro_orchestrator_allowed(false, false));
+    assert!(!micro_orchestrator_allowed(true, false));
+    assert!(!micro_orchestrator_allowed(false, true));
+    assert!(!micro_orchestrator_allowed(true, true));
 };
 
 /// Return the orthogonal idle-wakeup hardware timer owned by `hart_id`, or `None`
@@ -937,5 +1254,167 @@ mod tests {
         assert!(ops_toctou.contains(&TraceOp::Write(NPU_TIMER0_BASE, expected_write)));
         assert_eq!(expected_write & t1_en_mask, t1_en_mask);
         assert_eq!(expected_write & t1_clr_mask, 0);
+    }
+
+    #[test]
+    fn w3_t06_hart3_plic_src95_gate_drain_wakeup_spurious_fail_open_and_timer1_isolation() {
+        let hal = FencedTraceMmio::new();
+        let plic = An7581Plic::new();
+        let gate = Hart3PlicSrc95Gate::new();
+
+        // 0. Configure Hart 3 PLIC for src=95 (prio 17) and verify Timer 1 (src=19) disabled
+        assert!(!HART3_SRC95_DEFAULT_ENABLED);
+        assert!(gate.configure_hart3_src95(&plic, &hal, 0));
+        assert_eq!(plic.get_priority(&hal, PLIC_SRC_PPE_WIFI_BUF), Some(17));
+        let (w95, b95) = plic_word_and_bit(PLIC_SRC_PPE_WIFI_BUF).unwrap();
+        assert_eq!(hal.read32(plic_enable_reg(w95)) & b95, b95);
+        assert_eq!(hal.read32(plic_mask_reg(w95)) & b95, 0);
+        let (w19, b19) = plic_word_and_bit(19).unwrap();
+        assert_eq!(hal.read32(plic_enable_reg(w19)) & b19, 0);
+        assert_eq!(hal.read32(plic_mask_reg(w19)) & b19, b19);
+
+        // 1. buf_cnt > 0 -> immediate DrainNow, zero WFI call
+        let mut waited = false;
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 3, || waited = true),
+            Hart3Src95Decision::DrainNow
+        );
+        assert!(!waited);
+        // Upper 16 bits ignored (only & 0xFFFF counts as pending)
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, false, 0x0001_0000, || waited = true),
+            Hart3Src95Decision::FallbackPoll
+        );
+        assert!(!waited);
+
+        // 2. Disarmed cold-boot default -> Fail-Open FallbackPoll, zero WFI call
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, HART3_SRC95_DEFAULT_ENABLED, 0, || waited = true),
+            Hart3Src95Decision::FallbackPoll
+        );
+        assert!(!waited);
+
+        // 3. Armed + empty FIFO + HW claim 96 (SW src=95) -> WokeOnSrc95, zero NPU_TIMER0_BASE writes
+        hal.ops.borrow_mut().clear();
+        hal.push_claims(&[96, 0]);
+        let mut woke_called = false;
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, || woke_called = true),
+            Hart3Src95Decision::WokeOnSrc95
+        );
+        assert!(woke_called);
+        assert!(hal.ops.borrow().contains(&TraceOp::Write(PLIC_CLAIM_REG, 96)));
+        assert!(!hal
+            .ops
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, TraceOp::Write(NPU_TIMER0_BASE, _))));
+
+        // 4. Armed + spurious wakeup (claim=0) -> WokeSpurious
+        hal.ops.borrow_mut().clear();
+        hal.push_claims(&[0]);
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, || {}),
+            Hart3Src95Decision::WokeSpurious
+        );
+
+        // 5. Armed + stray Timer 1 (hw=20 -> sw=19) -> WokeSpurious, NEVER writes NPU_TIMER0_BASE
+        hal.ops.borrow_mut().clear();
+        hal.push_claims(&[20, 0]);
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, || {}),
+            Hart3Src95Decision::WokeSpurious
+        );
+        assert!(hal.ops.borrow().contains(&TraceOp::Write(PLIC_CLAIM_REG, 20)));
+        assert!(!hal
+            .ops
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, TraceOp::Write(NPU_TIMER0_BASE, _))));
+
+        // 6. Claim storm bounded by CTRL_WFI_MAX_DRAIN_CLAIMS
+        hal.ops.borrow_mut().clear();
+        hal.push_claims(&[96, 96, 96, 96, 96, 96]);
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, || {}),
+            Hart3Src95Decision::WokeOnSrc95
+        );
+        let completes = hal
+            .ops
+            .borrow()
+            .iter()
+            .filter(|op| matches!(op, TraceOp::Write(PLIC_CLAIM_REG, _)))
+            .count();
+        assert_eq!(completes, CTRL_WFI_MAX_DRAIN_CLAIMS as usize);
+    }
+
+    #[test]
+    fn w3_t06_bank_a_timer_ticks_mbq8_monitor_and_idea_edge_24_lock() {
+        // 1. Bank A 200 MHz (5 ns/tick) zero-division helpers
+        assert_eq!(timer_ticks_for_ms(200, 0), 0);
+        assert_eq!(timer_ticks_for_ms(200, 1), 200_000);
+        assert_eq!(timer_ticks_for_ms(200, MBQ8_STALE_TIMEOUT_MS), 600_000_000);
+        assert_eq!(timer_ticks_for_ms(u32::MAX, 10), u32::MAX);
+        assert_eq!(timer_ticks_for_us(200, 0), 1);
+        assert_eq!(timer_ticks_for_us(0, 50), 1);
+        assert_eq!(timer_ticks_for_us(200, 1), 200);
+        assert_eq!(timer_ticks_for_us(200, 10), 2_000);
+        assert_eq!(timer_ticks_for_us(u32::MAX, 10), u32::MAX);
+
+        // 2. Bank A timer ownership table
+        assert_eq!(BankATimerAllocation::Hart0HeartbeatTimer0.timer_id(), 0);
+        assert!(!BankATimerAllocation::Hart0HeartbeatTimer0.is_reserved_aot());
+        assert_eq!(BankATimerAllocation::AotSandboxWatchdogTimer1Reserved.timer_id(), 1);
+        assert!(BankATimerAllocation::AotSandboxWatchdogTimer1Reserved.is_reserved_aot());
+        assert_eq!(BankATimerAllocation::Hart7Tr471PacingTimer2.timer_id(), 2);
+        assert_eq!(BankATimerAllocation::Hart6IdleTimer3.timer_id(), 3);
+        assert_eq!(BankATimerAllocation::from_timer_id(4), None);
+
+        // 3. Mbq8HeartbeatMonitor: healthy -> >3s L3 alert (no hard reset) -> self-heal on ack
+        let mut mon = Mbq8HeartbeatMonitor::new(200, 1_000);
+        assert_eq!(mon.timer_id(), CTRL_HART0_TIMER_ID);
+        assert_eq!(mon.stale_threshold_ticks(), 600_000_000);
+        // At exactly 3,000 ms (600,000,000 ticks): still healthy (strictly > 3 s escalates)
+        assert_eq!(mon.poll_heartbeat(600_001_000, false), Mbq8LivenessState::Healthy);
+        assert!(!mon.l3_alert_raised);
+        assert_eq!(mon.miss_streak, 0);
+        // 1 tick past 3,000 ms -> L3CheckEscalated (diagnostic only)
+        assert_eq!(
+            mon.poll_heartbeat(600_001_001, false),
+            Mbq8LivenessState::L3CheckEscalated
+        );
+        assert!(mon.l3_alert_raised);
+        assert_eq!(mon.miss_streak, 1);
+        assert_eq!(mon.heartbeat_seq, 2);
+
+        // Wraparound immunity: advance across u32::MAX without ack -> stays L3CheckEscalated
+        assert_eq!(
+            mon.poll_heartbeat(u32::MAX, false),
+            Mbq8LivenessState::L3CheckEscalated
+        );
+        assert_eq!(mon.poll_heartbeat(500, false), Mbq8LivenessState::L3CheckEscalated);
+        assert!(mon.l3_alert_raised);
+        assert_eq!(mon.miss_streak, 3);
+
+        // Self-healing when Host ack arrives
+        assert_eq!(mon.poll_heartbeat(1_500, true), Mbq8LivenessState::Healthy);
+        assert!(!mon.l3_alert_raised);
+        assert_eq!(mon.miss_streak, 0);
+        assert_eq!(mon.last_ack_ticks, 1_500);
+
+        // arm_hart0_timer0 strictly programs Timer 0 reload_reg (0x1EC1_0104), never Timer 1
+        let mmio = MockMmio::new();
+        let timer = An7581Timer::new();
+        assert!(mon.arm_hart0_timer0(&timer, &mmio, 200, 10));
+        assert_eq!(mmio.get(0x1EC1_0104), 2_000_000);
+        assert_eq!(mmio.get(NPU_TIMER0_BASE) & (1 << 0), 1 << 0);
+        assert_eq!(mmio.get(NPU_TIMER0_BASE) & (1 << 1), 0);
+
+        // 4. IDEA-EDGE-24 strict dual-lock default OFF
+        assert!(!IDEA_EDGE_24_MICRO_ORCH_DEFAULT);
+        assert!(!micro_orchestrator_allowed(false, false));
+        assert!(!micro_orchestrator_allowed(true, false));
+        assert!(!micro_orchestrator_allowed(false, true));
+        assert!(!micro_orchestrator_allowed(true, true));
     }
 }

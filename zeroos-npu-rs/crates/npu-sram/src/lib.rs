@@ -134,10 +134,33 @@ pub const DATA_SRAM_HOT_MIN_BASE: u32 = 0x3E90_00E0;
 pub const DATA_SRAM_HOT_MAX_END: u32 = 0x3E90_3800;
 pub const DATA_SRAM_HOT_BUDGET: u32 = 12 * 1024; // 12,288 B
 
+/// W3-27 (`CANON-071` / `IDEA-NPU-02`): minimum preserved low Data SRAM headroom
+/// (`1,920 B >= 13.5%` of the `14,208 B` low-area window `0x3E90_00E0..0x3E90_3860` / `0x4000`).
+pub const DATA_SRAM_LOW_FREE_HEADROOM_MIN: u32 = 1_920;
+/// O(1) WCID -> EMLSR slot hot index slots (`256 * u16 = 512 B`).
+pub const SRAM_HOT_EMLSR_IDX_SLOTS: usize = 256;
+/// FastTable 512-bucket hash heads (`512 * u16 = 1,024 B`).
+pub const SRAM_HOT_FASTTAB_HEADS: usize = 512;
+/// 64 B-aligned hot telemetry / heartbeat / Hart 3 `src=95` counters (`32 * u32 = 128 B`).
+pub const SRAM_HOT_COUNTERS_COUNT: usize = 32;
+/// Total byte footprint of the three `CANON-071` migrated hot tables (`1,664 B`).
+pub const SRAM_HOT_MIGRATED_TABLES_BYTES: u32 =
+    (SRAM_HOT_EMLSR_IDX_SLOTS * 2 + SRAM_HOT_FASTTAB_HEADS * 2 + SRAM_HOT_COUNTERS_COUNT * 4)
+        as u32;
+
 const _: () = {
     assert!(DATA_SRAM_HOT_MIN_BASE >= DATA_SRAM_BASE);
     assert!(DATA_SRAM_HOT_MAX_END <= DATA_SRAM_GLOBALS_LIMIT);
     assert!(DATA_SRAM_HOT_MIN_BASE + DATA_SRAM_HOT_BUDGET <= DATA_SRAM_HOT_MAX_END);
+    assert!(SRAM_HOT_EMLSR_IDX_SLOTS * 2 == 512);
+    assert!(SRAM_HOT_FASTTAB_HEADS * 2 == 1_024);
+    assert!(SRAM_HOT_COUNTERS_COUNT * 4 == 128);
+    assert!(SRAM_HOT_MIGRATED_TABLES_BYTES == 1_664);
+    assert!(SRAM_HOT_MIGRATED_TABLES_BYTES <= DATA_SRAM_HOT_BUDGET);
+    assert!(
+        (DATA_SRAM_GLOBALS_LIMIT - DATA_SRAM_HOT_MIN_BASE) - DATA_SRAM_HOT_BUDGET
+            >= DATA_SRAM_LOW_FREE_HEADROOM_MIN
+    );
 };
 
 /// Validate a linked `.sram_hot` span against the Wave 9 12 KiB Data SRAM hot budget.
@@ -146,6 +169,14 @@ pub const fn verify_sram_hot_bounds(start: u32, end: u32) -> bool {
         && end >= start
         && end <= DATA_SRAM_HOT_MAX_END
         && (end - start) <= DATA_SRAM_HOT_BUDGET
+}
+
+/// Validate `.sram_hot` bounds plus `CANON-071` low Data SRAM headroom (`>= 1,920 B` below `0x3E90_4000`).
+pub const fn verify_sram_hot_with_headroom(start: u32, end: u32, bss_end: u32) -> bool {
+    verify_sram_hot_bounds(start, end)
+        && verify_bss_end(bss_end)
+        && end <= bss_end
+        && (DATA_SRAM_GLOBALS_LIMIT - bss_end) >= DATA_SRAM_LOW_FREE_HEADROOM_MIN
 }
 pub const OP_SCRATCH_BASE: u32 = 0x3E90_4000;
 pub const OP_SCRATCH_SIZE: u32 = 0x0000_2000;
@@ -394,5 +425,31 @@ mod tests {
         assert_eq!(dram_phys_to_uncached(DP_ARENA_BASE), Some(0x4404_0000));
         assert_eq!(dram_phys_to_uncached(0x83FF_FFFF), None);
         assert_eq!(dram_phys_to_uncached(DRAM_END), None);
+    }
+
+    #[test]
+    fn canon071_data_sram_low_headroom_and_hot_table_budgets() {
+        assert_eq!(DATA_SRAM_HOT_BUDGET, 12_288);
+        assert_eq!(DATA_SRAM_LOW_FREE_HEADROOM_MIN, 1_920);
+        assert_eq!(SRAM_HOT_EMLSR_IDX_SLOTS, 256);
+        assert_eq!(SRAM_HOT_FASTTAB_HEADS, 512);
+        assert_eq!(SRAM_HOT_COUNTERS_COUNT, 32);
+        assert_eq!(SRAM_HOT_MIGRATED_TABLES_BYTES, 1_664);
+
+        let low_window = DATA_SRAM_GLOBALS_LIMIT - DATA_SRAM_HOT_MIN_BASE;
+        assert!(low_window - DATA_SRAM_HOT_BUDGET >= DATA_SRAM_LOW_FREE_HEADROOM_MIN);
+
+        // Realistic Stage 1 layout: __sram_hot_start=0x3E90_0140, size=3,584 B -> end=0x3E90_0F40
+        assert!(verify_sram_hot_with_headroom(
+            0x3E90_0140,
+            0x3E90_0F40,
+            0x3E90_1000
+        ));
+        // Insufficient headroom below 0x3E90_4000 must fail
+        assert!(!verify_sram_hot_with_headroom(
+            0x3E90_0140,
+            0x3E90_3140,
+            0x3E90_3900
+        ));
     }
 }

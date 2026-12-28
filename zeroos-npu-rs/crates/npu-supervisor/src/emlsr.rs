@@ -64,6 +64,31 @@ pub const W3_P1_TX_STALL_TICKS: u32 = 4;
 pub const W3_P1_BA_STALL_TICKS: u32 = 10;
 pub const W3_P1_BA_MIN_WIN: u32 = 1;
 
+/// Planned `CANON-078` slot ledger reservation for EMLSR link scoring (`23`).
+///
+/// **AN7581 `HW_MUTEX` 2-bit Port Aliasing Erratum & Gate 6a (`audit_hart067_no_hw_mutex`)**:
+/// AN7581 hardware mutexes expose only 2-bit client ports (`hart & 3`): Hart 0<->4 (Port 0),
+/// Hart 6<->2 (Port 2), and Hart 7<->3 (Port 3) alias on the bus, so concurrent acquisition
+/// can latch the SoC bus. Therefore, runtime cross-hart reads/writes of `EmlsrLinkScorer`
+/// MUST NOT invoke physical `HW_MUTEX` from Hart 0/6/7; instead, they use a lockless
+/// single-writer + even `seq_gen` double-read consistency protocol.
+pub const EMLSR_SCORE_LOCK_MUTEX_ID: u8 = 23;
+/// Permanently forbidden `HW_MUTEX` slot (slot 30, aliased with Hart 0/4 Q8 notify erratum).
+pub const EMLSR_FORBIDDEN_MUTEX_ID: u8 = 30;
+
+/// Fixed-point EMLSR/MLO link switch scoring thresholds and anti-ping-pong dwell cooldown.
+pub const EMLSR_SCORE_SWITCH_THRESHOLD: u8 = 65;
+pub const EMLSR_SCORE_RECOVER_THRESHOLD: u8 = 35;
+/// Minimum dwell cooldown (`6 * 50 ms = 300 ms`) between link-switch state transitions.
+pub const EMLSR_SWITCH_MIN_DWELL_TICKS: u8 = 6;
+
+/// Reason flag bitmask carried in `EmlsrLinkDecision::RecommendReroute`.
+pub const EMLSR_REASON_TX_STALL: u8 = 1 << 0;
+pub const EMLSR_REASON_BA_STALL: u8 = 1 << 1;
+pub const EMLSR_REASON_INFLIGHT_HIGH: u8 = 1 << 2;
+pub const EMLSR_REASON_FASTTAB_PRESSURE: u8 = 1 << 3;
+pub const EMLSR_REASON_THERMAL_PAUSED: u8 = 1 << 4;
+
 // Field offsets within 32-byte `struct w3_emlsr_entry`
 pub const EM_OFF_HOST_CTL: u32 = 0x00;
 pub const EM_OFF_HOST_META: u32 = 0x04;
@@ -78,6 +103,18 @@ const _: () = {
     assert!((EMLSR_SLOTS as u32) * EMLSR_SLOT_SIZE == 0x2000);
     assert!(EMLSR_TABLE_BASE + (EMLSR_SLOTS as u32) * EMLSR_SLOT_SIZE == WCID_SLOT_BASE);
     assert!(WCID_SLOT_BASE + (EMLSR_WCID_COUNT as u32) == regs::FASTTAB_BASE);
+    // CANON-078 slot ledger compile-time orthogonality proofs (slot 23 < 32, != 30, disjoint from Wi-Fi mutexes).
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID < npu_hal_iface::HW_MUTEX_COUNT);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != EMLSR_FORBIDDEN_MUTEX_ID);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::TX_TOKEN_ALLOC);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::TX_TOKEN_FREE);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::EAGLE_TXQ);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::RX_BUFID_ALLOC);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::RX_BUFID_FREE);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::MSDU_PG_BITMAP);
+    assert!(EMLSR_SCORE_RECOVER_THRESHOLD < EMLSR_SCORE_SWITCH_THRESHOLD);
+    assert!(EMLSR_SCORE_SWITCH_THRESHOLD <= 100);
+    assert!(EMLSR_SWITCH_MIN_DWELL_TICKS == 6);
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
@@ -375,5 +412,446 @@ impl EmlsrMonitor {
 
         self.stats.active_entries = active;
         emitted
+    }
+}
+
+/// Inputs for pure-safe fixed-point EMLSR/MLO link switch scoring (`W3-26` / `CANON-078`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct EmlsrScoreInput {
+    pub wcid: u16,
+    pub host_ctl: u32,
+    pub tx_stalled: bool,
+    pub ba_stalled: bool,
+    pub inflight: u16,
+    /// Bounded `0..=100` congestion pressure from `FastTabPressureSnapshot::pressure_score`.
+    pub fasttab_pressure: u8,
+    /// Whether `ThermalFeedforwardGuard` is currently in `PausedNonCritical`.
+    pub thermal_paused: bool,
+}
+
+/// Advisory EMLSR/MLO link decision emitted to Host (`MT7996E` control plane retains sovereignty).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum EmlsrLinkDecision {
+    Hold,
+    RecommendReroute { score: u8, reason_flags: u8 },
+    ClearReroute { score: u8 },
+}
+
+/// Division-free fixed-point EMLSR link switch score (`0..=100`).
+///
+/// Returns `0` immediately when the link is not armed/eMLSR/active or when Host has set
+/// `W3_EM_EXPECT_PAUSE`. Otherwise sums saturating weights:
+/// - `tx_stalled`: `+45`
+/// - `ba_stalled`: `+35`
+/// - `inflight >= 16`: `+10` (else `>= 4`: `+5`)
+/// - `fasttab_pressure.min(100) >> 2`: `+0..=25`
+/// - `thermal_paused`: `+10`
+/// Clamped strictly to `0..=100`.
+#[inline]
+pub const fn compute_emlsr_switch_score(input: &EmlsrScoreInput) -> u8 {
+    let required = W3_EM_ARMED | W3_EM_EMLSR | W3_EM_ACTIVE;
+    if (input.host_ctl & required) != required || (input.host_ctl & W3_EM_EXPECT_PAUSE) != 0 {
+        return 0;
+    }
+    let mut score: u16 = 0;
+    if input.tx_stalled {
+        score += 45;
+    }
+    if input.ba_stalled {
+        score += 35;
+    }
+    if input.inflight >= 16 {
+        score += 10;
+    } else if input.inflight >= 4 {
+        score += 5;
+    }
+    let clamped_pressure = if input.fasttab_pressure > 100 {
+        100
+    } else {
+        input.fasttab_pressure
+    };
+    score += (clamped_pressure >> 2) as u16;
+    if input.thermal_paused {
+        score += 10;
+    }
+    if score > 100 {
+        100
+    } else {
+        score as u8
+    }
+}
+
+#[inline]
+const fn compute_emlsr_reason_flags(input: &EmlsrScoreInput) -> u8 {
+    let mut flags = 0u8;
+    if input.tx_stalled {
+        flags |= EMLSR_REASON_TX_STALL;
+    }
+    if input.ba_stalled {
+        flags |= EMLSR_REASON_BA_STALL;
+    }
+    if input.inflight >= 4 {
+        flags |= EMLSR_REASON_INFLIGHT_HIGH;
+    }
+    if input.fasttab_pressure >= 4 {
+        flags |= EMLSR_REASON_FASTTAB_PRESSURE;
+    }
+    if input.thermal_paused {
+        flags |= EMLSR_REASON_THERMAL_PAUSED;
+    }
+    flags
+}
+
+/// Per-slot score & hysteresis state with lockless `seq_gen` double-read generation counter.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct EmlsrSlotScore {
+    /// Even = consistent snapshot; odd = single-writer update in progress.
+    pub seq_gen: u32,
+    pub wcid: u16,
+    pub last_score: u8,
+    pub reason_flags: u8,
+    pub reroute_recommended: bool,
+    pub dwell_ticks: u8,
+}
+
+impl EmlsrSlotScore {
+    pub const EMPTY: Self = Self {
+        seq_gen: 0,
+        wcid: u16::MAX,
+        last_score: 0,
+        reason_flags: 0,
+        reroute_recommended: false,
+        dwell_ticks: EMLSR_SWITCH_MIN_DWELL_TICKS,
+    };
+}
+
+/// Lockless single-writer + `seq_gen` double-read EMLSR/MLO intelligent link-switch scorer.
+///
+/// Zero `HW_MUTEX` calls (strictly compliant with Gate 6a `audit_hart067_no_hw_mutex` and
+/// AN7581 2-bit port aliasing erratum). Emits advisory `RecommendReroute` ONLY when Host
+/// explicitly arms `W3_EM_REQUEST_REROUTE`.
+pub struct EmlsrLinkScorer {
+    slots: [EmlsrSlotScore; EMLSR_SLOTS],
+}
+
+impl EmlsrLinkScorer {
+    pub const fn new() -> Self {
+        Self {
+            slots: [EmlsrSlotScore::EMPTY; EMLSR_SLOTS],
+        }
+    }
+
+    /// Evaluate one eMLSR slot and update its lockless score state machine.
+    ///
+    /// Out-of-bounds `slot >= EMLSR_SLOTS` or `wcid >= EMLSR_WCID_COUNT` fails safe with `Hold`.
+    pub fn evaluate_slot(&mut self, slot: usize, input: &EmlsrScoreInput) -> EmlsrLinkDecision {
+        if (input.wcid as usize) >= EMLSR_WCID_COUNT {
+            return EmlsrLinkDecision::Hold;
+        }
+        let Some(entry) = self.slots.get_mut(slot) else {
+            return EmlsrLinkDecision::Hold;
+        };
+
+        let score = compute_emlsr_switch_score(input);
+        let reason_flags = if score > 0 {
+            compute_emlsr_reason_flags(input)
+        } else {
+            0
+        };
+        let host_allows_reroute = (input.host_ctl & W3_EM_REQUEST_REROUTE) != 0;
+
+        // Seqlock begin: advance to next odd generation with RV32I Release fence (0 RV32A, 0 unsafe).
+        let gen_odd = entry.seq_gen.wrapping_add(1) | 1;
+        entry.seq_gen = gen_odd;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+
+        if entry.wcid != input.wcid {
+            entry.wcid = input.wcid;
+            entry.reroute_recommended = false;
+            entry.dwell_ticks = EMLSR_SWITCH_MIN_DWELL_TICKS;
+        }
+
+        let next_dwell = entry.dwell_ticks.saturating_add(1);
+        let decision = if !entry.reroute_recommended {
+            if host_allows_reroute
+                && score >= EMLSR_SCORE_SWITCH_THRESHOLD
+                && next_dwell >= EMLSR_SWITCH_MIN_DWELL_TICKS
+            {
+                entry.reroute_recommended = true;
+                entry.dwell_ticks = 0;
+                EmlsrLinkDecision::RecommendReroute {
+                    score,
+                    reason_flags,
+                }
+            } else {
+                entry.dwell_ticks = next_dwell;
+                EmlsrLinkDecision::Hold
+            }
+        } else if !host_allows_reroute
+            || (score <= EMLSR_SCORE_RECOVER_THRESHOLD
+                && next_dwell >= EMLSR_SWITCH_MIN_DWELL_TICKS)
+        {
+            entry.reroute_recommended = false;
+            entry.dwell_ticks = 0;
+            EmlsrLinkDecision::ClearReroute { score }
+        } else {
+            entry.dwell_ticks = next_dwell;
+            EmlsrLinkDecision::Hold
+        };
+
+        entry.last_score = score;
+        entry.reason_flags = reason_flags;
+        // Seqlock end: Release fence before committing non-zero even generation.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        let raw_even = gen_odd.wrapping_add(1);
+        entry.seq_gen = if raw_even == 0 { 2 } else { raw_even };
+
+        decision
+    }
+
+    /// Lockless double-read consistency snapshot for `slot` with RV32I Acquire fences.
+    /// Returns `None` if `slot` is out of range or a concurrent write is observed (odd/changed `seq_gen`).
+    #[inline]
+    pub fn read_slot_snapshot(&self, slot: usize) -> Option<EmlsrSlotScore> {
+        let entry = self.slots.get(slot)?;
+        let g1 = entry.seq_gen;
+        if (g1 & 1) != 0 {
+            return None;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let snap = *entry;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let g2 = entry.seq_gen;
+        if g1 != g2 {
+            return None;
+        }
+        Some(snap)
+    }
+
+    /// Reset a single slot's scoring state while monotonically advancing `seq_gen` to a non-zero even value.
+    pub fn reset_slot(&mut self, slot: usize) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            let gen_odd = entry.seq_gen.wrapping_add(1) | 1;
+            entry.seq_gen = gen_odd;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            entry.wcid = u16::MAX;
+            entry.last_score = 0;
+            entry.reason_flags = 0;
+            entry.reroute_recommended = false;
+            entry.dwell_ticks = EMLSR_SWITCH_MIN_DWELL_TICKS;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            let raw_even = gen_odd.wrapping_add(1);
+            entry.seq_gen = if raw_even == 0 { 2 } else { raw_even };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn armed_ctl(request_reroute: bool) -> u32 {
+        let base = W3_EM_ARMED | W3_EM_EMLSR | W3_EM_ACTIVE;
+        if request_reroute {
+            base | W3_EM_REQUEST_REROUTE
+        } else {
+            base
+        }
+    }
+
+    #[test]
+    fn canon078_mutex_ledger_and_score_bounds() {
+        assert_eq!(EMLSR_SCORE_LOCK_MUTEX_ID, 23);
+        assert_ne!(EMLSR_SCORE_LOCK_MUTEX_ID, EMLSR_FORBIDDEN_MUTEX_ID);
+        assert!(EMLSR_SCORE_LOCK_MUTEX_ID < npu_hal_iface::HW_MUTEX_COUNT);
+
+        // Inactive / non-eMLSR / expect-pause -> strictly 0.
+        for bad_ctl in [
+            0u32,
+            W3_EM_ARMED | W3_EM_EMLSR,
+            W3_EM_ARMED | W3_EM_ACTIVE,
+            W3_EM_EMLSR | W3_EM_ACTIVE,
+            armed_ctl(true) | W3_EM_EXPECT_PAUSE,
+        ] {
+            let inp = EmlsrScoreInput {
+                wcid: 7,
+                host_ctl: bad_ctl,
+                tx_stalled: true,
+                ba_stalled: true,
+                inflight: 64,
+                fasttab_pressure: 100,
+                thermal_paused: true,
+            };
+            assert_eq!(compute_emlsr_switch_score(&inp), 0);
+        }
+
+        // Full pressure clamps strictly to 100 (even if fasttab_pressure > 100).
+        let max_inp = EmlsrScoreInput {
+            wcid: 7,
+            host_ctl: armed_ctl(true),
+            tx_stalled: true,
+            ba_stalled: true,
+            inflight: 32,
+            fasttab_pressure: 255,
+            thermal_paused: true,
+        };
+        assert_eq!(compute_emlsr_switch_score(&max_inp), 100);
+
+        // Exact additive weights: tx(45) + inflight>=4(5) + pressure(60>>2=15) = 65.
+        let exact_thresh = EmlsrScoreInput {
+            wcid: 7,
+            host_ctl: armed_ctl(true),
+            tx_stalled: true,
+            ba_stalled: false,
+            inflight: 4,
+            fasttab_pressure: 60,
+            thermal_paused: false,
+        };
+        assert_eq!(compute_emlsr_switch_score(&exact_thresh), 65);
+    }
+
+    #[test]
+    fn scorer_hysteresis_dwell_host_sovereignty_and_oob_failsafe() {
+        let mut scorer = EmlsrLinkScorer::new();
+
+        // Out-of-bounds slot and WCID fail-safe with Hold.
+        let oob_wcid = EmlsrScoreInput {
+            wcid: EMLSR_WCID_COUNT as u16,
+            host_ctl: armed_ctl(true),
+            tx_stalled: true,
+            ba_stalled: true,
+            inflight: 32,
+            fasttab_pressure: 100,
+            thermal_paused: true,
+        };
+        assert_eq!(scorer.evaluate_slot(0, &oob_wcid), EmlsrLinkDecision::Hold);
+        assert_eq!(
+            scorer.evaluate_slot(EMLSR_SLOTS, &EmlsrScoreInput { wcid: 1, ..oob_wcid }),
+            EmlsrLinkDecision::Hold
+        );
+        assert!(scorer.read_slot_snapshot(EMLSR_SLOTS).is_none());
+
+        // Host has NOT set W3_EM_REQUEST_REROUTE -> must NEVER emit RecommendReroute.
+        let high_no_req = EmlsrScoreInput {
+            wcid: 42,
+            host_ctl: armed_ctl(false),
+            tx_stalled: true,
+            ba_stalled: true,
+            inflight: 20,
+            fasttab_pressure: 80,
+            thermal_paused: true,
+        };
+        assert_eq!(scorer.evaluate_slot(3, &high_no_req), EmlsrLinkDecision::Hold);
+        let snap0 = scorer.read_slot_snapshot(3).expect("even seq_gen snapshot");
+        assert_eq!(snap0.seq_gen & 1, 0);
+        assert!(!snap0.reroute_recommended);
+
+        // Host sets W3_EM_REQUEST_REROUTE -> triggers RecommendReroute immediately (dwell satisfied).
+        let high_req = EmlsrScoreInput {
+            host_ctl: armed_ctl(true),
+            ..high_no_req
+        };
+        match scorer.evaluate_slot(3, &high_req) {
+            EmlsrLinkDecision::RecommendReroute { score, reason_flags } => {
+                assert_eq!(score, 100);
+                assert_ne!(reason_flags & EMLSR_REASON_TX_STALL, 0);
+                assert_ne!(reason_flags & EMLSR_REASON_BA_STALL, 0);
+                assert_ne!(reason_flags & EMLSR_REASON_FASTTAB_PRESSURE, 0);
+                assert_ne!(reason_flags & EMLSR_REASON_THERMAL_PAUSED, 0);
+            }
+            other => panic!("expected RecommendReroute, got {:?}", other),
+        }
+
+        // Cool-down dwell: even if score drops to 0, holds for ticks 1..5 (250 ms) and clears on tick 6 (300 ms).
+        let calm = EmlsrScoreInput {
+            wcid: 42,
+            host_ctl: armed_ctl(true),
+            tx_stalled: false,
+            ba_stalled: false,
+            inflight: 0,
+            fasttab_pressure: 0,
+            thermal_paused: false,
+        };
+        for _ in 1..EMLSR_SWITCH_MIN_DWELL_TICKS {
+            assert_eq!(scorer.evaluate_slot(3, &calm), EmlsrLinkDecision::Hold);
+        }
+        assert_eq!(
+            scorer.evaluate_slot(3, &calm),
+            EmlsrLinkDecision::ClearReroute { score: 0 }
+        );
+
+        // Anti-ping-pong: immediate spike back to 100 holds for ticks 1..5 and re-recommends on tick 6 (300 ms).
+        for _ in 1..EMLSR_SWITCH_MIN_DWELL_TICKS {
+            assert_eq!(scorer.evaluate_slot(3, &high_req), EmlsrLinkDecision::Hold);
+        }
+        assert!(matches!(
+            scorer.evaluate_slot(3, &high_req),
+            EmlsrLinkDecision::RecommendReroute { score: 100, .. }
+        ));
+
+        // Hysteresis deadband (score = 50 in 36..64) holds even after dwell expires.
+        let mid_band = EmlsrScoreInput {
+            wcid: 42,
+            host_ctl: armed_ctl(true),
+            tx_stalled: true, // +45
+            ba_stalled: false,
+            inflight: 4, // +5 -> 50
+            fasttab_pressure: 0,
+            thermal_paused: false,
+        };
+        for _ in 0..(EMLSR_SWITCH_MIN_DWELL_TICKS + 2) {
+            assert_eq!(scorer.evaluate_slot(3, &mid_band), EmlsrLinkDecision::Hold);
+        }
+
+        // Reset preserves monotonic even seq_gen and clears recommendation state.
+        let gen_before = scorer.read_slot_snapshot(3).unwrap().seq_gen;
+        scorer.reset_slot(3);
+        let after_reset = scorer.read_slot_snapshot(3).unwrap();
+        assert_eq!(after_reset.seq_gen & 1, 0);
+        assert!(after_reset.seq_gen > gen_before);
+        assert!(!after_reset.reroute_recommended);
+    }
+
+    #[test]
+    fn closed_loop_fasttab_pressure_plus_thermal_ff_drives_emlsr_reroute() {
+        // End-to-end contract loop: FastTable pressure_score (e.g. 60 -> +15) + ThermalFeedforwardGuard
+        // pause (+10) + TX stall (+45) = 70 >= 65 -> RecommendReroute; when FastTable pressure and
+        // thermal pause clear and TX recovers -> ClearReroute after 300ms dwell.
+        let mut scorer = EmlsrLinkScorer::new();
+        let combined = EmlsrScoreInput {
+            wcid: 19,
+            host_ctl: armed_ctl(true),
+            tx_stalled: true,       // +45
+            ba_stalled: false,      // +0
+            inflight: 0,            // +0
+            fasttab_pressure: 60,   // +15
+            thermal_paused: true,   // +10 -> total 70
+        };
+        assert_eq!(
+            scorer.evaluate_slot(5, &combined),
+            EmlsrLinkDecision::RecommendReroute {
+                score: 70,
+                reason_flags: EMLSR_REASON_TX_STALL
+                    | EMLSR_REASON_FASTTAB_PRESSURE
+                    | EMLSR_REASON_THERMAL_PAUSED,
+            }
+        );
+
+        let recovered = EmlsrScoreInput {
+            wcid: 19,
+            host_ctl: armed_ctl(true),
+            tx_stalled: false,
+            ba_stalled: false,
+            inflight: 2,
+            fasttab_pressure: 12, // +3 -> total 3 <= 35
+            thermal_paused: false,
+        };
+        for _ in 1..EMLSR_SWITCH_MIN_DWELL_TICKS {
+            assert_eq!(scorer.evaluate_slot(5, &recovered), EmlsrLinkDecision::Hold);
+        }
+        assert_eq!(
+            scorer.evaluate_slot(5, &recovered),
+            EmlsrLinkDecision::ClearReroute { score: 3 }
+        );
     }
 }

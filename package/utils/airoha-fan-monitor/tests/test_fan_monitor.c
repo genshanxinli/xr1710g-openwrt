@@ -41,7 +41,9 @@ static struct {
 	const char *manual_pwm;
 	const char *profile;
 	const char *seasonal_adapt;
-} g_mock_uci = { false, NULL, NULL, NULL, NULL };
+	unsigned long alloc_calls;
+	unsigned long load_calls;
+} g_mock_uci = { false, NULL, NULL, NULL, NULL, 0, 0 };
 
 static struct uci_package g_mock_pkg;
 static struct uci_section g_mock_sec = { "settings" };
@@ -50,6 +52,7 @@ static struct uci_context *uci_alloc_context(void)
 {
 	static struct uci_context ctx;
 
+	g_mock_uci.alloc_calls++;
 	return &ctx;
 }
 
@@ -68,6 +71,7 @@ static int uci_set_confdir(struct uci_context *ctx, const char *dir)
 static int uci_load(struct uci_context *ctx, const char *name, struct uci_package **package)
 {
 	(void)ctx;
+	g_mock_uci.load_calls++;
 	if (!g_mock_uci.enabled || !name || strcmp(name, "fan") != 0)
 		return 1;
 	*package = &g_mock_pkg;
@@ -119,10 +123,17 @@ static void mock_uci_reset(void)
 	g_mock_uci.manual_pwm = NULL;
 	g_mock_uci.profile = NULL;
 	g_mock_uci.seasonal_adapt = NULL;
+	g_mock_uci.alloc_calls = 0;
+	g_mock_uci.load_calls = 0;
+	g_reload_requested = 0;
+	g_stop_requested = 0;
 	unsetenv("AIROHA_FAN_PROFILE");
 	unsetenv("AIROHA_FAN_SEASONAL_ADAPT");
 	unsetenv("AIROHA_FAN_MIN_RPM");
 	unsetenv("AIROHA_FAN_SEASONAL_COOLDOWN");
+	unsetenv("AIROHA_FAN_SUBHEALTH_PATH");
+	unsetenv("AIROHA_FAN_PMSG_PATH");
+	unsetenv("AIROHA_FAN_SUBHEALTH_COOLDOWN");
 }
 
 static void join_path(char *out, size_t sz, const char *dir, const char *name)
@@ -1180,6 +1191,372 @@ static void test_status_snapshot_all_fields_no_truncation(void)
 	printf("PASS: test_status_snapshot_all_fields_no_truncation\n");
 }
 
+static void test_canon106_no_unconditional_uci_reload_on_steady_poll(void)
+{
+	struct mock_env e;
+	char fan_cfg[PATH_MAX];
+	char buf[1024];
+
+	mock_uci_reset();
+	mock_env_setup(&e, "steadyuci");
+	join_path(fan_cfg, sizeof(fan_cfg), e.root, "fan");
+	write_file_str(fan_cfg, "config fan settings\n\toption profile balanced\n");
+	g_mock_uci.enabled = true;
+	g_mock_uci.profile = "balanced";
+
+	e.cfg.monitor_max_samples = 6;
+	assert(monitor_fan(&e.cfg) == 0);
+
+	assert(g_mock_uci.alloc_calls == 1);
+	assert(g_mock_uci.load_calls == 1);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "uci_reloads") == 1);
+	assert(status_get_int(buf, "subhealth_dumps") == 0);
+
+	(void)unlink(fan_cfg);
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_canon106_no_unconditional_uci_reload_on_steady_poll\n");
+}
+
+struct reload_ctx {
+	const char *fan_cfg;
+	const char *fan_cfg_new;
+	const char *status_path;
+	const char *pt1_path;
+	const char *en_path;
+	const char *temp4_path;
+	int seen_samples;
+};
+
+static void reload_step_cb(long sample, void *raw_ctx)
+{
+	struct reload_ctx *c = (struct reload_ctx *)raw_ctx;
+	char buf[1024], prof[32];
+
+	c->seen_samples++;
+	assert(read_file_all(c->status_path, buf, sizeof(buf)));
+
+	if (sample == 1) {
+		assert(status_get_int(buf, "uci_reloads") == 1);
+		status_get_str(buf, "profile", prof, sizeof(prof));
+		assert(strcmp(prof, "balanced") == 0);
+		assert(read_file_int(c->pt1_path) == STOCK_TEMP_1_MC);
+
+		/* Atomic rename replaces inode & size/mtime -> triggers on-demand reload. */
+		write_file_str(c->fan_cfg_new, "config fan settings\n\toption profile quiet\n# changed\n");
+		assert(rename(c->fan_cfg_new, c->fan_cfg) == 0);
+		g_mock_uci.profile = "quiet";
+	} else if (sample == 2) {
+		assert(status_get_int(buf, "uci_reloads") == 2);
+		status_get_str(buf, "profile", prof, sizeof(prof));
+		assert(strcmp(prof, "quiet") == 0);
+		assert(read_file_int(c->pt1_path) == QUIET_TEMP_1_MC);
+		assert(read_file_int(c->en_path) == 2);
+	} else if (sample == 3) {
+		/* No file change -> 0 additional UCI loads. */
+		assert(status_get_int(buf, "uci_reloads") == 2);
+		/* Raise real SIGHUP without modifying file -> must reload AND NOT exit. */
+		g_mock_uci.profile = "turbo";
+		/* Also shift ambient to 40C during cooldown: SIGHUP must bypass seasonal cooldown. */
+		write_file_int(c->temp4_path, 40000);
+		assert(raise(SIGHUP) == 0);
+	} else if (sample == 4) {
+		assert(g_stop_requested == 0);
+		assert(status_get_int(buf, "uci_reloads") == 3);
+		status_get_str(buf, "profile", prof, sizeof(prof));
+		assert(strcmp(prof, "turbo") == 0);
+		assert(status_get_int(buf, "seasonal_shift_mc") == -5000);
+		assert(read_file_int(c->pt1_path) == 30000); /* TURBO 35000 - 5000 = 30000 */
+		assert(read_file_int(c->en_path) == 2);
+	}
+}
+
+static void test_canon106_reload_on_mtime_inode_change_and_sighup(void)
+{
+	struct mock_env e;
+	struct reload_ctx ctx;
+	char fan_cfg[PATH_MAX], fan_cfg_new[PATH_MAX];
+	char pt1_path[PATH_MAX], en_path[PATH_MAX], temp4_path[PATH_MAX];
+
+	install_signals();
+	mock_uci_reset();
+	mock_env_setup(&e, "reload");
+
+	join_path(fan_cfg, sizeof(fan_cfg), e.root, "fan");
+	join_path(fan_cfg_new, sizeof(fan_cfg_new), e.root, "fan.new");
+	join_path(pt1_path, sizeof(pt1_path), e.nct, "pwm1_auto_point1_temp");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+	join_path(temp4_path, sizeof(temp4_path), e.nct, "temp4_input");
+
+	write_file_int(temp4_path, 25000);
+	write_file_str(fan_cfg, "config fan settings\n\toption profile balanced\n");
+	g_mock_uci.enabled = true;
+	g_mock_uci.profile = "balanced";
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.fan_cfg = fan_cfg;
+	ctx.fan_cfg_new = fan_cfg_new;
+	ctx.status_path = e.status;
+	ctx.pt1_path = pt1_path;
+	ctx.en_path = en_path;
+	ctx.temp4_path = temp4_path;
+
+	e.cfg.seasonal_cooldown_samples = 100;
+	e.cfg.monitor_max_samples = 4;
+	g_test_after_sample_cb = reload_step_cb;
+	g_test_after_sample_ctx = &ctx;
+	assert(monitor_fan(&e.cfg) == 0);
+	g_test_after_sample_cb = NULL;
+	g_test_after_sample_ctx = NULL;
+
+	assert(ctx.seen_samples == 4);
+	assert(g_mock_uci.alloc_calls == 3);
+	assert(g_stop_requested == 0);
+
+	(void)unlink(fan_cfg);
+	(void)unlink(fan_cfg_new);
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_canon106_reload_on_mtime_inode_change_and_sighup\n");
+}
+
+struct subhealth_ctx {
+	const char *in0_path;
+	const char *in1_path;
+	const char *tz_temp;
+	const char *status_path;
+	const char *sh_path;
+	const char *pmsg_path;
+	int seen_samples;
+};
+
+static size_t count_lines(const char *s)
+{
+	size_t n = 0;
+
+	while (*s) {
+		if (*s == '\n')
+			n++;
+		s++;
+	}
+	return n;
+}
+
+static void subhealth_step_cb(long sample, void *raw_ctx)
+{
+	struct subhealth_ctx *c = (struct subhealth_ctx *)raw_ctx;
+	char buf[1024];
+
+	c->seen_samples++;
+	assert(read_file_all(c->status_path, buf, sizeof(buf)));
+
+	if (sample <= 9) {
+		/* Nominal 9 samples (wraps 8-slot ring cleanly) -> 0 dumps. */
+		assert(status_get_int(buf, "subhealth_dumps") == 0);
+		if (sample == 9) {
+			/* Sample 10: trigger voltage sag (in0=2850 mV). */
+			write_file_int(c->in0_path, 2850);
+		}
+	} else if (sample == 10) {
+		assert(status_get_int(buf, "subhealth_dumps") == 1);
+		/* Sample 11: same volt fault within cooldown -> must NOT dump again. */
+	} else if (sample == 11) {
+		assert(status_get_int(buf, "subhealth_dumps") == 1);
+		/* Sample 12: escalate with overtemp (CPU 95C -> eff 80000 mC) -> new fault bit dumps! */
+		write_file_int(c->tz_temp, 95000);
+	} else if (sample == 12) {
+		assert(status_get_int(buf, "subhealth_dumps") == 2);
+		/* Sample 13: same combined fault within cooldown -> no dump. */
+	} else if (sample == 13) {
+		assert(status_get_int(buf, "subhealth_dumps") == 2);
+	}
+}
+
+static void test_canon120_subhealth_ring_pmsg_and_cooldown(void)
+{
+	struct mock_env e;
+	struct subhealth_ctx ctx;
+	char in0_path[PATH_MAX], in1_path[PATH_MAX], tz_temp[PATH_MAX], en_path[PATH_MAX];
+	char sh_path[PATH_MAX], pmsg_path[PATH_MAX];
+	char pmsg_buf[4096], sh_buf[2048], status_buf[1024];
+	char *line1, *line2;
+
+	mock_uci_reset();
+	mock_env_setup(&e, "subhealth");
+	join_path(in0_path, sizeof(in0_path), e.nct, "in0_input");
+	join_path(in1_path, sizeof(in1_path), e.nct, "in1_input");
+	join_path(tz_temp, sizeof(tz_temp), e.tz0, "temp");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+	join_path(sh_path, sizeof(sh_path), e.root, "subhealth.txt");
+	join_path(pmsg_path, sizeof(pmsg_path), e.root, "pmsg0.mock");
+
+	write_file_int(in0_path, 3324);
+	write_file_int(in1_path, 624);
+	write_file_str(pmsg_path, "");
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.in0_path = in0_path;
+	ctx.in1_path = in1_path;
+	ctx.tz_temp = tz_temp;
+	ctx.status_path = e.status;
+	ctx.sh_path = sh_path;
+	ctx.pmsg_path = pmsg_path;
+
+	e.cfg.subhealth_path = sh_path;
+	e.cfg.pmsg_path = pmsg_path;
+	e.cfg.subhealth_cooldown_samples = 38;
+	e.cfg.monitor_max_samples = 13;
+	g_test_after_sample_cb = subhealth_step_cb;
+	g_test_after_sample_ctx = &ctx;
+	assert(monitor_fan(&e.cfg) == 0);
+	g_test_after_sample_cb = NULL;
+	g_test_after_sample_ctx = NULL;
+	assert(ctx.seen_samples == 13);
+
+	/* Verify pmsg0 got exactly 2 records, each <= 1536 B, with honest in1_static_mv & 8-slot order. */
+	assert(read_file_all(pmsg_path, pmsg_buf, sizeof(pmsg_buf)));
+	assert(count_lines(pmsg_buf) == 2);
+	line1 = pmsg_buf;
+	line2 = strchr(line1, '\n');
+	assert(line2 != NULL);
+	assert((size_t)(line2 - line1 + 1) <= SUBHEALTH_RECORD_MAX_BYTES);
+	line2++;
+	assert(strlen(line2) <= SUBHEALTH_RECORD_MAX_BYTES);
+	assert(strstr(line1, "XR1710G_SUBHEALTH reason=0x1 ") == line1);
+	assert(strstr(line1, "in1_static_mv=624 ") != NULL);
+	assert(strstr(line1, "hist_n=8 hist=3:") != NULL); /* samples 3..10 in chronological order */
+	assert(strstr(line2, "XR1710G_SUBHEALTH reason=0x3 ") == line2);
+	assert(strstr(line2, "max_zone=cpu-thermal ") != NULL);
+	assert(strstr(line2, "hist_n=8 hist=5:") != NULL); /* samples 5..12 in chronological order */
+
+	/* Verify /run subhealth file has latest record cleanly terminated with newline. */
+	assert(read_file_all(sh_path, sh_buf, sizeof(sh_buf)));
+	assert(strlen(sh_buf) <= SUBHEALTH_RECORD_MAX_BYTES);
+	assert(sh_buf[strlen(sh_buf) - 1] == '\n');
+	assert(strstr(sh_buf, "XR1710G_SUBHEALTH reason=0x3 ") == sh_buf);
+
+	/* Fail-Open check: missing/unwritable pmsg0 must NEVER disrupt fan control. */
+	e.cfg.pmsg_path = "/nonexistent_w3t01_pmsg/pmsg0";
+	e.cfg.subhealth_path = "";
+	e.cfg.monitor_max_samples = 1;
+	write_file_int(tz_temp, 55000);
+	write_file_int(in0_path, 2800);
+	assert(monitor_fan(&e.cfg) == 0);
+	assert(read_file_int(en_path) == 2);
+	assert(read_file_all(e.status, status_buf, sizeof(status_buf)));
+	assert(status_get_int(status_buf, "volt_ok") == 0);
+	assert(status_get_int(status_buf, "subhealth_dumps") == 0);
+
+	(void)unlink(sh_path);
+	(void)unlink(pmsg_path);
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_canon120_subhealth_ring_pmsg_and_cooldown\n");
+}
+
+static void test_canon120_pmsg_symlink_refused(void)
+{
+	struct mock_env e;
+	char in0_path[PATH_MAX], en_path[PATH_MAX];
+	char victim_pmsg[PATH_MAX], victim_sh[PATH_MAX];
+	char link_pmsg[PATH_MAX], link_sh[PATH_MAX];
+	char buf[1024];
+
+	mock_uci_reset();
+	mock_env_setup(&e, "symlink");
+	join_path(in0_path, sizeof(in0_path), e.nct, "in0_input");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+	join_path(victim_pmsg, sizeof(victim_pmsg), e.root, "victim_pmsg");
+	join_path(victim_sh, sizeof(victim_sh), e.root, "victim_sh");
+	join_path(link_pmsg, sizeof(link_pmsg), e.root, "link_pmsg");
+	join_path(link_sh, sizeof(link_sh), e.root, "link_sh");
+
+	write_file_str(victim_pmsg, "KEEP_PMSG");
+	write_file_str(victim_sh, "KEEP_SH");
+	assert(symlink(victim_pmsg, link_pmsg) == 0);
+	assert(symlink(victim_sh, link_sh) == 0);
+	write_file_int(in0_path, 2800); /* trigger SUBHEALTH_VOLT_RAIL */
+
+	e.cfg.pmsg_path = link_pmsg;
+	e.cfg.subhealth_path = link_sh;
+	e.cfg.monitor_max_samples = 1;
+	assert(monitor_fan(&e.cfg) == 0);
+
+	/* Both symlinks refused; victims untouched; fan control uninterrupted. */
+	assert(read_file_int(en_path) == 2);
+	assert(read_file_all(victim_pmsg, buf, sizeof(buf)));
+	assert(strcmp(buf, "KEEP_PMSG") == 0);
+	assert(read_file_all(victim_sh, buf, sizeof(buf)));
+	assert(strcmp(buf, "KEEP_SH") == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "subhealth_dumps") == 0);
+
+	(void)unlink(link_pmsg);
+	(void)unlink(link_sh);
+	(void)unlink(victim_pmsg);
+	(void)unlink(victim_sh);
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_canon120_pmsg_symlink_refused\n");
+}
+
+static void test_status_snapshot_backward_compat_plus_w3_fields(void)
+{
+	struct mock_env e;
+	struct status_snapshot st;
+	char buf[1024], prof[32];
+
+	mock_uci_reset();
+	mock_env_setup(&e, "w3status");
+
+	memset(&st, 0, sizeof(st));
+	st.pwm1_enable = 2;
+	st.pwm1 = 95;
+	st.rpm = 1420;
+	st.temp1_mc = 56000;
+	st.eff_temp_mc = 63000;
+	st.ff_active = false;
+	st.forced = false;
+	st.manual_forced = false;
+	st.in0_mv = 3322;
+	st.in1_mv = 623;
+	st.profile = PROFILE_BALANCED;
+	st.ambient_temp4_mc = 32000;
+	st.seasonal_shift_mc = -2333;
+	st.fan1_alarm = 0;
+	st.volt_ok = true;
+	st.uci_reloads = 4;
+	st.subhealth_dumps = 2;
+
+	assert(write_status_snapshot(e.status, &st) == 0);
+	assert(read_file_all(e.status, buf, sizeof(buf)));
+	assert(status_get_int(buf, "mono_s") >= 0);
+	assert(status_get_int(buf, "pwm1_enable") == 2);
+	assert(status_get_int(buf, "pwm1") == 95);
+	assert(status_get_int(buf, "rpm") == 1420);
+	assert(status_get_int(buf, "temp1_mc") == 56000);
+	assert(status_get_int(buf, "eff_temp_mc") == 63000);
+	assert(status_get_int(buf, "ff_active") == 0);
+	assert(status_get_int(buf, "forced") == 0);
+	assert(status_get_int(buf, "manual_forced") == 0);
+	assert(status_get_int(buf, "in0_mv") == 3322);
+	assert(status_get_int(buf, "in1_mv") == 623);
+	status_get_str(buf, "profile", prof, sizeof(prof));
+	assert(strcmp(prof, "balanced") == 0);
+	assert(status_get_int(buf, "ambient_temp4_mc") == 32000);
+	assert(status_get_int(buf, "seasonal_shift_mc") == -2333);
+	assert(status_get_int(buf, "fan1_alarm") == 0);
+	assert(status_get_int(buf, "volt_ok") == 1);
+	assert(status_get_int(buf, "uci_reloads") == 4);
+	assert(status_get_int(buf, "subhealth_dumps") == 2);
+	assert(buf[strlen(buf) - 1] == '\n');
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_status_snapshot_backward_compat_plus_w3_fields\n");
+}
+
 int main(void)
 {
 	test_cfg_and_init_fan();
@@ -1194,6 +1571,11 @@ int main(void)
 	test_canon010_fan1_min_alarm_and_acoustic_ramp();
 	test_voltage_rails_volt_ok_and_no_disruption();
 	test_status_snapshot_all_fields_no_truncation();
-	printf("ALL W0-01 + W2-T01 UNIT TESTS PASSED (12/12)\n");
+	test_canon106_no_unconditional_uci_reload_on_steady_poll();
+	test_canon106_reload_on_mtime_inode_change_and_sighup();
+	test_canon120_subhealth_ring_pmsg_and_cooldown();
+	test_canon120_pmsg_symlink_refused();
+	test_status_snapshot_backward_compat_plus_w3_fields();
+	printf("ALL W0-01 + W2-T01 + W3-T01 UNIT TESTS PASSED (17/17)\n");
 	return 0;
 }

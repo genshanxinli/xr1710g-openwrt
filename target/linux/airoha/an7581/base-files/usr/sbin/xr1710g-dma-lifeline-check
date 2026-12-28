@@ -1,29 +1,37 @@
 #!/bin/sh
 # Read-only populated-zone buddy fragmentation, watermark, CANON-023 GDMA/EMI
-# policy, and CANON-039 APB Timer0-2 (150.000 MHz) drift checker.
-# Part of W0-07 (CANON-017) + W2-T08 (CANON-023 / CANON-039).
-# Strictly read-only on /proc/*, /sys/*, /etc/config/xr_exp; refuses symlinks;
-# never writes drop_caches, MMIO, or flash.
+# policy, CANON-039 APB Timer0-2 (150.000 MHz) drift, CANON-038 idle silicon
+# reset audit state machine, and CANON-116 pbus_csr x afe (CNF-006) guard.
+# Part of W0-07 + W2-T08 + W3-T04.
+# Strictly read-only on /proc/*, /sys/*, /etc/config/xr_exp, /run/*; refuses
+# symlinks; never writes drop_caches, MMIO, sysfs, resets, or flash.
 
 BUDDYINFO="${XR_PROC_BUDDYINFO:-/proc/buddyinfo}"
 ZONEINFO="${XR_PROC_ZONEINFO:-/proc/zoneinfo}"
 VMSTAT="${XR_PROC_VMSTAT:-/proc/vmstat}"
 PROC_CMDLINE="${XR_PROC_CMDLINE:-/proc/cmdline}"
 EXP_CONF="${XR_EXP_CONF:-/etc/config/xr_exp}"
-SILICON_PROBE_STATUS="${XR_SILICON_PROBE_STATUS:-/sys/kernel/debug/xr1710g_silicon_probe/status}"
+SILICON_PROBE_STATUS="${XR1710G_SILICON_PROBE_STATUS:-${XR_SILICON_PROBE_STATUS:-/sys/kernel/debug/xr1710g_silicon_probe/status}}"
 CLOCKSOURCE_DIR="${XR_CLOCKSOURCE_DIR:-/sys/devices/system/clocksource/clocksource0}"
 CHRONY_TRACKING_FILE="${XR_CHRONY_TRACKING_FILE:-}"
+FAN_MONITOR_STATUS="${XR1710G_FAN_MONITOR_STATUS:-/run/airoha-fan-monitor.status}"
+PROC_MODULES="${XR1710G_PROC_MODULES:-/proc/modules}"
+XHCI_DRIVER_DIR="${XR1710G_XHCI_DRIVER_DIR:-/sys/bus/platform/drivers/xhci-mtk}"
+DT_SOC_DIR="${XR1710G_DT_SOC_DIR:-/sys/firmware/devicetree/base/soc}"
+PROC_IOMEM="${XR1710G_IOMEM:-/proc/iomem}"
 OUT_JSON="${XR_DMA_OUT_JSON:-}"
 
 MODE="text"
 DO_LIFELINE=0
 DO_GDMA=0
 DO_TIMER=0
+DO_IDLE_SILICON=0
+DO_PBUS_AFE=0
 EXPLICIT_SECTION=0
 
 usage() {
 	cat <<'EOF'
-Usage: xr1710g-dma-lifeline-check [--json] [--out <path>] [--gdma-policy] [--timer-drift] [--lifeline] [--all] [--help|-h]
+Usage: xr1710g-dma-lifeline-check [--json] [--out <path>] [--lifeline] [--gdma-policy] [--timer-drift] [--idle-silicon] [--pbus-afe-guard] [--all] [--help|-h]
 
 Read-only inspection of:
   (default / --lifeline) W0-07 populated low-memory zone /proc/buddyinfo,
@@ -41,25 +49,37 @@ Read-only inspection of:
   --timer-drift          CANON-039 APB Timer0-2 (150.000 MHz) static S4-04
                          baseline, clocksource0/current_clocksource, and
                          optional chrony tracking drift (<=50 ppm; Fail-Open)
-  --all                  Run lifeline + --gdma-policy + --timer-drift together
+  --idle-silicon         CANON-038 read-only SCU reset decoder, protected-bit
+                         alarm (I2C2 b6 / U3_PHY b30 / PCIe2 b27 / XFP_MAC b28),
+                         and 4-stage idle-silicon RAM-Boot admission state machine
+  --pbus-afe-guard       CANON-116 (CNF-006) afe@1fbe2200 x pbus_csr@1fbe3400
+                         DT/iomem overlap guard & pcie1 0x21000000 window audit
+  --all                  Run all 5 read-only sections together
 
 Environment overrides (for offline tests):
-  XR_PROC_BUDDYINFO        Path to buddyinfo (default: /proc/buddyinfo)
-  XR_PROC_ZONEINFO         Path to zoneinfo (default: /proc/zoneinfo)
-  XR_PROC_VMSTAT           Path to vmstat (default: /proc/vmstat)
-  XR_PROC_CMDLINE          Path to cmdline (default: /proc/cmdline)
-  XR_EXP_CONF              Path to xr_exp UCI file (default: /etc/config/xr_exp)
-  XR_UCI_BIN               Path to uci binary (optional)
-  XR_SILICON_PROBE_STATUS  Path to debugfs silicon probe status
-  XR_CLOCKSOURCE_DIR       Path to clocksource0 dir
-  XR_CHRONY_TRACKING_FILE  Path to captured chronyc tracking output
-  XR_CHRONYC_BIN           Path to chronyc binary (optional)
-  XR_DMA_OUT_JSON          Optional atomic JSON output file path
+  XR_PROC_BUDDYINFO           Path to buddyinfo (default: /proc/buddyinfo)
+  XR_PROC_ZONEINFO            Path to zoneinfo (default: /proc/zoneinfo)
+  XR_PROC_VMSTAT              Path to vmstat (default: /proc/vmstat)
+  XR_PROC_CMDLINE             Path to cmdline (default: /proc/cmdline)
+  XR_EXP_CONF                 Path to xr_exp UCI file (default: /etc/config/xr_exp)
+  XR_UCI_BIN                  Path to uci binary (optional)
+  XR1710G_SILICON_PROBE_STATUS (or XR_SILICON_PROBE_STATUS)
+                              Path to debugfs silicon probe status
+  XR_CLOCKSOURCE_DIR          Path to clocksource0 dir
+  XR_CHRONY_TRACKING_FILE     Path to captured chronyc tracking output
+  XR_CHRONYC_BIN              Path to chronyc binary (optional)
+  XR1710G_FAN_MONITOR_STATUS  Path to fan monitor status (default: /run/airoha-fan-monitor.status)
+  XR1710G_PROC_MODULES        Path to /proc/modules
+  XR1710G_XHCI_DRIVER_DIR     Path to xhci-mtk driver bind dir
+  XR1710G_DT_SOC_DIR          Path to DT soc dir (default: /sys/firmware/devicetree/base/soc)
+  XR1710G_IOMEM               Path to /proc/iomem
+  XR_DMA_OUT_JSON             Optional atomic JSON output file path
 
 Exit codes:
   0   OK
   10  WARN (watermark/frag/missing metrics, policy violation, gdma_status fault,
-            clocksource mismatch, or chrony drift >50 ppm)
+            clocksource mismatch, chrony drift >50 ppm, protected reset bit
+            asserted, or CNF-006 afe/pbus_csr overlap)
   2   USAGE (invalid arguments, symlink refusal, or output write failure)
 EOF
 }
@@ -93,10 +113,22 @@ while [ "$#" -gt 0 ]; do
 		EXPLICIT_SECTION=1
 		shift
 		;;
+	--idle-silicon)
+		DO_IDLE_SILICON=1
+		EXPLICIT_SECTION=1
+		shift
+		;;
+	--pbus-afe-guard)
+		DO_PBUS_AFE=1
+		EXPLICIT_SECTION=1
+		shift
+		;;
 	--all)
 		DO_LIFELINE=1
 		DO_GDMA=1
 		DO_TIMER=1
+		DO_IDLE_SILICON=1
+		DO_PBUS_AFE=1
 		EXPLICIT_SECTION=1
 		shift
 		;;
@@ -690,6 +722,323 @@ if [ "$DO_TIMER" -eq 1 ]; then
 	fi
 fi
 
+# --- Section 4: CANON-038 Idle Silicon Reset Audit State Machine ---
+scu_probe_state="unavailable"
+scu_rst_ctrl2_hex="unavailable"
+scu_rst_ctrl1_hex="unavailable"
+scu_pcic_hex="unavailable"
+scu_ssr3_hex="unavailable"
+scu_i2c2_b6="na"
+scu_u3phy_b30="na"
+scu_pcie2_b27="na"
+scu_xfp_mac_b28="na"
+scu_pcie1_mux_off="na"
+scu_usxgmii_sel="na"
+cand_usb1_b29="na"
+cand_woe0_b20="na"
+cand_woe1_b21="na"
+cand_hsdma_b22="na"
+cand_gdmp_c1_b20="na"
+fan_baseline="unavailable"
+wifi_mt7996_active="0"
+npu_active="0"
+usb1_xhci_bound="0"
+stage1_usb1="UNAVAILABLE"
+stage2_woe1="UNAVAILABLE"
+stage3_gdmp="UNAVAILABLE"
+stage4_hsdma="UNAVAILABLE"
+
+if [ "$DO_IDLE_SILICON" -eq 1 ]; then
+	reject_if_symlink "$SILICON_PROBE_STATUS"
+	reject_if_symlink "$FAN_MONITOR_STATUS"
+	reject_if_symlink "$PROC_MODULES"
+	reject_if_symlink "$XHCI_DRIVER_DIR"
+
+	if [ -f "$FAN_MONITOR_STATUS" ] && [ -r "$FAN_MONITOR_STATUS" ]; then
+		fan_baseline="present"
+	fi
+
+	if [ -f "$PROC_MODULES" ] && [ -r "$PROC_MODULES" ]; then
+		mod_parsed="$(LC_ALL=C awk '
+			BEGIN { w = 0; n = 0 }
+			$1 == "mt7996e" { w = 1 }
+			$1 == "airoha_npu" { n = 1 }
+			END { printf "%d %d\n", w, n }
+		' < "$PROC_MODULES")"
+		if [ -n "$mod_parsed" ]; then
+			set -- $mod_parsed
+			wifi_mt7996_active="${1:-0}"
+			npu_active="${2:-0}"
+		fi
+	fi
+
+	if [ -d "$XHCI_DRIVER_DIR" ] && [ -r "$XHCI_DRIVER_DIR" ]; then
+		for xhci_entry in "${XHCI_DRIVER_DIR}"/*1fa90000* "${XHCI_DRIVER_DIR}"/*usb1*; do
+			if [ -e "$xhci_entry" ] || [ -L "$xhci_entry" ]; then
+				usb1_xhci_bound="1"
+				break
+			fi
+		done
+	fi
+
+	if [ -f "$SILICON_PROBE_STATUS" ] && [ -r "$SILICON_PROBE_STATUS" ]; then
+		scu_parsed="$(LC_ALL=C awk '
+			function hex2dec(s,    i, c, d, val) {
+				s = tolower(s)
+				sub(/^0x/, "", s)
+				if (s == "" || length(s) > 8 || s !~ /^[0-9a-f]+$/) return -1
+				val = 0
+				for (i = 1; i <= length(s); i++) {
+					c = substr(s, i, 1)
+					d = index("0123456789abcdef", c) - 1
+					val = val * 16 + d
+				}
+				return val
+			}
+			function bit_str(v, b) {
+				if (v < 0) return "na"
+				return (int(v / (2 ^ b)) % 2 == 1 ? "1" : "0")
+			}
+			function sel2_str(v, b) {
+				if (v < 0) return "na"
+				return sprintf("%d", int(v / (2 ^ b)) % 4)
+			}
+			BEGIN {
+				v_c2 = -1; v_c1 = -1; v_pcic = -1; v_ssr3 = -1
+				h_c2 = "unavailable"; h_c1 = "unavailable"
+				h_pcic = "unavailable"; h_ssr3 = "unavailable"
+				st = "unavailable"
+				any_ok = 0; any_fault = 0; any_float = 0
+			}
+			$2 == "rst_ctrl2" || $2 == "rst_ctrl1" || $2 == "pcic" || $2 == "ssr3" {
+				rname = $2
+				if ($3 == "fault") {
+					any_fault = 1
+					if (rname == "rst_ctrl2") h_c2 = "fault"
+					else if (rname == "rst_ctrl1") h_c1 = "fault"
+					else if (rname == "pcic") h_pcic = "fault"
+					else if (rname == "ssr3") h_ssr3 = "fault"
+				} else if ($3 == "read" && $4 ~ /^0[xX][0-9a-fA-F]+$/ && length($4) <= 10) {
+					raw = tolower($4)
+					num = hex2dec(raw)
+					if (raw == "0xffffffff") {
+						any_float = 1
+						if (rname == "rst_ctrl2") h_c2 = raw
+						else if (rname == "rst_ctrl1") h_c1 = raw
+						else if (rname == "pcic") h_pcic = raw
+						else if (rname == "ssr3") h_ssr3 = raw
+					} else if (num >= 0) {
+						any_ok = 1
+						if (rname == "rst_ctrl2") { v_c2 = num; h_c2 = raw }
+						else if (rname == "rst_ctrl1") { v_c1 = num; h_c1 = raw }
+						else if (rname == "pcic") { v_pcic = num; h_pcic = raw }
+						else if (rname == "ssr3") { v_ssr3 = num; h_ssr3 = raw }
+					}
+				}
+			}
+			END {
+				if (any_fault) st = "fault"
+				else if (any_float) st = "bus_float"
+				else if (any_ok) st = "ok"
+				else st = "unavailable"
+				printf "%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n",
+					st, h_c2, h_c1, h_pcic, h_ssr3,
+					bit_str(v_c2, 6), bit_str(v_c2, 30), bit_str(v_c2, 27), bit_str(v_c2, 28),
+					bit_str(v_pcic, 1), sel2_str(v_ssr3, 13),
+					bit_str(v_c2, 29), bit_str(v_c2, 20), bit_str(v_c2, 21), bit_str(v_c2, 22),
+					bit_str(v_c1, 20)
+			}
+		' < "$SILICON_PROBE_STATUS")"
+		if [ -n "$scu_parsed" ]; then
+			set -- $scu_parsed
+			scu_probe_state="${1:-unavailable}"
+			scu_rst_ctrl2_hex="${2:-unavailable}"
+			scu_rst_ctrl1_hex="${3:-unavailable}"
+			scu_pcic_hex="${4:-unavailable}"
+			scu_ssr3_hex="${5:-unavailable}"
+			scu_i2c2_b6="${6:-na}"
+			scu_u3phy_b30="${7:-na}"
+			scu_pcie2_b27="${8:-na}"
+			scu_xfp_mac_b28="${9:-na}"
+			scu_pcie1_mux_off="${10:-na}"
+			scu_usxgmii_sel="${11:-na}"
+			cand_usb1_b29="${12:-na}"
+			cand_woe0_b20="${13:-na}"
+			cand_woe1_b21="${14:-na}"
+			cand_hsdma_b22="${15:-na}"
+			cand_gdmp_c1_b20="${16:-na}"
+		fi
+		case "$scu_probe_state" in
+		ok|unavailable) ;;
+		fault) mark_warn "scu_probe_fault" ;;
+		bus_float) mark_warn "scu_probe_bus_float" ;;
+		esac
+	fi
+
+	# Protected reset-bit hard alarms (NEVER ignore)
+	if [ "$scu_i2c2_b6" = "1" ]; then
+		mark_warn "protected_reset_asserted:i2c2_b6"
+	fi
+	if [ "$scu_u3phy_b30" = "1" ]; then
+		mark_warn "protected_reset_asserted:u3phy_b30"
+	fi
+	if [ "$scu_pcie2_b27" = "1" ]; then
+		mark_warn "protected_reset_asserted:pcie2_b27"
+	fi
+	if [ "$scu_xfp_mac_b28" = "1" ]; then
+		mark_warn "protected_reset_asserted:xfp_mac_b28"
+	fi
+
+	# 4-stage read-only admission state machine (zero writes / zero assertions)
+	if [ "$cand_usb1_b29" = "1" ]; then
+		stage1_usb1="ALREADY_ASSERTED"
+	elif [ "$cand_usb1_b29" = "0" ]; then
+		if [ "$scu_u3phy_b30" = "1" ]; then
+			stage1_usb1="BLOCKED_PROTECTED_U3PHY"
+		elif [ "$usb1_xhci_bound" = "1" ]; then
+			stage1_usb1="BLOCKED_XHCI_BOUND"
+		else
+			stage1_usb1="READY_FOR_RAMBOOT_BENCH"
+		fi
+	fi
+
+	if [ "$cand_woe1_b21" = "1" ]; then
+		stage2_woe1="ALREADY_ASSERTED"
+	elif [ "$cand_woe1_b21" = "0" ]; then
+		if [ "$cand_woe0_b20" = "1" ]; then
+			stage2_woe1="BLOCKED_WOE0_ASSERTED"
+		else
+			stage2_woe1="GATED_WIFI_NPU_COUPLED"
+		fi
+	fi
+
+	if [ "$cand_gdmp_c1_b20" = "1" ]; then
+		stage3_gdmp="ALREADY_ASSERTED"
+	elif [ "$cand_gdmp_c1_b20" = "0" ]; then
+		stage3_gdmp="READY_FOR_RAMBOOT_BENCH"
+	fi
+
+	if [ "$cand_hsdma_b22" = "1" ]; then
+		stage4_hsdma="ALREADY_ASSERTED"
+	elif [ "$cand_hsdma_b22" = "0" ]; then
+		stage4_hsdma="DEFER_UNTIL_CANON024_KMOD"
+	fi
+fi
+
+# --- Section 5: CANON-116 pbus_csr x afe@1fbe2200 (CNF-006) & pcie1 Guard ---
+afe_dt_status="unavailable"
+pcie1_dt_status="unavailable"
+iomem_afe_pbus_conflict="unavailable"
+iomem_pbus_csr_seen="0"
+pcie1_win_21000000="unavailable"
+
+read_dt_status() {
+	dt_node_dir="$1"
+	dt_stat_file="${dt_node_dir}/status"
+	reject_if_symlink "$dt_node_dir"
+	reject_if_symlink "$dt_stat_file"
+	if [ -f "$dt_stat_file" ] && [ -r "$dt_stat_file" ]; then
+		raw_dt="$(tr -d '\0\r\n' < "$dt_stat_file" 2>/dev/null || true)"
+		clean_dt="$(printf '%s' "$raw_dt" | tr -cd 'A-Za-z0-9_.-')"
+		if [ -z "$clean_dt" ]; then
+			printf 'invalid'
+		else
+			printf '%s' "$clean_dt"
+		fi
+	else
+		printf 'unavailable'
+	fi
+}
+
+if [ "$DO_PBUS_AFE" -eq 1 ]; then
+	reject_if_symlink "$DT_SOC_DIR"
+	reject_if_symlink "${DT_SOC_DIR}/afe@1fbe2200"
+	reject_if_symlink "${DT_SOC_DIR}/afe@1fbe2200/status"
+	reject_if_symlink "${DT_SOC_DIR}/pcie@1fc20000"
+	reject_if_symlink "${DT_SOC_DIR}/pcie@1fc20000/status"
+	reject_if_symlink "$PROC_IOMEM"
+
+	afe_dt_status="$(read_dt_status "${DT_SOC_DIR}/afe@1fbe2200")"
+	case "$afe_dt_status" in
+	disabled|unavailable) ;;
+	okay|ok) mark_warn "cnf006_afe_pbus_overlap" ;;
+	*) mark_warn "cnf006_afe_status_unexpected" ;;
+	esac
+
+	pcie1_dt_status="$(read_dt_status "${DT_SOC_DIR}/pcie@1fc20000")"
+	case "$pcie1_dt_status" in
+	disabled|unavailable) ;;
+	okay|ok) mark_warn "pcie1_dt_enabled" ;;
+	*) mark_warn "pcie1_dt_status_unexpected" ;;
+	esac
+
+	if [ -f "$PROC_IOMEM" ] && [ -r "$PROC_IOMEM" ]; then
+		iomem_parsed="$(LC_ALL=C awk '
+			function hex2dec(s,    i, c, d, val) {
+				s = tolower(s)
+				if (s == "" || length(s) > 16 || s !~ /^[0-9a-f]+$/) return -1
+				val = 0
+				for (i = 1; i <= length(s); i++) {
+					c = substr(s, i, 1)
+					d = index("0123456789abcdef", c) - 1
+					val = val * 16 + d
+				}
+				return val
+			}
+			BEGIN {
+				# 0x1fbe2200 .. 0x1fbeb1ff (afe 0x9000 window)
+				afe_s = 532554240; afe_e = 532591103
+				# 0x1fbe3400 .. 0x1fbe34ff (pbus_csr 0x100 window)
+				pbus_s = 532558848; pbus_e = 532559103
+				# 0x21000000 .. 0x21ffffff (pcie1 16 MiB window)
+				p1_s = 553648128; p1_e = 570425343
+				afe_conflict = 0; pbus_seen = 0; p1_seen = 0
+			}
+			{
+				line = $0
+				sub(/^[ \t]+/, "", line)
+				colon = index(line, ":")
+				if (colon <= 0) next
+				rng = substr(line, 1, colon - 1)
+				label = tolower(substr(line, colon + 1))
+				gsub(/[ \t]+/, "", rng)
+				dash = index(rng, "-")
+				if (dash <= 1) next
+				s = hex2dec(substr(rng, 1, dash - 1))
+				e = hex2dec(substr(rng, dash + 1))
+				if (s < 0 || e < s) next
+
+				if (s <= pbus_e && e >= pbus_s) {
+					pbus_seen = 1
+				}
+				if (s <= afe_e && e >= afe_s) {
+					if (s == afe_s || index(label, "afe") > 0 || (s < pbus_s && e >= pbus_s)) {
+						afe_conflict = 1
+					}
+				}
+				if (s <= p1_e && e >= p1_s) {
+					p1_seen = 1
+				}
+			}
+			END {
+				printf "%s %d %s\n",
+					(afe_conflict ? "conflict" : "clean"),
+					pbus_seen,
+					(p1_seen ? "present_uboot_residual" : "absent")
+			}
+		' < "$PROC_IOMEM")"
+		if [ -n "$iomem_parsed" ]; then
+			set -- $iomem_parsed
+			iomem_afe_pbus_conflict="${1:-unavailable}"
+			iomem_pbus_csr_seen="${2:-0}"
+			pcie1_win_21000000="${3:-unavailable}"
+		fi
+		if [ "$iomem_afe_pbus_conflict" = "conflict" ]; then
+			mark_warn "cnf006_iomem_afe_pbus_overlap"
+		fi
+	fi
+fi
+
 if [ -z "$reasons" ]; then
 	reasons="ok"
 fi
@@ -721,6 +1070,16 @@ fi
 if [ "$DO_TIMER" -eq 1 ]; then
 	json_body="${json_body},\"timer_drift\":{\"current_clocksource\":\"${current_clocksource}\",\"apb_timer_nominal_hz\":150000000,\"apb_timer_s404_t1_hz\":149951188,\"apb_timer_s404_ratio\":0.999242,\"timer3_owner\":\"airoha_wdt\",\"rtl8261be_hw_phc\":false,\"chrony\":\"${chrony_state}\",\"chrony_freq_ppm\":\"${chrony_freq_ppm}\",\"chrony_skew_ppm\":\"${chrony_skew_ppm}\",\"chrony_last_offset\":\"${chrony_last_offset}\"}"
 	text_body="${text_body} current_clocksource=${current_clocksource} apb_timer_nominal_hz=150000000 apb_timer_s404_t1_hz=149951188 apb_timer_s404_ratio=0.999242 timer3_owner=airoha_wdt rtl8261be_hw_phc=false chrony=${chrony_state} chrony_freq_ppm=${chrony_freq_ppm} chrony_skew_ppm=${chrony_skew_ppm} chrony_last_offset=${chrony_last_offset}"
+fi
+
+if [ "$DO_IDLE_SILICON" -eq 1 ]; then
+	json_body="${json_body},\"idle_silicon\":{\"probe\":\"${scu_probe_state}\",\"rst_ctrl2\":\"${scu_rst_ctrl2_hex}\",\"rst_ctrl1\":\"${scu_rst_ctrl1_hex}\",\"pcic\":\"${scu_pcic_hex}\",\"ssr3\":\"${scu_ssr3_hex}\",\"protected\":{\"i2c2_b6\":\"${scu_i2c2_b6}\",\"u3phy_b30\":\"${scu_u3phy_b30}\",\"pcie2_b27\":\"${scu_pcie2_b27}\",\"xfp_mac_b28\":\"${scu_xfp_mac_b28}\",\"pcie1_mux_off\":\"${scu_pcie1_mux_off}\",\"usxgmii_sel\":\"${scu_usxgmii_sel}\"},\"candidates\":{\"usb1_b29\":\"${cand_usb1_b29}\",\"woe0_b20\":\"${cand_woe0_b20}\",\"woe1_b21\":\"${cand_woe1_b21}\",\"hsdma_b22\":\"${cand_hsdma_b22}\",\"gdmp_c1_b20\":\"${cand_gdmp_c1_b20}\"},\"context\":{\"fan_baseline\":\"${fan_baseline}\",\"wifi_mt7996_active\":${wifi_mt7996_active},\"npu_active\":${npu_active},\"usb1_xhci_bound\":${usb1_xhci_bound}},\"stages\":{\"stage1_usb1\":\"${stage1_usb1}\",\"stage2_woe1\":\"${stage2_woe1}\",\"stage3_gdmp\":\"${stage3_gdmp}\",\"stage4_hsdma\":\"${stage4_hsdma}\"}}"
+	text_body="${text_body} scu_probe=${scu_probe_state} rst_ctrl2=${scu_rst_ctrl2_hex} rst_ctrl1=${scu_rst_ctrl1_hex} pcic=${scu_pcic_hex} ssr3=${scu_ssr3_hex} i2c2_b6=${scu_i2c2_b6} u3phy_b30=${scu_u3phy_b30} pcie2_b27=${scu_pcie2_b27} xfp_mac_b28=${scu_xfp_mac_b28} pcie1_mux_off=${scu_pcie1_mux_off} usxgmii_sel=${scu_usxgmii_sel} usb1_b29=${cand_usb1_b29} woe0_b20=${cand_woe0_b20} woe1_b21=${cand_woe1_b21} hsdma_b22=${cand_hsdma_b22} gdmp_c1_b20=${cand_gdmp_c1_b20} fan_baseline=${fan_baseline} wifi_mt7996_active=${wifi_mt7996_active} npu_active=${npu_active} usb1_xhci_bound=${usb1_xhci_bound} stage1_usb1=${stage1_usb1} stage2_woe1=${stage2_woe1} stage3_gdmp=${stage3_gdmp} stage4_hsdma=${stage4_hsdma}"
+fi
+
+if [ "$DO_PBUS_AFE" -eq 1 ]; then
+	json_body="${json_body},\"pbus_afe_guard\":{\"afe_dt_status\":\"${afe_dt_status}\",\"pcie1_dt_status\":\"${pcie1_dt_status}\",\"iomem_afe_pbus_conflict\":\"${iomem_afe_pbus_conflict}\",\"iomem_pbus_csr_seen\":${iomem_pbus_csr_seen},\"pcie1_win_21000000\":\"${pcie1_win_21000000}\"}"
+	text_body="${text_body} afe_dt_status=${afe_dt_status} pcie1_dt_status=${pcie1_dt_status} iomem_afe_pbus_conflict=${iomem_afe_pbus_conflict} iomem_pbus_csr_seen=${iomem_pbus_csr_seen} pcie1_win_21000000=${pcie1_win_21000000}"
 fi
 
 json_payload="{${json_body}}"
