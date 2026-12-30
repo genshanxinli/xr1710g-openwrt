@@ -16,6 +16,8 @@ CLOCKSOURCE_DIR="${XR_CLOCKSOURCE_DIR:-/sys/devices/system/clocksource/clocksour
 CHRONY_TRACKING_FILE="${XR_CHRONY_TRACKING_FILE:-}"
 FAN_MONITOR_STATUS="${XR1710G_FAN_MONITOR_STATUS:-/run/airoha-fan-monitor.status}"
 PROC_MODULES="${XR1710G_PROC_MODULES:-/proc/modules}"
+NPU_DRIVER_DIR="${XR1710G_NPU_DRIVER_DIR:-/sys/bus/platform/drivers/airoha-npu}"
+NPU_DEBUGFS_STATS="${XR1710G_NPU_DEBUGFS_STATS:-/sys/kernel/debug/airoha_npu/stats}"
 XHCI_DRIVER_DIR="${XR1710G_XHCI_DRIVER_DIR:-/sys/bus/platform/drivers/xhci-mtk}"
 DT_SOC_DIR="${XR1710G_DT_SOC_DIR:-/sys/firmware/devicetree/base/soc}"
 PROC_IOMEM="${XR1710G_IOMEM:-/proc/iomem}"
@@ -50,7 +52,7 @@ Read-only inspection of:
                          baseline, clocksource0/current_clocksource, and
                          optional chrony tracking drift (<=50 ppm; Fail-Open)
   --idle-silicon         CANON-038 read-only SCU reset decoder, protected-bit
-                         alarm (I2C2 b6 / U3_PHY b30 / PCIe2 b27 / XFP_MAC b28),
+                         alarm (I2C2 b6 / WOE1 b21 / U3_PHY b30 / PCIe2 b27 / XFP_MAC b28),
                          and 4-stage idle-silicon RAM-Boot admission state machine
   --pbus-afe-guard       CANON-116 (CNF-006) afe@1fbe2200 x pbus_csr@1fbe3400
                          DT/iomem overlap guard & pcie1 0x21000000 window audit
@@ -70,6 +72,8 @@ Environment overrides (for offline tests):
   XR_CHRONYC_BIN              Path to chronyc binary (optional)
   XR1710G_FAN_MONITOR_STATUS  Path to fan monitor status (default: /run/airoha-fan-monitor.status)
   XR1710G_PROC_MODULES        Path to /proc/modules
+  XR1710G_NPU_DRIVER_DIR      Path to airoha-npu platform driver bind dir
+  XR1710G_NPU_DEBUGFS_STATS   Path to /sys/kernel/debug/airoha_npu/stats
   XR1710G_XHCI_DRIVER_DIR     Path to xhci-mtk driver bind dir
   XR1710G_DT_SOC_DIR          Path to DT soc dir (default: /sys/firmware/devicetree/base/soc)
   XR1710G_IOMEM               Path to /proc/iomem
@@ -752,6 +756,8 @@ if [ "$DO_IDLE_SILICON" -eq 1 ]; then
 	reject_if_symlink "$SILICON_PROBE_STATUS"
 	reject_if_symlink "$FAN_MONITOR_STATUS"
 	reject_if_symlink "$PROC_MODULES"
+	reject_if_symlink "$NPU_DRIVER_DIR"
+	reject_if_symlink "$NPU_DEBUGFS_STATS"
 	reject_if_symlink "$XHCI_DRIVER_DIR"
 
 	if [ -f "$FAN_MONITOR_STATUS" ] && [ -r "$FAN_MONITOR_STATUS" ]; then
@@ -770,6 +776,20 @@ if [ "$DO_IDLE_SILICON" -eq 1 ]; then
 			wifi_mt7996_active="${1:-0}"
 			npu_active="${2:-0}"
 		fi
+	fi
+
+	# CONFIG_NET_AIROHA_NPU=y is built-in on XR1710G (absent from /proc/modules);
+	# detect active built-in NPU via bound platform driver entry or debugfs stats.
+	if [ "$npu_active" = "0" ] && [ -d "$NPU_DRIVER_DIR" ] && [ -r "$NPU_DRIVER_DIR" ]; then
+		for npu_entry in "${NPU_DRIVER_DIR}"/*1ec00000* "${NPU_DRIVER_DIR}"/*npu*; do
+			if [ -e "$npu_entry" ] || [ -L "$npu_entry" ]; then
+				npu_active="1"
+				break
+			fi
+		done
+	fi
+	if [ "$npu_active" = "0" ] && [ -f "$NPU_DEBUGFS_STATS" ] && [ -r "$NPU_DEBUGFS_STATS" ]; then
+		npu_active="1"
 	fi
 
 	if [ -d "$XHCI_DRIVER_DIR" ] && [ -r "$XHCI_DRIVER_DIR" ]; then
@@ -887,6 +907,9 @@ if [ "$DO_IDLE_SILICON" -eq 1 ]; then
 	fi
 	if [ "$scu_xfp_mac_b28" = "1" ]; then
 		mark_warn "protected_reset_asserted:xfp_mac_b28"
+	fi
+	if [ "$cand_woe1_b21" = "1" ]; then
+		mark_warn "protected_reset_asserted:woe1_b21"
 	fi
 
 	# 4-stage read-only admission state machine (zero writes / zero assertions)

@@ -13,13 +13,20 @@ covering HL-07 (EN7581_PCIE{0,1,2}_RST, EN7581_PCIC_PERSTOUT{0,1,2}_RST,
 EN7581_USB_HOST_P1_U3_PHY_RST) and EN7581_I2C2_RST (DT ID 5, distinct from
 clock domain EN7523_CLK_NPU ID 5, which feeds i2c0@1fbf8000 / NCT7802Y).
 
-Sink the protection check into a dedicated en7581_scu_reset_ops .assert
-callback (bound only for airoha,en7581-scu, leaving en7581_reset_ops intact
-for en7523/an7583/en751221) keyed by hardware reset index from a single set
-of constant macros shared with en7581_rst_map[], backed by standard-C
-BUILD_BUG_ON checks. Route en7581_assert_board_resets() through rcdev.ops
-with NULL and return-value checks, and serialize en7523_reset_update() RMW
-accesses with a per-controller spinlock_t.
+Sink the permanent-safety protection check into a dedicated
+en7581_scu_reset_ops .assert callback (bound only for airoha,en7581-scu,
+leaving en7581_reset_ops intact for en7523/an7583/en751221) keyed by
+hardware reset index from a single set of constant macros shared with
+en7581_rst_map[], backed by standard-C BUILD_BUG_ON checks. Specifically,
+en7581_assert_board_resets() blocks all 9 protected DT IDs from permanent
+board-level assertion, while en7581_scu_reset_assert() blocks the 3
+permanently non-assertable hardware safety lines (EN7581_HW_RST_I2C2,
+EN7581_HW_RST_WOE1 — proven coupled/hard-lock on live XR1710G silicon in
+RB-14 — and EN7581_HW_RST_USB_HOST_P1_U3_PHY) so legitimate PCIe controller
+drivers (mtk-pcie-gen3) can pulse PCIE{0,1,2} and PCIC_PERSTOUT{0,1,2} during
+probe. Route en7581_assert_board_resets() through rcdev.ops with NULL and
+return-value checks, and serialize en7523_reset_update() RMW accesses with
+a per-controller spinlock_t.
 
 Origin: local, xr1710g XR-37 (W0-03 CANON-016)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
@@ -42,13 +49,14 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #include <linux/spinlock.h>
  #include <dt-bindings/clock/en7523-clk.h>
  #include <dt-bindings/reset/airoha,en7523-reset.h>
-@@ -22,6 +24,16 @@
+@@ -22,6 +24,17 @@
  #include <dt-bindings/soc/airoha,scu-ssr.h>
  
  #define RST_NR_PER_BANK			32
 +
 +/* Protected EN7581 hardware reset indices (single source of truth) */
 +#define EN7581_HW_RST_I2C2			6
++#define EN7581_HW_RST_WOE1			21
 +#define EN7581_HW_RST_PCIE2			27
 +#define EN7581_HW_RST_USB_HOST_P1_U3_PHY	30
 +#define EN7581_HW_RST_PCIE0			(RST_NR_PER_BANK + 26)
@@ -59,7 +67,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  #define REG_PCI_CONTROL			0x88
  #define   REG_PCI_CONTROL_PERSTOUT	BIT(29)
-@@ -138,6 +150,7 @@ struct en_rst_data {
+@@ -138,6 +151,7 @@ struct en_rst_data {
  	const u16 *bank_ofs;
  	const u16 *idx_map;
  	void __iomem *base;
@@ -67,7 +75,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	struct reset_controller_dev rcdev;
  };
  
-@@ -583,7 +596,7 @@ static const u16 en7581_rst_map[] = {
+@@ -583,7 +597,7 @@ static const u16 en7581_rst_map[] = {
  	[EN7581_HSUART_RST]		= 3,
  	[EN7581_UART4_RST]		= 4,
  	[EN7581_UART5_RST]		= 5,
@@ -76,7 +84,12 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	[EN7581_XSI_MAC_RST]		= 7,
  	[EN7581_XSI_PHY_RST]		= 8,
  	[EN7581_NPU_RST]		= 9,
-@@ -603,10 +616,10 @@ static const u16 en7581_rst_map[] = {
+@@ -599,14 +613,14 @@ static const u16 en7581_rst_map[] = {
+ 	[EN7581_WDMA_RST]		= 19,
+ 	[EN7581_WOE0_RST]		= 20,
+-	[EN7581_WOE1_RST]		= 21,
++	[EN7581_WOE1_RST]		= EN7581_HW_RST_WOE1,
+ 	[EN7581_HSDMA_RST]		= 22,
  	[EN7581_TDMA_RST]		= 24,
  	[EN7581_EMMC_RST]		= 25,
  	[EN7581_SOE_RST]		= 26,
@@ -89,7 +102,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	/* RST_CTRL1 */
  	[EN7581_PCM1_ZSI_ISI_RST]	= RST_NR_PER_BANK + 0,
  	[EN7581_FE_PDMA_RST]		= RST_NR_PER_BANK + 1,
-@@ -627,16 +640,16 @@ static const u16 en7581_rst_map[] = {
+@@ -627,16 +641,16 @@ static const u16 en7581_rst_map[] = {
  	[EN7581_USB_HOST_P0_RST]	= RST_NR_PER_BANK + 22,
  	[EN7581_GSW_RST]		= RST_NR_PER_BANK + 23,
  	[EN7581_SFC2_PCM_RST]		= RST_NR_PER_BANK + 25,
@@ -111,7 +124,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  };
  
  static const u16 an7583_rst_map[] = {
-@@ -1196,6 +1209,7 @@ static int en7523_reset_update(struct reset_controller_dev *rcdev,
+@@ -1196,6 +1210,7 @@ static int en7523_reset_update(struct reset_controller_dev *rcdev,
  	struct en_rst_data *rst_data = container_of(rcdev, struct en_rst_data, rcdev);
  	u32 offset = rst_data->bank_ofs[id / RST_NR_PER_BANK];
  	void __iomem *addr = rst_data->base + offset;
@@ -119,7 +132,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	bool inverted = false;
  	u32 val;
  
-@@ -1203,12 +1217,14 @@ static int en7523_reset_update(struct reset_controller_dev *rcdev,
+@@ -1203,12 +1218,14 @@ static int en7523_reset_update(struct reset_controller_dev *rcdev,
  	if (offset == REG_NP_SCU_PCIC)
  		inverted = true;
  
@@ -134,7 +147,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	return 0;
  }
-@@ -1258,11 +1274,125 @@ static const struct reset_control_ops en7581_reset_ops = {
+@@ -1258,11 +1275,128 @@ static const struct reset_control_ops en7581_reset_ops = {
  	.status = en7523_reset_status,
  };
  
@@ -144,20 +157,22 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	 * Compile-time checks: keep DT binding IDs, map size, and protected
 +	 * hw indices in sync. Note: EN7581_I2C2_RST (reset ID 5) is distinct
 +	 * from clock domain EN7523_CLK_NPU (clock ID 5).
++	 *
++	 * Runtime .assert guard blocks only permanently non-assertable safety
++	 * lines (I2C0/NCT7802Y fan controller, RB-14 refuted SoC-coupled WOE1,
++	 * and HL-07 USB1/PCIe2 shared PHY). PCIe MAC/PERSTOUT lines must remain
++	 * assertable for mtk-pcie-gen3 probe reset pulses while staying blocked
++	 * in en7581_assert_board_resets().
 +	 */
 +	BUILD_BUG_ON(EN7581_I2C2_RST != 5);
++	BUILD_BUG_ON(EN7581_WOE1_RST != 20);
 +	BUILD_BUG_ON(EN7581_USB_HOST_P1_U3_PHY_RST != 28);
 +	BUILD_BUG_ON(ARRAY_SIZE(en7581_rst_map) != 56);
 +
 +	switch (hw_id) {
 +	case EN7581_HW_RST_I2C2:		/* DT 5, RST_CTRL2 bit 6 (NCT7802Y I2C0) */
-+	case EN7581_HW_RST_PCIE2:		/* DT 25, RST_CTRL2 bit 27 */
++	case EN7581_HW_RST_WOE1:		/* DT 20, RST_CTRL2 bit 21 (RB-14 REFUTED_COUPLED) */
 +	case EN7581_HW_RST_USB_HOST_P1_U3_PHY:	/* DT 28, RST_CTRL2 bit 30 (HL-07) */
-+	case EN7581_HW_RST_PCIE0:		/* DT 48, RST_CTRL1 bit 26 */
-+	case EN7581_HW_RST_PCIE1:		/* DT 49, RST_CTRL1 bit 27 */
-+	case EN7581_HW_RST_PCIC_PERSTOUT2:	/* DT 55, PCIC bit 16 */
-+	case EN7581_HW_RST_PCIC_PERSTOUT1:	/* DT 54, PCIC bit 26 */
-+	case EN7581_HW_RST_PCIC_PERSTOUT0:	/* DT 53, PCIC bit 29 */
 +		return true;
 +	default:
 +		return false;
@@ -187,6 +202,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +{
 +	switch (rst_id) {
 +	case EN7581_I2C2_RST:
++	case EN7581_WOE1_RST:
 +	case EN7581_PCIE0_RST:
 +	case EN7581_PCIE1_RST:
 +	case EN7581_PCIE2_RST:
@@ -260,7 +276,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	rst_data = devm_kzalloc_obj(dev, *rst_data);
  	if (!rst_data)
-@@ -1271,16 +1401,26 @@ static int en7581_reset_register(struct device *dev, void __iomem *base,
+@@ -1271,16 +1405,26 @@ static int en7581_reset_register(struct device *dev, void __iomem *base,
  	rst_data->bank_ofs = rst_reg_ofs;
  	rst_data->idx_map = rst_map;
  	rst_data->base = base;

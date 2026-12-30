@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use xr_sys::{monotonic_ns, FileLock, MemoryEventsWatcher, O_NOFOLLOW};
 
 use crate::ctl::{
-    check_canon042_env_excluded, is_canon042_flag, read_aot_loaded_mask, verify_dp_arena_s5_zero,
-    verify_s5_guard_bytes, zero_dp_arena_s2_s3, S5VerificationStatus,
+    check_canon042_env_excluded, is_canon042_flag, probe_dp_arena_s5_or_inactive,
+    read_aot_loaded_mask, verify_s5_guard_bytes, zero_dp_arena_s2_s3, S5VerificationStatus,
     DP_ARENA_S2_S3_BYTES as CTL_S2_S3_BYTES, DP_ARENA_S2_S3_OFFSET as CTL_S2_S3_OFFSET,
     DP_ARENA_S5_OFFSET as CTL_S5_OFFSET, NPU_CLK_LOCKED_MHZ,
 };
@@ -2072,7 +2072,7 @@ impl ProfileBackend for SysrootProfileBackend {
 
         let mut guard = self.transport.borrow_mut();
         if let Some(ref mut t) = *guard {
-            let transport_status = verify_dp_arena_s5_zero(t.as_mut())?;
+            let transport_status = probe_dp_arena_s5_or_inactive(t.as_mut())?;
             self.last_s5_status
                 .set(debugfs_status.unwrap_or(transport_status));
             return Ok(());
@@ -2452,7 +2452,11 @@ where
                 errs.push(format!("restore_limits: {e}"));
             }
         }
-        if failed_step >= 2 {
+        // Only repeat DP_Arena S2+S3 zero & S5 verify during rollback when we actually left
+        // MAINLINE-24X7 or progressed past Step 2. If Step 2 itself failed while still in
+        // MAINLINE-24X7, retrying the same failing Step 2 check would permanently wedge
+        // xr-profile.txn in ROLLING_BACK even though no non-Mainline limits were applied.
+        if failed_step >= 3 || (failed_step >= 2 && txn.from != Profile::Mainline24x7) {
             if let Err(e) = backend.zero_dp_arena_s2_s3(T_ZERO_MS) {
                 errs.push(format!("zero_s2_s3: {e}"));
             }
@@ -3447,7 +3451,7 @@ impl<'a, 'b> ProfileBackend for LabBenchExitBackend<'a, 'b> {
         let transport_status = {
             let mut guard = self.transport.borrow_mut();
             if let Some(ref mut t) = *guard {
-                verify_dp_arena_s5_zero(*t)?
+                probe_dp_arena_s5_or_inactive(*t)?
             } else {
                 return Err(
                     "EIO: S5 verification requires an active ABI v2 NPU transport".to_string(),
@@ -3934,6 +3938,7 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 run_dir: run_dir.to_path_buf(),
                 ..Default::default()
             };
+            let mut mock_transport = false;
             let mut json = false;
             let mut idx = 0;
             while idx < sub_args.len() {
@@ -3974,6 +3979,7 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                             sub_args.get(idx).ok_or("--cpufreq-max requires a path")?,
                         ));
                     }
+                    "--mock-transport" => mock_transport = true,
                     "--json" => json = true,
                     other => return Err(format!("unknown lab-bench audit option: {other}")),
                 }
@@ -3997,17 +4003,31 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            let audit_transport: Option<Box<dyn NpuTransport>> = if mock_transport {
+                Some(Box::new(MockTransport::with_abi_v2()))
+            } else if opts.sysroot.is_none() {
+                Some(Box::new(DeviceTransport::new(None, 0)))
+            } else {
+                None
+            };
             let be = SysrootProfileBackend::with_optional_transport(
                 run_dir,
                 opts.sysroot.clone(),
                 false,
-                None,
+                audit_transport,
             );
+            let mut s5_failed = false;
             if let Err(e) = be.verify_s5_zero() {
+                s5_failed = true;
                 rep.findings.push(format!("s5_guard_violation:{e}"));
             }
             let s5_status = be.last_s5_status.get();
-            let s5_bytes_verified = s5_status.is_byte_verified();
+            let s5_bytes_verified = !s5_failed && s5_status.is_byte_verified();
+            let s5_verify_mode = if s5_failed {
+                "failed_closed"
+            } else {
+                s5_status.as_str()
+            };
             let s5_guard_json = if s5_bytes_verified {
                 DP_ARENA_S5_GUARD_REQUIRED_BYTES.to_string()
             } else {
@@ -4039,7 +4059,7 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                     json_escape(&rep.pwm1_enable),
                     s5_guard_json,
                     s5_bytes_verified,
-                    json_escape(s5_status.as_str()),
+                    json_escape(s5_verify_mode),
                     NPU_CLK_LOCKED_MHZ,
                     json_str_array(&rep.findings),
                 );
@@ -4050,7 +4070,7 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                     rep.cmdline_status,
                     rep.aspm_policy,
                     rep.pwm1_enable,
-                    s5_status.as_str(),
+                    s5_verify_mode,
                     if rep.findings.is_empty() {
                         "none".to_string()
                     } else {
@@ -5520,5 +5540,125 @@ mod tests {
         let err_q = switch_profile(&run_dir, &mut be_nocg, Profile::VpnEdge).unwrap_err();
         assert!(err_q.contains("ENOENT:"), "got: {err_q}");
         assert!(!err_q.contains("ETIMEDOUT"), "ENOENT must not be mislabeled ETIMEDOUT: {err_q}");
+    }
+
+    #[test]
+    fn fix_t13_cold_boot_mib30_zero_switch_and_non_wedging_step2_rollback() {
+        let dir = TempDir(unique_dir("xr-prof-t13"));
+        let run_dir = dir.0.join("run");
+        let sr = dir.0.join("sr");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(sr.join("sys/devices/system/cpu/cpufreq/policy0")).unwrap();
+        fs::create_dir_all(sr.join("sys/fs/cgroup/app.slice")).unwrap();
+        fs::create_dir_all(sr.join("etc/config")).unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "nct7802\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
+        fs::write(sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_governor"), "performance\n").unwrap();
+        fs::write(sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq"), "1350000\n").unwrap();
+        fs::write(sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"), "1350000\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/cgroup.freeze"), "0\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/cpu.max"), "160000 100000\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/memory.high"), "335544320\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/memory.max"), "402653184\n").unwrap();
+
+        // 1. Cold-boot MIB30=0x00000000: MAINLINE -> ULTRA-IDLE -> MAINLINE -> VPN-EDGE -> MAINLINE -> LAB-BENCH -> exit
+        let mut mt_cold = MockTransport::with_abi_v2();
+        mt_cold.mibs.insert(30, 0x0000_0000);
+        let mut be = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr.clone()),
+            false,
+            Box::new(mt_cold),
+        );
+        assert!(matches!(
+            switch_profile(&run_dir, &mut be, Profile::UltraIdle).unwrap(),
+            SwitchOutcome::Committed { to: Profile::UltraIdle, .. }
+        ));
+        assert_eq!(be.last_s5_status(), S5VerificationStatus::DpArenaInactive);
+        assert!(matches!(
+            switch_profile(&run_dir, &mut be, Profile::Mainline24x7).unwrap(),
+            SwitchOutcome::Committed { to: Profile::Mainline24x7, .. }
+        ));
+        assert!(matches!(
+            switch_profile(&run_dir, &mut be, Profile::VpnEdge).unwrap(),
+            SwitchOutcome::Committed { to: Profile::VpnEdge, .. }
+        ));
+        assert!(matches!(
+            switch_profile(&run_dir, &mut be, Profile::Mainline24x7).unwrap(),
+            SwitchOutcome::Committed { to: Profile::Mainline24x7, .. }
+        ));
+        assert!(matches!(
+            switch_profile(&run_dir, &mut be, Profile::LabBench).unwrap(),
+            SwitchOutcome::Committed { to: Profile::LabBench, .. }
+        ));
+        let mut mt_exit = MockTransport::with_abi_v2();
+        mt_exit.mibs.insert(30, 0x0000_0000);
+        let exit_rep = execute_lab_bench_exit(&run_dir, &mut be, Some(&mut mt_exit), false).unwrap();
+        assert_eq!(exit_rep.s2_s3_zeroed_bytes, 262_144);
+        assert!(!exit_rep.s5_bytes_verified);
+        assert_eq!(exit_rep.s5_verify_mode, "dp_arena_inactive_mib30_off");
+        assert!(exit_rep.mainline_restored);
+
+        // 2. Permanent Step 2 failure (ABI v1 or malformed MIB30) from MAINLINE-24X7 must
+        //    roll back cleanly to TxnState::RolledBack and NEVER wedge in ROLLING_BACK.
+        let mut mt_bad = MockTransport::with_abi_v2();
+        mt_bad.mibs.insert(30, 0xDEAD_BEEF);
+        let mut be_bad = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr.clone()),
+            false,
+            Box::new(mt_bad),
+        );
+        let err = switch_profile_with_sleeper(&run_dir, &mut be_bad, Profile::UltraIdle, |_| {})
+            .unwrap_err();
+        assert!(err.contains("rolled back to MAINLINE-24X7"), "got: {err}");
+        let txn = read_txn(&run_dir).unwrap().unwrap();
+        assert_eq!(txn.state, TxnState::RolledBack, "txn must NOT stay wedged in ROLLING_BACK");
+        assert_eq!(
+            fs::read_to_string(sr.join("sys/fs/cgroup/app.slice/cgroup.freeze")).unwrap().trim(),
+            "0"
+        );
+
+        // ABI v1 transport failing Step 2 also rolls back cleanly without wedging.
+        let mut be_v1 = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr.clone()),
+            false,
+            Box::new(MockTransport::new()),
+        );
+        let err_v1 = switch_profile_with_sleeper(&run_dir, &mut be_v1, Profile::VpnEdge, |_| {})
+            .unwrap_err();
+        assert!(err_v1.contains("rolled back to MAINLINE-24X7"), "got: {err_v1}");
+        assert_eq!(read_txn(&run_dir).unwrap().unwrap().state, TxnState::RolledBack);
+
+        // Subsequent healthy switch succeeds cleanly without manual txn deletion!
+        let mut be_ok = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr.clone()),
+            false,
+            Box::new(MockTransport::with_abi_v2()),
+        );
+        assert!(matches!(
+            switch_profile(&run_dir, &mut be_ok, Profile::UltraIdle).unwrap(),
+            SwitchOutcome::Committed { to: Profile::UltraIdle, .. }
+        ));
+        assert!(matches!(
+            switch_profile(&run_dir, &mut be_ok, Profile::Mainline24x7).unwrap(),
+            SwitchOutcome::Committed { to: Profile::Mainline24x7, .. }
+        ));
+
+        // 3. lab-bench audit --mock-transport passes via transport health when debugfs S5 is absent.
+        let audit_args = vec![
+            "--run-dir".to_string(),
+            run_dir.to_string_lossy().into_owned(),
+            "lab-bench".to_string(),
+            "audit".to_string(),
+            "--sysroot".to_string(),
+            sr.to_string_lossy().into_owned(),
+            "--mock-transport".to_string(),
+            "--json".to_string(),
+        ];
+        assert!(run(&audit_args).is_ok());
     }
 }

@@ -511,8 +511,8 @@ check_once() {
 	PCIE0_MRRS="na"
 	NPU_TX_RING_SIZE_CUR="na"
 
-	R18_CIDX=0; R18_DIDX=0; R18_QUEUED=0; R18_STALL_MS=0
-	R19_CIDX=0; R19_DIDX=0; R19_QUEUED=0; R19_STALL_MS=0; R5G_NAME="ring19_5g"
+	R18_CIDX=0; R18_DIDX=0; R18_QUEUED=0; R18_STALL_MS=0; R18_NDESC=0
+	R19_CIDX=0; R19_DIDX=0; R19_QUEUED=0; R19_STALL_MS=0; R19_NDESC=0; R5G_NAME="ring19_5g"
 	R21_CIDX=0; R21_DIDX=0; R21_QUEUED=0; R21_STALL_MS=0
 	R9_CIDX=0;  R9_DIDX=0;  R9_QUEUED=0;  R9_STALL_MS=0; R9_DIDX_FROZEN_MS=0
 
@@ -520,10 +520,11 @@ check_once() {
 		case "$line" in
 			ring\ *)
 				rname=""
-				rcidx=0; rdidx=0; rqueued=0; rstall=0; rfrozen=0
+				rcidx=0; rdidx=0; rqueued=0; rstall=0; rfrozen=0; rndesc=0
 				for tok in $line; do
 					case "$tok" in
 						name=*) rname="${tok#name=}" ;;
+						ndesc=*) parse_uint_or "${tok#ndesc=}" 0; rndesc="$_UINT_VAL" ;;
 						cidx=*) parse_uint_or "${tok#cidx=}" 0; rcidx="$_UINT_VAL" ;;
 						didx=*) parse_uint_or "${tok#didx=}" 0; rdidx="$_UINT_VAL" ;;
 						host_queued=*) parse_uint_or "${tok#host_queued=}" 0; rqueued="$_UINT_VAL" ;;
@@ -536,11 +537,13 @@ check_once() {
 					ring18_6g)
 						R18_CIDX="$rcidx"; R18_DIDX="$rdidx"
 						R18_QUEUED="$rqueued"; R18_STALL_MS="$rstall"
+						R18_NDESC="$rndesc"
 						;;
 					ring19_5g|ring21_5g)
 						R5G_NAME="$rname"
 						R19_CIDX="$rcidx"; R19_DIDX="$rdidx"
 						R19_QUEUED="$rqueued"; R19_STALL_MS="$rstall"
+						R19_NDESC="$rndesc"
 						;;
 					ring21_2g|ring19_2g)
 						R21_CIDX="$rcidx"; R21_DIDX="$rdidx"
@@ -689,7 +692,9 @@ check_once() {
 		fi
 	fi
 
-	# Criterion 8 (CANON-089 / REJ-CANON-007): Bidirectional NPU TX ring depth guard (must equal 1024)
+	# Criterion 8 (CANON-089 / REJ-CANON-007): Bidirectional NPU TX ring depth guard.
+	# In mt7996e, module param npu_tx_ring_size=0 selects stock MT7996_NPU_TX_RING_SIZE (1024);
+	# cross-check reported plan2_health ndesc when present and reject any non-1024 override.
 	if [ -d "$XR1710G_MT7996_PARAM_DIR" ]; then
 		if read_sysfs_line "$XR1710G_MT7996_PARAM_DIR/npu_tx_ring_size"; then
 			NPU_TX_RING_SIZE_CUR="$_SYSFS_LINE"
@@ -697,10 +702,18 @@ check_once() {
 				add_reason "npu_tx_ring_size_mismatch(cur=${_SYSFS_LINE},expected=${EXPECTED_NPU_TX_RING_SIZE})"
 			else
 				parse_uint_or "$_SYSFS_LINE" 0
-				if [ "$_UINT_VAL" -ne "$EXPECTED_NPU_TX_RING_SIZE" ]; then
+				if [ "$_UINT_VAL" -ne 0 ] && [ "$_UINT_VAL" -ne "$EXPECTED_NPU_TX_RING_SIZE" ]; then
 					add_reason "npu_tx_ring_size_mismatch(cur=${_UINT_VAL},expected=${EXPECTED_NPU_TX_RING_SIZE})"
 				fi
 			fi
+		fi
+	fi
+	if [ "$NPU_ACTIVE" -eq 1 ]; then
+		if [ "$R18_NDESC" -gt 0 ] && [ "$R18_NDESC" -ne "$EXPECTED_NPU_TX_RING_SIZE" ]; then
+			add_reason "npu_tx_ring_size_mismatch(ring18_6g_ndesc=${R18_NDESC},expected=${EXPECTED_NPU_TX_RING_SIZE})"
+		fi
+		if [ "$R19_NDESC" -gt 0 ] && [ "$R19_NDESC" -ne "$EXPECTED_NPU_TX_RING_SIZE" ]; then
+			add_reason "npu_tx_ring_size_mismatch(${R5G_NAME}_ndesc=${R19_NDESC},expected=${EXPECTED_NPU_TX_RING_SIZE})"
 		fi
 	fi
 

@@ -1687,6 +1687,13 @@ cmd_rollback() {
 	return "$RC_OK"
 }
 
+# CNF-008 check: forbid any bridge-family nftables table except OpenWrt's
+# system-native `table bridge fw4_bridge` (firewall4 L2 flowtable offload).
+nft_has_illegal_bridge_table() {
+	printf '%s\n' "$1" | grep -E '^[[:space:]]*table[[:space:]]+bridge[[:space:]]+' | \
+		grep -qvE '^[[:space:]]*table[[:space:]]+bridge[[:space:]]+fw4_bridge[[:space:]]*$'
+}
+
 cmd_status() {
 	local json_mode=0 out_vlan out_ports out_rate out_twt out_bridge out_table ports_json
 	local live_vf="false" live_tc="false" live_v6="false" live_cnf008="false" live_skb="false"
@@ -1714,7 +1721,7 @@ cmd_status() {
 
 	[ "$CFG_ENABLED" = "1" ] && en_bool="true"
 	if command -v "$NFT_BIN" >/dev/null 2>&1 && nft_tables=$("$NFT_BIN" list tables 2>/dev/null); then
-		if ! printf '%s\n' "$nft_tables" | grep -qE '^table[[:space:]]+bridge[[:space:]]'; then
+		if ! nft_has_illegal_bridge_table "$nft_tables"; then
 			live_cnf008="true"
 		fi
 	fi
@@ -1851,7 +1858,7 @@ cmd_audit() {
 			[ "$rc" -eq 0 ] && rc="$RC_ERR"
 		else
 			nft_list_ok=1
-			if printf '%s\n' "$nft_tables" | grep -qE '^table[[:space:]]+bridge[[:space:]]'; then
+			if nft_has_illegal_bridge_table "$nft_tables"; then
 				err_msg "CNF-008 violation: illegal bridge-family table detected in nftables"
 				bridge_table_violation=1
 				audit_findings="${audit_findings:+$audit_findings }cnf008_bridge_table_present"

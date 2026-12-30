@@ -17,12 +17,16 @@ Harden the EN7581 zero-trust VPN edge crypto stack in two disjoint drivers:
      airoha_soe_init() error paths.
 
 2. drivers/char/hw_random/airoha-trng.c (SUPER-03):
-   - Enable CONTINUOUS_HEALTH_INITR_EN (BIT(2)) and unmask IRQ after startup
-     health check and CNT_TRANS == 0x80 readiness in airoha_trng_init(), and
-     mask/clear it cleanly in airoha_trng_cleanup().
+   - Clear sticky startup interrupt enables (RST_STARTUP_INITR_EN |
+     SW_STARTUP_INITR_EN) before enabling CONTINUOUS_HEALTH_INITR_EN (BIT(2))
+     and unmasking IRQ after startup health check and CNT_TRANS == 0x80
+     readiness in airoha_trng_init(), and mask/clear them cleanly in
+     airoha_trng_cleanup().
    - Split airoha_trng_irq() on startup_done to mask IRQ immediately (zero
-     IRQ storm risk) and latch continuous_fault + increment
-     continuous_health_fails on AP/RC continuous health failure bits.
+     IRQ storm risk), latch continuous_fault + increment
+     continuous_health_fails on AP/RC continuous health failure bits, and
+     never re-unmask unexpected post-startup level-triggered IRQs (keeping
+     read-path polling Fail-Closed).
    - Fail-closed in airoha_trng_read(): refuse entropy output with -EIO if
      continuous_fault is latched or AP/RC failure bits are set.
    - Expose read-only sysfs health_status (0444 via devm_device_add_group)
@@ -209,51 +213,54 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  };
  
  static int airoha_trng_irq_mask(struct airoha_trng *trng)
-@@ -78,6 +85,15 @@
+@@ -78,6 +85,16 @@
  	int ret;
  	u32 val;
  
++	airoha_trng_irq_mask(trng);
 +	reinit_completion(&trng->rng_op_done);
 +	atomic_set(&trng->startup_done, 0);
 +	atomic_set(&trng->continuous_fault, 0);
 +
 +	val = readl(trng->base + TRNG_INTR_EN);
-+	val &= ~CONTINUOUS_HEALTH_INITR_EN;
++	val &= ~(CONTINUOUS_HEALTH_INITR_EN | SW_STARTUP_INITR_EN);
 +	val |= RST_STARTUP_INITR_EN;
 +	writel(val, trng->base + TRNG_INTR_EN);
 +
  	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
  	val |= RNG_EN;
  	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
-@@ -118,6 +134,14 @@
+@@ -118,6 +135,16 @@
  		return -ENODEV;
  	}
  
-+	atomic_set(&trng->continuous_fault, 0);
-+	atomic_set(&trng->startup_done, 1);
-+
++	/* Clear sticky startup IRQ sources before unmasking continuous health IRQ */
 +	val = readl(trng->base + TRNG_INTR_EN);
++	val &= ~(RST_STARTUP_INITR_EN | SW_STARTUP_INITR_EN);
 +	val |= CONTINUOUS_HEALTH_INITR_EN;
 +	writel(val, trng->base + TRNG_INTR_EN);
++
++	atomic_set(&trng->continuous_fault, 0);
++	atomic_set_release(&trng->startup_done, 1);
 +	airoha_trng_irq_unmask(trng);
 +
  	return 0;
  }
  
-@@ -126,6 +150,12 @@
+@@ -126,6 +153,12 @@
  	struct airoha_trng *trng = container_of(rng, struct airoha_trng, rng);
  	u32 val;
  
 +	airoha_trng_irq_mask(trng);
 +	val = readl(trng->base + TRNG_INTR_EN);
-+	val &= ~(CONTINUOUS_HEALTH_INITR_EN | RST_STARTUP_INITR_EN);
++	val &= ~(CONTINUOUS_HEALTH_INITR_EN | SW_STARTUP_INITR_EN | RST_STARTUP_INITR_EN);
 +	writel(val, trng->base + TRNG_INTR_EN);
 +	atomic_set(&trng->startup_done, 0);
 +
  	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
  	val &= ~RNG_EN;
  	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
-@@ -141,13 +171,31 @@
+@@ -141,13 +174,31 @@
  	u32 status;
  	int ret;
  
@@ -287,7 +294,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  	*data = readl(trng->base + TRNG_RAW_DATA_OUT);
  
  	return 4;
-@@ -156,14 +204,65 @@
+@@ -156,14 +207,73 @@
  static irqreturn_t airoha_trng_irq(int irq, void *priv)
  {
  	struct airoha_trng *trng = (struct airoha_trng *)priv;
@@ -297,7 +304,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 -	/* Just complete the task, we will read the value later */
 -	complete(&trng->rng_op_done);
 +
-+	if (!atomic_read(&trng->startup_done)) {
++	if (!atomic_read_acquire(&trng->startup_done)) {
 +		/* Just complete the task, we will read the value later */
 +		complete(&trng->rng_op_done);
 +		return IRQ_HANDLED;
@@ -313,8 +320,16 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +					    !!(status & CONTINUOUS_HEALTH_RC_TEST_FAIL),
 +					    status);
 +		}
-+	} else if (!atomic_read(&trng->continuous_fault)) {
-+		airoha_trng_irq_unmask(trng);
++	} else {
++		/*
++		 * Never re-unmask a level-triggered TRNG IRQ when no continuous
++		 * health fault bit is set: a sticky status line would otherwise
++		 * trigger an infinite IRQ storm / CPU soft lockup. Read-path
++		 * health checks in airoha_trng_read() remain fail-closed.
++		 */
++		dev_warn_once(trng->dev,
++			      "TRNG unexpected post-startup IRQ (status=0x%08x); keeping IRQ masked\n",
++			      status);
 +	}
  
  	return IRQ_HANDLED;
@@ -355,7 +370,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int airoha_trng_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -211,6 +310,14 @@
+@@ -211,6 +321,14 @@
  	trng->rng.read = airoha_trng_read;
  	trng->rng.quality = 900;
  

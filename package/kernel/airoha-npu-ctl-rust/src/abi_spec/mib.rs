@@ -27,7 +27,9 @@ pub const MIB_READ_MASK: u32 = (1u32 << 13)
 pub const MIB_WRITE_MASK: u32 =
     (1u32 << 13) | (1u32 << 15) | (1u32 << 18) | (1u32 << 19) | (1u32 << 22);
 
-/// `MIB30` (`NPU_MIB_V2_EXT`): ABI v2 negotiation register (`DP_Arena` + Q8 coalescing + Wi-Fi RX PPE bypass).
+/// `MIB30` (`NPU_MIB_V2_EXT`): ABI v2 negotiation register (`0x000F`, bits `0..=3`:
+/// `BIT(0)` `DP_Arena`, `BIT(1)` `Q8 coalescing`, `BIT(2)` `Wi-Fi RX PPE bypass`,
+/// `BIT(3)` `Wi-Fi TX WDMA DSCP remark`).
 pub const MIB30_IDX: u32 = 30;
 pub const MIB30_MASK: u32 = 1u32 << MIB30_IDX;
 
@@ -87,6 +89,142 @@ pub const AQM_MIB_VALID_FLAGS_MASK: u32 = AQM_MIB_FLAG_EN
     | AQM_MIB_FLAG_CLASSIC_ECN
     | AQM_MIB_FLAG_DEBUG;
 
+/// Locked NPU operating clock in MHz (`IDEA-NPU-15` / `IDEA-PWR-22` double-locked OFF on mainline).
+pub const NPU_CLK_LOCKED_MHZ: u32 = 800;
+/// Experimental `IDEA-NPU-15` clock DVFS default flag (strictly `false` on mainline).
+pub const IDEA_NPU_15_CLK_DVFS_DEFAULT: bool = false;
+/// Experimental `IDEA-PWR-22` thermal DVFS default flag (strictly `false` on mainline).
+pub const IDEA_PWR_22_THERM_DVFS_DEFAULT: bool = false;
+
+/// Double-lock gate for NPU DVFS: mainline permanently returns `false` regardless of caller flags.
+#[inline(always)]
+pub const fn npu_dvfs_allowed(_clk_dvfs_cfg: bool, _therm_dvfs_cfg: bool) -> bool {
+    false
+}
+
+/// Effective NPU clock in MHz: mainline permanently locks at `NPU_CLK_LOCKED_MHZ` (`800 MHz`),
+/// ignoring any requested frequency (`600`/`720`/`800`) or DVFS config flags.
+#[inline(always)]
+pub const fn effective_npu_clk_mhz(
+    _requested_mhz: u32,
+    _clk_dvfs_cfg: bool,
+    _therm_dvfs_cfg: bool,
+) -> u32 {
+    NPU_CLK_LOCKED_MHZ
+}
+
+/// `MIB15` (`W3_SELFHEAL_CTL`, magic `0x5733`) unified control-plane register.
+///
+/// Reuses already-whitelisted `MIB15` (`MIB_WRITE_MASK` under both ABI v1 & v2) while
+/// keeping `MIB30_VALID_FLAGS_MASK == 0x000F` strictly frozen:
+/// - bits `0..=5` (`0x003F`): W3 self-heal control (`ARM .. CLEAR_INJECT`)
+/// - bit  `6`     (`0x0040`): `IDEA-NPU-20` thermal feedforward pause for non-critical operators
+/// - bit  `7`     (`0x0080`): explicit opt-in for control-hart `Harts 0/6/7` `PLIC x wfi` (cold-boot `0` = Fail-Open)
+/// - bit  `8`     (`0x0100`): explicit opt-in for Hart 3 `PLIC src=95` + Timer 0 timeout WFI (cold-boot `0` = Fail-Open)
+pub const MIB15_IDX: u32 = 15;
+pub const MIB15_W3_MAGIC: u32 = 0x5733;
+pub const MIB15_MAGIC_SHIFT: u32 = 16;
+pub const MIB15_MAGIC_MASK: u32 = 0xFFFF_0000;
+pub const MIB15_FLAG_ARM: u32 = 1 << 0;
+pub const MIB15_FLAG_CLEAR_EVENTS: u32 = 1 << 1;
+pub const MIB15_FLAG_STRICT_LOSSLESS: u32 = 1 << 2;
+pub const MIB15_FLAG_ARM_INJECT: u32 = 1 << 3;
+pub const MIB15_FLAG_Q8_COALESCE_V2: u32 = 1 << 4;
+pub const MIB15_FLAG_CLEAR_INJECT: u32 = 1 << 5;
+pub const MIB15_FLAG_THERMAL_PAUSE_NONCRIT: u32 = 1 << 6;
+pub const MIB15_FLAG_CTRL_WFI_EN: u32 = 1 << 7;
+pub const MIB15_FLAG_HART3_SRC95_WFI_EN: u32 = 1 << 8;
+pub const MIB15_VALID_FLAGS_MASK: u32 = MIB15_FLAG_ARM
+    | MIB15_FLAG_CLEAR_EVENTS
+    | MIB15_FLAG_STRICT_LOSSLESS
+    | MIB15_FLAG_ARM_INJECT
+    | MIB15_FLAG_Q8_COALESCE_V2
+    | MIB15_FLAG_CLEAR_INJECT
+    | MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+    | MIB15_FLAG_CTRL_WFI_EN
+    | MIB15_FLAG_HART3_SRC95_WFI_EN;
+
+/// Dedicated error type for `MIB15` (`W3_SELFHEAL_CTL`) encoding/validation so existing
+/// exhaustive matches on `MibError` remain 100% source-compatible.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Mib15Error {
+    BadMagic,
+    BadReservedBits,
+    ConflictingFlags,
+}
+
+/// Strictly encode a `MIB15` (`W3_SELFHEAL_CTL`) word, rejecting reserved bits outside
+/// `MIB15_VALID_FLAGS_MASK` (`0x01FF`) and conflicting `ARM_INJECT | CLEAR_INJECT`.
+#[inline(always)]
+pub const fn try_encode_mib15(flags: u16) -> Result<u32, Mib15Error> {
+    let f = flags as u32;
+    if (f & !MIB15_VALID_FLAGS_MASK) != 0 {
+        return Err(Mib15Error::BadReservedBits);
+    }
+    if (f & MIB15_FLAG_ARM_INJECT) != 0 && (f & MIB15_FLAG_CLEAR_INJECT) != 0 {
+        return Err(Mib15Error::ConflictingFlags);
+    }
+    Ok((MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | f)
+}
+
+/// Validate a `MIB15` (`W3_SELFHEAL_CTL`) register word.
+///
+/// `0` is permitted as an explicit no-op / revocation word. Any non-zero word must carry
+/// magic `0x5733` in `[31:16]`, set only bits in `MIB15_VALID_FLAGS_MASK` (`0x01FF`),
+/// and must not set both `MIB15_FLAG_ARM_INJECT` and `MIB15_FLAG_CLEAR_INJECT`.
+#[inline(always)]
+pub const fn validate_mib15_value(val: u32) -> Result<(), Mib15Error> {
+    if val == 0 {
+        return Ok(());
+    }
+    if (val >> MIB15_MAGIC_SHIFT) != MIB15_W3_MAGIC {
+        return Err(Mib15Error::BadMagic);
+    }
+    let flags = val & 0xFFFF;
+    if (flags & !MIB15_VALID_FLAGS_MASK) != 0 {
+        return Err(Mib15Error::BadReservedBits);
+    }
+    if (flags & MIB15_FLAG_ARM_INJECT) != 0 && (flags & MIB15_FLAG_CLEAR_INJECT) != 0 {
+        return Err(Mib15Error::ConflictingFlags);
+    }
+    Ok(())
+}
+
+/// Encode a `MIB15` (`W3_SELFHEAL_CTL`) register word carrying `base_flags` and the
+/// `IDEA-NPU-20` thermal feedforward non-critical pause flag (bit 6).
+///
+/// Sanitizes any reserved bits outside `MIB15_VALID_FLAGS_MASK` (`W3-m5`).
+#[inline(always)]
+pub const fn encode_mib15_thermal_pause(base_flags: u16, pause_noncrit: bool) -> u32 {
+    let cleared = (base_flags as u32) & MIB15_VALID_FLAGS_MASK & !MIB15_FLAG_THERMAL_PAUSE_NONCRIT;
+    let flags = if pause_noncrit {
+        cleared | MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+    } else {
+        cleared
+    };
+    (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | flags
+}
+
+/// Decode the `IDEA-NPU-20` thermal feedforward non-critical pause flag from a `MIB15` word.
+/// Fail-open on magic mismatch: returns `false` if `(val >> MIB15_MAGIC_SHIFT) != MIB15_W3_MAGIC`.
+#[inline(always)]
+pub const fn decode_mib15_thermal_pause(val: u32) -> bool {
+    ((val >> MIB15_MAGIC_SHIFT) == MIB15_W3_MAGIC)
+        && ((val & MIB15_FLAG_THERMAL_PAUSE_NONCRIT) != 0)
+}
+
+/// Decode the control-hart `PLIC x wfi` opt-in flag (`bit 7`) from a `MIB15` word.
+#[inline(always)]
+pub const fn decode_mib15_ctrl_wfi_en(val: u32) -> bool {
+    ((val >> MIB15_MAGIC_SHIFT) == MIB15_W3_MAGIC) && ((val & MIB15_FLAG_CTRL_WFI_EN) != 0)
+}
+
+/// Decode the Hart 3 `PLIC src=95` WFI opt-in flag (`bit 8`) from a `MIB15` word.
+#[inline(always)]
+pub const fn decode_mib15_hart3_src95_wfi_en(val: u32) -> bool {
+    ((val >> MIB15_MAGIC_SHIFT) == MIB15_W3_MAGIC) && ((val & MIB15_FLAG_HART3_SRC95_WFI_EN) != 0)
+}
+
 /// Compile-time security proofs for MIB masks.
 const _: () = {
     assert!((MIB_READ_MASK & MIB_BLACKLIST_MASK) == 0);
@@ -101,11 +239,39 @@ const _: () = {
     assert!((MIB_READ_MASK_V2 & !MIB_READ_MASK) == MIB30_MASK);
     assert!((MIB_WRITE_MASK_V2 & !MIB_WRITE_MASK) == MIB30_MASK);
     assert!((MIB30_VALID_FLAGS_MASK & !0xFFFF) == 0);
+    assert!(MIB30_VALID_FLAGS_MASK == 0x000F);
+    assert!((MIB30_FLAG_DP_ARENA_EN & MIB30_FLAG_Q8_COALESCE_EN) == 0);
+    assert!((MIB30_FLAG_DP_ARENA_EN & MIB30_FLAG_WIFI_RX_PPE_BYPASS) == 0);
+    assert!((MIB30_FLAG_DP_ARENA_EN & MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK) == 0);
+    assert!((MIB30_FLAG_Q8_COALESCE_EN & MIB30_FLAG_WIFI_RX_PPE_BYPASS) == 0);
+    assert!((MIB30_FLAG_Q8_COALESCE_EN & MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK) == 0);
+    assert!((MIB30_FLAG_WIFI_RX_PPE_BYPASS & MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK) == 0);
     assert!(
         (AQM_MIB_MAGIC_MASK | AQM_MIB_EPOCH_MASK | AQM_MIB_RESERVED_MASK | AQM_MIB_VALID_FLAGS_MASK)
             == 0xFFFF_FFFF
     );
     assert!((AQM_MIB_RESERVED_MASK & AQM_MIB_VALID_FLAGS_MASK) == 0);
+    // W3-02 (`IDEA-NPU-15`/`IDEA-PWR-22` double-lock OFF & `IDEA-NPU-20` MIB15 thermal pause) proofs.
+    assert!(NPU_CLK_LOCKED_MHZ == 800);
+    assert!(!IDEA_NPU_15_CLK_DVFS_DEFAULT);
+    assert!(!IDEA_PWR_22_THERM_DVFS_DEFAULT);
+    assert!(!npu_dvfs_allowed(false, false));
+    assert!(!npu_dvfs_allowed(false, true));
+    assert!(!npu_dvfs_allowed(true, false));
+    assert!(!npu_dvfs_allowed(true, true));
+    assert!(effective_npu_clk_mhz(600, true, true) == 800);
+    assert!(effective_npu_clk_mhz(720, true, true) == 800);
+    assert!(effective_npu_clk_mhz(800, true, true) == 800);
+    assert!((MIB_READ_MASK & (1u32 << MIB15_IDX)) != 0);
+    assert!((MIB_WRITE_MASK & (1u32 << MIB15_IDX)) != 0);
+    assert!((MIB_BLACKLIST_MASK & (1u32 << MIB15_IDX)) == 0);
+    assert!(MIB15_FLAG_THERMAL_PAUSE_NONCRIT == 0x40);
+    assert!(MIB15_FLAG_CTRL_WFI_EN == 0x80);
+    assert!(MIB15_FLAG_HART3_SRC95_WFI_EN == 0x100);
+    assert!(MIB15_VALID_FLAGS_MASK == 0x01FF);
+    assert!((MIB15_FLAG_THERMAL_PAUSE_NONCRIT & 0x3F) == 0);
+    assert!((MIB15_FLAG_CTRL_WFI_EN & 0x7F) == 0);
+    assert!((MIB15_FLAG_HART3_SRC95_WFI_EN & 0xFF) == 0);
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -303,6 +469,22 @@ mod tests {
         assert_eq!(check_mib_write_v2(30, 0xDEAD_0001), Err(MibError::BadMib30Magic));
         assert_eq!(check_mib_write_v2(30, 0x5632_8000), Err(MibError::BadMib30ReservedBits));
 
+        // Explicit 4-bit S305-F03 combinations (bits 2|3, full 0x000F, and bit-4 rejection).
+        assert_eq!(
+            check_mib_write_v2(
+                30,
+                (MIB30_V2_MAGIC << MIB30_MAGIC_SHIFT)
+                    | MIB30_FLAG_WIFI_RX_PPE_BYPASS
+                    | MIB30_FLAG_WIFI_TX_WDMA_DSCP_REMARK
+            ),
+            Ok(())
+        );
+        assert_eq!(check_mib_write_v2(30, 0x5632_000F), Ok(()));
+        assert_eq!(
+            check_mib_write_v2(30, 0x5632_0010),
+            Err(MibError::BadMib30ReservedBits)
+        );
+
         // All v1 whitelisted MIBs remain accessible under v2.
         for idx in [13u32, 15, 16, 17, 20, 24, 25, 26, 27, 28, 29] {
             assert_eq!(check_mib_read_v2(idx), Ok(()));
@@ -332,5 +514,78 @@ mod tests {
             check_mib_write(13, 0xA501_0040),
             Err(MibError::BadMib13ReservedBits)
         );
+    }
+
+    #[test]
+    fn dvfs_double_lock_off_and_mib15_thermal_pause_contract() {
+        // IDEA-NPU-15 & IDEA-PWR-22 strictly default OFF and double-locked to 800 MHz.
+        assert_eq!(NPU_CLK_LOCKED_MHZ, 800);
+        assert!(!IDEA_NPU_15_CLK_DVFS_DEFAULT);
+        assert!(!IDEA_PWR_22_THERM_DVFS_DEFAULT);
+        for clk_cfg in [false, true] {
+            for therm_cfg in [false, true] {
+                assert!(!npu_dvfs_allowed(clk_cfg, therm_cfg));
+                for req in [0u32, 600, 720, 800, 1000, u32::MAX] {
+                    assert_eq!(effective_npu_clk_mhz(req, clk_cfg, therm_cfg), 800);
+                }
+            }
+        }
+
+        // MIB15 thermal feedforward pause signaling (bit 6, magic 0x5733).
+        assert_eq!(check_mib_read(MIB15_IDX), Ok(()));
+        assert_eq!(check_mib_write(MIB15_IDX, encode_mib15_thermal_pause(0x0001, true)), Ok(()));
+        let paused = encode_mib15_thermal_pause(0x0015, true);
+        assert_eq!(paused, (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | 0x0055);
+        assert!(decode_mib15_thermal_pause(paused));
+
+        // Explicit false clears bit 6 even if caller passed bit 6 inside base_flags.
+        let cleared = encode_mib15_thermal_pause(0x0055, false);
+        assert_eq!(cleared, (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | 0x0015);
+        assert!(!decode_mib15_thermal_pause(cleared));
+
+        // Bad magic fails open (returns false).
+        assert!(!decode_mib15_thermal_pause(0));
+        assert!(!decode_mib15_thermal_pause(MIB15_FLAG_THERMAL_PAUSE_NONCRIT));
+        assert!(!decode_mib15_thermal_pause(0xDEAD_0040));
+        assert!(!decode_mib15_thermal_pause(0xFFFF_FFFF));
+
+        // W3-M1 / W2-F04 / W3-m5: unified MIB15 control plane (0x01FF), strict validation & sanitization.
+        assert_eq!(MIB15_VALID_FLAGS_MASK, 0x01FF);
+        assert_eq!(try_encode_mib15(0x0000), Ok(0x5733_0000));
+        assert_eq!(
+            try_encode_mib15(
+                (MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+                    | MIB15_FLAG_CTRL_WFI_EN
+                    | MIB15_FLAG_HART3_SRC95_WFI_EN) as u16
+            ),
+            Ok(0x5733_01C0)
+        );
+        assert_eq!(validate_mib15_value(0), Ok(()));
+        assert_eq!(validate_mib15_value(0x5733_0000), Ok(()));
+        assert_eq!(validate_mib15_value(0x5733_01C0), Ok(()));
+        assert_eq!(validate_mib15_value(0xDEAD_0040), Err(Mib15Error::BadMagic));
+        assert_eq!(validate_mib15_value(0x5733_0200), Err(Mib15Error::BadReservedBits));
+        assert_eq!(try_encode_mib15(0x0200), Err(Mib15Error::BadReservedBits));
+        assert_eq!(
+            try_encode_mib15((MIB15_FLAG_ARM_INJECT | MIB15_FLAG_CLEAR_INJECT) as u16),
+            Err(Mib15Error::ConflictingFlags)
+        );
+        assert_eq!(
+            validate_mib15_value(
+                (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT)
+                    | MIB15_FLAG_ARM_INJECT
+                    | MIB15_FLAG_CLEAR_INJECT
+            ),
+            Err(Mib15Error::ConflictingFlags)
+        );
+        // encode_mib15_thermal_pause sanitizes reserved high bits above 0x01FF.
+        assert_eq!(encode_mib15_thermal_pause(0xFE01, true), 0x5733_0041);
+        assert!(decode_mib15_ctrl_wfi_en(0x5733_0080));
+        assert!(!decode_mib15_ctrl_wfi_en(0xDEAD_0080));
+        assert!(decode_mib15_hart3_src95_wfi_en(0x5733_0100));
+        assert!(!decode_mib15_hart3_src95_wfi_en(0xDEAD_0100));
+
+        // W1-T12 MIB30 contract remains strictly untouched.
+        assert_eq!(MIB30_VALID_FLAGS_MASK, 0x000F);
     }
 }

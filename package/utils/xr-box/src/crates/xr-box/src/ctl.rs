@@ -9,7 +9,8 @@ use crate::abi::{
     crc32_update, decode_mib13_epoch, encode_mib13, RoDramWindow, WrDramWindow,
     AQM_MIB_FLAG_BRIDGE_L4S, AQM_MIB_FLAG_CLASSIC_ECN, AQM_MIB_FLAG_DEBUG, AQM_MIB_FLAG_EN,
     AQM_MIB_FLAG_STA_DROP, AQM_MIB_FLAG_STA_ECN, CTL_ABI_VERSION_V2, MAX_DRAM_XFER,
-    MIB30_FLAG_DP_ARENA_EN, MIB30_IDX, MIB30_MAGIC_SHIFT, MIB30_MASK, MIB30_V2_MAGIC,
+    MIB30_FLAG_DP_ARENA_EN, MIB30_IDX, MIB30_MAGIC_MASK, MIB30_MAGIC_SHIFT, MIB30_MASK,
+    MIB30_V2_MAGIC, MIB30_VALID_FLAGS_MASK,
 };
 use crate::common::{normalize_cidr, parse_u32, valid_ifname};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
@@ -825,6 +826,9 @@ pub enum S5VerificationStatus {
     /// ABI v2 + MIB30 `DP_Arena` + `NdbgRo` live health verified, but kernel `992-51`/`992-58`
     /// exposes no `RoDramWindow::DpArena`, so raw S5 bytes were NOT read back.
     AbiHealthOnlyNoRoDramWindow,
+    /// ABI v2 + healthy NPU + live `NdbgRo` verified, and `MIB30` cleanly indicates `DP_Arena`
+    /// is inactive (`0x00000000` cold boot or `0x5632xxxx` with `DP_ARENA_EN=0`, 0 B resident).
+    DpArenaInactive,
     /// Dry-run simulation: no hardware verification performed.
     DryRunUnverified,
 }
@@ -834,6 +838,7 @@ impl S5VerificationStatus {
         match self {
             Self::ByteVerifiedZero => "byte_verified",
             Self::AbiHealthOnlyNoRoDramWindow => "abi_health_only_no_ro_dram_window",
+            Self::DpArenaInactive => "dp_arena_inactive_mib30_off",
             Self::DryRunUnverified => "dry_run_unverified",
         }
     }
@@ -876,6 +881,7 @@ pub fn verify_s5_guard_bytes(s5_bytes: &[u8]) -> Result<u32, String> {
 /// `Ok(S5VerificationStatus::AbiHealthOnlyNoRoDramWindow)` rather than claiming raw S5
 /// bytes were read back. Byte-level S5 verification runs via `verify_s5_guard_bytes` when
 /// `/sys/kernel/debug/airoha_npu/dp_arena_s5` is present.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn verify_dp_arena_s5_zero(
     transport: &mut dyn NpuTransport,
 ) -> Result<S5VerificationStatus, String> {
@@ -902,6 +908,45 @@ pub fn verify_dp_arena_s5_zero(
     // Confirm live RO DRAM transport responds cleanly.
     let _ = read_ndbg_counters(transport)?;
     Ok(S5VerificationStatus::AbiHealthOnlyNoRoDramWindow)
+}
+
+/// Fail-closed ABI v2 `DP_Arena S5` health probe that also accepts cleanly inactive
+/// cold-boot `MIB30` (`0x00000000`) or explicitly disabled `0x5632xxxx` (`DP_ARENA_EN=0`,
+/// zero reserved bits) on a healthy ABI v2 NPU whose `NdbgRo` readback succeeds.
+/// Malformed `MIB30` magic/reserved bits, ABI v1, and unhealthy NPU still fail closed.
+pub fn probe_dp_arena_s5_or_inactive(
+    transport: &mut dyn NpuTransport,
+) -> Result<S5VerificationStatus, String> {
+    let info = transport.get_info()?;
+    let abi_v2_ok = info.abi_version >= CTL_ABI_VERSION_V2 as u32
+        && (info.mib_read_mask & MIB30_MASK) != 0
+        && (info.mib_write_mask & MIB30_MASK) != 0;
+    if !abi_v2_ok {
+        return Err(format!(
+            "EOPNOTSUPP: DP_Arena S5 verification requires ABI v2 with MIB30 support (got abi=v{}, rmask=0x{:08x}, wmask=0x{:08x})",
+            info.abi_version, info.mib_read_mask, info.mib_write_mask
+        ));
+    }
+    if !info.healthy {
+        return Err("EIO: NPU transport unhealthy during DP_Arena S5 verification".to_string());
+    }
+    let mib30 = transport.get_mib(MIB30_IDX)?;
+    let magic = mib30 >> MIB30_MAGIC_SHIFT;
+    let flags = mib30 & !MIB30_MAGIC_MASK;
+    if magic == MIB30_V2_MAGIC && (flags & !MIB30_VALID_FLAGS_MASK) == 0 {
+        let _ = read_ndbg_counters(transport)?;
+        if (mib30 & MIB30_FLAG_DP_ARENA_EN) != 0 {
+            return Ok(S5VerificationStatus::AbiHealthOnlyNoRoDramWindow);
+        }
+        return Ok(S5VerificationStatus::DpArenaInactive);
+    }
+    if mib30 == 0 {
+        let _ = read_ndbg_counters(transport)?;
+        return Ok(S5VerificationStatus::DpArenaInactive);
+    }
+    Err(format!(
+        "EIO: malformed MIB30 value during DP_Arena S5 verification (got mib30=0x{mib30:08x})"
+    ))
 }
 
 fn write_debugfs_no_symlink(path: &Path, content: &str) -> Result<(), String> {
@@ -1627,6 +1672,39 @@ mod tests {
         unhealthy.info.healthy = false;
         let err_unhealthy = verify_dp_arena_s5_zero(&mut unhealthy).unwrap_err();
         assert!(err_unhealthy.contains("EIO"), "got: {err_unhealthy}");
+
+        // FIX-T13: probe_dp_arena_s5_or_inactive accepts cold-boot 0x00000000 and cleanly
+        // disabled 0x56320000 (0 B resident in firmware), while rejecting malformed MIB30/v1/unhealthy.
+        let mut v2_cold = MockTransport::with_abi_v2();
+        v2_cold.mibs.insert(30, 0x0000_0000);
+        assert_eq!(
+            probe_dp_arena_s5_or_inactive(&mut v2_cold).unwrap(),
+            S5VerificationStatus::DpArenaInactive
+        );
+        v2_cold.mibs.insert(30, 0x5632_0000);
+        assert_eq!(
+            probe_dp_arena_s5_or_inactive(&mut v2_cold).unwrap(),
+            S5VerificationStatus::DpArenaInactive
+        );
+        v2_cold.mibs.insert(30, 0x5632_0001);
+        assert_eq!(
+            probe_dp_arena_s5_or_inactive(&mut v2_cold).unwrap(),
+            S5VerificationStatus::AbiHealthOnlyNoRoDramWindow
+        );
+        v2_cold.mibs.insert(30, 0xDEAD_BEEF);
+        assert!(probe_dp_arena_s5_or_inactive(&mut v2_cold)
+            .unwrap_err()
+            .contains("EIO"));
+        v2_cold.mibs.insert(30, 0x5632_8000);
+        assert!(probe_dp_arena_s5_or_inactive(&mut v2_cold)
+            .unwrap_err()
+            .contains("EIO"));
+        assert!(probe_dp_arena_s5_or_inactive(&mut v1)
+            .unwrap_err()
+            .contains("EOPNOTSUPP"));
+        assert!(probe_dp_arena_s5_or_inactive(&mut unhealthy)
+            .unwrap_err()
+            .contains("EIO"));
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub fn evaluate_wifi_npu_sync(
         return SyncAction::EscalateSafeDegrade;
     }
     if let Some(ring) = cur.npu_tx_ring_size {
-        if ring != EXPECTED_NPU_TX_RING_SIZE {
+        if ring != 0 && ring != EXPECTED_NPU_TX_RING_SIZE {
             return SyncAction::EscalateSafeDegrade;
         }
     }
@@ -288,7 +288,7 @@ fn run_sync_health(args: &[String]) -> Result<(), String> {
         .map(|v| v.to_string())
         .unwrap_or_else(|| "none".to_string());
     let ring_guard_str = match health.npu_tx_ring_size {
-        Some(EXPECTED_NPU_TX_RING_SIZE) => "ok",
+        Some(0 | EXPECTED_NPU_TX_RING_SIZE) => "ok",
         Some(_) => "mismatch",
         None => "unverified_missing",
     };
@@ -796,6 +796,13 @@ mod tests {
             ..WifiNpuSyncHealth::default()
         };
         assert_eq!(evaluate_wifi_npu_sync(None, &nominal), SyncAction::Healthy);
+
+        let mut stock_default = nominal.clone();
+        stock_default.npu_tx_ring_size = Some(0);
+        assert_eq!(
+            evaluate_wifi_npu_sync(None, &stock_default),
+            SyncAction::Healthy
+        );
 
         let mut bad_ring_hi = nominal.clone();
         bad_ring_hi.npu_tx_ring_size = Some(2048);
