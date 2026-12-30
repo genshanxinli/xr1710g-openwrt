@@ -57,23 +57,26 @@
 	 * reset. Batch 2 (serial: UART2/UART4/UART5, HSUART) is intentionally
 	 * left out here and will be enabled only after bench validation.
 	 *
-	 * Batch 3 (W3-T04 / CANON-038, gated pending RAM-Boot single-point bench;
-	 * DO NOT add to airoha,assert-resets without single-point bench proof):
-	 *   Step 1: EN7581_USB_HOST_P1_RST (RST_CTRL2 b29, distinct from protected
-	 *           U3_PHY b30 / DT ID 28)
-	 *   Step 2: EN7581_WOE1_RST (RST_CTRL2 b21; verify MT7996E/NPU coupling)
-	 *   Step 3: EN7581_GDMP_RST (RST_CTRL1 b20)
-	 *   Step 4: EN7581_HSDMA_RST (RST_CTRL2 b22; deferred pending CANON-024 kmod)
+	 * Batch 3 (W3-T04 / CANON-038, resolved by PG-FIXF RB-14 RAM-Boot bench):
+	 * - EN7581_USB_HOST_P1_RST (DT 27, RST_CTRL2 b29, distinct from protected
+	 *   U3_PHY b30 / DT 28): VERIFIED_SAFE (60s bidir iperf3, 0 AER/SER/WDT).
+	 * - EN7581_GDMP_RST (DT 43, RST_CTRL1 b20): VERIFIED_SAFE (60s bidir
+	 *   iperf3, 0 AER/SER/WDT).
+	 * - EN7581_HSDMA_RST (DT 21, RST_CTRL2 b22): DEFERRED pending CANON-024.
 	 *
-	 * PERMANENT HARDWARE SAFETY EXCLUSIONS (NEVER add to assert-resets):
+	 * PERMANENT HARDWARE SAFETY EXCLUSIONS (NEVER add to assert-resets; also
+	 * enforced by 992-38 two-tier hardware reset deny-list):
 	 * - HL-07: EN7581_USB_HOST_P1_U3_PHY_RST (usb1_phy is the PCIe2 PHY).
 	 * - EN7581_I2C2_RST: upstream en7581.dtsi maps this reset to i2c0@1fbf8000,
 	 *   which drives the XR1710G nct7802 hardware fan/thermal controller!
 	 *   Asserting it kills hardware fan control and thermal protection.
+	 * - EN7581_WOE1_RST (DT 20, RST_CTRL2 b21): REFUTED_COUPLED during RB-14
+	 *   RAM-Boot (triggers early SoC bus hard hang).
 	 */
 	airoha,assert-resets = <EN7581_EMMC_RST EN7581_USB_HOST_P0_RST>,
 			       <EN7581_PCM1_RST EN7581_PCM2_ZSI_ISI_RST EN7581_I2S_RST>,
-			       <EN7581_CRYPTO_RST>;
+			       <EN7581_CRYPTO_RST>,
+			       <EN7581_USB_HOST_P1_RST EN7581_GDMP_RST>;
 
 	/*
 	 * W2-T02 (CANON-112): EIP-93 is held in reset via EN7581_CRYPTO_RST above,
