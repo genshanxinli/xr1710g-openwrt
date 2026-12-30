@@ -159,8 +159,11 @@ impl TdmaTxRing {
         Ok(())
     }
 
-    pub fn init<H: MmioOps + CacheOps>(&mut self, hal: &H) {
-        let _ = self.try_init(hal);
+    /// Fallible ring initialization (`W1-m14`): propagates `TdmaError::InvalidRing`
+    /// instead of silently discarding validation failures.
+    #[must_use]
+    pub fn init<H: MmioOps + CacheOps>(&mut self, hal: &H) -> Result<(), TdmaError> {
+        self.try_init(hal)
     }
 
     /// Enqueue one 32-byte TX descriptor if ring has free space.
@@ -229,9 +232,22 @@ impl TdmaScheduler {
         }
     }
 
+    /// Fallible dual-ring initialization (`W1-m14`): validates both ring bases before
+    /// touching MMIO so a bad ring1 never leaves ring0 half-configured.
+    #[must_use]
+    pub fn init<H: MmioOps + CacheOps>(&mut self, hal: &H) -> Result<(), TdmaError> {
+        if !tdma_ring_base_avoids_s4_s5(self.rings[0].base_addr)
+            || !tdma_ring_base_avoids_s4_s5(self.rings[1].base_addr)
+        {
+            return Err(TdmaError::InvalidRing);
+        }
+        self.rings[0].init(hal)?;
+        self.rings[1].init(hal)?;
+        Ok(())
+    }
+
     pub fn init_all<H: MmioOps + CacheOps>(&mut self, hal: &H) {
-        self.rings[0].init(hal);
-        self.rings[1].init(hal);
+        let _ = self.init(hal);
     }
 
     pub fn submit<H: MmioOps + CacheOps>(
@@ -368,7 +384,7 @@ mod tests {
             let mut ring = TdmaTxRing::new(0, bad);
             assert_eq!(tdma_ring_base_avoids_s4_s5(bad), false, "bad={bad:#x}");
             assert_eq!(ring.try_init(&hal_bad), Err(TdmaError::InvalidRing), "bad={bad:#x}");
-            ring.init(&hal_bad);
+            assert_eq!(ring.init(&hal_bad), Err(TdmaError::InvalidRing), "bad={bad:#x}");
             assert_eq!(ring.submit(&hal_bad, 0x4400_2000, 64, 1), Err(TdmaError::InvalidRing), "bad={bad:#x}");
             assert_eq!(ring.sw_idx, 0, "sw_idx mutated for bad={bad:#x}");
             assert!(hal_bad.regs.borrow().is_empty(), "MMIO polluted for bad={bad:#x}");
@@ -378,8 +394,20 @@ mod tests {
         let hal_oob = MockTdmaHal::new(true);
         let mut oob_ring = TdmaTxRing::new(2, 0x840E_0000);
         assert_eq!(oob_ring.try_init(&hal_oob), Err(TdmaError::InvalidRing));
-        oob_ring.init(&hal_oob);
+        assert_eq!(oob_ring.init(&hal_oob), Err(TdmaError::InvalidRing));
         assert_eq!(oob_ring.submit(&hal_oob, 0x4400_2000, 64, 1), Err(TdmaError::InvalidRing));
         assert!(hal_oob.regs.borrow().is_empty());
+
+        // TdmaScheduler::init atomically rejects bad ring1 without writing ring0 MMIO.
+        let hal_sched_bad = MockTdmaHal::new(true);
+        let mut sched_bad = TdmaScheduler::new(0x840E_0000, 0x8410_0000);
+        assert_eq!(sched_bad.init(&hal_sched_bad), Err(TdmaError::InvalidRing));
+        assert!(hal_sched_bad.regs.borrow().is_empty());
+
+        let hal_sched_ok = MockTdmaHal::new(true);
+        let mut sched_ok = TdmaScheduler::new(0x840E_0000, 0x840F_0000);
+        assert_eq!(sched_ok.init(&hal_sched_ok), Ok(()));
+        assert_eq!(hal_sched_ok.read32(tdma_tx_base_ptr(0)), 0x040E_0000);
+        assert_eq!(hal_sched_ok.read32(tdma_tx_base_ptr(1)), 0x040F_0000);
     }
 }

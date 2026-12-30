@@ -402,11 +402,58 @@ const fn pack_u32_le(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
 
 /// Data SRAM 512-bucket hot hash head table size (aligned 1:1 with `sram_hot::SRAM_HOT_FASTTAB_HEADS`).
 pub const FASTTAB_SRAM_HOT_HEADS: usize = 512;
+/// Sentinel value for an empty bucket in `.sram_hot::fasttab_hash_heads` (`0xFFFF`).
+pub const FASTTAB_SRAM_HOT_EMPTY: u16 = 0xFFFF;
 
 /// Branchless, division-free O(1) index into the 512-bucket Data SRAM hot hash heads.
 #[inline(always)]
 pub const fn sram_hot_bucket_index(hash: u32) -> usize {
     (hash as usize) & (FASTTAB_SRAM_HOT_HEADS - 1)
+}
+
+/// Update one bucket head in `.sram_hot::fasttab_hash_heads[512]` (`W3-M3`).
+#[inline(always)]
+pub fn record_bucket_head(heads: &mut [u16; FASTTAB_SRAM_HOT_HEADS], bucket: usize, head: u16) {
+    if let Some(cell) = heads.get_mut(bucket & (FASTTAB_SRAM_HOT_HEADS - 1)) {
+        *cell = head;
+    }
+}
+
+/// Pure division-free pressure score helper (`0..=100`) over windowed counter deltas.
+#[inline(always)]
+const fn compute_pressure_score(
+    enabled: bool,
+    drops: u32,
+    bucket_full: u32,
+    egress_busy: u32,
+    egress_drop: u32,
+) -> u8 {
+    // ACL-table counters (`drops`, `bucket_full`) are gated by `FT_F_ENABLED`;
+    // real live Wi-Fi / egress backpressure telemetry (`egress_busy`, `egress_drop`)
+    // is always active even at cold boot before host enables ACL rules (`W3-M4`).
+    let drop_term = if !enabled {
+        0
+    } else if drops > 20 {
+        20
+    } else {
+        drops
+    };
+    let full_term = if !enabled {
+        0
+    } else {
+        (if bucket_full > 8 { 8 } else { bucket_full }) << 2
+    };
+    let busy_term = (if egress_busy > 16 { 16 } else { egress_busy }) << 1;
+    let edrop_term = (if egress_drop > 8 { 8 } else { egress_drop }) << 2;
+    let total = drop_term
+        .saturating_add(full_term)
+        .saturating_add(busy_term)
+        .saturating_add(edrop_term);
+    if total > 100 {
+        100
+    } else {
+        total as u8
+    }
 }
 
 /// Pure read-only, lockless congestion pressure snapshot exported from Hart 5 `FastTable`
@@ -448,6 +495,10 @@ pub struct FastTable {
     key_cur: [u8; 16],
     key_prev: [u8; 16],
     counters: [u32; FT_NCOUNTERS],
+    pressure_snap_drops: u32,
+    pressure_snap_bucket_full: u32,
+    pressure_snap_egress_busy: u32,
+    pressure_snap_egress_drop: u32,
     slab: [u8; FT_SLAB_BYTES],
 }
 
@@ -502,6 +553,10 @@ impl FastTable {
             key_cur: [0; 16],
             key_prev: [0; 16],
             counters: [0; FT_NCOUNTERS],
+            pressure_snap_drops: 0,
+            pressure_snap_bucket_full: 0,
+            pressure_snap_egress_busy: 0,
+            pressure_snap_egress_drop: 0,
             slab: [0; FT_SLAB_BYTES],
         }
     }
@@ -535,10 +590,72 @@ impl FastTable {
         }
     }
 
+    /// Record `count` egress backpressure busy events (`W3-M4`).
+    #[inline(always)]
+    pub fn record_egress_busy_n(&mut self, count: u32) {
+        self.counters[FT_C_EGRESS_BUSY] = self.counters[FT_C_EGRESS_BUSY].wrapping_add(count);
+    }
+
+    /// Record an egress backpressure busy event (`W3-M4`).
+    #[inline(always)]
+    pub fn record_egress_busy(&mut self) {
+        self.record_egress_busy_n(1);
+    }
+
+    /// Record `count` egress backpressure drop events (`W3-M4`).
+    #[inline(always)]
+    pub fn record_egress_drop_n(&mut self, count: u32) {
+        self.counters[FT_C_EGRESS_DROP] = self.counters[FT_C_EGRESS_DROP].wrapping_add(count);
+    }
+
+    /// Record an egress backpressure drop event (`W3-M4`).
+    #[inline(always)]
+    pub fn record_egress_drop(&mut self) {
+        self.record_egress_drop_n(1);
+    }
+
+    /// Ingest real dataplane egress backpressure & drop deltas into FastTable pressure counters (`W3-M4`).
+    /// Updates `FT_C_EGRESS_BUSY` and `FT_C_EGRESS_DROP` directly from live SRAM dataplane stats
+    /// without requiring host `FT_OP_LOOKUP`. `FT_C_DROPS` stays reserved for `FT_F_ENABLED`-gated
+    /// ACL-table drops so live egress drops are never double-counted.
+    #[inline(always)]
+    pub fn ingest_egress_telemetry_deltas(&mut self, d_busy: u32, d_drop: u32) {
+        if d_busy != 0 {
+            self.record_egress_busy_n(d_busy);
+        }
+        if d_drop != 0 {
+            self.record_egress_drop_n(d_drop);
+        }
+    }
+
+    /// Read-only windowed congestion pressure score (`0..=100`) over unconsumed deltas (`W3-M4`).
+    /// Does not advance the window baselines.
+    #[inline]
+    pub fn peek_emlsr_pressure_hint(&self) -> u8 {
+        let enabled = (self.flags & FT_F_ENABLED) != 0;
+        let d_drops = self.counters[FT_C_DROPS].wrapping_sub(self.pressure_snap_drops);
+        let d_full = self.counters[FT_C_BUCKET_FULL].wrapping_sub(self.pressure_snap_bucket_full);
+        let d_busy = self.counters[FT_C_EGRESS_BUSY].wrapping_sub(self.pressure_snap_egress_busy);
+        let d_edrop = self.counters[FT_C_EGRESS_DROP].wrapping_sub(self.pressure_snap_egress_drop);
+        compute_pressure_score(enabled, d_drops, d_full, d_busy, d_edrop)
+    }
+
+    /// Consume the current congestion pressure window (`0..=100`) and advance all baselines (`W3-M4`).
+    /// Once congestion stops, subsequent calls naturally return `0`, allowing `EmlsrLinkScorer`
+    /// to transition from `RecommendReroute` back to `ClearReroute`.
+    #[inline]
+    pub fn take_emlsr_pressure_hint(&mut self) -> u8 {
+        let score = self.peek_emlsr_pressure_hint();
+        self.pressure_snap_drops = self.counters[FT_C_DROPS];
+        self.pressure_snap_bucket_full = self.counters[FT_C_BUCKET_FULL];
+        self.pressure_snap_egress_busy = self.counters[FT_C_EGRESS_BUSY];
+        self.pressure_snap_egress_drop = self.counters[FT_C_EGRESS_DROP];
+        score
+    }
+
     /// Pure read-only, division-free, lockless congestion pressure snapshot for `EmlsrLinkScorer`.
     ///
-    /// Computes a bounded `0..=100` pressure score strictly via bitwise shifts and saturating
-    /// integer arithmetic without mutating `FastTable` or acquiring any hardware mutex.
+    /// Reports cumulative counter values alongside the windowed `pressure_score` (`0..=100`).
     #[inline]
     pub fn emlsr_pressure_hint(&self) -> FastTabPressureSnapshot {
         let active_entries =
@@ -548,20 +665,7 @@ impl FastTable {
         let collisions = self.counters[FT_C_COLLISIONS];
         let egress_busy = self.counters[FT_C_EGRESS_BUSY];
         let egress_drop = self.counters[FT_C_EGRESS_DROP];
-
-        let pressure_score = if (self.flags & FT_F_ENABLED) == 0 {
-            0u8
-        } else {
-            let drop_term = if drops > 20 { 20 } else { drops };
-            let full_term = (if bucket_full > 8 { 8 } else { bucket_full }) << 2;
-            let busy_term = (if egress_busy > 16 { 16 } else { egress_busy }) << 1;
-            let edrop_term = (if egress_drop > 8 { 8 } else { egress_drop }) << 2;
-            let total = drop_term
-                .saturating_add(full_term)
-                .saturating_add(busy_term)
-                .saturating_add(edrop_term);
-            if total > 100 { 100 } else { total as u8 }
-        };
+        let pressure_score = self.peek_emlsr_pressure_hint();
 
         FastTabPressureSnapshot {
             generation: self.generation,
@@ -677,6 +781,125 @@ impl FastTable {
         self.v6_n = [0; FT_DOMAINS];
         self.counters[FT_C_V4_ENTRIES] = 0;
         self.counters[FT_C_V6_ENTRIES] = 0;
+        // W3-M4: reset congestion pressure counters & window baselines on full clear / flush(0).
+        self.counters[FT_C_DROPS] = 0;
+        self.counters[FT_C_BUCKET_FULL] = 0;
+        self.counters[FT_C_EGRESS_BUSY] = 0;
+        self.counters[FT_C_EGRESS_DROP] = 0;
+        self.pressure_snap_drops = 0;
+        self.pressure_snap_bucket_full = 0;
+        self.pressure_snap_egress_busy = 0;
+        self.pressure_snap_egress_drop = 0;
+    }
+
+    /// Synchronize `.sram_hot::fasttab_hash_heads[512]` with all currently populated IPv4/IPv6
+    /// buckets (`W3-M3`). Empty buckets hold `FASTTAB_SRAM_HOT_EMPTY` (`0xFFFF`), enabling O(1)
+    /// empty-bucket short-circuiting in `lookup_with_hot_heads`.
+    pub fn sync_sram_hot_heads(&self, heads: &mut [u16; FASTTAB_SRAM_HOT_HEADS]) {
+        heads.fill(FASTTAB_SRAM_HOT_EMPTY);
+
+        let mut i = 0u32;
+        while i < self.v4_slots {
+            let off = (self.v4_off - FT_HDR_BYTES + i * FT_V4_SLOT_SIZE) as usize;
+            let meta = self.slab_read_u16(off + 4);
+            if (meta & FT_META_VALID) != 0 {
+                let dom = ((meta >> 8) & 3) as u32;
+                let plen = (meta & 0xFF) as u32;
+                let net = [self.slab_read_u32(off), 0, 0, 0];
+                let h = self.hash(dom, 4, plen, &net);
+                let idx = sram_hot_bucket_index(h);
+                if heads[idx] == FASTTAB_SRAM_HOT_EMPTY {
+                    record_bucket_head(heads, idx, (i & 0x7FFF) as u16);
+                }
+            }
+            i += 1;
+        }
+
+        let mut j = 0u32;
+        while j < self.v6_slots {
+            let off = (self.v6_off - FT_HDR_BYTES + j * FT_V6_SLOT_SIZE) as usize;
+            let meta = self.slab_read_u16(off + 16);
+            if (meta & FT_META_VALID) != 0 {
+                let dom = ((meta >> 8) & 3) as u32;
+                let plen = (meta & 0xFF) as u32;
+                let net = [
+                    self.slab_read_u32(off),
+                    self.slab_read_u32(off + 4),
+                    self.slab_read_u32(off + 8),
+                    self.slab_read_u32(off + 12),
+                ];
+                let h = self.hash(dom, 6, plen, &net);
+                let idx = sram_hot_bucket_index(h);
+                if heads[idx] == FASTTAB_SRAM_HOT_EMPTY {
+                    record_bucket_head(heads, idx, ((j & 0x7FFF) as u16) | 0x8000);
+                }
+            }
+            j += 1;
+        }
+    }
+
+    /// Data-SRAM accelerated CIDR lookup using `.sram_hot::fasttab_hash_heads[512]` (`W3-M3`).
+    /// Short-circuits empty buckets in O(1) without touching the 16 KiB uncached DRAM slab.
+    pub fn lookup_with_hot_heads(
+        &self,
+        dom: u32,
+        family: u32,
+        addr: &[u32; 4],
+        heads: &[u16; FASTTAB_SRAM_HOT_HEADS],
+    ) -> Option<u32> {
+        if (dom as usize) >= FT_DOMAINS || (family != 4 && family != 6) {
+            return None;
+        }
+        let d = dom as usize;
+        let (n, buckets) = if family == 4 {
+            ((*self.v4_n.get(d)?) as usize, self.v4_buckets)
+        } else {
+            ((*self.v6_n.get(d)?) as usize, self.v6_buckets)
+        };
+        let mut i = 0usize;
+        while i < n {
+            let plen = if family == 4 {
+                (*self.v4_lens.get(d)?.get(i)?) as u32
+            } else {
+                (*self.v6_lens.get(d)?.get(i)?) as u32
+            };
+            let net = ft_mask(family, addr, plen);
+            let hash = self.hash(dom, family, plen, &net);
+            if heads[sram_hot_bucket_index(hash)] == FASTTAB_SRAM_HOT_EMPTY {
+                i += 1;
+                continue;
+            }
+            let bkt = ft_bucket(hash, buckets);
+            let mut way = 0u32;
+            while way < FT_WAYS as u32 {
+                let off = self.slot_slab_off(family, bkt, way);
+                if family == 4 {
+                    let meta = self.slab_read_u16(off + 4);
+                    if (meta & FT_META_VALID) != 0
+                        && (meta & 0xFF) as u32 == plen
+                        && ((meta >> 8) & 3) as u32 == dom
+                        && self.slab_read_u32(off) == net[0]
+                    {
+                        return Some(plen);
+                    }
+                } else {
+                    let meta = self.slab_read_u16(off + 16);
+                    if (meta & FT_META_VALID) != 0
+                        && (meta & 0xFF) as u32 == plen
+                        && ((meta >> 8) & 3) as u32 == dom
+                        && self.slab_read_u32(off) == net[0]
+                        && self.slab_read_u32(off + 4) == net[1]
+                        && self.slab_read_u32(off + 8) == net[2]
+                        && self.slab_read_u32(off + 12) == net[3]
+                    {
+                        return Some(plen);
+                    }
+                }
+                way += 1;
+            }
+            i += 1;
+        }
+        None
     }
 
     fn len_ensure(&mut self, dom: usize, family: u32, plen: u32) -> Result<(), FastTabError> {
@@ -1103,6 +1326,14 @@ impl FastTable {
 
     /// Execute a parsed 64-byte ClankerNPU `ft_cmd` block (all 12 opcodes).
     pub fn exec_cmd(&mut self, c: &mut FastTabCmd) -> Result<(), FastTabError> {
+        self.exec_cmd_inner(c, None)
+    }
+
+    fn exec_cmd_inner(
+        &mut self,
+        c: &mut FastTabCmd,
+        hot_heads: Option<&[u16; FASTTAB_SRAM_HOT_HEADS]>,
+    ) -> Result<(), FastTabError> {
         self.counters[FT_C_CMDS] = self.counters[FT_C_CMDS].wrapping_add(1);
         if c.magic != FT_CMD_MAGIC || c.version != FT_VERSION || c.seq == 0 {
             c.status = FastTabError::BadArg.to_wire_status();
@@ -1127,6 +1358,9 @@ impl FastTable {
                     Ok(())
                 }
                 Err(e) => {
+                    if e == FastTabError::NoSpc {
+                        self.record_egress_busy();
+                    }
                     c.result = 0;
                     Err(e)
                 }
@@ -1177,8 +1411,15 @@ impl FastTable {
                 if (c.arg2 as usize) >= FT_DOMAINS || (c.arg0 != 4 && c.arg0 != 6) {
                     Err(FastTabError::BadArg)
                 } else {
-                    match self.lookup(c.arg2, c.arg0, &c.addr) {
+                    let hit = match hot_heads {
+                        Some(heads) => self.lookup_with_hot_heads(c.arg2, c.arg0, &c.addr, heads),
+                        None => self.lookup(c.arg2, c.arg0, &c.addr),
+                    };
+                    match hit {
                         Some(plen) => {
+                            if c.arg2 == FT_DOM_ACL_SRC || c.arg2 == FT_DOM_ACL_DST {
+                                self.record_egress_drop();
+                            }
                             c.result = 1;
                             c.arg1 = plen;
                         }
@@ -1476,6 +1717,27 @@ impl FastTable {
         mmio: &M,
         cache: &C,
     ) -> Option<Result<FastTabOp, FastTabError>> {
+        self.poll_mib_inner(mmio, cache, None)
+    }
+
+    /// Poll a pending FastTable MIB command using `.sram_hot::fasttab_hash_heads[512]`
+    /// for O(1) empty-bucket lookup short-circuiting (`W3-M3`) and immediately refreshing
+    /// the table on any mutating opcode (`Insert`/`Delete`/`Flush`/`SetLayout`).
+    pub fn poll_mib_with_hot_heads<M: MmioOps, C: CacheOps>(
+        &mut self,
+        mmio: &M,
+        cache: &C,
+        heads: &mut [u16; FASTTAB_SRAM_HOT_HEADS],
+    ) -> Option<Result<FastTabOp, FastTabError>> {
+        self.poll_mib_inner(mmio, cache, Some(heads))
+    }
+
+    fn poll_mib_inner<M: MmioOps, C: CacheOps>(
+        &mut self,
+        mmio: &M,
+        cache: &C,
+        mut hot_heads: Option<&mut [u16; FASTTAB_SRAM_HOT_HEADS]>,
+    ) -> Option<Result<FastTabOp, FastTabError>> {
         let seq = mmio.read32(regs::NPU_MIB_FT_DOORBELL);
         if seq == 0 || seq == self.last_seq {
             return None;
@@ -1505,13 +1767,17 @@ impl FastTable {
             Err(FastTabError::BadArg)
         } else {
             let op = FastTabOp::from_u16(cmd.opcode);
-            match self.exec_cmd(&mut cmd) {
+            let heads_ro = hot_heads.as_deref();
+            match self.exec_cmd_inner(&mut cmd, heads_ro) {
                 Ok(()) => {
                     if matches!(
                         op,
                         Some(FastTabOp::Insert | FastTabOp::Delete | FastTabOp::Flush | FastTabOp::SetLayout)
                     ) {
                         self.sync_window_slab(mmio);
+                        if let Some(ref mut heads) = hot_heads {
+                            self.sync_sram_hot_heads(heads);
+                        }
                     }
                     match op {
                         Some(o) => Ok(o),
@@ -1792,5 +2058,135 @@ mod tests {
         ft.counters[FT_C_EGRESS_DROP] = u32::MAX;
         let snap_max = ft.emlsr_pressure_hint();
         assert_eq!(snap_max.pressure_score, 100);
+    }
+
+    #[test]
+    fn w3_m4_windowed_pressure_recovery_flush_reset_and_sram_hot_heads() {
+        let mut ft = FastTable::new();
+        ft.set_enabled(1).unwrap();
+        ft.insert(FT_DOM_ACL_SRC, 4, &[0xC000_0200, 0, 0, 0], 24).unwrap();
+
+        // Sync .sram_hot hash heads and verify O(1) accelerated lookup matches exact lookup.
+        let mut heads = [FASTTAB_SRAM_HOT_EMPTY; FASTTAB_SRAM_HOT_HEADS];
+        ft.sync_sram_hot_heads(&mut heads);
+        assert_eq!(
+            ft.lookup_with_hot_heads(FT_DOM_ACL_SRC, 4, &[0xC000_022A, 0, 0, 0], &heads),
+            Some(24)
+        );
+        assert_eq!(
+            ft.lookup_with_hot_heads(FT_DOM_ACL_SRC, 4, &[0xCB00_7101, 0, 0, 0], &heads),
+            None
+        );
+
+        // Generate > 20 drops + egress backpressure in window 1 -> high pressure score.
+        for _ in 0..25 {
+            assert_eq!(
+                ft.classify(4, &[0xC000_022A, 0, 0, 0], &[0x0808_0808, 0, 0, 0]),
+                FastTabAction::Drop
+            );
+        }
+        ft.record_egress_busy();
+        ft.record_egress_busy();
+        ft.record_egress_drop();
+        assert_eq!(ft.counter(FT_C_EGRESS_BUSY), 2);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 1);
+
+        // peek is read-only and does not consume the window; take consumes & advances baselines.
+        let peeked = ft.peek_emlsr_pressure_hint();
+        assert_eq!(peeked, 20 + 4 + 4);
+        assert_eq!(ft.take_emlsr_pressure_hint(), 28);
+
+        // Quiet window 2: no new drops/backpressure -> pressure naturally recovers to 0!
+        assert_eq!(ft.peek_emlsr_pressure_hint(), 0);
+        assert_eq!(ft.take_emlsr_pressure_hint(), 0);
+
+        // New pressure followed by flush(0): counters & baselines reset cleanly to 0.
+        ft.record_egress_drop();
+        ft.record_egress_drop();
+        assert_eq!(ft.peek_emlsr_pressure_hint(), 8);
+        ft.flush(0).unwrap();
+        assert_eq!(ft.counter(FT_C_DROPS), 0);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 0);
+        assert_eq!(ft.peek_emlsr_pressure_hint(), 0);
+        ft.sync_sram_hot_heads(&mut heads);
+        assert!(heads.iter().all(|&h| h == FASTTAB_SRAM_HOT_EMPTY));
+    }
+
+    #[test]
+    fn exec_cmd_hot_heads_lookup_records_egress_drop_and_busy() {
+        let mut ft = FastTable::new();
+        ft.set_layout(16, 50).unwrap();
+        ft.insert(FT_DOM_ACL_SRC, 4, &[0xC000_022A, 0, 0, 0], 32).unwrap();
+        let mut heads = [FASTTAB_SRAM_HOT_EMPTY; FASTTAB_SRAM_HOT_HEADS];
+        ft.sync_sram_hot_heads(&mut heads);
+
+        // ACL lookup via hot_heads matches and records FT_C_EGRESS_DROP.
+        let mut cmd = FastTabCmd {
+            magic: FT_CMD_MAGIC,
+            version: FT_VERSION,
+            opcode: FastTabOp::Lookup as u16,
+            status: 0,
+            seq: 1,
+            arg0: 4,
+            arg1: 0,
+            arg2: FT_DOM_ACL_SRC,
+            result: 0,
+            addr: [0xC000_022A, 0, 0, 0],
+            key: [0; 16],
+        };
+        ft.exec_cmd_inner(&mut cmd, Some(&heads)).unwrap();
+        assert_eq!(cmd.result, 1);
+        assert_eq!(cmd.arg1, 32);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 1);
+
+        // Empty heads short-circuit lookup in O(1) with miss and no drop increment.
+        let empty = [FASTTAB_SRAM_HOT_EMPTY; FASTTAB_SRAM_HOT_HEADS];
+        cmd.seq = 2;
+        ft.exec_cmd_inner(&mut cmd, Some(&empty)).unwrap();
+        assert_eq!(cmd.result, 0);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 1);
+
+        // Fill a bucket until NoSpc -> FT_C_EGRESS_BUSY increments.
+        let mut inserted_err = false;
+        for ip in 1u32..512 {
+            let mut ins = FastTabCmd {
+                magic: FT_CMD_MAGIC,
+                version: FT_VERSION,
+                opcode: FastTabOp::Insert as u16,
+                status: 0,
+                seq: 10 + ip,
+                arg0: 4,
+                arg1: 32,
+                arg2: FT_DOM_ACL_SRC,
+                result: 0,
+                addr: [0x0A00_0000 | ip, 0, 0, 0],
+                key: [0; 16],
+            };
+            if ft.exec_cmd_inner(&mut ins, Some(&heads)) == Err(FastTabError::NoSpc) {
+                inserted_err = true;
+                break;
+            }
+        }
+        assert!(inserted_err);
+        assert!(ft.counter(FT_C_EGRESS_BUSY) >= 1);
+    }
+
+    #[test]
+    fn ingest_egress_telemetry_deltas_updates_drops_and_window() {
+        // Default cold-boot FastTable (FT_F_ENABLED == 0): NO set_enabled(1) bypass.
+        let mut ft = FastTable::new();
+        assert_eq!(ft.flags & FT_F_ENABLED, 0);
+        ft.ingest_egress_telemetry_deltas(6, 4);
+        assert_eq!(ft.counter(FT_C_EGRESS_BUSY), 6);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 4);
+        assert_eq!(ft.counter(FT_C_DROPS), 0);
+        let hint = ft.take_emlsr_pressure_hint();
+        // 6<<1 (12) + 4<<2 (16) = 28, strictly non-zero without FT_F_ENABLED.
+        assert_eq!(hint, 28);
+        // Idle window returns 0 without clearing cumulative counters.
+        ft.ingest_egress_telemetry_deltas(0, 0);
+        assert_eq!(ft.take_emlsr_pressure_hint(), 0);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 4);
+        assert_eq!(ft.counter(FT_C_DROPS), 0);
     }
 }

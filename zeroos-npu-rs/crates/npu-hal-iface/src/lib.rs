@@ -599,6 +599,13 @@ pub trait HwMutexGuard {
         0
     }
 
+    /// Returns `true` iff the hardware mutex slot was actually acquired.
+    /// Fail-closed callers MUST check `is_locked()` before touching shared state.
+    #[inline(always)]
+    fn is_locked(&self) -> bool {
+        true
+    }
+
     #[inline(always)]
     fn unlock(self)
     where

@@ -531,18 +531,63 @@ trust_check_no_symlink() {
 }
 
 trust_check_sysfs_dir() {
-	local dir="$1" label="$2" resolved=""
+	local dir="$1" label="$2" resolved="" base="" resolved_base="" pdir="" pdir_canon="" sys_root=""
+	case "$dir" in
+	*/)
+		echo "xr1710g-ab-backup: ERROR: refusing trailing slash for $label: $dir" >&2
+		exit 2
+		;;
+	esac
 	if [ -L "$dir" ]; then
 		if command -v readlink >/dev/null 2>&1; then
 			resolved="$(readlink -f "$dir" 2>/dev/null || true)"
 		fi
-		case "$resolved" in
-		/sys/devices/*) ;;
-		*)
+		if [ -z "$resolved" ] || [ ! -d "$resolved" ]; then
 			echo "xr1710g-ab-backup: ERROR: refusing symlink for $label: $dir" >&2
 			exit 2
+		fi
+		base="${dir##*/}"
+		resolved_base="${resolved##*/}"
+		if [ "$resolved_base" != "$base" ]; then
+			echo "xr1710g-ab-backup: ERROR: refusing symlink for $label: $dir" >&2
+			exit 2
+		fi
+		case "$resolved" in
+		/sys/devices/*)
+			return 0
 			;;
 		esac
+		if [ "${XR_AB_TEST_MODE:-0}" = "1" ]; then
+			case "$resolved_base" in
+			ubi[0-9]*|mtd[0-9]*|airoha-efuse-*) ;;
+			*)
+				echo "xr1710g-ab-backup: ERROR: refusing symlink for $label: $dir" >&2
+				exit 2
+				;;
+			esac
+			case "$dir" in
+			*/*) pdir="${dir%/*}" ;;
+			*) pdir="." ;;
+			esac
+			pdir_canon="$(readlink -f "$pdir" 2>/dev/null || true)"
+			sys_root=""
+			while [ -n "$pdir_canon" ] && [ "$pdir_canon" != "/" ]; do
+				if [ -d "$pdir_canon/devices" ]; then
+					sys_root="$pdir_canon"
+					break
+				fi
+				pdir_canon="${pdir_canon%/*}"
+			done
+			case "$resolved" in
+			"${sys_root}/devices/"*"/$resolved_base"|"${sys_root}/devices/$resolved_base")
+				if [ -n "$sys_root" ]; then
+					return 0
+				fi
+				;;
+			esac
+		fi
+		echo "xr1710g-ab-backup: ERROR: refusing symlink for $label: $dir" >&2
+		exit 2
 	fi
 }
 
@@ -625,7 +670,7 @@ cmd_trust_audit() {
 	trust_check_no_symlink "$SYS_SOC" "sys_soc"
 	trust_check_no_symlink "$DT_COMPAT" "dt_compat"
 	trust_check_no_symlink "$TRNG_HEALTH" "trng_health"
-	trust_check_no_symlink "$SYS_UBI" "sys_ubi"
+	trust_check_sysfs_dir "$SYS_UBI" "sys_ubi"
 	trust_check_no_symlink "$SYS_MTD" "sys_mtd"
 	trust_check_no_symlink "$EXP_CONF" "xr_exp"
 	trust_check_no_symlink "$PROC_CMDLINE" "proc_cmdline"
@@ -739,6 +784,10 @@ cmd_trust_audit() {
 
 	# 4. A/B dual-slot & mtd0/1/3 RO guardrails.
 	if [ -d "$SYS_UBI" ]; then
+		for d in "$SYS_UBI"/ubi0_*; do
+			[ -e "$d" ] || [ -L "$d" ] || continue
+			trust_check_no_symlink "$d/name" "ubi_vol_name"
+		done
 		find_vol_dev fit >/dev/null 2>&1 && fit_present=1 || fit_present=0
 		find_vol_dev fit_backup >/dev/null 2>&1 && bak_present=1 || bak_present=0
 		ab_state="ok"

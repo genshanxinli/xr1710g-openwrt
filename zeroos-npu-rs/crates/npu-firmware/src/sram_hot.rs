@@ -27,16 +27,23 @@ pub const DATA_SRAM_LOW_FREE_HEADROOM_MIN: usize = 1_920;
 pub const SRAM_HOT_EMLSR_IDX_SLOTS: usize = 256;
 /// FastTable 512-bucket hash heads (`npu_sram::SRAM_HOT_FASTTAB_HEADS`, 1,024 B).
 pub const SRAM_HOT_FASTTAB_HEADS: usize = 512;
-/// Hot telemetry/heartbeat/src=95 counters (`npu_sram::SRAM_HOT_COUNTERS_COUNT`, 128 B).
+/// Hot telemetry/heartbeat/src=95 total counters (`npu_sram::SRAM_HOT_COUNTERS_COUNT`, 128 B = 2x64 B cache lines).
 pub const SRAM_HOT_COUNTERS_COUNT: usize = 32;
+/// Per-hart cache-line isolated hot counter array length (`16 * 4 B = 64 B`, 1 cache line).
+pub const SRAM_HOT_PER_HART_COUNTERS: usize = 16;
 /// Sentinel value for empty EMLSR hot index and empty FastTable hash head (`WCID_SLOT_INVALID`).
 pub const SRAM_HOT_SLOT_INVALID: u16 = 0xFFFF;
 
-/// Hot counter slot indices in `SharedHotRo::hot_counters`.
+/// Hart 0 exclusive hot counter slot indices in `SharedHotRo::h0_counters` (64 B cache line).
 pub const HOT_CNT_H0_HEARTBEAT: usize = 0;
 pub const HOT_CNT_MBQ8_L3_ALERTS: usize = 1;
-pub const HOT_CNT_H3_SRC95_WAKEUPS: usize = 2;
-pub const HOT_CNT_H3_SRC95_SPURIOUS: usize = 3;
+pub const HOT_CNT_H0_EMLSR_REROUTES: usize = 2;
+pub const HOT_CNT_H0_EMLSR_CLEARS: usize = 3;
+
+/// Hart 3 exclusive hot counter slot indices in `SharedHotRo::h3_counters` (64 B cache line).
+pub const HOT_CNT_H3_SRC95_WAKEUPS: usize = 0;
+pub const HOT_CNT_H3_SRC95_SPURIOUS: usize = 1;
+pub const HOT_CNT_H3_SRC95_TIMEOUTS: usize = 2;
 
 /// Hart 1 (`ERXD`) exclusive 64-byte aligned hot state.
 #[repr(C, align(64))]
@@ -83,8 +90,10 @@ pub struct SharedHotRo {
     pub emlsr_hot_idx: [u16; SRAM_HOT_EMLSR_IDX_SLOTS],
     /// FastTable 512-bucket hash heads migrated from uncached DRAM (1,024 B, `0xFFFF` = empty).
     pub fasttab_hash_heads: [u16; SRAM_HOT_FASTTAB_HEADS],
-    /// 64 B-aligned hot telemetry / heartbeat / Hart 3 `src=95` counters (128 B).
-    pub hot_counters: [u32; SRAM_HOT_COUNTERS_COUNT],
+    /// Hart 0 exclusive 64 B cache-line isolated hot counters (heartbeat / MBQ8 L3 alerts, 64 B).
+    pub h0_counters: [u32; SRAM_HOT_PER_HART_COUNTERS],
+    /// Hart 3 exclusive 64 B cache-line isolated hot counters (`src=95` wakeups / spurious / timeouts, 64 B).
+    pub h3_counters: [u32; SRAM_HOT_PER_HART_COUNTERS],
 }
 
 /// Complete `.sram_hot` Data SRAM layout with 64 B cache-line isolation between harts.
@@ -114,8 +123,13 @@ const _: () = {
     assert!((offset_of!(SharedHotRo, rro_addr_elem_bases) & 63) == 0);
     assert!((offset_of!(SharedHotRo, emlsr_hot_idx) & 63) == 0);
     assert!((offset_of!(SharedHotRo, fasttab_hash_heads) & 63) == 0);
-    assert!((offset_of!(SharedHotRo, hot_counters) & 63) == 0);
-    assert!(HOT_CNT_H3_SRC95_SPURIOUS < SRAM_HOT_COUNTERS_COUNT);
+    assert!((offset_of!(SharedHotRo, h0_counters) & 63) == 0);
+    assert!((offset_of!(SharedHotRo, h3_counters) & 63) == 0);
+    assert!(offset_of!(SharedHotRo, h3_counters) >= offset_of!(SharedHotRo, h0_counters) + 64);
+    assert!(SRAM_HOT_PER_HART_COUNTERS * 2 == SRAM_HOT_COUNTERS_COUNT);
+    assert!(HOT_CNT_MBQ8_L3_ALERTS < SRAM_HOT_PER_HART_COUNTERS);
+    assert!(HOT_CNT_H0_EMLSR_CLEARS < SRAM_HOT_PER_HART_COUNTERS);
+    assert!(HOT_CNT_H3_SRC95_TIMEOUTS < SRAM_HOT_PER_HART_COUNTERS);
 };
 
 /// Link-time `.rodata` descriptor of `HotDatapathSram` layout for ELF-level CI verification.
@@ -187,8 +201,9 @@ pub fn init_sram_hot() {
             j += 1;
         }
         let mut k = 0usize;
-        while k < SRAM_HOT_COUNTERS_COUNT {
-            (*p).shared.hot_counters[k] = 0;
+        while k < SRAM_HOT_PER_HART_COUNTERS {
+            (*p).shared.h0_counters[k] = 0;
+            (*p).shared.h3_counters[k] = 0;
             k += 1;
         }
     }

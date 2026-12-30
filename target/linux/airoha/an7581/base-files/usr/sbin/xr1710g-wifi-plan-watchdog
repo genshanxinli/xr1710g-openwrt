@@ -17,6 +17,7 @@ USE_LOGGER=1
 MAX_CYCLES=0
 XR1710G_MT76_PARAM_DIR="${XR1710G_MT76_PARAM_DIR:-/sys/module/mt76/parameters}"
 XR1710G_MT7996_PARAM_DIR="${XR1710G_MT7996_PARAM_DIR:-/sys/module/mt7996e/parameters}"
+XR1710G_DEBUGFS_ROOT="${XR1710G_DEBUGFS_ROOT:-/sys/kernel/debug/ieee80211}"
 XR1710G_PROC_IRQ_DIR="${XR1710G_PROC_IRQ_DIR:-/proc/irq}"
 XR1710G_NPU_W3_STATUS="${XR1710G_NPU_W3_STATUS:-}"
 XR1710G_SER_STAT_FILE="${XR1710G_SER_STAT_FILE:-}"
@@ -487,6 +488,7 @@ LAST_SNAPSHOT=""
 check_once() {
 	hfile="$1"
 	_emit_guide="${2:-1}"
+	_persist_state="${3:-1}"
 	if [ ! -r "$hfile" ]; then
 		echo "ERROR: cannot read health file: $hfile" >&2
 		return 1
@@ -749,7 +751,7 @@ check_once() {
 		if [ "$_emit_guide" -eq 1 ]; then
 			print_manual_plan1_guide
 		fi
-		save_state || true
+		[ "$_persist_state" -eq 1 ] && { save_state || true; }
 		return 2
 	fi
 
@@ -757,7 +759,7 @@ check_once() {
 		"$PLAN" "$NPU_ACTIVE" "$R18_STALL_MS" "$R19_STALL_MS" "$R21_STALL_MS" "$R9_STALL_MS" "$R9_DIDX_FROZEN_MS" \
 		"$SW_TOKEN_USED" "$SW_TOKEN_POOL_SIZE" "$SW_TOKEN_PCT" \
 		"$AER_COUNT" "$BUS_HUNG_COUNT" "$L1_SER_COUNT"
-	save_state || true
+	[ "$_persist_state" -eq 1 ] && { save_state || true; }
 	return 0
 }
 
@@ -811,7 +813,7 @@ check_safe_ro_file() {
 	return 0
 }
 
-discover_debugfs_dir() {
+discover_debugfs_dirs() {
 	if [ -n "$DEBUGFS_DIR" ]; then
 		if is_forbidden_debugfs_path "$DEBUGFS_DIR"; then
 			echo "ERROR: refusing forbidden debugfs path: $DEBUGFS_DIR" >&2
@@ -828,14 +830,103 @@ discover_debugfs_dir() {
 		printf '%s\n' "$DEBUGFS_DIR"
 		return 0
 	fi
-	for _dd in /sys/kernel/debug/ieee80211/phy*/mt76; do
+	_found=0
+	for _dd in "$XR1710G_DEBUGFS_ROOT"/phy*/mt76; do
 		if [ -d "$_dd" ] && [ ! -L "$_dd" ]; then
 			printf '%s\n' "$_dd"
-			return 0
+			_found=1
 		fi
 	done
+	if [ "$_found" -eq 1 ]; then
+		return 0
+	fi
 	echo "ERROR: mt76 debugfs directory not found" >&2
 	return 1
+}
+
+# Pure-shell accumulator: adds numeric value $2 to current variable value $1 ("na" -> $2).
+accum_na_uint() {
+	_acc_cur="$1"
+	_acc_add="$2"
+	if is_uint "$_acc_add"; then
+		if [ "$_acc_cur" = "na" ]; then
+			_ACC_OUT="$_acc_add"
+		else
+			_ACC_OUT=$((_acc_cur + _acc_add))
+		fi
+	else
+		_ACC_OUT="$_acc_cur"
+	fi
+}
+
+# Pure-shell parser for twt_stats: ignores headers/titles/no-entry lines, handles explicit
+# twt_unicast=/btwt_groups= without double-counting, and counts real entry lines otherwise.
+parse_twt_stats_file() {
+	_tp="$1"
+	_P_TWT_U=0
+	_P_BTWT_G=0
+	_twt_u_explicit=0
+	_btwt_g_explicit=0
+	_twt_u_exp_val=0
+	_btwt_g_exp_val=0
+	while IFS= read -r _tl || [ -n "$_tl" ]; do
+		while :; do
+			case "$_tl" in
+				' '*|'	'*) _tl="${_tl#?}" ;;
+				*' '|*'	') _tl="${_tl%?}" ;;
+				*) break ;;
+			esac
+		done
+		case "$_tl" in
+			''|'==='*|'---'*|'#'*|*:|\
+			[Cc][Uu][Rr][Rr][Ee][Nn][Tt]\ [Tt][Ww][Tt]*|\
+			[Bb][Rr][Oo][Aa][Dd][Cc][Aa][Ss][Tt]\ [Tt][Ww][Tt]*|\
+			[Bb][Tt][Ww][Tt]\ [Tt][Aa][Bb][Ll][Ee]*|\
+			[Bb][Tt][Ww][Tt]\ [Ii][Dd]*|\
+			[Bb][Tt][Ww][Tt]\ [Ff][Ll][Oo][Ww][Ss]*|\
+			[Bb][Tt][Ww][Tt]_[Ee][Nn][Aa][Bb][Ll][Ee][Dd]=*|\
+			[Bb][Rr][Oo][Aa][Dd][Cc][Aa][Ss][Tt]_[Ee][Nn][Aa][Bb][Ll][Ee][Dd]=*|\
+			[Nn][Oo]\ *|[Nn][Oo][Nn][Ee]*)
+				continue
+				;;
+			twt_unicast=*)
+				_tv="${_tl#twt_unicast=}"
+				if is_uint "$_tv"; then
+					parse_uint_or "$_tv" 0
+					_twt_u_explicit=1
+					_twt_u_exp_val="$_UINT_VAL"
+				fi
+				;;
+			btwt_groups=*)
+				_tv="${_tl#btwt_groups=}"
+				if is_uint "$_tv"; then
+					parse_uint_or "$_tv" 0
+					_btwt_g_explicit=1
+					_btwt_g_exp_val="$_UINT_VAL"
+				fi
+				;;
+			*btwt_id=*|*broadcast=1*|*broadcast_id=*)
+				if [ "$_btwt_g_explicit" -eq 0 ]; then
+					_P_BTWT_G=$((_P_BTWT_G + 1))
+				fi
+				;;
+			*btwt*|*BTWT*|*broadcast*|*Broadcast*)
+				if [ "$_btwt_g_explicit" -eq 0 ]; then
+					case "$_tl" in
+						*=*|*[0-9]*) _P_BTWT_G=$((_P_BTWT_G + 1)) ;;
+					esac
+				fi
+				;;
+			*wcid=*|*flowid=*|*flow_id=*)
+				if [ "$_twt_u_explicit" -eq 0 ]; then
+					_P_TWT_U=$((_P_TWT_U + 1))
+				fi
+				;;
+		esac
+	done < "$_tp"
+	[ "$_twt_u_explicit" -eq 1 ] && _P_TWT_U="$_twt_u_exp_val"
+	[ "$_btwt_g_explicit" -eq 1 ] && _P_BTWT_G="$_btwt_g_exp_val"
+	return 0
 }
 
 # Pure-shell parser for fw_util_wa: extracts clean single-token utilization or idle_debug_off.
@@ -910,13 +1001,32 @@ diag_wa_once() {
 		fi
 	fi
 
-	_ddir="$(discover_debugfs_dir)" || return 1
+	_ddirs="$(discover_debugfs_dirs)" || return 1
+	_ddir="$(printf '%s\n' "$_ddirs" | sed -n '1p')"
 
 	# 1. WA MCU utilization (strictly read-only; NEVER writes fw_debug_wa).
+	# Pick the first phy exposing fw_debug_wa (or fallback to the first discovered phy).
+	_wa_dir="$_ddir"
+	_old_ifs="$IFS"
+	IFS='
+'
+	for _cand_dd in $_ddirs; do
+		[ -n "$_cand_dd" ] || continue
+		_rc=0; check_safe_ro_file "$_cand_dd/fw_debug_wa" "fw_debug_wa" || _rc=$?
+		if [ "$_rc" -eq 2 ]; then
+			IFS="$_old_ifs"
+			return 1
+		elif [ "$_rc" -eq 0 ]; then
+			_wa_dir="$_cand_dd"
+			break
+		fi
+	done
+	IFS="$_old_ifs"
+
 	_wa_debug="na"
 	_wa_util="idle_debug_off"
-	_fwd_file="$_ddir/fw_debug_wa"
-	_fwu_file="$_ddir/fw_util_wa"
+	_fwd_file="$_wa_dir/fw_debug_wa"
+	_fwu_file="$_wa_dir/fw_util_wa"
 	_rc=0; check_safe_ro_file "$_fwd_file" "fw_debug_wa" || _rc=$?
 	if [ "$_rc" -eq 2 ]; then
 		return 1
@@ -962,80 +1072,116 @@ diag_wa_once() {
 	_bus_hung="na"
 	_sw_used="na"
 	_sw_pool="na"
-	_hpath="${HEALTH_FILE:-$_ddir/plan2_health}"
-	_rc=0; check_safe_ro_file "$_hpath" "plan2_health" || _rc=$?
-	if [ "$_rc" -eq 2 ]; then
-		return 1
-	elif [ "$_rc" -eq 0 ]; then
-		while IFS= read -r _hl || [ -n "$_hl" ]; do
-			case "$_hl" in
-				*=*)
-					_hk="${_hl%%=*}"
-					_hv="${_hl#*=}"
-					case "$_hk" in
-						l1_ser_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _l1_ser="$_UINT_VAL"; } ;;
-						l05_ser|ser_l05|l05_ser_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _l05_ser="$_UINT_VAL"; } ;;
-						aer_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _aer="$_UINT_VAL"; } ;;
-						bus_hung_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _bus_hung="$_UINT_VAL"; } ;;
-						sw_token_used|sw_token_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _sw_used="$_UINT_VAL"; } ;;
-						sw_token_pool_size|sw_token_size) is_uint "$_hv" && { parse_uint_or "$_hv" 0; _sw_pool="$_UINT_VAL"; } ;;
-					esac
-					;;
-			esac
-		done < "$_hpath"
+	if [ -n "$HEALTH_FILE" ]; then
+		_hlist="$HEALTH_FILE"
+	else
+		_hlist=""
+		_old_ifs="$IFS"
+		IFS='
+'
+		for _cand_dd in $_ddirs; do
+			[ -n "$_cand_dd" ] || continue
+			_hlist="${_hlist}${_cand_dd}/plan2_health
+"
+		done
+		IFS="$_old_ifs"
 	fi
+	_old_ifs="$IFS"
+	IFS='
+'
+	for _hpath in $_hlist; do
+		[ -n "$_hpath" ] || continue
+		_rc=0; check_safe_ro_file "$_hpath" "plan2_health" || _rc=$?
+		if [ "$_rc" -eq 2 ]; then
+			IFS="$_old_ifs"
+			return 1
+		elif [ "$_rc" -eq 0 ]; then
+			while IFS= read -r _hl || [ -n "$_hl" ]; do
+				case "$_hl" in
+					*=*)
+						_hk="${_hl%%=*}"
+						_hv="${_hl#*=}"
+						case "$_hk" in
+							l1_ser_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; accum_na_uint "$_l1_ser" "$_UINT_VAL"; _l1_ser="$_ACC_OUT"; } ;;
+							l05_ser|ser_l05|l05_ser_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; accum_na_uint "$_l05_ser" "$_UINT_VAL"; _l05_ser="$_ACC_OUT"; } ;;
+							aer_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; accum_na_uint "$_aer" "$_UINT_VAL"; _aer="$_ACC_OUT"; } ;;
+							bus_hung_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; accum_na_uint "$_bus_hung" "$_UINT_VAL"; _bus_hung="$_ACC_OUT"; } ;;
+							sw_token_used|sw_token_count) is_uint "$_hv" && { parse_uint_or "$_hv" 0; accum_na_uint "$_sw_used" "$_UINT_VAL"; _sw_used="$_ACC_OUT"; } ;;
+							sw_token_pool_size|sw_token_size) is_uint "$_hv" && { parse_uint_or "$_hv" 0; accum_na_uint "$_sw_pool" "$_UINT_VAL"; _sw_pool="$_ACC_OUT"; } ;;
+						esac
+						;;
+				esac
+			done < "$_hpath"
+		fi
+	done
+	IFS="$_old_ifs"
 
 	# 3. Optional read-only L0.5 SER counter from XR1710G_SER_STAT_FILE or <mt76_dir>/ser_stats.
-	_spath="${XR1710G_SER_STAT_FILE:-$_ddir/ser_stats}"
-	_rc=0; check_safe_ro_file "$_spath" "ser_stats" || _rc=$?
-	if [ "$_rc" -eq 2 ]; then
-		return 1
-	elif [ "$_rc" -eq 0 ]; then
-		while IFS= read -r _sl || [ -n "$_sl" ]; do
-			case "$_sl" in
-				*=*)
-					_sk="${_sl%%=*}"
-					_sv="${_sl#*=}"
-					case "$_sk" in
-						l05_ser|ser_l05|l05_ser_count)
-							is_uint "$_sv" && { parse_uint_or "$_sv" 0; _l05_ser="$_UINT_VAL"; }
-							;;
-					esac
-					;;
-			esac
-		done < "$_spath"
+	if [ -n "$XR1710G_SER_STAT_FILE" ]; then
+		_slist="$XR1710G_SER_STAT_FILE"
+	else
+		_slist=""
+		_old_ifs="$IFS"
+		IFS='
+'
+		for _cand_dd in $_ddirs; do
+			[ -n "$_cand_dd" ] || continue
+			_slist="${_slist}${_cand_dd}/ser_stats
+"
+		done
+		IFS="$_old_ifs"
 	fi
+	_old_ifs="$IFS"
+	IFS='
+'
+	for _spath in $_slist; do
+		[ -n "$_spath" ] || continue
+		_rc=0; check_safe_ro_file "$_spath" "ser_stats" || _rc=$?
+		if [ "$_rc" -eq 2 ]; then
+			IFS="$_old_ifs"
+			return 1
+		elif [ "$_rc" -eq 0 ]; then
+			while IFS= read -r _sl || [ -n "$_sl" ]; do
+				case "$_sl" in
+					*=*)
+						_sk="${_sl%%=*}"
+						_sv="${_sl#*=}"
+						case "$_sk" in
+							l05_ser|ser_l05|l05_ser_count)
+								if is_uint "$_sv"; then
+									parse_uint_or "$_sv" 0
+									accum_na_uint "$_l05_ser" "$_UINT_VAL"
+									_l05_ser="$_ACC_OUT"
+								fi
+								;;
+						esac
+						;;
+				esac
+			done < "$_spath"
+		fi
+	done
+	IFS="$_old_ifs"
 
-	# 4. Read-only twt_stats parsing (active unicast TWT entries + BTWT groups).
+	# 4. Read-only twt_stats parsing (active unicast TWT entries + BTWT groups, aggregated across phys).
 	_twt_u="na"
 	_btwt_g="na"
-	_tpath="$_ddir/twt_stats"
-	_rc=0; check_safe_ro_file "$_tpath" "twt_stats" || _rc=$?
-	if [ "$_rc" -eq 2 ]; then
-		return 1
-	elif [ "$_rc" -eq 0 ]; then
-		_twt_u=0
-		_btwt_g=0
-		while IFS= read -r _tl || [ -n "$_tl" ]; do
-			case "$_tl" in
-				''|'Current TWT'*|'==='*|'---'*|'#'*) continue ;;
-				twt_unicast=*)
-					_tv="${_tl#twt_unicast=}"
-					is_uint "$_tv" && { parse_uint_or "$_tv" 0; _twt_u="$_UINT_VAL"; }
-					;;
-				btwt_groups=*)
-					_tv="${_tl#btwt_groups=}"
-					is_uint "$_tv" && { parse_uint_or "$_tv" 0; _btwt_g="$_UINT_VAL"; }
-					;;
-				*btwt*|*BTWT*|*broadcast*|*Broadcast*)
-					_btwt_g=$((_btwt_g + 1))
-					;;
-				*wcid=*|*flowid=*|*flow_id=*|*unicast*)
-					_twt_u=$((_twt_u + 1))
-					;;
-			esac
-		done < "$_tpath"
-	fi
+	_old_ifs="$IFS"
+	IFS='
+'
+	for _cand_dd in $_ddirs; do
+		[ -n "$_cand_dd" ] || continue
+		_tpath="$_cand_dd/twt_stats"
+		_rc=0; check_safe_ro_file "$_tpath" "twt_stats" || _rc=$?
+		if [ "$_rc" -eq 2 ]; then
+			IFS="$_old_ifs"
+			return 1
+		elif [ "$_rc" -eq 0 ]; then
+			parse_twt_stats_file "$_tpath"
+			accum_na_uint "$_twt_u" "$_P_TWT_U"; _twt_u="$_ACC_OUT"
+			accum_na_uint "$_btwt_g" "$_P_BTWT_G"; _btwt_g="$_ACC_OUT"
+		fi
+	done
+	IFS="$_old_ifs"
 
 	# 5. Read-only nohwcrypt check (HL-01 no ARMv8 CE hardware crypto offload guard).
 	_hwcrypto="na"
@@ -1117,7 +1263,7 @@ if [ "$MODE" = "once" ]; then
 		echo "ERROR: mt7996 plan2_health debugfs node not found" >&2
 		exit 1
 	fi
-	check_once "$HFILE" 1
+	check_once "$HFILE" 1 1
 	exit $?
 fi
 
@@ -1131,7 +1277,7 @@ while true; do
 	fi
 	if [ -n "$HFILE" ]; then
 		_rc=0
-		check_once "$HFILE" 0 || _rc=$?
+		check_once "$HFILE" 0 0 || _rc=$?
 		if [ "$_rc" -eq 2 ]; then
 			OK_STREAK=0
 			if [ "$BACKOFF_STEP" -eq 0 ]; then
@@ -1179,8 +1325,8 @@ while true; do
 		backoff_sleep_for_step "$BACKOFF_STEP"
 	fi
 
-	do_sleep "$_BACKOFF_SLEEP"
 	if [ "$MAX_CYCLES" -gt 0 ] && [ "$CYCLE" -ge "$MAX_CYCLES" ]; then
 		break
 	fi
+	do_sleep "$_BACKOFF_SLEEP"
 done

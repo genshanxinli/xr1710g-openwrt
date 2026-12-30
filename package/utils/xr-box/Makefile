@@ -69,6 +69,7 @@ define Package/xr-box/install
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-hotplug
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-plugin
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-profile
+	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-pmu
 
 	# Thin hotplug dispatchers delegating to xr-hotplug (Stage U2 cutover)
 	$(INSTALL_BIN) ./files/etc/hotplug.d/firewall/54-xr-hotplug $(1)/etc/hotplug.d/firewall/54-xr-hotplug

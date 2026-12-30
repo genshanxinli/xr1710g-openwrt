@@ -99,6 +99,7 @@ pub fn dcache_wb_inv_range_0xfc0(addr: u32, len: u32) {
 pub const fn decode_hw_mutex_lock_status(raw: u32) -> Result<u32, HwMutexLockError> {
     if (raw & HW_MUTEX_LOCK_ERR_MASK) == 0 { Ok(raw) }
     else if raw == HW_MUTEX_LOCK_ERR_BUS { Err(HwMutexLockError::BusFault) }
+    else if raw == HW_MUTEX_LOCK_ERR_INVALID { Err(HwMutexLockError::InvalidId) }
     else { Err(HwMutexLockError::Timeout) }
 }
 /// Bounded spin-acquire (returns `Ok(saved_mstatus & 8)` or `Err`; rejects slot 30 & `>=32`).
@@ -111,13 +112,16 @@ pub fn hw_mutex_try_lock_bounded_raw(hart_id: u8, id: u8) -> Result<u32, HwMutex
     { let _ = hart_id; Ok(0) }
 }
 /// Bounded IRQ-safe acquire for `HwMutexOps::lock`; panic/trap-free fail-closed sentinel on
-/// invalid/banned ID (bit31 set: release is a no-op) or retry exhaustion (`Err`).
+/// invalid/banned ID (bit31 set: release is a no-op), bus fault, or retry exhaustion.
 #[inline(always)]
 pub fn hw_mutex_lock_raw(hart_id: u8, id: u8) -> u32 {
     if !hw_mutex_id_valid(id) { return HW_MUTEX_LOCK_ERR_INVALID; }
     for _ in 0..HW_MUTEX_MAX_RETRY_ROUNDS {
-        if let Ok(saved_mie) = hw_mutex_try_lock_bounded_raw(hart_id, id) { return saved_mie; }
-        core::hint::spin_loop();
+        match hw_mutex_try_lock_bounded_raw(hart_id, id) {
+            Ok(saved_mie) => return saved_mie,
+            Err(HwMutexLockError::BusFault) => return HW_MUTEX_LOCK_ERR_BUS,
+            Err(_) => core::hint::spin_loop(),
+        }
     }
     HW_MUTEX_LOCK_ERR_TIMEOUT
 }
@@ -264,6 +268,11 @@ impl<const H: u8> HartContext<H> {
         let saved_irq = hw_mutex_try_lock_bounded_raw(H, id)?;
         Ok(RawHwMutexGuard { id, saved_irq, _marker: PhantomData })
     }
+    #[inline(always)]
+    pub fn lock_checked(&self, id: u8) -> Result<RawHwMutexGuard<'_, H>, HwMutexLockError> {
+        let saved_irq = decode_hw_mutex_lock_status(hw_mutex_lock_raw(H, id))?;
+        Ok(RawHwMutexGuard { id, saved_irq, _marker: PhantomData })
+    }
 }
 impl<const H: u8> HartInfo for HartContext<H> { #[inline(always)] fn hart_id(&self) -> u8 { H } }
 impl<const H: u8> StaticHartInfo for HartContext<H> { const HART_ID: u8 = H; }
@@ -376,11 +385,13 @@ impl<const H: u8> HwMutexGuard for RawHwMutexGuard<'_, H> {
     fn mutex_id(&self) -> u8 { self.id }
     #[inline(always)]
     fn owner_hart(&self) -> u8 { H }
+    #[inline(always)]
+    fn is_locked(&self) -> bool { hw_mutex_id_valid(self.id) && (self.saved_irq & HW_MUTEX_LOCK_ERR_MASK) == 0 }
 }
 
 impl<const H: u8> Drop for RawHwMutexGuard<'_, H> {
     #[inline(always)]
-    fn drop(&mut self) { hw_mutex_unlock_raw(H, self.id, self.saved_irq); }
+    fn drop(&mut self) { if !self.is_locked() { return; } hw_mutex_unlock_raw(H, self.id, self.saved_irq); }
 }
 
 impl<const H: u8> HwMutexOps for HartContext<H> {
@@ -422,15 +433,11 @@ impl<const ID: u8, const HART_MASK: u8, T> HwMutex<ID, HART_MASK, T> {
 
     #[inline(always)]
     pub fn lock<'a, const H: u8>(
-        &'a self,
-        _token: &'a mut HartLockToken<H>,
-    ) -> HwMutexLockGuard<'a, ID, H, T> {
-        const {
-            assert!(H < 8, "invalid hart ID");
-            assert!((HART_MASK & (1u8 << H)) != 0, "hart H not allowed by HART_MASK");
-        }
-        let saved_irq = hw_mutex_lock_raw(H, ID);
-        HwMutexLockGuard { data: &self.inner, saved_irq }
+        &'a self, _token: &'a mut HartLockToken<H>,
+    ) -> Result<HwMutexLockGuard<'a, ID, H, T>, HwMutexLockError> {
+        const { assert!(H < 8, "invalid hart ID"); assert!((HART_MASK & (1u8 << H)) != 0, "hart H not allowed by HART_MASK"); }
+        let saved_irq = decode_hw_mutex_lock_status(hw_mutex_lock_raw(H, ID))?;
+        Ok(HwMutexLockGuard { data: &self.inner, saved_irq })
     }
 
     #[inline(always)]

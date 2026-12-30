@@ -64,17 +64,20 @@ pub const W3_P1_TX_STALL_TICKS: u32 = 4;
 pub const W3_P1_BA_STALL_TICKS: u32 = 10;
 pub const W3_P1_BA_MIN_WIN: u32 = 1;
 
-/// Planned `CANON-078` slot ledger reservation for EMLSR link scoring (`23`).
+/// Planned `CANON-078` slot ledger reservation for EMLSR link scoring (`24`, strictly
+/// disjoint from all active Wi-Fi/MBOX mutexes, GDMA ch4 `[16, 20, 21, 22, 23]`, and banned slot `30`).
 ///
 /// **AN7581 `HW_MUTEX` 2-bit Port Aliasing Erratum & Gate 6a (`audit_hart067_no_hw_mutex`)**:
 /// AN7581 hardware mutexes expose only 2-bit client ports (`hart & 3`): Hart 0<->4 (Port 0),
 /// Hart 6<->2 (Port 2), and Hart 7<->3 (Port 3) alias on the bus, so concurrent acquisition
 /// can latch the SoC bus. Therefore, runtime cross-hart reads/writes of `EmlsrLinkScorer`
 /// MUST NOT invoke physical `HW_MUTEX` from Hart 0/6/7; instead, they use a lockless
-/// single-writer + even `seq_gen` double-read consistency protocol.
-pub const EMLSR_SCORE_LOCK_MUTEX_ID: u8 = 23;
+/// single-writer + `AtomicU32` `seq_gen` double-read seqlock (0 `RV32A`, 0 `unsafe`).
+pub const EMLSR_SCORE_LOCK_MUTEX_ID: u8 = 24;
 /// Permanently forbidden `HW_MUTEX` slot (slot 30, aliased with Hart 0/4 Q8 notify erratum).
 pub const EMLSR_FORBIDDEN_MUTEX_ID: u8 = 30;
+/// GDMA ch4 reserved hardware mutex slots (`W3-m6` disjointness check).
+pub const HW_MUTEX_GDMA_CH4_SLOTS: [u8; 5] = [16, 20, 21, 22, 23];
 
 /// Fixed-point EMLSR/MLO link switch scoring thresholds and anti-ping-pong dwell cooldown.
 pub const EMLSR_SCORE_SWITCH_THRESHOLD: u8 = 65;
@@ -103,7 +106,9 @@ const _: () = {
     assert!((EMLSR_SLOTS as u32) * EMLSR_SLOT_SIZE == 0x2000);
     assert!(EMLSR_TABLE_BASE + (EMLSR_SLOTS as u32) * EMLSR_SLOT_SIZE == WCID_SLOT_BASE);
     assert!(WCID_SLOT_BASE + (EMLSR_WCID_COUNT as u32) == regs::FASTTAB_BASE);
-    // CANON-078 slot ledger compile-time orthogonality proofs (slot 23 < 32, != 30, disjoint from Wi-Fi mutexes).
+    // CANON-078 / W3-m6 slot ledger compile-time orthogonality proofs:
+    // slot 24 < 32, != 30, disjoint from all active slots & GDMA ch4 [16, 20, 21, 22, 23].
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID == 24);
     assert!(EMLSR_SCORE_LOCK_MUTEX_ID < npu_hal_iface::HW_MUTEX_COUNT);
     assert!(EMLSR_SCORE_LOCK_MUTEX_ID != EMLSR_FORBIDDEN_MUTEX_ID);
     assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::TX_TOKEN_ALLOC);
@@ -112,6 +117,13 @@ const _: () = {
     assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::RX_BUFID_ALLOC);
     assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::RX_BUFID_FREE);
     assert!(EMLSR_SCORE_LOCK_MUTEX_ID != npu_hal_iface::hw_mutex_id::MSDU_PG_BITMAP);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != 17); // BRIDGE_INIT_MUTEX_ID (cross-crate locked in npu-firmware/main.rs)
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != 18); // SRAM_BUF_MUTEX_ID (cross-crate locked in npu-firmware/main.rs)
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != HW_MUTEX_GDMA_CH4_SLOTS[0]);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != HW_MUTEX_GDMA_CH4_SLOTS[1]);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != HW_MUTEX_GDMA_CH4_SLOTS[2]);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != HW_MUTEX_GDMA_CH4_SLOTS[3]);
+    assert!(EMLSR_SCORE_LOCK_MUTEX_ID != HW_MUTEX_GDMA_CH4_SLOTS[4]);
     assert!(EMLSR_SCORE_RECOVER_THRESHOLD < EMLSR_SCORE_SWITCH_THRESHOLD);
     assert!(EMLSR_SCORE_SWITCH_THRESHOLD <= 100);
     assert!(EMLSR_SWITCH_MIN_DWELL_TICKS == 6);
@@ -192,6 +204,48 @@ impl EmlsrMonitor {
         }
     }
 
+    /// O(1) lookup of an active eMLSR slot from `.sram_hot::emlsr_hot_idx` (`W3-M3`).
+    #[inline(always)]
+    pub const fn lookup_hot_slot(hot_idx: &[u16; 256], wcid: u16) -> Option<usize> {
+        let w = wcid as usize;
+        if w >= 256 {
+            return None;
+        }
+        let s = hot_idx[w] as usize;
+        if s < EMLSR_SLOTS {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    /// Build an `EmlsrScoreInput` snapshot for a mapped `(slot, wcid)` from `EMLSR_TABLE_BASE`.
+    #[inline]
+    pub fn read_score_input<M: MmioOps>(
+        &self,
+        mmio: &M,
+        slot: usize,
+        wcid: u16,
+        fasttab_pressure: u8,
+        thermal_paused: bool,
+    ) -> EmlsrScoreInput {
+        let entry_base = EMLSR_TABLE_BASE + (slot as u32) * EMLSR_SLOT_SIZE;
+        let host_ctl = mmio.read32(entry_base + EM_OFF_HOST_CTL);
+        let fw_state = mmio.read32(entry_base + EM_OFF_FW_STATE);
+        let sent = mmio.read32(entry_base + EM_OFF_FW_SENT) & 0xFFFF;
+        let done = mmio.read32(entry_base + EM_OFF_FW_DONE) & 0xFFFF;
+        let inflight = sent.wrapping_sub(done) & 0xFFFF;
+        EmlsrScoreInput {
+            wcid,
+            host_ctl,
+            tx_stalled: (fw_state & W3_EMF_TX_STALL) != 0,
+            ba_stalled: (fw_state & W3_EMF_BA_STALL) != 0,
+            inflight: inflight as u16,
+            fasttab_pressure,
+            thermal_paused,
+        }
+    }
+
     /// Scan all active WCIDs in `w3_sh.active_mask[32]` against `EMLSR_TABLE_BASE`.
     /// `sent` and `done` counters are read from `fw_sent`/`fw_done` updated by the Wi-Fi datapath.
     pub fn scan_tick<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
@@ -199,19 +253,59 @@ impl EmlsrMonitor {
         hal: &H,
         w3: &mut W3Supervisor,
     ) -> u32 {
+        self.scan_tick_inner(hal, w3, None)
+    }
+
+    /// Scan all active WCIDs and keep `.sram_hot::emlsr_hot_idx[256]` synchronized (`W3-M3`).
+    pub fn scan_tick_with_hot_idx<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        w3: &mut W3Supervisor,
+        hot_idx: &mut [u16; 256],
+    ) -> u32 {
+        self.scan_tick_inner(hal, w3, Some(hot_idx))
+    }
+
+    fn scan_tick_inner<H: MmioOps + CacheOps + CycleCounter + HwMutexOps>(
+        &mut self,
+        hal: &H,
+        w3: &mut W3Supervisor,
+        mut hot_idx: Option<&mut [u16; 256]>,
+    ) -> u32 {
         let tick = w3.wd_beat & 0xFFFF;
         let mut active = 0u32;
         let mut emitted = 0u32;
 
         let mut wi = 0u32;
         while wi < 32 {
-            let mut m = hal.read32(regs::W3_BASE + W3_ACTIVE_MASK_OFF + (wi << 2));
+            let m_orig = hal.read32(regs::W3_BASE + W3_ACTIVE_MASK_OFF + (wi << 2));
+            // W3-M3: clear stale `.sram_hot::emlsr_hot_idx[256]` entries for any WCID
+            // whose `active_mask` bit was cleared by the host (prevents stale slot aliasing).
+            if wi < 8 {
+                if let Some(ref mut idx) = hot_idx {
+                    let mut inactive = !m_orig;
+                    while inactive != 0 {
+                        let bit = inactive.trailing_zeros();
+                        inactive &= inactive - 1;
+                        let wcid = ((wi << 5) + bit) as usize;
+                        if idx[wcid] != 0xFFFF {
+                            idx[wcid] = 0xFFFF;
+                        }
+                    }
+                }
+            }
+            let mut m = m_orig;
             while m != 0 {
                 let bit = m.trailing_zeros();
                 m &= m - 1;
                 let wcid = (wi << 5) + bit;
                 let slot = hal.read8(WCID_SLOT_BASE + wcid) as usize;
                 if slot == WCID_SLOT_INVALID || slot >= EMLSR_SLOTS {
+                    if let Some(ref mut idx) = hot_idx {
+                        if let Some(cell) = idx.get_mut(wcid as usize) {
+                            *cell = 0xFFFF;
+                        }
+                    }
                     Self::set_pause_bit(hal, wcid, false);
                     continue;
                 }
@@ -230,6 +324,11 @@ impl EmlsrMonitor {
                     }
                     self.prev_done[slot] = 0;
                     self.ba_seen[slot] = 0;
+                    if let Some(ref mut idx) = hot_idx {
+                        if let Some(cell) = idx.get_mut(wcid as usize) {
+                            *cell = 0xFFFF;
+                        }
+                    }
                     Self::set_pause_bit(hal, wcid, false);
                     continue;
                 }
@@ -259,8 +358,19 @@ impl EmlsrMonitor {
                     self.prev_done[slot] = 0;
                     self.ba_seen[slot] = 0;
                     hal.fence_rw();
+                    if let Some(ref mut idx) = hot_idx {
+                        if let Some(cell) = idx.get_mut(wcid as usize) {
+                            *cell = 0xFFFF;
+                        }
+                    }
                     Self::set_pause_bit(hal, wcid, false);
                     continue;
+                }
+
+                if let Some(ref mut idx) = hot_idx {
+                    if let Some(cell) = idx.get_mut(wcid as usize) {
+                        *cell = slot as u16;
+                    }
                 }
 
                 // Expected pause (e.g. host-planned eMLSR switch): clear throttle without fault
@@ -525,32 +635,84 @@ impl EmlsrSlotScore {
     };
 }
 
-/// Lockless single-writer + `seq_gen` double-read EMLSR/MLO intelligent link-switch scorer.
+/// Lockless `AtomicU32` seqlock slot (0 `RV32A`, 0 `unsafe`, naturally `Sync`).
+/// Uses ONLY `load(Acquire/Relaxed)` and `store(Release/Relaxed)` + `fence`.
+struct AtomicEmlsrSlot {
+    seq_gen: core::sync::atomic::AtomicU32,
+    /// Packed: `[15:0] = wcid`, `[23:16] = last_score`, `[31:24] = reason_flags`.
+    word0: core::sync::atomic::AtomicU32,
+    /// Packed: `[0] = reroute_recommended`, `[15:8] = dwell_ticks`.
+    word1: core::sync::atomic::AtomicU32,
+}
+
+impl AtomicEmlsrSlot {
+    const fn new_empty() -> Self {
+        Self {
+            seq_gen: core::sync::atomic::AtomicU32::new(0),
+            word0: core::sync::atomic::AtomicU32::new(u16::MAX as u32),
+            word1: core::sync::atomic::AtomicU32::new((EMLSR_SWITCH_MIN_DWELL_TICKS as u32) << 8),
+        }
+    }
+
+    #[inline(always)]
+    const fn pack_w0(wcid: u16, last_score: u8, reason_flags: u8) -> u32 {
+        (wcid as u32) | ((last_score as u32) << 16) | ((reason_flags as u32) << 24)
+    }
+
+    #[inline(always)]
+    const fn pack_w1(reroute_recommended: bool, dwell_ticks: u8) -> u32 {
+        (if reroute_recommended { 1u32 } else { 0u32 }) | ((dwell_ticks as u32) << 8)
+    }
+
+    #[inline(always)]
+    const fn unpack(seq_gen: u32, w0: u32, w1: u32) -> EmlsrSlotScore {
+        EmlsrSlotScore {
+            seq_gen,
+            wcid: (w0 & 0xFFFF) as u16,
+            last_score: ((w0 >> 16) & 0xFF) as u8,
+            reason_flags: ((w0 >> 24) & 0xFF) as u8,
+            reroute_recommended: (w1 & 1) != 0,
+            dwell_ticks: ((w1 >> 8) & 0xFF) as u8,
+        }
+    }
+}
+
+/// Lockless single-writer + `AtomicU32` seqlock double-read EMLSR/MLO link-switch scorer (`W3-M9`).
 ///
-/// Zero `HW_MUTEX` calls (strictly compliant with Gate 6a `audit_hart067_no_hw_mutex` and
-/// AN7581 2-bit port aliasing erratum). Emits advisory `RecommendReroute` ONLY when Host
-/// explicitly arms `W3_EM_REQUEST_REROUTE`.
+/// Zero `HW_MUTEX`, zero `RV32A`, zero `unsafe` (strictly compliant with Gate 6a
+/// `audit_hart067_no_hw_mutex` and `#![forbid(unsafe_code)]`). Naturally `Sync` so Hart 0
+/// can publish via `evaluate_slot(&self, ...)` while concurrent harts call `read_slot_snapshot(&self, ...)`.
+/// Emits advisory `RecommendReroute` ONLY when Host explicitly arms `W3_EM_REQUEST_REROUTE`.
 pub struct EmlsrLinkScorer {
-    slots: [EmlsrSlotScore; EMLSR_SLOTS],
+    slots: [AtomicEmlsrSlot; EMLSR_SLOTS],
 }
 
 impl EmlsrLinkScorer {
     pub const fn new() -> Self {
         Self {
-            slots: [EmlsrSlotScore::EMPTY; EMLSR_SLOTS],
+            slots: [const { AtomicEmlsrSlot::new_empty() }; EMLSR_SLOTS],
         }
     }
 
-    /// Evaluate one eMLSR slot and update its lockless score state machine.
+    /// Evaluate one eMLSR slot and update its lockless `AtomicU32` seqlock state machine.
     ///
-    /// Out-of-bounds `slot >= EMLSR_SLOTS` or `wcid >= EMLSR_WCID_COUNT` fails safe with `Hold`.
-    pub fn evaluate_slot(&mut self, slot: usize, input: &EmlsrScoreInput) -> EmlsrLinkDecision {
+    /// Strictly single-writer (Hart 0 only). Out-of-bounds `slot >= EMLSR_SLOTS` or
+    /// `wcid >= EMLSR_WCID_COUNT` fails safe with `Hold`.
+    pub fn evaluate_slot(&self, slot: usize, input: &EmlsrScoreInput) -> EmlsrLinkDecision {
+        use core::sync::atomic::{fence, Ordering};
+
         if (input.wcid as usize) >= EMLSR_WCID_COUNT {
             return EmlsrLinkDecision::Hold;
         }
-        let Some(entry) = self.slots.get_mut(slot) else {
+        let Some(entry) = self.slots.get(slot) else {
             return EmlsrLinkDecision::Hold;
         };
+
+        // Single-writer reads its own latest committed state.
+        let cur_gen = entry.seq_gen.load(Ordering::Relaxed);
+        let cur_w0 = entry.word0.load(Ordering::Relaxed);
+        let cur_w1 = entry.word1.load(Ordering::Relaxed);
+        let mut cur = AtomicEmlsrSlot::unpack(cur_gen, cur_w0, cur_w1);
 
         let score = compute_emlsr_switch_score(input);
         let reason_flags = if score > 0 {
@@ -559,89 +721,145 @@ impl EmlsrLinkScorer {
             0
         };
         let host_allows_reroute = (input.host_ctl & W3_EM_REQUEST_REROUTE) != 0;
+        let expect_pause = (input.host_ctl & W3_EM_EXPECT_PAUSE) != 0;
 
-        // Seqlock begin: advance to next odd generation with RV32I Release fence (0 RV32A, 0 unsafe).
-        let gen_odd = entry.seq_gen.wrapping_add(1) | 1;
-        entry.seq_gen = gen_odd;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        // Seqlock begin: publish odd generation with Release store + fence (0 RV32A).
+        let gen_odd = cur_gen.wrapping_add(1) | 1;
+        entry.seq_gen.store(gen_odd, Ordering::Release);
+        fence(Ordering::Release);
 
-        if entry.wcid != input.wcid {
-            entry.wcid = input.wcid;
-            entry.reroute_recommended = false;
-            entry.dwell_ticks = EMLSR_SWITCH_MIN_DWELL_TICKS;
-        }
-
-        let next_dwell = entry.dwell_ticks.saturating_add(1);
-        let decision = if !entry.reroute_recommended {
-            if host_allows_reroute
-                && score >= EMLSR_SCORE_SWITCH_THRESHOLD
-                && next_dwell >= EMLSR_SWITCH_MIN_DWELL_TICKS
-            {
-                entry.reroute_recommended = true;
-                entry.dwell_ticks = 0;
-                EmlsrLinkDecision::RecommendReroute {
-                    score,
-                    reason_flags,
-                }
+        let decision = if cur.wcid != input.wcid {
+            let was_rerouted = cur.reroute_recommended;
+            cur.wcid = input.wcid;
+            cur.reroute_recommended = false;
+            cur.dwell_ticks = EMLSR_SWITCH_MIN_DWELL_TICKS;
+            if was_rerouted {
+                // W3-M9 corner case 1: WCID change while reroute_recommended -> emit explicit ClearReroute.
+                cur.last_score = 0;
+                cur.reason_flags = 0;
+                EmlsrLinkDecision::ClearReroute { score: 0 }
             } else {
-                entry.dwell_ticks = next_dwell;
-                EmlsrLinkDecision::Hold
+                let next_dwell = cur.dwell_ticks.saturating_add(1);
+                let dec = if host_allows_reroute
+                    && !expect_pause
+                    && score >= EMLSR_SCORE_SWITCH_THRESHOLD
+                    && next_dwell >= EMLSR_SWITCH_MIN_DWELL_TICKS
+                {
+                    cur.reroute_recommended = true;
+                    cur.dwell_ticks = 0;
+                    EmlsrLinkDecision::RecommendReroute {
+                        score,
+                        reason_flags,
+                    }
+                } else {
+                    cur.dwell_ticks = next_dwell;
+                    EmlsrLinkDecision::Hold
+                };
+                cur.last_score = score;
+                cur.reason_flags = reason_flags;
+                dec
             }
-        } else if !host_allows_reroute
-            || (score <= EMLSR_SCORE_RECOVER_THRESHOLD
-                && next_dwell >= EMLSR_SWITCH_MIN_DWELL_TICKS)
-        {
-            entry.reroute_recommended = false;
-            entry.dwell_ticks = 0;
-            EmlsrLinkDecision::ClearReroute { score }
+        } else if expect_pause && cur.reroute_recommended {
+            // W3-M9 corner case 2: W3_EM_EXPECT_PAUSE immediately clears active reroute (no 6-tick linger).
+            cur.reroute_recommended = false;
+            cur.dwell_ticks = 0;
+            cur.last_score = 0;
+            cur.reason_flags = 0;
+            EmlsrLinkDecision::ClearReroute { score: 0 }
         } else {
-            entry.dwell_ticks = next_dwell;
-            EmlsrLinkDecision::Hold
+            let next_dwell = cur.dwell_ticks.saturating_add(1);
+            let dec = if !cur.reroute_recommended {
+                if host_allows_reroute
+                    && !expect_pause
+                    && score >= EMLSR_SCORE_SWITCH_THRESHOLD
+                    && next_dwell >= EMLSR_SWITCH_MIN_DWELL_TICKS
+                {
+                    cur.reroute_recommended = true;
+                    cur.dwell_ticks = 0;
+                    EmlsrLinkDecision::RecommendReroute {
+                        score,
+                        reason_flags,
+                    }
+                } else {
+                    cur.dwell_ticks = next_dwell;
+                    EmlsrLinkDecision::Hold
+                }
+            } else if !host_allows_reroute
+                || (score <= EMLSR_SCORE_RECOVER_THRESHOLD
+                    && next_dwell >= EMLSR_SWITCH_MIN_DWELL_TICKS)
+            {
+                cur.reroute_recommended = false;
+                cur.dwell_ticks = 0;
+                EmlsrLinkDecision::ClearReroute { score }
+            } else {
+                cur.dwell_ticks = next_dwell;
+                EmlsrLinkDecision::Hold
+            };
+            cur.last_score = score;
+            cur.reason_flags = reason_flags;
+            dec
         };
 
-        entry.last_score = score;
-        entry.reason_flags = reason_flags;
+        entry.word0.store(
+            AtomicEmlsrSlot::pack_w0(cur.wcid, cur.last_score, cur.reason_flags),
+            Ordering::Relaxed,
+        );
+        entry.word1.store(
+            AtomicEmlsrSlot::pack_w1(cur.reroute_recommended, cur.dwell_ticks),
+            Ordering::Relaxed,
+        );
+
         // Seqlock end: Release fence before committing non-zero even generation.
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        fence(Ordering::Release);
         let raw_even = gen_odd.wrapping_add(1);
-        entry.seq_gen = if raw_even == 0 { 2 } else { raw_even };
+        let gen_even = if raw_even == 0 { 2 } else { raw_even };
+        entry.seq_gen.store(gen_even, Ordering::Release);
 
         decision
     }
 
-    /// Lockless double-read consistency snapshot for `slot` with RV32I Acquire fences.
+    /// Lockless double-read consistency snapshot for `slot` with RV32I `AtomicU32` loads + Acquire fence.
     /// Returns `None` if `slot` is out of range or a concurrent write is observed (odd/changed `seq_gen`).
     #[inline]
     pub fn read_slot_snapshot(&self, slot: usize) -> Option<EmlsrSlotScore> {
+        use core::sync::atomic::{fence, Ordering};
+
         let entry = self.slots.get(slot)?;
-        let g1 = entry.seq_gen;
+        let g1 = entry.seq_gen.load(Ordering::Acquire);
         if (g1 & 1) != 0 {
             return None;
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let snap = *entry;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let g2 = entry.seq_gen;
+        let w0 = entry.word0.load(Ordering::Relaxed);
+        let w1 = entry.word1.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let g2 = entry.seq_gen.load(Ordering::Relaxed);
         if g1 != g2 {
             return None;
         }
-        Some(snap)
+        Some(AtomicEmlsrSlot::unpack(g1, w0, w1))
     }
 
     /// Reset a single slot's scoring state while monotonically advancing `seq_gen` to a non-zero even value.
-    pub fn reset_slot(&mut self, slot: usize) {
-        if let Some(entry) = self.slots.get_mut(slot) {
-            let gen_odd = entry.seq_gen.wrapping_add(1) | 1;
-            entry.seq_gen = gen_odd;
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            entry.wcid = u16::MAX;
-            entry.last_score = 0;
-            entry.reason_flags = 0;
-            entry.reroute_recommended = false;
-            entry.dwell_ticks = EMLSR_SWITCH_MIN_DWELL_TICKS;
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    pub fn reset_slot(&self, slot: usize) {
+        use core::sync::atomic::{fence, Ordering};
+
+        if let Some(entry) = self.slots.get(slot) {
+            let cur_gen = entry.seq_gen.load(Ordering::Relaxed);
+            let gen_odd = cur_gen.wrapping_add(1) | 1;
+            entry.seq_gen.store(gen_odd, Ordering::Release);
+            fence(Ordering::Release);
+            entry.word0.store(
+                AtomicEmlsrSlot::pack_w0(u16::MAX, 0, 0),
+                Ordering::Relaxed,
+            );
+            entry.word1.store(
+                AtomicEmlsrSlot::pack_w1(false, EMLSR_SWITCH_MIN_DWELL_TICKS),
+                Ordering::Relaxed,
+            );
+            fence(Ordering::Release);
             let raw_even = gen_odd.wrapping_add(1);
-            entry.seq_gen = if raw_even == 0 { 2 } else { raw_even };
+            let gen_even = if raw_even == 0 { 2 } else { raw_even };
+            entry.seq_gen.store(gen_even, Ordering::Release);
         }
     }
 }
@@ -661,8 +879,9 @@ mod tests {
 
     #[test]
     fn canon078_mutex_ledger_and_score_bounds() {
-        assert_eq!(EMLSR_SCORE_LOCK_MUTEX_ID, 23);
+        assert_eq!(EMLSR_SCORE_LOCK_MUTEX_ID, 24);
         assert_ne!(EMLSR_SCORE_LOCK_MUTEX_ID, EMLSR_FORBIDDEN_MUTEX_ID);
+        assert!(!HW_MUTEX_GDMA_CH4_SLOTS.contains(&EMLSR_SCORE_LOCK_MUTEX_ID));
         assert!(EMLSR_SCORE_LOCK_MUTEX_ID < npu_hal_iface::HW_MUTEX_COUNT);
 
         // Inactive / non-eMLSR / expect-pause -> strictly 0.
@@ -712,7 +931,7 @@ mod tests {
 
     #[test]
     fn scorer_hysteresis_dwell_host_sovereignty_and_oob_failsafe() {
-        let mut scorer = EmlsrLinkScorer::new();
+        let scorer = EmlsrLinkScorer::new();
 
         // Out-of-bounds slot and WCID fail-safe with Hold.
         let oob_wcid = EmlsrScoreInput {
@@ -817,7 +1036,7 @@ mod tests {
         // End-to-end contract loop: FastTable pressure_score (e.g. 60 -> +15) + ThermalFeedforwardGuard
         // pause (+10) + TX stall (+45) = 70 >= 65 -> RecommendReroute; when FastTable pressure and
         // thermal pause clear and TX recovers -> ClearReroute after 300ms dwell.
-        let mut scorer = EmlsrLinkScorer::new();
+        let scorer = EmlsrLinkScorer::new();
         let combined = EmlsrScoreInput {
             wcid: 19,
             host_ctl: armed_ctl(true),
@@ -853,5 +1072,208 @@ mod tests {
             scorer.evaluate_slot(5, &recovered),
             EmlsrLinkDecision::ClearReroute { score: 3 }
         );
+    }
+
+    #[test]
+    fn w3_m9_corner_cases_wcid_change_and_expect_pause_clear_immediately() {
+        let scorer = EmlsrLinkScorer::new();
+        let trigger = EmlsrScoreInput {
+            wcid: 11,
+            host_ctl: armed_ctl(true),
+            tx_stalled: true,
+            ba_stalled: true,
+            inflight: 16,
+            fasttab_pressure: 80,
+            thermal_paused: false,
+        };
+        assert!(matches!(
+            scorer.evaluate_slot(2, &trigger),
+            EmlsrLinkDecision::RecommendReroute { .. }
+        ));
+
+        // Corner case 1: WCID change while reroute_recommended == true MUST emit ClearReroute { score: 0 }.
+        let new_wcid = EmlsrScoreInput { wcid: 22, ..trigger };
+        assert_eq!(
+            scorer.evaluate_slot(2, &new_wcid),
+            EmlsrLinkDecision::ClearReroute { score: 0 }
+        );
+        let snap = scorer.read_slot_snapshot(2).unwrap();
+        assert_eq!(snap.wcid, 22);
+        assert!(!snap.reroute_recommended);
+
+        // Re-trigger on wcid 22, then assert W3_EM_EXPECT_PAUSE clears IMMEDIATELY (0 linger ticks).
+        assert!(matches!(
+            scorer.evaluate_slot(2, &new_wcid),
+            EmlsrLinkDecision::RecommendReroute { .. }
+        ));
+        let expect_pause_inp = EmlsrScoreInput {
+            host_ctl: armed_ctl(true) | W3_EM_EXPECT_PAUSE,
+            ..new_wcid
+        };
+        assert_eq!(
+            scorer.evaluate_slot(2, &expect_pause_inp),
+            EmlsrLinkDecision::ClearReroute { score: 0 }
+        );
+        assert!(!scorer.read_slot_snapshot(2).unwrap().reroute_recommended);
+
+        // W3-M3: O(1) hot_idx lookup helper.
+        let mut hot_idx = [0xFFFFu16; 256];
+        hot_idx[22] = 2;
+        assert_eq!(EmlsrMonitor::lookup_hot_slot(&hot_idx, 22), Some(2));
+        assert_eq!(EmlsrMonitor::lookup_hot_slot(&hot_idx, 23), None);
+        assert_eq!(EmlsrMonitor::lookup_hot_slot(&hot_idx, 256), None);
+    }
+
+    #[test]
+    fn w3_m9_concurrent_atomic_seqlock_zero_torn_reads() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        let scorer = EmlsrLinkScorer::new();
+        let done = AtomicBool::new(false);
+
+        // Two distinct, self-consistent states alternated at high frequency by the single writer.
+        let state_a = EmlsrScoreInput {
+            wcid: 0x00A1,
+            host_ctl: armed_ctl(true),
+            tx_stalled: true,
+            ba_stalled: true,
+            inflight: 16,
+            fasttab_pressure: 80,
+            thermal_paused: true,
+        };
+        let state_b = EmlsrScoreInput {
+            wcid: 0x00B2,
+            host_ctl: armed_ctl(false),
+            tx_stalled: false,
+            ba_stalled: false,
+            inflight: 0,
+            fasttab_pressure: 0,
+            thermal_paused: false,
+        };
+
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                for i in 0..40_000u32 {
+                    let inp = if (i & 1) == 0 { &state_a } else { &state_b };
+                    let _ = scorer.evaluate_slot(0, inp);
+                }
+                done.store(true, Ordering::Release);
+            });
+
+            let reader = s.spawn(|| {
+                let mut valid_reads = 0u32;
+                while !done.load(Ordering::Acquire) || valid_reads < 20_000 {
+                    if let Some(snap) = scorer.read_slot_snapshot(0) {
+                        assert_eq!(snap.seq_gen & 1, 0, "snapshot must have even seq_gen");
+                        // Verify zero field tearing between wcid, last_score, reason_flags, and reroute.
+                        match snap.wcid {
+                            u16::MAX => {
+                                assert_eq!(snap.last_score, 0);
+                                assert_eq!(snap.reason_flags, 0);
+                                assert!(!snap.reroute_recommended);
+                            }
+                            0x00A1 => {
+                                // Either active high-score state or WCID-change ClearReroute (score=0, reroute=false)
+                                assert!(
+                                    (snap.last_score == 100 && snap.reason_flags != 0)
+                                        || (snap.last_score == 0
+                                            && snap.reason_flags == 0
+                                            && !snap.reroute_recommended),
+                                    "torn read for state_a: {:?}",
+                                    snap
+                                );
+                            }
+                            0x00B2 => {
+                                assert_eq!(snap.last_score, 0, "torn read for state_b: {:?}", snap);
+                                assert_eq!(snap.reason_flags, 0, "torn read for state_b: {:?}", snap);
+                                assert!(!snap.reroute_recommended, "torn read for state_b: {:?}", snap);
+                            }
+                            other => panic!("impossible torn wcid: {other:#x}"),
+                        }
+                        valid_reads = valid_reads.saturating_add(1);
+                    }
+                    if done.load(Ordering::Acquire) && valid_reads >= 20_000 {
+                        break;
+                    }
+                }
+                assert!(valid_reads >= 20_000);
+            });
+
+            writer.join().unwrap();
+            reader.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn emlsr_hot_idx_clears_stale_on_active_mask_clear() {
+        extern crate std;
+        use core::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        struct MapHal {
+            words: RefCell<BTreeMap<u32, u32>>,
+            bytes: RefCell<BTreeMap<u32, u8>>,
+        }
+        impl MmioOps for MapHal {
+            fn read32(&self, addr: u32) -> u32 {
+                *self.words.borrow().get(&addr).unwrap_or(&0)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.words.borrow_mut().insert(addr, val);
+            }
+            fn read8(&self, addr: u32) -> u8 {
+                *self.bytes.borrow().get(&addr).unwrap_or(&0xFF)
+            }
+            fn write8(&self, addr: u32, val: u8) {
+                self.bytes.borrow_mut().insert(addr, val);
+            }
+        }
+        impl CacheOps for MapHal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+        impl CycleCounter for MapHal {
+            fn mcycle(&self) -> u32 {
+                0
+            }
+        }
+        struct DummyGuard;
+        impl npu_hal_iface::HwMutexGuard for DummyGuard {
+            fn mutex_id(&self) -> u8 {
+                0
+            }
+        }
+        impl HwMutexOps for MapHal {
+            type Guard<'a> = DummyGuard;
+            fn try_lock(&self, _id: u8) -> Option<Self::Guard<'_>> {
+                Some(DummyGuard)
+            }
+        }
+
+        let hal = MapHal {
+            words: RefCell::new(BTreeMap::new()),
+            bytes: RefCell::new(BTreeMap::new()),
+        };
+        let mut w3 = W3Supervisor::new(false);
+        w3.init(&hal);
+        let mut mon = EmlsrMonitor::new();
+        let mut hot_idx = [0xFFFFu16; 256];
+
+        // Activate WCID 5 mapped to slot 3.
+        let slot = 3u32;
+        let wcid = 5u32;
+        hal.write8(WCID_SLOT_BASE + wcid, slot as u8);
+        hal.write32(regs::W3_BASE + W3_ACTIVE_MASK_OFF, 1 << wcid);
+        let entry = EMLSR_TABLE_BASE + slot * EMLSR_SLOT_SIZE;
+        hal.write32(entry + EM_OFF_HOST_CTL, W3_EM_ARMED | W3_EM_EMLSR | W3_EM_ACTIVE);
+
+        mon.scan_tick_with_hot_idx(&hal, &mut w3, &mut hot_idx);
+        assert_eq!(EmlsrMonitor::lookup_hot_slot(&hot_idx, wcid as u16), Some(slot as usize));
+
+        // Host clears active_mask bit 5 -> next scan MUST invalidate stale hot_idx[5].
+        hal.write32(regs::W3_BASE + W3_ACTIVE_MASK_OFF, 0);
+        mon.scan_tick_with_hot_idx(&hal, &mut w3, &mut hot_idx);
+        assert_eq!(EmlsrMonitor::lookup_hot_slot(&hot_idx, wcid as u16), None);
     }
 }

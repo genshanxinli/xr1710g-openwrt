@@ -14,7 +14,8 @@ fi
 [ "$_board_name" = "gemtek,xr1710g-ubi" ] || exit 0
 
 enable_implicit_txbf() {
-	_txbf_dev="${DEVICENAME:-phy0}"
+	_txbf_dev="${DEVICENAME:-}"
+	[ -n "$_txbf_dev" ] || return 0
 	case "$_txbf_dev" in
 	phy[0-9]*)
 		_txbf_idx="${_txbf_dev#phy}"
@@ -97,9 +98,11 @@ has_sae_key() {
 	_hsk_sec="$1"
 	_hsk_key="$(uci -q get "wireless.$_hsk_sec.key")"
 	if [ -n "$_hsk_key" ]; then
-		_hsk_nw="$(printf '%s' "$_hsk_key" | tr -d ' \t\r\n')"
-		_hsk_len=${#_hsk_key}
-		if [ -n "$_hsk_nw" ] && [ "$_hsk_len" -ge 8 ] && [ "$_hsk_len" -le 63 ]; then
+		_hsk_trimmed="$(printf '%s' "$_hsk_key" | tr -d '\r\n')"
+		_hsk_trimmed="${_hsk_trimmed#"${_hsk_trimmed%%[! 	]*}"}"
+		_hsk_trimmed="${_hsk_trimmed%"${_hsk_trimmed##*[! 	]}"}"
+		_hsk_len=${#_hsk_trimmed}
+		if [ -n "$_hsk_trimmed" ] && [ "$_hsk_len" -ge 8 ] && [ "$_hsk_len" -le 63 ]; then
 			return 0
 		fi
 	fi

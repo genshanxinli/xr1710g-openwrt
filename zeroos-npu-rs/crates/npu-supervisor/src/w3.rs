@@ -42,13 +42,30 @@ pub const W3_MIB_FLAG_ARM_INJECT: u32 = 1 << 3;
 pub const W3_MIB_FLAG_Q8_COALESCE_V2: u32 = 1 << 4;
 /// Explicit flag to disarm `W3_F_INJECT` without requiring a full supervisor re-init.
 pub const W3_MIB_FLAG_CLEAR_INJECT: u32 = 1 << 5;
-/// Bitmask of all defined MIB15 control flags; any bit outside this mask is fail-closed rejected.
+/// `IDEA-NPU-20` thermal feedforward pause flag for non-critical Hart 6/7 operators (`bit 6`).
+pub const W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT: u32 = 1 << 6;
+/// Explicit opt-in flag enabling control-hart (`Harts 0/6/7`) `PLIC x wfi` (`bit 7`, cold-boot `0`).
+pub const W3_MIB_FLAG_CTRL_WFI_EN: u32 = 1 << 7;
+/// Explicit opt-in flag enabling Hart 3 `PLIC src=95` + Timer 0 timeout WFI (`bit 8`, cold-boot `0`).
+pub const W3_MIB_FLAG_HART3_SRC95_WFI_EN: u32 = 1 << 8;
+/// Bitmask of all defined MIB15 control flags (`0x01FF`, aligned 1:1 with `npu_abi_spec::mib::MIB15_VALID_FLAGS_MASK`).
+/// Any bit outside this mask is fail-closed rejected.
 pub const W3_MIB_VALID_FLAGS: u32 = W3_MIB_FLAG_ARM
     | W3_MIB_FLAG_CLEAR_EVENTS
     | W3_MIB_FLAG_STRICT_LOSSLESS
     | W3_MIB_FLAG_ARM_INJECT
     | W3_MIB_FLAG_Q8_COALESCE_V2
-    | W3_MIB_FLAG_CLEAR_INJECT;
+    | W3_MIB_FLAG_CLEAR_INJECT
+    | W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT
+    | W3_MIB_FLAG_CTRL_WFI_EN
+    | W3_MIB_FLAG_HART3_SRC95_WFI_EN;
+
+const _: () = {
+    assert!(W3_MIB_VALID_FLAGS == 0x01FF);
+    assert!(W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT == (1 << 6));
+    assert!(W3_MIB_FLAG_CTRL_WFI_EN == (1 << 7));
+    assert!(W3_MIB_FLAG_HART3_SRC95_WFI_EN == (1 << 8));
+};
 
 // Header flags (low byte reflected in MIB16)
 pub const W3_F_ENABLED: u32 = 1 << 0;
@@ -80,6 +97,8 @@ pub const T6_BLACKBOX_MAGIC: u32 = 0x5436_4242; // "T6BB"
 pub const W3_SH_BLACKBOX_OFF: u32 = 0x700;
 pub const W3_NOTIFY_RING_ID: u32 = 0;
 pub const W3_NOTIFY_RING_SLOTS: u32 = 12;
+pub const W3_SH_HOST_ACK_SEQ_OFF: u32 = 0x28;
+pub const W3_SH_PROD_SEQ_OFF: u32 = 0x2C;
 pub const W3_SH_REC_BASE_OFF: u32 = 0x260;
 
 pub const T6_TRIGGER_NONE: u32 = 0;
@@ -228,6 +247,11 @@ pub struct W3Supervisor {
     // T6 Blackbox 8-hart CSR/TLM snapshot
     pub blackbox: BlackboxSnapshot,
     pub last_tick_critical_trigger: u32,
+
+    // Level-latched MIB15 runtime control switches (cold-boot all false = 100% Fail-Open).
+    thermal_pause_noncrit: bool,
+    ctrl_wfi_en: bool,
+    hart3_src95_wfi_en: bool,
 }
 
 impl W3Supervisor {
@@ -262,6 +286,38 @@ impl W3Supervisor {
             q8_ring_slot: 0,
             blackbox: BlackboxSnapshot::EMPTY,
             last_tick_critical_trigger: T6_TRIGGER_NONE,
+            thermal_pause_noncrit: false,
+            ctrl_wfi_en: false,
+            hart3_src95_wfi_en: false,
+        }
+    }
+
+    /// Latched `IDEA-NPU-20` thermal pause flag for non-critical Hart 6/7 operators.
+    #[inline(always)]
+    pub const fn thermal_pause_noncrit(&self) -> bool {
+        self.thermal_pause_noncrit
+    }
+
+    /// Latched control-hart (`Harts 0/6/7`) `PLIC x wfi` opt-in flag (cold-boot `false`).
+    #[inline(always)]
+    pub const fn ctrl_wfi_en(&self) -> bool {
+        self.ctrl_wfi_en
+    }
+
+    /// Latched Hart 3 `PLIC src=95` WFI opt-in flag (cold-boot `false`).
+    #[inline(always)]
+    pub const fn hart3_src95_wfi_en(&self) -> bool {
+        self.hart3_src95_wfi_en
+    }
+
+    /// Reconstruct a valid `MIB15` thermal pause word (`0x5733_0040` or `0`) from the
+    /// latched `thermal_pause_noncrit` state for Hart 6 `ThermalFeedforwardGuard`.
+    #[inline(always)]
+    pub const fn latched_mib15_thermal_word(&self) -> u32 {
+        if self.thermal_pause_noncrit {
+            (W3_MIB_MAGIC << 16) | W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT
+        } else {
+            0
         }
     }
 
@@ -287,6 +343,9 @@ impl W3Supervisor {
         self.q8_ring_slot = 0;
         self.blackbox = BlackboxSnapshot::EMPTY;
         self.last_tick_critical_trigger = T6_TRIGGER_NONE;
+        self.thermal_pause_noncrit = false;
+        self.ctrl_wfi_en = false;
+        self.hart3_src95_wfi_en = false;
 
         // Fill Data SRAM guard window with 0xA5A5A5A5 canaries
         let mut off = 0u32;
@@ -827,10 +886,17 @@ impl W3Supervisor {
             (flags & W3_MIB_FLAG_ARM_INJECT) != 0 && (flags & W3_MIB_FLAG_CLEAR_INJECT) != 0;
         if (flags & !W3_MIB_VALID_FLAGS) != 0 || conflicting_inject {
             self.mib15_rejected = self.mib15_rejected.wrapping_add(1);
+            // Fail-closed on malformed MIB15: conservatively revert WFI switches to Fail-Open.
+            self.ctrl_wfi_en = false;
+            self.hart3_src95_wfi_en = false;
             hal.write32(regs::NPU_MIB_W3_SELFHEAL_CTL, 0);
             hal.fence_rw();
             return false;
         }
+        // Level-latch runtime control switches (`0x5733_0000` idempotently resets all three to false).
+        self.thermal_pause_noncrit = (flags & W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT) != 0;
+        self.ctrl_wfi_en = (flags & W3_MIB_FLAG_CTRL_WFI_EN) != 0;
+        self.hart3_src95_wfi_en = (flags & W3_MIB_FLAG_HART3_SRC95_WFI_EN) != 0;
         if (flags & W3_MIB_FLAG_ARM) != 0 {
             self.flags |= W3_F_ENABLED | W3_F_SELFHEAL;
         }
@@ -1128,5 +1194,57 @@ mod tests {
             assert_eq!(hal.read32(hs + 0x1C), 1);
             assert_eq!(hal.read32(hs + 0x3C), 0);
         }
+    }
+
+    #[test]
+    fn test_w3_mib15_unified_control_plane_latch_reset_and_reject() {
+        let hal = RecordingHal::new();
+        hal.init_guard_canary();
+        let mut w3 = W3Supervisor::new(false);
+        w3.init(&hal);
+
+        // Cold-boot defaults: all 3 switches strictly false (100% Fail-Open).
+        assert!(!w3.thermal_pause_noncrit());
+        assert!(!w3.ctrl_wfi_en());
+        assert!(!w3.hart3_src95_wfi_en());
+        assert_eq!(w3.latched_mib15_thermal_word(), 0);
+
+        // Host writes bit 6 (thermal pause): accepted with mib15_rejected == 0 and latched even after MIB15 cleared.
+        hal.write32(
+            regs::NPU_MIB_W3_SELFHEAL_CTL,
+            (W3_MIB_MAGIC << 16) | W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT,
+        );
+        assert!(w3.handle_mib15(&hal));
+        assert_eq!(w3.mib15_rejected, 0);
+        assert_eq!(hal.read32(regs::NPU_MIB_W3_SELFHEAL_CTL), 0);
+        assert!(w3.thermal_pause_noncrit());
+        assert!(!w3.ctrl_wfi_en());
+        assert!(!w3.hart3_src95_wfi_en());
+        assert_eq!(w3.latched_mib15_thermal_word(), 0x5733_0040);
+
+        // Host enables all three bits (6 | 7 | 8 = 0x01C0).
+        hal.write32(regs::NPU_MIB_W3_SELFHEAL_CTL, 0x5733_01C0);
+        assert!(w3.handle_mib15(&hal));
+        assert_eq!(w3.mib15_rejected, 0);
+        assert!(w3.thermal_pause_noncrit());
+        assert!(w3.ctrl_wfi_en());
+        assert!(w3.hart3_src95_wfi_en());
+
+        // Malformed reserved bit 9 (0x5733_0200): fail-closed reject + conservatively disarm WFI.
+        hal.write32(regs::NPU_MIB_W3_SELFHEAL_CTL, 0x5733_0200);
+        assert!(!w3.handle_mib15(&hal));
+        assert_eq!(w3.mib15_rejected, 1);
+        assert_eq!(hal.read32(regs::NPU_MIB_W3_SELFHEAL_CTL), 0);
+        assert!(!w3.ctrl_wfi_en());
+        assert!(!w3.hart3_src95_wfi_en());
+
+        // Valid 0x5733_0000 idempotently resets all three switches to false.
+        hal.write32(regs::NPU_MIB_W3_SELFHEAL_CTL, 0x5733_0000);
+        assert!(w3.handle_mib15(&hal));
+        assert_eq!(w3.mib15_rejected, 1);
+        assert!(!w3.thermal_pause_noncrit());
+        assert!(!w3.ctrl_wfi_en());
+        assert!(!w3.hart3_src95_wfi_en());
+        assert_eq!(w3.latched_mib15_thermal_word(), 0);
     }
 }

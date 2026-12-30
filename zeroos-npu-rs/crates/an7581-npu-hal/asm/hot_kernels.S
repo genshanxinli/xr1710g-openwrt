@@ -1,5 +1,10 @@
 /* Surgical RV32IMC hot-path microkernels for AN7581 8-Hart NPU (TCB).
- * Hard constraints: < 150 LOC, RV32A=0, div/rem=0, 0 stack spills (0 sp touches). */
+ * Hard constraints: < 150 LOC, RV32A=0, div/rem=0, 0 stack spills (0 sp touches).
+ * ENTRY-POINT CONTRACT (W1-m3): `npu_hw_mutex_lock`, `npu_hw_mutex_try_lock`, and
+ * `npu_hw_mutex_unlock` are internal TCB primitives whose SOLE legal callers are
+ * the Rust HAL wrappers in `src/lib.rs` pre-validated by `hw_mutex_id_valid(id)`
+ * (`id < 32 && id != 30`). External or raw assembly calls are strictly forbidden
+ * to prevent slot-30 aliasing (`id & 31`). */
     .section .text.hot.asm, "ax", @progbits
     .align 2
     .globl npu_hw_mutex_lock

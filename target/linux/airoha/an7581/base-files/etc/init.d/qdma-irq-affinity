@@ -251,7 +251,7 @@ matching_irqs() {
 				cand[i + 1] = o[i]
 			ncand = n + 1
 		}
-		function boundary_ok(line, pos, len, before, after) {
+		function boundary_ok(line, pos, len, before, after, last) {
 			if (pos > 1) {
 				before = substr(line, pos - 1, 1)
 				if (before ~ /[a-z0-9_-]/)
@@ -260,6 +260,9 @@ matching_irqs() {
 			if (pos + len <= length(line)) {
 				after = substr(line, pos + len, 1)
 				if (after !~ /[0-9.\t ,;:)\/]/)
+					return 0
+				last = substr(line, pos + len - 1, 1)
+				if (after ~ /[0-9]/ && last ~ /[0-9]/)
 					return 0
 			}
 			return 1

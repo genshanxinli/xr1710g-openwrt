@@ -144,7 +144,7 @@ check_scripts() {
 		"$TOPDIR/package/network/services/hostapd/files/wpad.init" \
 		"$TOPDIR/package/network/config/netifd/files/etc/init.d/network" \
 		"$TOPDIR/scripts/flash-gate.sh" "$TOPDIR/scripts/build-preflight.sh" \
-		"$TOPDIR/scripts/apply-feed-patches.sh"; do
+		"$TOPDIR/scripts/apply-feed-patches.sh" "$TOPDIR/scripts/check-skb-mark-contract.sh"; do
 		[ -f "$f" ] && printf '%s\n' "$f" >> "$list"
 	done
 	for d in "$TOPDIR"/package/luci-app-*; do
@@ -850,7 +850,19 @@ check_feed_patches() {
 	fi
 }
 
-[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; check_cpu_mitigations_guard; check_feed_patches; }
+check_skb_mark_contract() {
+	if [ ! -f "$TOPDIR/scripts/check-skb-mark-contract.sh" ]; then
+		fail "missing required scripts/check-skb-mark-contract.sh"
+		return 0
+	fi
+	if sm_out=$(sh "$TOPDIR/scripts/check-skb-mark-contract.sh" --repo-root "$TOPDIR" --skip-ce-drift 2>&1); then
+		ok "${sm_out#PASS: }"
+	else
+		fail "skb->mark contract: $(printf '%s' "$sm_out" | tr '\n' '; ')"
+	fi
+}
+
+[ "$DO_DEFAULT" = 1 ] && { check_ascii_topdir; check_scripts; check_hygiene; check_luci_conffiles; check_crypto_redline; check_cpu_mitigations_guard; check_feed_patches; check_skb_mark_contract; }
 [ "$DO_PATCHES" = 1 ] && check_patch_queue
 [ "$FAILS" -eq 0 ] || { printf 'build-preflight: %d failure(s)\n' "$FAILS" >&2; exit 1; }
 exit 0

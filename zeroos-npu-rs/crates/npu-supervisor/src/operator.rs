@@ -33,16 +33,16 @@ pub const OP_SLOT_COUNT: usize = regs::OP_SLOT_COUNT; // 4
 pub const OP_SLOT_WORDS: usize = (regs::OP_SLOT_SIZE as usize) / 4; // 8192 words = 32 KiB
 pub const MIB14_FAULT_HART6_BYPASS: u32 = 1 << 6;
 
-/// `IDEA-NPU-20` thermal feedforward guard constants (aligned 1:1 with `npu-abi-spec::mib`).
+/// `IDEA-NPU-20` thermal feedforward guard constants (aligned 1:1 with `w3` / `npu-abi-spec::mib`).
 ///
 /// Effective temperature follows `eff_temp = real_temp - 15°C` (`THERMAL_FF_DELTA_MC = 15_000 mC`):
 /// - Pause non-critical operators at `eff_temp >= 75,000 mC` (real `90°C`, well below `95°C` passive).
 /// - Resume normal scheduling at `eff_temp <= 65,000 mC` (real `80°C`, `10°C` hysteresis band).
 /// - NPU clock stays permanently locked at `800 MHz` (`IDEA-NPU-15`/`IDEA-PWR-22` double-locked OFF).
 pub const THERMAL_FF_NPU_CLK_LOCKED_MHZ: u32 = 800;
-pub const THERMAL_FF_MIB15_MAGIC: u32 = 0x5733;
+pub const THERMAL_FF_MIB15_MAGIC: u32 = crate::w3::W3_MIB_MAGIC;
 pub const THERMAL_FF_MIB15_MAGIC_SHIFT: u32 = 16;
-pub const THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT: u32 = 1 << 6;
+pub const THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT: u32 = crate::w3::W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT;
 pub const THERMAL_FF_DELTA_MC: i32 = 15_000;
 pub const THERMAL_FF_PAUSE_EFF_MC: i32 = 75_000;
 pub const THERMAL_FF_RESUME_EFF_MC: i32 = 65_000;
@@ -87,7 +87,7 @@ const _: () = {
     assert!(THERMAL_FF_RESUME_EFF_MC < THERMAL_FF_PAUSE_EFF_MC);
     assert!(THERMAL_FF_PAUSE_EFF_MC - THERMAL_FF_RESUME_EFF_MC == 10_000);
     assert!(THERMAL_FF_MIB15_MAGIC == crate::w3::W3_MIB_MAGIC);
-    assert!((THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT & crate::w3::W3_MIB_VALID_FLAGS) == 0);
+    assert!((THERMAL_FF_MIB15_FLAG_PAUSE_NONCRIT & crate::w3::W3_MIB_VALID_FLAGS) != 0);
 };
 
 /// Thermal feedforward state for non-critical Hart 6/7 operators (`IDEA-NPU-20`).
@@ -2234,6 +2234,15 @@ impl OperatorGovernance {
         eff_temp_mc: i32,
         host_mib15_val: u32,
     ) -> Result<Option<(u8, u32)>, OperatorFault> {
+        // W3-m7: enforce fault-injection & SRAM canary integrity BEFORE skipping on thermal pause.
+        if (mmio.read32(regs::NPU_MIB_FAULT_INJECT) & MIB14_FAULT_HART6_BYPASS) != 0 {
+            self.record_fault(mmio, cache, clock, tlm, OperatorFault::FaultInjected, true);
+            return Err(OperatorFault::FaultInjected);
+        }
+        if !self.check_canary(mmio) {
+            self.record_fault(mmio, cache, clock, tlm, OperatorFault::CanaryCorrupted, true);
+            return Err(OperatorFault::CanaryCorrupted);
+        }
         if thermal.evaluate(eff_temp_mc, host_mib15_val)
             == ThermalFeedforwardState::PausedNonCritical
         {
@@ -2846,5 +2855,38 @@ mod tests {
         assert_eq!(sb.calls, 4);
         assert_eq!(gov.bypass_stats().total_faults, 0);
         assert!(!gov.is_bypass());
+
+        // W3-m7: Canary corruption and MIB14 fault injection MUST still be caught during PausedNonCritical!
+        hal.write32(regs::SRAM_GUARD1_BASE, 0xDEAD_BEEF);
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(
+                &hal,
+                &hal,
+                &hal,
+                &mut tlm,
+                &mut sb,
+                &mut guard,
+                80_000,
+                mib15_pause
+            ),
+            Err(OperatorFault::CanaryCorrupted)
+        );
+        assert!(gov.is_bypass());
+        // Restore canary & reset, then verify MIB14 fault injection is caught before thermal skip.
+        hal.write32(regs::SRAM_GUARD1_BASE, regs::SRAM_GUARD_CANARY);
+        hal.write32(regs::NPU_MIB_FAULT_INJECT, MIB14_FAULT_HART6_BYPASS);
+        assert_eq!(
+            gov.poll_tick_with_thermal_guard(
+                &hal,
+                &hal,
+                &hal,
+                &mut tlm,
+                &mut sb,
+                &mut guard,
+                80_000,
+                mib15_pause
+            ),
+            Err(OperatorFault::FaultInjected)
+        );
     }
 }

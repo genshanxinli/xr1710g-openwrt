@@ -547,8 +547,10 @@ pub fn run_zero_trust_audit(
                 if let Some((k, v)) = line.split_once(':') {
                     if k.trim().eq_ignore_ascii_case("Features") {
                         for tok in v.split_whitespace() {
-                            if matches!(tok, "aes" | "pmull" | "sha1" | "sha2")
-                                && !ce_features_found.iter().any(|x| x == tok)
+                            if matches!(
+                                tok,
+                                "aes" | "pmull" | "sha1" | "sha2" | "sha512" | "sha3" | "sm3" | "sm4"
+                            ) && !ce_features_found.iter().any(|x| x == tok)
                             {
                                 ce_features_found.push(tok.to_string());
                             }
@@ -714,16 +716,112 @@ pub fn run_zero_trust_audit(
     })
 }
 
+const MAX_XFRM_STDERR_BYTES: usize = 512;
+
+fn looks_like_secret_hex(tok: &str) -> bool {
+    let core = tok
+        .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '\'' | '"' | ')' | '(' | '[' | ']'));
+    if let Some(rest) = core
+        .strip_prefix("0x")
+        .or_else(|| core.strip_prefix("0X"))
+    {
+        return rest.len() >= 16 && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    core.len() >= 32 && core.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Redact XFRM key material from `ip xfrm` argument vectors before formatting
+/// any error message, warning, or log line.
+pub fn redact_ip_xfrm_args(args: &[String]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "aead" | "enc" | "auth" | "auth-trunc") && i + 2 < args.len() {
+            out.push(args[i].clone());
+            out.push(args[i + 1].clone());
+            out.push("<REDACTED_KEY>".to_string());
+            i += 3;
+            continue;
+        }
+        if looks_like_secret_hex(a) {
+            out.push("<REDACTED_KEY>".to_string());
+        } else {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    out.join(" ")
+}
+
+/// Redact any hex key-like tokens from stderr text and cap its length to
+/// `MAX_XFRM_STDERR_BYTES` on a UTF-8 character boundary.
+/// Also handles `key=<hex>` / `name=<hex>` forms by splitting on `=`.
+pub fn redact_sensitive_text(text: &str) -> String {
+    let mut redacted = String::with_capacity(text.len().min(MAX_XFRM_STDERR_BYTES));
+    let mut first = true;
+    for tok in text.split_whitespace() {
+        if !first {
+            redacted.push(' ');
+        }
+        first = false;
+        if looks_like_secret_hex(tok) {
+            redacted.push_str("<REDACTED_KEY>");
+        } else if let Some((k, v)) = tok.split_once('=') {
+            if looks_like_secret_hex(v) {
+                redacted.push_str(k);
+                redacted.push_str("=<REDACTED_KEY>");
+            } else {
+                redacted.push_str(tok);
+            }
+        } else {
+            redacted.push_str(tok);
+        }
+        if redacted.len() >= MAX_XFRM_STDERR_BYTES {
+            break;
+        }
+    }
+    if redacted.len() > MAX_XFRM_STDERR_BYTES {
+        let mut end = MAX_XFRM_STDERR_BYTES;
+        while !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        redacted.truncate(end);
+    }
+    redacted
+}
+
+/// Case-insensitive matcher for kernel/iproute2 "XFRM object already absent"
+/// errors so `rollback` is idempotent.
+pub fn is_xfrm_not_found_err(err: &str) -> bool {
+    let msg = err.to_ascii_lowercase();
+    msg.contains("no such")
+        || msg.contains("not found")
+        || msg.contains("cannot find")
+        || msg.contains("rtnetlink answers: no such process")
+        || msg.contains("no such file or directory")
+        || msg.contains("enoent")
+        || msg.contains("esrch")
+}
+
 fn run_ip_xfrm(args: &[String]) -> Result<(), String> {
-    let status = Command::new("ip")
+    let redacted_args = redact_ip_xfrm_args(args);
+    let output = Command::new("ip")
         .args(args)
-        .status()
-        .map_err(|e| format!("failed to spawn 'ip {}': {e}", args.join(" ")))?;
-    if !status.success() {
+        .output()
+        .map_err(|e| format!("failed to spawn 'ip {redacted_args}': {e}"))?;
+    if !output.status.success() {
+        let stderr_raw = String::from_utf8_lossy(&output.stderr);
+        let stderr_clean = redact_sensitive_text(&stderr_raw);
+        if stderr_clean.is_empty() {
+            return Err(format!(
+                "'ip {redacted_args}' exited with status {:?}",
+                output.status.code()
+            ));
+        }
         return Err(format!(
-            "'ip {}' exited with status {:?}",
-            args.join(" "),
-            status.code()
+            "'ip {redacted_args}' exited with status {:?}: {stderr_clean}",
+            output.status.code()
         ));
     }
     Ok(())
@@ -1019,7 +1117,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             for (step, name) in &install_steps {
                 if let Err(e) = run_ip_xfrm(step) {
                     for c in &rollback_cmds {
-                        let _ = Command::new("ip").args(c).status();
+                        let _ = run_ip_xfrm(c);
                     }
                     return Err(format!("failed to install {name}: {e} (rolled back)"));
                 }
@@ -1132,11 +1230,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     let mut failed = false;
                     for c in &cmds {
                         if let Err(e) = run_ip_xfrm(c) {
-                            let msg = e.to_ascii_lowercase();
-                            if !(msg.contains("no such")
-                                || msg.contains("not found")
-                                || msg.contains("cannot find"))
-                            {
+                            if !is_xfrm_not_found_err(&e) {
                                 eprintln!("soe-ipsec rollback warning: {e}");
                                 failed = true;
                             }
@@ -1155,13 +1249,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "status" => {
             let path = resolve_status_state_path(&sysroot, &state_file, custom_state_file);
-            match fs::read_to_string(&path) {
-                Ok(s) => {
+            match read_file_bounded_no_symlink(&path)? {
+                Some(s) => {
                     println!("state_file={}", path.display());
                     println!("state_present=1");
                     print!("{s}");
                 }
-                Err(_) => {
+                None => {
                     println!("state_file={}", path.display());
                     println!("state_present=0");
                 }
@@ -1579,6 +1673,76 @@ mod tests {
             None,
             None,
         )
+        .unwrap_err();
+        assert!(err.contains("refusing symlink"), "err={err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redact_ip_xfrm_args_and_stderr_hide_secrets() {
+        let secret = "0xdeadbeefcafebabe0123456789abcdef01234567";
+        let args = vec![
+            "xfrm".to_string(),
+            "state".to_string(),
+            "add".to_string(),
+            "aead".to_string(),
+            "rfc4106(gcm(aes))".to_string(),
+            secret.to_string(),
+            "128".to_string(),
+        ];
+        let redacted = redact_ip_xfrm_args(&args);
+        assert!(!redacted.contains(secret));
+        assert!(redacted.contains("<REDACTED_KEY>"));
+
+        let stderr_raw = format!("RTNETLINK answers: Invalid argument key={secret}");
+        let stderr_clean = redact_sensitive_text(&stderr_raw);
+        assert!(!stderr_clean.contains(secret));
+        assert!(stderr_clean.contains("<REDACTED_KEY>"));
+    }
+
+    #[test]
+    fn is_xfrm_not_found_err_matches_kernel_messages() {
+        assert!(is_xfrm_not_found_err(
+            "'ip xfrm state delete' exited with status Some(2): RTNETLINK answers: No such process"
+        ));
+        assert!(is_xfrm_not_found_err("Object not found"));
+        assert!(is_xfrm_not_found_err("cannot find device"));
+        assert!(is_xfrm_not_found_err("No such file or directory"));
+        assert!(is_xfrm_not_found_err("ENOENT"));
+        assert!(is_xfrm_not_found_err("ESRCH"));
+        assert!(!is_xfrm_not_found_err("RTNETLINK answers: Operation not permitted"));
+    }
+
+    #[test]
+    fn audit_detects_extended_ce_features_sha512_sha3_sm4() {
+        let root = make_temp_sysroot("audit_ce_ext");
+        let cpuinfo = root.join("cpuinfo");
+        fs::write(&cpuinfo, "Features\t: fp asimd sha512 sha3 sm3 sm4\n").unwrap();
+        let rep = run_zero_trust_audit(root.to_str().unwrap(), Some(&cpuinfo), None, None, None)
+            .expect("audit should run");
+        assert!(!rep.is_healthy());
+        assert_eq!(rep.arm64_ce_present, Some(true));
+        let joined = rep.alerts.join(";");
+        for feat in ["sha512", "sha3", "sm3", "sm4"] {
+            assert!(joined.contains(feat), "missing {feat} in {joined}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_subcommand_rejects_symlink_state_file() {
+        let root = make_temp_sysroot("status_sym");
+        let real = root.join("real_state");
+        let link = root.join("link_state");
+        fs::write(&real, "DEV=eth0\n").unwrap();
+        symlink(&real, &link).unwrap();
+        let err = run(&[
+            "status".to_string(),
+            "--sysroot".to_string(),
+            root.to_str().unwrap().to_string(),
+            "--state-file".to_string(),
+            "/link_state".to_string(),
+        ])
         .unwrap_err();
         assert!(err.contains("refusing symlink"), "err={err}");
         let _ = fs::remove_dir_all(&root);

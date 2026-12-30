@@ -330,7 +330,7 @@ extract_subhealth_lines() {
 	[ -f "$file" ] && [ -r "$file" ] || return 0
 
 	LC_ALL=C tr -cd '\011\012\040-\176' < "$file" 2>/dev/null | LC_ALL=C awk -v max="$max_lines" '
-		/XR1710G_SUBHEALTH[ \t]/ {
+		/XR1710G_SUBHEALTH[[:space:]]/ {
 			line = $0
 			gsub(/\r/, "", line)
 			if (length(line) > 1536) line = substr(line, 1, 1536)

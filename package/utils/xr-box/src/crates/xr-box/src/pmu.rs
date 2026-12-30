@@ -4,9 +4,11 @@
 //! Strictly `#![forbid(unsafe_code)]` via crate root; all perf FDs are opened with
 //! `PERF_FLAG_FD_CLOEXEC`, `disabled=1`, `exclude_hv=1` and closed immediately via RAII `Drop`.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -28,8 +30,15 @@ const MAX_TEXT_READ_BYTES: u64 = 256 * 1024;
 const DEFAULT_PROC_INTERRUPTS: &str = "/proc/interrupts";
 const DEFAULT_BACKBONE_AUDIT: &str = "/sys/kernel/debug/fe/fe_backbone_audit";
 const DEFAULT_MGLRU_DIR: &str = "/sys/kernel/mm/lru_gen";
+const DEFAULT_PMU_SYSFS_CORTEX_A53: &str = "/sys/bus/event_source/devices/armv8_cortex_a53";
 const DEFAULT_PMU_SYSFS_ARMV8: &str = "/sys/bus/event_source/devices/armv8_pmuv3";
 const DEFAULT_PMU_SYSFS_CPU: &str = "/sys/bus/event_source/devices/cpu";
+
+const DEFAULT_PMU_CANDIDATES: [(&str, &str); 3] = [
+    ("armv8_cortex_a53", DEFAULT_PMU_SYSFS_CORTEX_A53),
+    ("armv8_pmuv3", DEFAULT_PMU_SYSFS_ARMV8),
+    ("cpu", DEFAULT_PMU_SYSFS_CPU),
+];
 
 #[derive(Debug, Clone, Copy)]
 struct PmuEventSpec {
@@ -403,20 +412,210 @@ fn read_mglru_snapshot(dir: &Path) -> Result<MglruSnapshot, String> {
     })
 }
 
+fn is_valid_pmu_basename(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Validate a PMU sysfs directory (e.g. `/sys/bus/event_source/devices/armv8_cortex_a53`).
+///
+/// Enforces strict Fail-Closed validation:
+/// 1. Lexical rejection of empty paths, trailing slashes (including `"/"`), duplicate
+///    slashes (`"//"`), and any `"."` or `".."` dot segment.
+/// 2. Component-by-component `symlink_metadata` walk over every ancestor directory so no
+///    intermediate symlink (e.g. `.../evil/sub` or `.../bus_link/event_source/devices/...`)
+///    can ever be traversed.
+/// 3. Both real directories and leaf symlinks must match `<sys_root>/bus/event_source/devices/<name>`
+///    with an ASCII `[A-Za-z0-9_-]` basename (blocking arbitrary dirs such as `/etc`).
+/// 4. Linux exposes `/sys/bus/event_source/devices/*` as symlinks into `../../../devices/...`:
+///    leaf symlinks are allowed ONLY when their canonical target is a directory with an identical
+///    basename strictly contained inside `/sys/devices/` (production) or
+///    `canonicalize(<sys_root>)/devices/` (offline `--pmu-sysfs` fixture).
+fn validate_pmu_sysfs_dir(path: &Path) -> Result<Option<PathBuf>, String> {
+    let raw_bytes = path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() {
+        return Err("invalid pmu sysfs path: empty".to_string());
+    }
+    if raw_bytes.ends_with(b"/") {
+        return Err(format!(
+            "invalid pmu sysfs path (trailing slash): {}",
+            path.display()
+        ));
+    }
+    if raw_bytes.windows(2).any(|w| w == b"//") {
+        return Err(format!(
+            "invalid pmu sysfs path (duplicate slash): {}",
+            path.display()
+        ));
+    }
+    for seg in raw_bytes.split(|&b| b == b'/') {
+        if seg == b"." || seg == b".." {
+            return Err(format!(
+                "invalid pmu sysfs path (dot segment): {}",
+                path.display()
+            ));
+        }
+    }
+
+    let refuse = || Err(format!("refusing symlink: {}", path.display()));
+
+    // Walk every proper ancestor component to block intermediate symlinks (e.g. `evil/sub`).
+    let Some(parent_path) = path.parent() else {
+        return Err(format!("invalid pmu sysfs path: {}", path.display()));
+    };
+    if !parent_path.as_os_str().is_empty() {
+        let mut cur = PathBuf::new();
+        for comp in parent_path.components() {
+            cur.push(comp.as_os_str());
+            if cur == Path::new("/") {
+                continue;
+            }
+            match fs::symlink_metadata(&cur) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        return refuse();
+                    }
+                    if !m.file_type().is_dir() {
+                        return Err(format!(
+                            "invalid pmu sysfs path (non-directory ancestor): {}",
+                            path.display()
+                        ));
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("stat {}: {e}", cur.display())),
+            }
+        }
+    }
+
+    // Tighten BOTH real directories and symlinks to `<sys_root>/bus/event_source/devices/<name>`.
+    let Some(name_os) = path.file_name() else {
+        return Err(format!("invalid pmu sysfs path: {}", path.display()));
+    };
+    let Some(name_str) = name_os.to_str() else {
+        return Err(format!("invalid pmu sysfs basename: {}", path.display()));
+    };
+    if !is_valid_pmu_basename(name_str) {
+        return Err(format!("invalid pmu sysfs basename: {}", path.display()));
+    }
+    let Some(p_devices) = path.parent() else {
+        return Err(format!("invalid pmu sysfs path: {}", path.display()));
+    };
+    let Some(p_event_source) = p_devices.parent() else {
+        return Err(format!("invalid pmu sysfs path: {}", path.display()));
+    };
+    let Some(p_bus) = p_event_source.parent() else {
+        return Err(format!("invalid pmu sysfs path: {}", path.display()));
+    };
+    let Some(sys_root) = p_bus.parent() else {
+        return Err(format!("invalid pmu sysfs path: {}", path.display()));
+    };
+    if p_devices.file_name() != Some(OsStr::new("devices"))
+        || p_event_source.file_name() != Some(OsStr::new("event_source"))
+        || p_bus.file_name() != Some(OsStr::new("bus"))
+    {
+        return Err(format!(
+            "invalid pmu sysfs path (expected .../bus/event_source/devices/<name>): {}",
+            path.display()
+        ));
+    }
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("stat {}: {e}", path.display())),
+    };
+
+    if !meta.file_type().is_symlink() {
+        return if meta.file_type().is_dir() {
+            Ok(Some(path.to_path_buf()))
+        } else {
+            Ok(None)
+        };
+    }
+
+    let Ok(canon) = fs::canonicalize(path) else {
+        return refuse();
+    };
+    if !canon.is_dir() {
+        return refuse();
+    }
+
+    let Some(canon_name_os) = canon.file_name() else {
+        return refuse();
+    };
+    if name_os != canon_name_os {
+        return refuse();
+    }
+
+    let allowed_root = if p_devices == Path::new("/sys/bus/event_source/devices") {
+        PathBuf::from("/sys/devices")
+    } else {
+        let root_dir = if sys_root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            sys_root
+        };
+        let Ok(canon_sys_root) = fs::canonicalize(root_dir) else {
+            return refuse();
+        };
+        canon_sys_root.join("devices")
+    };
+
+    if canon.starts_with(&allowed_root) && canon != allowed_root {
+        Ok(Some(canon))
+    } else {
+        refuse()
+    }
+}
+
+/// Probe default PMU sysfs candidates in priority order (`armv8_cortex_a53` -> `armv8_pmuv3` -> `cpu`).
+fn resolve_default_pmu_in_root(sys_root: &Path) -> Result<(&'static str, String), String> {
+    let devices_dir = sys_root.join("bus/event_source/devices");
+    for &(driver, default_abs) in &DEFAULT_PMU_CANDIDATES {
+        let candidate = if sys_root == Path::new("/sys") {
+            PathBuf::from(default_abs)
+        } else {
+            devices_dir.join(driver)
+        };
+        if validate_pmu_sysfs_dir(&candidate)?.is_some() {
+            return Ok((driver, candidate.display().to_string()));
+        }
+    }
+    let fallback = if sys_root == Path::new("/sys") {
+        DEFAULT_PMU_SYSFS_CORTEX_A53.to_string()
+    } else {
+        devices_dir.join("armv8_cortex_a53").display().to_string()
+    };
+    Ok(("unavailable", fallback))
+}
+
 fn run_status(cfg: &StatusConfig) -> Result<(), String> {
     let mglru = read_mglru_snapshot(&cfg.mglru_dir)?;
     let (pmu_driver, pmu_sysfs_path) = if let Some(ref custom) = cfg.pmu_sysfs {
-        let present = reject_symlink(custom)?.is_some();
+        let present = validate_pmu_sysfs_dir(custom)?.is_some();
         (
             if present { "custom" } else { "unavailable" },
             custom.display().to_string(),
         )
-    } else if reject_symlink(Path::new(DEFAULT_PMU_SYSFS_ARMV8))?.is_some() {
-        ("armv8_pmuv3", DEFAULT_PMU_SYSFS_ARMV8.to_string())
-    } else if reject_symlink(Path::new(DEFAULT_PMU_SYSFS_CPU))?.is_some() {
-        ("cpu", DEFAULT_PMU_SYSFS_CPU.to_string())
     } else {
-        ("unavailable", DEFAULT_PMU_SYSFS_ARMV8.to_string())
+        resolve_default_pmu_in_root(Path::new("/sys"))?
     };
 
     if cfg.json {
@@ -575,7 +774,8 @@ fn execute_audit(cfg: &AuditConfig) -> Result<AuditReport, String> {
     })
 }
 
-/// Parse `/proc/interrupts` (AArch64 AN7581 & x86_64 compatible) for `IPI1`, `arch_timer`, `arm-pmu`.
+/// Parse `/proc/interrupts` (AArch64 AN7581 & x86_64 compatible) for Rescheduling IPIs
+/// (stored in backward-compatible `ipi1_*` fields; labeled `IPI0` on AArch64), `arch_timer`, `arm-pmu`.
 pub fn parse_proc_interrupts(text: &str) -> InterruptsSnapshot {
     let mut snap = InterruptsSnapshot::default();
     let mut cpu_cols: Option<usize> = None;
@@ -595,10 +795,9 @@ pub fn parse_proc_interrupts(text: &str) -> InterruptsSnapshot {
             }
             continue;
         }
-        let Some((irq_label, rest)) = trimmed.split_once(':') else {
+        let Some((_irq_label, rest)) = trimmed.split_once(':') else {
             continue;
         };
-        let label = irq_label.trim();
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         let max_cols = cpu_cols.unwrap_or(tokens.len());
         let mut col_sum = 0u64;
@@ -617,7 +816,10 @@ pub fn parse_proc_interrupts(text: &str) -> InterruptsSnapshot {
         let desc = tokens[parsed_cols..].join(" ");
         let desc_lower = desc.to_ascii_lowercase();
 
-        if label == "IPI1" || desc_lower.contains("rescheduling interrupts") {
+        // AArch64 Linux maps IPI0 to "Rescheduling interrupts" and IPI1 to
+        // "Function call interrupts"; match strictly by description while
+        // preserving the backward-compatible `ipi1_total`/`ipi1_delta` names.
+        if desc_lower.contains("rescheduling interrupts") {
             snap.ipi1_total = Some(snap.ipi1_total.unwrap_or(0).saturating_add(col_sum));
         }
         if desc_lower.contains("arch_timer") {
@@ -653,12 +855,22 @@ pub fn diff_interrupts(before: &InterruptsSnapshot, after: &InterruptsSnapshot) 
 }
 
 /// Parse `/sys/kernel/debug/fe/fe_backbone_audit` for `cdm4_drops` and optional `cdm5_drops`.
+///
+/// `cdm5_drops` priority (aligned with real kernel patches 996-23 & 992-23):
+/// 1. `cdm5_oq1_drops=<u64>` (996-23 `pse_cdm5_fc ...` canonical line)
+/// 2. `rx_oq1_drop=<u64>` on a line containing token `cdm5` (992-23 `cdm5 rx_oq1_drop=%u`)
+/// 3. Legacy fallback: `cdm5_drops=<u64>` or `drops=<u64>` on a `cdm5` line
 pub fn parse_backbone_audit(text: &str) -> BackboneSnapshot {
     let mut snap = BackboneSnapshot::default();
+    let mut cdm5_oq1_drops: Option<u64> = None;
+    let mut cdm5_rx_oq1_drop: Option<u64> = None;
+    let mut cdm5_legacy_drops: Option<u64> = None;
+
     for line in text.lines() {
         let mut line_has_cdm4_port = false;
         let mut line_has_cdm5_port = false;
         let mut line_generic_drops: Option<u64> = None;
+        let mut line_rx_oq1_drop: Option<u64> = None;
 
         for tok in line.split_whitespace() {
             if tok == "cdm4" {
@@ -669,9 +881,17 @@ pub fn parse_backbone_audit(text: &str) -> BackboneSnapshot {
                 if let Ok(v) = val.parse::<u64>() {
                     snap.cdm4_drops = Some(v);
                 }
+            } else if let Some(val) = tok.strip_prefix("cdm5_oq1_drops=") {
+                if let Ok(v) = val.parse::<u64>() {
+                    cdm5_oq1_drops = Some(v);
+                }
+            } else if let Some(val) = tok.strip_prefix("rx_oq1_drop=") {
+                if let Ok(v) = val.parse::<u64>() {
+                    line_rx_oq1_drop = Some(v);
+                }
             } else if let Some(val) = tok.strip_prefix("cdm5_drops=") {
                 if let Ok(v) = val.parse::<u64>() {
-                    snap.cdm5_drops = Some(v);
+                    cdm5_legacy_drops = Some(v);
                 }
             } else if let Some(val) = tok.strip_prefix("drops=") {
                 if let Ok(v) = val.parse::<u64>() {
@@ -682,10 +902,16 @@ pub fn parse_backbone_audit(text: &str) -> BackboneSnapshot {
         if snap.cdm4_drops.is_none() && line_has_cdm4_port {
             snap.cdm4_drops = line_generic_drops;
         }
-        if snap.cdm5_drops.is_none() && line_has_cdm5_port {
-            snap.cdm5_drops = line_generic_drops;
+        if line_has_cdm5_port {
+            if let Some(v) = line_rx_oq1_drop {
+                cdm5_rx_oq1_drop = Some(v);
+            }
+            if cdm5_legacy_drops.is_none() {
+                cdm5_legacy_drops = line_generic_drops;
+            }
         }
     }
+    snap.cdm5_drops = cdm5_oq1_drops.or(cdm5_rx_oq1_drop).or(cdm5_legacy_drops);
     snap
 }
 
@@ -1082,19 +1308,20 @@ mod tests {
            CPU0       CPU1       CPU2       CPU3
  11:     100000     100500     101000     102000     GICv3  30 Level     arch_timer
  18:         10         20         30         40     GICv3  23 Level     arm-pmu
-IPI0:         5          6          7          8       CPU wakeup interrupts
-IPI1:      1000       2000       3000       4000       Rescheduling interrupts
+IPI0:      1000       2000       3000       4000       Rescheduling interrupts
+IPI1:     50000      60000      70000      80000       Function call interrupts
 ";
         let after_txt = "\
            CPU0       CPU1       CPU2       CPU3
  11:     101000     101500     102000     103000     GICv3  30 Level     arch_timer
  18:         12         22         32         42     GICv3  23 Level     arm-pmu
-IPI0:         5          6          7          8       CPU wakeup interrupts
-IPI1:      1500       2500       3500       4500       Rescheduling interrupts
+IPI0:      1500       2500       3500       4500       Rescheduling interrupts
+IPI1:     90000     100000     110000     120000       Function call interrupts
 ";
         let b = parse_proc_interrupts(before_txt);
         let a = parse_proc_interrupts(after_txt);
         let d = diff_interrupts(&b, &a);
+        // Must count ONLY IPI0 Rescheduling interrupts, NEVER IPI1 Function call interrupts.
         assert_eq!(b.ipi1_total, Some(10_000));
         assert_eq!(d.ipi1_delta, Some(2_000));
         assert_eq!(d.arch_timer_delta, Some(4_000));
@@ -1104,15 +1331,187 @@ IPI1:      1500       2500       3500       4500       Rescheduling interrupts
 
     #[test]
     fn parse_backbone_audit_cdm4_and_cdm5_deltas_and_diagnostics() {
-        let before = "pse_cdm4 fq_limit=4096 all_rsv=512 free_pages=3000 cdm4_drops=12 cdm5_drops=3\n";
-        let after = "pse_cdm4 fq_limit=4096 all_rsv=512 free_pages=2980 cdm4_drops=19 cdm5_drops=5\n";
-        let db = diff_backbone(&parse_backbone_audit(before), &parse_backbone_audit(after));
+        // Real 996-23 kernel format (cdm5_oq1_drops) takes precedence over 992-23 & legacy.
+        let before_996 = "\
+pse_cdm4 fq_limit=4096 all_rsv=512 free_pages=3000 cdm4_drops=12
+pse_cdm5_fc cdm5_iq=4 cdm5_oq=2 cdm5_oq1_drops=3 fc_cfg=0x00000001 tdma_share_dis=0 port6_share_dis=0 share_used=128 share_free=3968 share_hthd=3072 share_mthd=2048 share_lthd=1024 backpressure_state=normal
+";
+        let after_996 = "\
+pse_cdm4 fq_limit=4096 all_rsv=512 free_pages=2980 cdm4_drops=19
+pse_cdm5_fc cdm5_iq=8 cdm5_oq=5 cdm5_oq1_drops=9 fc_cfg=0x00000001 tdma_share_dis=0 port6_share_dis=0 share_used=512 share_free=3584 share_hthd=3072 share_mthd=2048 share_lthd=1024 backpressure_state=active
+";
+        let db = diff_backbone(
+            &parse_backbone_audit(before_996),
+            &parse_backbone_audit(after_996),
+        );
         assert_eq!(db.cdm4_drops_delta, Some(7));
-        assert_eq!(db.cdm5_drops_delta, Some(2));
+        assert_eq!(db.cdm5_drops_delta, Some(6));
 
         let m = analyze_microarch(&PmuCounts::default(), &InterruptsDelta::default(), &db, 10.0);
         assert!(m.diagnostics.iter().any(|s| s.contains("cdm4_drops_delta=7")));
-        assert!(m.diagnostics.iter().any(|s| s.contains("cdm5_drops_delta=2")));
+        assert!(m.diagnostics.iter().any(|s| s.contains("cdm5_drops_delta=6")));
+
+        // Real 992-23 kernel format (cdm5 rx_oq1_drop=%u)
+        let before_992 = "cdm4 drops=10\ncdm5 rx_oq1_drop=4\n";
+        let after_992 = "cdm4 drops=15\ncdm5 rx_oq1_drop=11\n";
+        let db_992 = diff_backbone(
+            &parse_backbone_audit(before_992),
+            &parse_backbone_audit(after_992),
+        );
+        assert_eq!(db_992.cdm4_drops_delta, Some(5));
+        assert_eq!(db_992.cdm5_drops_delta, Some(7));
+
+        // Legacy cdm5_drops= still supported when 996-23 and 992-23 absent.
+        let legacy = parse_backbone_audit("pse_cdm4 cdm4_drops=2 cdm5_drops=8\n");
+        assert_eq!(legacy.cdm4_drops, Some(2));
+        assert_eq!(legacy.cdm5_drops, Some(8));
+
+        // Precedence: 996-23 cdm5_oq1_drops wins over 992-23 rx_oq1_drop and legacy cdm5_drops.
+        let mixed = parse_backbone_audit(
+            "cdm5 rx_oq1_drop=50\npse_cdm4 cdm5_drops=99\npse_cdm5_fc cdm5_oq1_drops=17\n",
+        );
+        assert_eq!(mixed.cdm5_drops, Some(17));
+    }
+
+    #[test]
+    fn validate_pmu_sysfs_dir_allows_kernel_symlinks_and_blocks_escapes() {
+        let base = std::env::temp_dir().join(format!(
+            "xr-box-pmu-sysfs-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sys_root = base.join("sys");
+        let bus_devs = sys_root.join("bus/event_source/devices");
+        let real_a53 = sys_root.join("devices/armv8_cortex_a53");
+        let real_pmu = sys_root.join("devices/armv8_pmuv3");
+        let real_nested = sys_root.join("devices/platform/cpu");
+        let real_other = sys_root.join("devices/other_dev");
+        let outside_evil_sub = base.join("outside/evil/sub");
+        let regular_file = sys_root.join("devices/file_pmu");
+        fs::create_dir_all(&bus_devs).unwrap();
+        fs::create_dir_all(&real_a53).unwrap();
+        fs::create_dir_all(&real_pmu).unwrap();
+        fs::create_dir_all(&real_nested).unwrap();
+        fs::create_dir_all(&real_other).unwrap();
+        fs::create_dir_all(&outside_evil_sub).unwrap();
+        fs::write(&regular_file, b"not a dir").unwrap();
+
+        // Legitimate AN7581 real PMU symlink: ../../../devices/armv8_cortex_a53
+        let a53_link = bus_devs.join("armv8_cortex_a53");
+        std::os::unix::fs::symlink("../../../devices/armv8_cortex_a53", &a53_link).unwrap();
+        assert_eq!(
+            validate_pmu_sysfs_dir(&a53_link).unwrap(),
+            Some(fs::canonicalize(&real_a53).unwrap())
+        );
+
+        // Legitimate generic PMUv3 symlink: ../../../devices/armv8_pmuv3
+        let good_link = bus_devs.join("armv8_pmuv3");
+        std::os::unix::fs::symlink("../../../devices/armv8_pmuv3", &good_link).unwrap();
+        let resolved = validate_pmu_sysfs_dir(&good_link).unwrap();
+        assert_eq!(resolved, Some(fs::canonicalize(&real_pmu).unwrap()));
+
+        // Legitimate nested devices target: ../../../devices/platform/cpu
+        let nested_link = bus_devs.join("cpu");
+        std::os::unix::fs::symlink("../../../devices/platform/cpu", &nested_link).unwrap();
+        let resolved_nested = validate_pmu_sysfs_dir(&nested_link).unwrap();
+        assert_eq!(resolved_nested, Some(fs::canonicalize(&real_nested).unwrap()));
+
+        // Default candidate priority: armv8_cortex_a53 > armv8_pmuv3 > cpu > unavailable
+        let (drv, path_str) = resolve_default_pmu_in_root(&sys_root).unwrap();
+        assert_eq!(drv, "armv8_cortex_a53");
+        assert!(path_str.ends_with("/bus/event_source/devices/armv8_cortex_a53"));
+
+        fs::remove_file(&a53_link).unwrap();
+        let (drv2, _) = resolve_default_pmu_in_root(&sys_root).unwrap();
+        assert_eq!(drv2, "armv8_pmuv3");
+
+        fs::remove_file(&good_link).unwrap();
+        let (drv3, _) = resolve_default_pmu_in_root(&sys_root).unwrap();
+        assert_eq!(drv3, "cpu");
+
+        fs::remove_file(&nested_link).unwrap();
+        let (drv4, fallback_str) = resolve_default_pmu_in_root(&sys_root).unwrap();
+        assert_eq!(drv4, "unavailable");
+        assert!(fallback_str.ends_with("/bus/event_source/devices/armv8_cortex_a53"));
+
+        // Restore good_link for lexical/adversarial negative tests
+        std::os::unix::fs::symlink("../../../devices/armv8_pmuv3", &good_link).unwrap();
+
+        // Lexical rejections: empty, root "/", trailing slash, duplicate slash "//", "." / ".."
+        assert!(validate_pmu_sysfs_dir(Path::new("")).is_err());
+        assert!(validate_pmu_sysfs_dir(Path::new("/")).is_err());
+        assert!(validate_pmu_sysfs_dir(&PathBuf::from(format!("{}/", good_link.display()))).is_err());
+        assert!(validate_pmu_sysfs_dir(&PathBuf::from(format!(
+            "{}//armv8_pmuv3",
+            bus_devs.display()
+        )))
+        .is_err());
+
+        // Non-PMU real directories like /etc must be rejected (tightened PMU contract)
+        assert!(validate_pmu_sysfs_dir(Path::new("/etc")).is_err());
+
+        // Non-existent valid PMU path -> Ok(None) (Fail-Open)
+        assert_eq!(
+            validate_pmu_sysfs_dir(&bus_devs.join("nonexistent")).unwrap(),
+            None
+        );
+
+        // Spoofed basename mismatch: armv8_fake -> ../../../devices/other_dev
+        let spoof_link = bus_devs.join("armv8_fake");
+        std::os::unix::fs::symlink("../../../devices/other_dev", &spoof_link).unwrap();
+        assert!(validate_pmu_sysfs_dir(&spoof_link)
+            .unwrap_err()
+            .contains("refusing symlink"));
+
+        // Escape outside <sys_root>/devices/ + adversarial traversal forms:
+        // evil, evil/., evil/.., evil/sub, evil/../evil, etc_link/.
+        let evil_link = bus_devs.join("evil");
+        std::os::unix::fs::symlink("../../../../outside/evil", &evil_link).unwrap();
+        assert!(validate_pmu_sysfs_dir(&evil_link)
+            .unwrap_err()
+            .contains("refusing symlink"));
+        assert!(validate_pmu_sysfs_dir(&PathBuf::from(format!("{}/.", evil_link.display()))).is_err());
+        assert!(validate_pmu_sysfs_dir(&PathBuf::from(format!("{}/..", evil_link.display()))).is_err());
+        assert!(validate_pmu_sysfs_dir(&PathBuf::from(format!("{}/sub", evil_link.display())))
+            .unwrap_err()
+            .contains("refusing symlink"));
+        assert!(validate_pmu_sysfs_dir(&PathBuf::from(format!(
+            "{}/../evil",
+            evil_link.display()
+        )))
+        .is_err());
+
+        let etc_link = bus_devs.join("etc_link");
+        std::os::unix::fs::symlink("/etc", &etc_link).unwrap();
+        assert!(validate_pmu_sysfs_dir(&etc_link)
+            .unwrap_err()
+            .contains("refusing symlink"));
+        assert!(validate_pmu_sysfs_dir(&PathBuf::from(format!("{}/.", etc_link.display()))).is_err());
+
+        // Intermediate ancestor symlink (bus -> real_bus) must be refused
+        let alt_sys = base.join("alt_sys");
+        fs::create_dir_all(&alt_sys).unwrap();
+        std::os::unix::fs::symlink(sys_root.join("bus"), alt_sys.join("bus")).unwrap();
+        assert!(
+            validate_pmu_sysfs_dir(&alt_sys.join("bus/event_source/devices/armv8_pmuv3"))
+                .unwrap_err()
+                .contains("refusing symlink")
+        );
+
+        // Symlink to regular file inside devices/ -> refused
+        let file_link = bus_devs.join("file_pmu");
+        std::os::unix::fs::symlink("../../../devices/file_pmu", &file_link).unwrap();
+        assert!(validate_pmu_sysfs_dir(&file_link)
+            .unwrap_err()
+            .contains("refusing symlink"));
+
+        // Symlink outside bus/event_source/devices -> refused (invalid path contract)
+        let wrong_parent = base.join("wrong/armv8_pmuv3");
+        fs::create_dir_all(wrong_parent.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_pmu, &wrong_parent).unwrap();
+        assert!(validate_pmu_sysfs_dir(&wrong_parent).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

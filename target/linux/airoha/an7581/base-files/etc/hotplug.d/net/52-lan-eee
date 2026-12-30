@@ -32,12 +32,16 @@ lan3|lan4)
 	0|1)
 		eee_opt="$XR_GPHY_EEE_OVERRIDE"
 		;;
-	*)
+	"")
 		if command -v "$UCI_BIN" >/dev/null 2>&1; then
 			eee_opt="$("$UCI_BIN" -q get network.@globals[0].gphy_eee 2>/dev/null || true)"
 		else
 			eee_opt=""
 		fi
+		;;
+	*)
+		# Fail-safe: any explicit non-empty invalid override forces EEE OFF.
+		eee_opt="0"
 		;;
 	esac
 	if [ "$eee_opt" = "1" ]; then

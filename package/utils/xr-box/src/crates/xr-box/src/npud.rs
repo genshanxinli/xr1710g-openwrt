@@ -96,13 +96,18 @@ pub fn evaluate_wifi_npu_sync(
         if cur.emlsr_desync > p.emlsr_desync || cur.w3_recoveries > p.w3_recoveries {
             return SyncAction::QuiesceEmlsrAndResync;
         }
-        if pcie_err_inc {
+        if pcie_err_inc || cur.npu_tx_ring_size.is_none() {
             return SyncAction::LogTelemetry;
         }
         return SyncAction::Healthy;
     }
 
-    if cur.aer_count > 0 || cur.l1_ser_count > 0 || cur.w3_recoveries > 0 || cur.emlsr_desync > 0 {
+    if cur.npu_tx_ring_size.is_none()
+        || cur.aer_count > 0
+        || cur.l1_ser_count > 0
+        || cur.w3_recoveries > 0
+        || cur.emlsr_desync > 0
+    {
         return SyncAction::LogTelemetry;
     }
 
@@ -282,9 +287,15 @@ fn run_sync_health(args: &[String]) -> Result<(), String> {
         .npu_tx_ring_size
         .map(|v| v.to_string())
         .unwrap_or_else(|| "none".to_string());
+    let ring_guard_str = match health.npu_tx_ring_size {
+        Some(EXPECTED_NPU_TX_RING_SIZE) => "ok",
+        Some(_) => "mismatch",
+        None => "unverified_missing",
+    };
     println!(
-        "action={} sw_tokens={}/{} hif2_mrrs={} npu_tx_ring_size={} aer_count={} l1_ser_count={} bus_hung={} w3_recoveries={} emlsr_desync={}",
+        "action={} ring_guard={} sw_tokens={}/{} hif2_mrrs={} npu_tx_ring_size={} aer_count={} l1_ser_count={} bus_hung={} w3_recoveries={} emlsr_desync={}",
         action.as_str(),
+        ring_guard_str,
         health.sw_token_used,
         health.sw_token_total,
         hif2_str,
@@ -536,7 +547,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xr-box npud [sync-health [--health-file PATH] [--param-dir PATH]] | [--mock-transport] [--once] [--mib13 HEX] [--mcast-group-id N] [--blackbox-dir DIR] [--simulate-unhealthy] [--ai-qos [--ai-qos-dry-run] [--ai-qos-gate] [--wan-dev IF] [--wan-up-mbit N] [--wan-down-mbit N]]"
+                    "Usage: xr-box npud [sync-health [--health-file PATH] [--param-dir PATH]] | [--mock-transport] [--once] [--mib13 HEX] [--mib13-lock PATH (env: XR_MIB13_LOCK)] [--mcast-group-id N] [--blackbox-dir DIR] [--simulate-unhealthy] [--ai-qos [--ai-qos-dry-run] [--ai-qos-gate] [--wan-dev IF] [--wan-up-mbit N] [--wan-down-mbit N]]"
                 );
                 return Ok(());
             }
@@ -939,5 +950,23 @@ ring name=ring19_5g cidx=10 didx=10
         assert!(run(&["sync-health".into(), "--help".into()]).is_ok());
         assert!(run(&["sync-health".into(), "--health-file".into()]).is_err());
         assert!(run(&["sync-health".into(), "--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn missing_npu_tx_ring_size_reports_log_telemetry() {
+        let mut h = WifiNpuSyncHealth {
+            sw_token_used: 100,
+            sw_token_total: 16_384,
+            hif2_mrrs: Some(512),
+            npu_tx_ring_size: None,
+            ..Default::default()
+        };
+        assert_eq!(evaluate_wifi_npu_sync(None, &h), SyncAction::LogTelemetry);
+        assert_eq!(
+            evaluate_wifi_npu_sync(Some(&h), &h),
+            SyncAction::LogTelemetry
+        );
+        h.npu_tx_ring_size = Some(1024);
+        assert_eq!(evaluate_wifi_npu_sync(None, &h), SyncAction::Healthy);
     }
 }

@@ -13,8 +13,8 @@
 //!   - net/52-lan-eee (10G wan/lan2 off; 1G lan3/lan4 respect network.@globals[0].gphy_eee)
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -26,6 +26,11 @@ const BRIDGE_HW_LOCK_PATH: &str = "/var/run/xr1710g-locks/bridge-hw-offload.lock
 const DEFAULT_BRIDGE_HW_DEBOUNCE_SECS: u64 = 3;
 const STALE_LOCK_DEAD_PID_AGE: Duration = Duration::from_secs(1);
 const STALE_LOCK_MAX_AGE: Duration = Duration::from_secs(120);
+const PPE_AGE_DEFAULT_SEC: u32 = 60;
+const PPE_AGE_MAX_SEC: u32 = 32_767;
+const FDB_AGE_FLOOR_SEC: u32 = 300;
+const FDB_AGE_MAX_CS: u32 = 600_000;
+const MAX_SYSFS_INT_BYTES: u64 = 64;
 
 #[derive(Debug, Clone)]
 pub struct HotplugEvent {
@@ -760,6 +765,123 @@ where
     }
 }
 
+fn read_regular_no_symlink_small(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(xr_sys::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut buf = String::new();
+    file.take(MAX_SYSFS_INT_BYTES).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Read `airoha_eth` PPE binding ageing parameter in seconds (1:1 parity with
+/// `51-bridge-hw-offload::read_ppe_age_sec`): symlink or invalid -> 60, `< 1` -> 60, `> 32767` -> 32767.
+fn read_ppe_age_sec(sysroot: &str, param_name: &str) -> u32 {
+    let param_dir = sysroot_path(sysroot, "/sys/module/airoha_eth/parameters");
+    let Ok(dir_meta) = fs::symlink_metadata(&param_dir) else {
+        return PPE_AGE_DEFAULT_SEC;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return PPE_AGE_DEFAULT_SEC;
+    }
+    let Some(raw) = read_regular_no_symlink_small(&param_dir.join(param_name)) else {
+        return PPE_AGE_DEFAULT_SEC;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return PPE_AGE_DEFAULT_SEC;
+    }
+    let stripped = trimmed.trim_start_matches('0');
+    if stripped.is_empty() {
+        return PPE_AGE_DEFAULT_SEC;
+    }
+    if stripped.len() > 5 {
+        return PPE_AGE_MAX_SEC;
+    }
+    match stripped.parse::<u32>() {
+        Ok(v) if v > PPE_AGE_MAX_SEC => PPE_AGE_MAX_SEC,
+        Ok(v) => v,
+        Err(_) => PPE_AGE_DEFAULT_SEC,
+    }
+}
+
+/// Align `<bridge>` FDB `ageing_time` floor with `airoha_eth` PPE binding ageing
+/// (1:1 parity with `51-bridge-hw-offload::align_bridge_fdb_ageing`).
+/// Note: `/sys/class/net/<bridge>` itself is a legitimate kernel class symlink;
+/// only `<bridge>/bridge` and `<bridge>/bridge/ageing_time` reject symlinks and use `O_NOFOLLOW`.
+fn align_bridge_fdb_ageing(
+    sysroot: &str,
+    bridge: &str,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) {
+    if !valid_ifname(bridge) {
+        return;
+    }
+    let br_dir = sysroot_path(sysroot, &format!("/sys/class/net/{bridge}/bridge"));
+    let Ok(br_meta) = fs::symlink_metadata(&br_dir) else {
+        return;
+    };
+    if br_meta.file_type().is_symlink() || !br_meta.file_type().is_dir() {
+        return;
+    }
+    let age_path = br_dir.join("ageing_time");
+    let Some(raw_cur) = read_regular_no_symlink_small(&age_path) else {
+        return;
+    };
+    let trimmed = raw_cur.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let stripped = trimmed.trim_start_matches('0');
+    let cur_cs = if stripped.is_empty() {
+        0u32
+    } else if stripped.len() > 6 {
+        return;
+    } else {
+        match stripped.parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => return,
+        }
+    };
+    if cur_cs >= FDB_AGE_MAX_CS {
+        return;
+    }
+
+    let tcp = read_ppe_age_sec(sysroot, "ppe_bnd_age_tcp");
+    let udp = read_ppe_age_sec(sysroot, "ppe_bnd_age_udp");
+    let max_age = tcp.max(udp);
+    let target_sec = max_age.saturating_add(60).max(FDB_AGE_FLOOR_SEC);
+    let target_cs = target_sec.saturating_mul(100).min(FDB_AGE_MAX_CS);
+
+    if cur_cs < target_cs {
+        if dry_run {
+            actions.push(format!(
+                "dry-run: align {bridge} fdb ageing_time {cur_cs} -> {target_cs}"
+            ));
+            return;
+        }
+        let write_res = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(xr_sys::O_NOFOLLOW)
+            .open(&age_path)
+            .and_then(|mut f| writeln!(f, "{target_cs}"));
+        match write_res {
+            Ok(()) => actions.push(format!(
+                "aligned {bridge} fdb ageing_time {cur_cs} -> {target_cs}"
+            )),
+            Err(e) => actions.push(format!("warn: write {}: {e}", age_path.display())),
+        }
+    }
+}
+
 fn handle_bridge_hw_offload(ev: &HotplugEvent, rep: &mut HotplugReport) -> Result<(), String> {
     if is_bridge_hw_ignored(&ev.devicename, DEFAULT_BRIDGE) {
         return Ok(());
@@ -768,6 +890,7 @@ fn handle_bridge_hw_offload(ev: &HotplugEvent, rep: &mut HotplugReport) -> Resul
     if !should_trigger_bridge_hw_offload(&ev.sysroot, &ev.action, &ev.devicename, DEFAULT_BRIDGE) {
         return Ok(());
     }
+    align_bridge_fdb_ageing(&ev.sysroot, DEFAULT_BRIDGE, ev.dry_run, &mut rep.actions);
     let (lock_path, dirty_path) = bridge_hw_lock_paths(&ev.sysroot);
     if ev.dry_run {
         rep.actions.push(format!(
@@ -874,6 +997,7 @@ pub fn dispatch_event(ev: &HotplugEvent) -> Result<HotplugReport, String> {
         "iface" => {
             if ev.action == "ifup" && ev.interface == "lan" {
                 rep.matched_handlers.push("iface/51-bridge-hw-offload");
+                align_bridge_fdb_ageing(&ev.sysroot, DEFAULT_BRIDGE, ev.dry_run, &mut rep.actions);
                 record_err(
                     &mut first_err,
                     run_live_cmd(
@@ -1011,6 +1135,13 @@ fn run_bridge_hw_worker(args: &[String]) -> Result<(), String> {
         &dirty_path,
         Duration::from_secs(DEFAULT_BRIDGE_HW_DEBOUNCE_SECS),
         || {
+            let mut worker_actions = Vec::new();
+            align_bridge_fdb_ageing(&sysroot, DEFAULT_BRIDGE, false, &mut worker_actions);
+            for act in &worker_actions {
+                if act.starts_with("warn:") {
+                    eprintln!("xr-hotplug[worker]: {act}");
+                }
+            }
             let resolved = if !sysroot.is_empty() {
                 sysroot_path(&sysroot, "/etc/init.d/firewall")
             } else {
@@ -1757,6 +1888,101 @@ pub(crate) mod tests {
             .matched_handlers
             .contains(&"ieee80211/20-xr1710g-wireless-defaults"));
         assert!(!rep.actions.iter().any(|a| a.contains("uci -q get wireless.radio0.type")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_fdb_ageing_alignment_matches_ppe_bounds_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        let _exec_guard = lock_exec();
+
+        let tmp = unique_tmp_dir("xr-hp-fdb-age");
+        let _ = fs::remove_dir_all(&tmp);
+        // Real Linux layout: /sys/class/net/br-lan -> ../../devices/virtual/net/br-lan
+        let real_br = tmp.join("sys/devices/virtual/net/br-lan/bridge");
+        fs::create_dir_all(&real_br).unwrap();
+        let class_net = tmp.join("sys/class/net");
+        fs::create_dir_all(&class_net).unwrap();
+        symlink("../../devices/virtual/net/br-lan", class_net.join("br-lan")).unwrap();
+        let age_file = real_br.join("ageing_time");
+        let sr = tmp.to_str().unwrap().to_string();
+
+        // 1. Default PPE ageing (missing parameters -> 60s -> floor 300s -> 30000 cs).
+        fs::write(&age_file, "15000\n").unwrap();
+        let mut actions = Vec::new();
+        align_bridge_fdb_ageing(&sr, DEFAULT_BRIDGE, false, &mut actions);
+        assert_eq!(fs::read_to_string(&age_file).unwrap(), "30000\n");
+        assert!(actions.iter().any(|a| a.contains("15000 -> 30000")));
+
+        // 2. PPE tcp=300s -> target=(300+60)*100=36000 cs.
+        let param_dir = tmp.join("sys/module/airoha_eth/parameters");
+        fs::create_dir_all(&param_dir).unwrap();
+        fs::write(param_dir.join("ppe_bnd_age_tcp"), "300\n").unwrap();
+        fs::write(param_dir.join("ppe_bnd_age_udp"), "60\n").unwrap();
+        fs::write(&age_file, "30000\n").unwrap();
+        actions.clear();
+        align_bridge_fdb_ageing(&sr, DEFAULT_BRIDGE, false, &mut actions);
+        assert_eq!(fs::read_to_string(&age_file).unwrap(), "36000\n");
+
+        // 3. Upper clamp: huge PPE param -> 32767s -> target_cs clamped to 600000.
+        fs::write(param_dir.join("ppe_bnd_age_tcp"), "999999\n").unwrap();
+        fs::write(&age_file, "30000\n").unwrap();
+        actions.clear();
+        align_bridge_fdb_ageing(&sr, DEFAULT_BRIDGE, false, &mut actions);
+        assert_eq!(fs::read_to_string(&age_file).unwrap(), "600000\n");
+
+        // 4. Current value already higher (400000 > 36000) -> must NOT overwrite.
+        fs::write(param_dir.join("ppe_bnd_age_tcp"), "300\n").unwrap();
+        fs::write(&age_file, "400000\n").unwrap();
+        actions.clear();
+        align_bridge_fdb_ageing(&sr, DEFAULT_BRIDGE, false, &mut actions);
+        assert_eq!(fs::read_to_string(&age_file).unwrap(), "400000\n");
+        assert!(actions.is_empty());
+
+        // 5. dry_run: records action without modifying disk.
+        fs::write(&age_file, "15000\n").unwrap();
+        actions.clear();
+        align_bridge_fdb_ageing(&sr, DEFAULT_BRIDGE, true, &mut actions);
+        assert_eq!(fs::read_to_string(&age_file).unwrap(), "15000\n");
+        assert!(actions.iter().any(|a| a.contains("dry-run: align br-lan fdb ageing_time 15000 -> 36000")));
+
+        // 6. Symlink parameters dir -> falls back to default 60s -> 30000 cs.
+        let real_params = tmp.join("real_params");
+        fs::create_dir_all(&real_params).unwrap();
+        fs::write(real_params.join("ppe_bnd_age_tcp"), "500\n").unwrap();
+        fs::remove_dir_all(&param_dir).unwrap();
+        symlink(&real_params, &param_dir).unwrap();
+        assert_eq!(read_ppe_age_sec(&sr, "ppe_bnd_age_tcp"), 60);
+
+        // 7. Symlink ageing_time leaf -> refused, victim untouched.
+        let victim = tmp.join("victim_age");
+        fs::write(&victim, "1000\n").unwrap();
+        fs::remove_file(&age_file).unwrap();
+        symlink(&victim, &age_file).unwrap();
+        actions.clear();
+        align_bridge_fdb_ageing(&sr, DEFAULT_BRIDGE, false, &mut actions);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "1000\n");
+        assert!(actions.is_empty());
+
+        // 8. Wired through dispatch_event iface/ifup/lan in dry_run.
+        fs::remove_file(&age_file).unwrap();
+        fs::write(&age_file, "15000\n").unwrap();
+        let rep = dispatch_event(&HotplugEvent {
+            subsystem: "iface".into(),
+            action: "ifup".into(),
+            interface: "lan".into(),
+            devicename: String::new(),
+            sysroot: sr,
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(rep.matched_handlers.contains(&"iface/51-bridge-hw-offload"));
+        assert!(rep
+            .actions
+            .iter()
+            .any(|a| a.contains("dry-run: align br-lan fdb ageing_time 15000 -> 30000")));
+        assert_eq!(fs::read_to_string(&age_file).unwrap(), "15000\n");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

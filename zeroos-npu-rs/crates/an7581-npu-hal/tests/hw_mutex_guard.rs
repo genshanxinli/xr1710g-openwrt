@@ -93,10 +93,16 @@ fn all_valid_slots_0_to_29_and_31_succeed_on_host_model() {
         hw_mutex_unlock_raw(2, id, saved_b);
         let g = ctx.try_lock(id).expect("HartContext::try_lock");
         assert_eq!(g.mutex_id(), id);
+        assert!(g.is_locked());
         drop(g);
         let g2 = ctx.lock(id);
         assert_eq!(g2.mutex_id(), id);
+        assert!(g2.is_locked());
         drop(g2);
+        let g3 = ctx.lock_checked(id).expect("HartContext::lock_checked");
+        assert_eq!(g3.mutex_id(), id);
+        assert!(g3.is_locked());
+        drop(g3);
     }
 
     // Valid edge slot 31 compiles and operates cleanly with typed HwMutex.
@@ -106,7 +112,7 @@ fn all_valid_slots_0_to_29_and_31_succeed_on_host_model() {
     assert_eq!(*g, 42);
     *g = 99;
     drop(g);
-    let g2 = m31.lock(&mut ctx0.lock_token);
+    let g2 = m31.lock(&mut ctx0.lock_token).expect("slot 31 valid");
     assert_eq!(*g2, 99);
 }
 
@@ -122,6 +128,43 @@ fn decode_status_distinguishes_ok_timeout_and_bus_fault() {
         decode_hw_mutex_lock_status(HW_MUTEX_LOCK_ERR_BUS),
         Err(HwMutexLockError::BusFault)
     );
+    assert_eq!(
+        decode_hw_mutex_lock_status(HW_MUTEX_LOCK_ERR_INVALID),
+        Err(HwMutexLockError::InvalidId)
+    );
+}
+
+#[test]
+fn raw_guard_and_lock_checked_fail_closed_on_invalid_ids() {
+    let ctx = unsafe { HartContext::<2>::new_unchecked() };
+    for &bad_id in &[30u8, 32, 33, 34, 62, 255] {
+        assert_eq!(ctx.lock_checked(bad_id).err(), Some(HwMutexLockError::InvalidId));
+        let g = ctx.lock(bad_id);
+        assert_eq!(g.mutex_id(), bad_id);
+        assert!(!g.is_locked(), "invalid slot {bad_id} must report is_locked() == false");
+        drop(g);
+    }
+}
+
+#[test]
+fn typed_hw_mutex_lock_returns_result_and_never_exposes_deref_on_error() {
+    static MTX18: HwMutex<18, 0b0000_0001, u32> = HwMutex::new(7);
+    let mut ctx0 = unsafe { HartContext::<0>::new_unchecked() };
+    let res: Result<_, HwMutexLockError> = MTX18.lock(&mut ctx0.lock_token);
+    let mut guard = res.expect("host model acquires valid slot 18");
+    *guard += 5;
+    assert_eq!(*guard, 12);
+    drop(guard);
+
+    // Simulated failure status paths must return Err without constructing HwMutexLockGuard.
+    for &(raw, expected) in &[
+        (HW_MUTEX_LOCK_ERR_TIMEOUT, HwMutexLockError::Timeout),
+        (HW_MUTEX_LOCK_ERR_BUS, HwMutexLockError::BusFault),
+        (HW_MUTEX_LOCK_ERR_INVALID, HwMutexLockError::InvalidId),
+    ] {
+        let simulated: Result<u32, HwMutexLockError> = decode_hw_mutex_lock_status(raw);
+        assert_eq!(simulated, Err(expected));
+    }
 }
 
 #[test]

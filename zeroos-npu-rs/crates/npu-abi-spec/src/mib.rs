@@ -113,18 +113,90 @@ pub const fn effective_npu_clk_mhz(
     NPU_CLK_LOCKED_MHZ
 }
 
-/// `IDEA-NPU-20` `MIB15` (`W3_SELFHEAL_CTL`) thermal feedforward non-critical pause signaling.
-/// Reuses already-whitelisted `MIB15` (bit 6, strictly orthogonal to `w3.rs` bits `0..=5`).
+/// `MIB15` (`W3_SELFHEAL_CTL`, magic `0x5733`) unified control-plane register.
+///
+/// Reuses already-whitelisted `MIB15` (`MIB_WRITE_MASK` under both ABI v1 & v2) while
+/// keeping `MIB30_VALID_FLAGS_MASK == 0x000F` strictly frozen:
+/// - bits `0..=5` (`0x003F`): W3 self-heal control (`ARM .. CLEAR_INJECT`)
+/// - bit  `6`     (`0x0040`): `IDEA-NPU-20` thermal feedforward pause for non-critical operators
+/// - bit  `7`     (`0x0080`): explicit opt-in for control-hart `Harts 0/6/7` `PLIC x wfi` (cold-boot `0` = Fail-Open)
+/// - bit  `8`     (`0x0100`): explicit opt-in for Hart 3 `PLIC src=95` + Timer 0 timeout WFI (cold-boot `0` = Fail-Open)
 pub const MIB15_IDX: u32 = 15;
 pub const MIB15_W3_MAGIC: u32 = 0x5733;
 pub const MIB15_MAGIC_SHIFT: u32 = 16;
+pub const MIB15_MAGIC_MASK: u32 = 0xFFFF_0000;
+pub const MIB15_FLAG_ARM: u32 = 1 << 0;
+pub const MIB15_FLAG_CLEAR_EVENTS: u32 = 1 << 1;
+pub const MIB15_FLAG_STRICT_LOSSLESS: u32 = 1 << 2;
+pub const MIB15_FLAG_ARM_INJECT: u32 = 1 << 3;
+pub const MIB15_FLAG_Q8_COALESCE_V2: u32 = 1 << 4;
+pub const MIB15_FLAG_CLEAR_INJECT: u32 = 1 << 5;
 pub const MIB15_FLAG_THERMAL_PAUSE_NONCRIT: u32 = 1 << 6;
+pub const MIB15_FLAG_CTRL_WFI_EN: u32 = 1 << 7;
+pub const MIB15_FLAG_HART3_SRC95_WFI_EN: u32 = 1 << 8;
+pub const MIB15_VALID_FLAGS_MASK: u32 = MIB15_FLAG_ARM
+    | MIB15_FLAG_CLEAR_EVENTS
+    | MIB15_FLAG_STRICT_LOSSLESS
+    | MIB15_FLAG_ARM_INJECT
+    | MIB15_FLAG_Q8_COALESCE_V2
+    | MIB15_FLAG_CLEAR_INJECT
+    | MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+    | MIB15_FLAG_CTRL_WFI_EN
+    | MIB15_FLAG_HART3_SRC95_WFI_EN;
+
+/// Dedicated error type for `MIB15` (`W3_SELFHEAL_CTL`) encoding/validation so existing
+/// exhaustive matches on `MibError` remain 100% source-compatible.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Mib15Error {
+    BadMagic,
+    BadReservedBits,
+    ConflictingFlags,
+}
+
+/// Strictly encode a `MIB15` (`W3_SELFHEAL_CTL`) word, rejecting reserved bits outside
+/// `MIB15_VALID_FLAGS_MASK` (`0x01FF`) and conflicting `ARM_INJECT | CLEAR_INJECT`.
+#[inline(always)]
+pub const fn try_encode_mib15(flags: u16) -> Result<u32, Mib15Error> {
+    let f = flags as u32;
+    if (f & !MIB15_VALID_FLAGS_MASK) != 0 {
+        return Err(Mib15Error::BadReservedBits);
+    }
+    if (f & MIB15_FLAG_ARM_INJECT) != 0 && (f & MIB15_FLAG_CLEAR_INJECT) != 0 {
+        return Err(Mib15Error::ConflictingFlags);
+    }
+    Ok((MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT) | f)
+}
+
+/// Validate a `MIB15` (`W3_SELFHEAL_CTL`) register word.
+///
+/// `0` is permitted as an explicit no-op / revocation word. Any non-zero word must carry
+/// magic `0x5733` in `[31:16]`, set only bits in `MIB15_VALID_FLAGS_MASK` (`0x01FF`),
+/// and must not set both `MIB15_FLAG_ARM_INJECT` and `MIB15_FLAG_CLEAR_INJECT`.
+#[inline(always)]
+pub const fn validate_mib15_value(val: u32) -> Result<(), Mib15Error> {
+    if val == 0 {
+        return Ok(());
+    }
+    if (val >> MIB15_MAGIC_SHIFT) != MIB15_W3_MAGIC {
+        return Err(Mib15Error::BadMagic);
+    }
+    let flags = val & 0xFFFF;
+    if (flags & !MIB15_VALID_FLAGS_MASK) != 0 {
+        return Err(Mib15Error::BadReservedBits);
+    }
+    if (flags & MIB15_FLAG_ARM_INJECT) != 0 && (flags & MIB15_FLAG_CLEAR_INJECT) != 0 {
+        return Err(Mib15Error::ConflictingFlags);
+    }
+    Ok(())
+}
 
 /// Encode a `MIB15` (`W3_SELFHEAL_CTL`) register word carrying `base_flags` and the
 /// `IDEA-NPU-20` thermal feedforward non-critical pause flag (bit 6).
+///
+/// Sanitizes any reserved bits outside `MIB15_VALID_FLAGS_MASK` (`W3-m5`).
 #[inline(always)]
 pub const fn encode_mib15_thermal_pause(base_flags: u16, pause_noncrit: bool) -> u32 {
-    let cleared = (base_flags as u32) & !MIB15_FLAG_THERMAL_PAUSE_NONCRIT;
+    let cleared = (base_flags as u32) & MIB15_VALID_FLAGS_MASK & !MIB15_FLAG_THERMAL_PAUSE_NONCRIT;
     let flags = if pause_noncrit {
         cleared | MIB15_FLAG_THERMAL_PAUSE_NONCRIT
     } else {
@@ -139,6 +211,18 @@ pub const fn encode_mib15_thermal_pause(base_flags: u16, pause_noncrit: bool) ->
 pub const fn decode_mib15_thermal_pause(val: u32) -> bool {
     ((val >> MIB15_MAGIC_SHIFT) == MIB15_W3_MAGIC)
         && ((val & MIB15_FLAG_THERMAL_PAUSE_NONCRIT) != 0)
+}
+
+/// Decode the control-hart `PLIC x wfi` opt-in flag (`bit 7`) from a `MIB15` word.
+#[inline(always)]
+pub const fn decode_mib15_ctrl_wfi_en(val: u32) -> bool {
+    ((val >> MIB15_MAGIC_SHIFT) == MIB15_W3_MAGIC) && ((val & MIB15_FLAG_CTRL_WFI_EN) != 0)
+}
+
+/// Decode the Hart 3 `PLIC src=95` WFI opt-in flag (`bit 8`) from a `MIB15` word.
+#[inline(always)]
+pub const fn decode_mib15_hart3_src95_wfi_en(val: u32) -> bool {
+    ((val >> MIB15_MAGIC_SHIFT) == MIB15_W3_MAGIC) && ((val & MIB15_FLAG_HART3_SRC95_WFI_EN) != 0)
 }
 
 /// Compile-time security proofs for MIB masks.
@@ -182,7 +266,12 @@ const _: () = {
     assert!((MIB_WRITE_MASK & (1u32 << MIB15_IDX)) != 0);
     assert!((MIB_BLACKLIST_MASK & (1u32 << MIB15_IDX)) == 0);
     assert!(MIB15_FLAG_THERMAL_PAUSE_NONCRIT == 0x40);
+    assert!(MIB15_FLAG_CTRL_WFI_EN == 0x80);
+    assert!(MIB15_FLAG_HART3_SRC95_WFI_EN == 0x100);
+    assert!(MIB15_VALID_FLAGS_MASK == 0x01FF);
     assert!((MIB15_FLAG_THERMAL_PAUSE_NONCRIT & 0x3F) == 0);
+    assert!((MIB15_FLAG_CTRL_WFI_EN & 0x7F) == 0);
+    assert!((MIB15_FLAG_HART3_SRC95_WFI_EN & 0xFF) == 0);
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -459,6 +548,42 @@ mod tests {
         assert!(!decode_mib15_thermal_pause(MIB15_FLAG_THERMAL_PAUSE_NONCRIT));
         assert!(!decode_mib15_thermal_pause(0xDEAD_0040));
         assert!(!decode_mib15_thermal_pause(0xFFFF_FFFF));
+
+        // W3-M1 / W2-F04 / W3-m5: unified MIB15 control plane (0x01FF), strict validation & sanitization.
+        assert_eq!(MIB15_VALID_FLAGS_MASK, 0x01FF);
+        assert_eq!(try_encode_mib15(0x0000), Ok(0x5733_0000));
+        assert_eq!(
+            try_encode_mib15(
+                (MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+                    | MIB15_FLAG_CTRL_WFI_EN
+                    | MIB15_FLAG_HART3_SRC95_WFI_EN) as u16
+            ),
+            Ok(0x5733_01C0)
+        );
+        assert_eq!(validate_mib15_value(0), Ok(()));
+        assert_eq!(validate_mib15_value(0x5733_0000), Ok(()));
+        assert_eq!(validate_mib15_value(0x5733_01C0), Ok(()));
+        assert_eq!(validate_mib15_value(0xDEAD_0040), Err(Mib15Error::BadMagic));
+        assert_eq!(validate_mib15_value(0x5733_0200), Err(Mib15Error::BadReservedBits));
+        assert_eq!(try_encode_mib15(0x0200), Err(Mib15Error::BadReservedBits));
+        assert_eq!(
+            try_encode_mib15((MIB15_FLAG_ARM_INJECT | MIB15_FLAG_CLEAR_INJECT) as u16),
+            Err(Mib15Error::ConflictingFlags)
+        );
+        assert_eq!(
+            validate_mib15_value(
+                (MIB15_W3_MAGIC << MIB15_MAGIC_SHIFT)
+                    | MIB15_FLAG_ARM_INJECT
+                    | MIB15_FLAG_CLEAR_INJECT
+            ),
+            Err(Mib15Error::ConflictingFlags)
+        );
+        // encode_mib15_thermal_pause sanitizes reserved high bits above 0x01FF.
+        assert_eq!(encode_mib15_thermal_pause(0xFE01, true), 0x5733_0041);
+        assert!(decode_mib15_ctrl_wfi_en(0x5733_0080));
+        assert!(!decode_mib15_ctrl_wfi_en(0xDEAD_0080));
+        assert!(decode_mib15_hart3_src95_wfi_en(0x5733_0100));
+        assert!(!decode_mib15_hart3_src95_wfi_en(0xDEAD_0100));
 
         // W1-T12 MIB30 contract remains strictly untouched.
         assert_eq!(MIB30_VALID_FLAGS_MASK, 0x000F);

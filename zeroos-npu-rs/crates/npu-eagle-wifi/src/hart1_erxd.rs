@@ -17,7 +17,7 @@
 //! - Single-seg `txq` (`512` × 12 B, mask `0x1FF`, HW mutex 10) + multi-seg `mseg` (`128` × 12 B)
 
 #[cfg(any(test, not(target_arch = "riscv32")))]
-use npu_hal_iface::hw_mutex_id;
+use npu_hal_iface::{hw_mutex_id, HwMutexGuard};
 use npu_hal_iface::{
     CacheOps, CycleCounter, DmaRingOps, HifMmioBase, HwMutexOps, MmioOps,
 };
@@ -722,7 +722,10 @@ impl ErxdState {
         if len == 0 || (txq_base == 0 && mseg_base == 0) {
             return;
         }
-        let _g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+        let g = hal.lock(hw_mutex_id::EAGLE_TXQ);
+        if !g.is_locked() {
+            return;
+        }
         let mut owner_addrs = [0u32; Self::ERXD_BRIDGE_BATCH];
         let mut owner_vals = [0u32; Self::ERXD_BRIDGE_BATCH];
         let mut staged = 0usize;
@@ -2396,5 +2399,80 @@ mod tests {
             );
         }
         assert_eq!(st.stats.single_seg_enqueued, 10);
+    }
+
+    #[test]
+    fn test_flush_bridge_batch_fail_closed_when_hw_mutex_not_locked() {
+        struct UnlockedGuard(u8);
+        impl HwMutexGuard for UnlockedGuard {
+            fn mutex_id(&self) -> u8 {
+                self.0
+            }
+            fn is_locked(&self) -> bool {
+                false
+            }
+        }
+        struct FailClosedHal {
+            inner: MockHal,
+        }
+        impl MmioOps for FailClosedHal {
+            fn read32(&self, addr: u32) -> u32 {
+                self.inner.read32(addr)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.inner.write32(addr, val)
+            }
+        }
+        impl CacheOps for FailClosedHal {
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+            fn fence_rw(&self) {}
+            fn rmb(&self) {}
+            fn wmb(&self) {}
+        }
+        impl HwMutexOps for FailClosedHal {
+            type Guard<'a> = UnlockedGuard;
+            fn try_lock(&self, _id: u8) -> Option<Self::Guard<'_>> {
+                None
+            }
+            fn lock(&self, id: u8) -> Self::Guard<'_> {
+                if id == hw_mutex_id::EAGLE_TXQ {
+                    self.inner.txq_locks.set(self.inner.txq_locks.get() + 1);
+                }
+                UnlockedGuard(id)
+            }
+        }
+
+        let hal = FailClosedHal { inner: MockHal::new() };
+        let hif = HifMmioBase::new(0, EAGLE_HIF0_LO).unwrap();
+        let cfg = ErxdConfig {
+            hif_base: hif,
+            ind_cmd_kick_off: 0x0508,
+            ack_sn_off: 0x0510,
+            ind_cmd_ring_base: 0x4422_0000,
+            session_tbl_base: 0,
+            txq_base: [0, 0x4424_0000],
+            mseg_base: [0, 0x4425_0000],
+            rx_pkt_buf_base: 0,
+        };
+        let mut st = ErxdState::new();
+        let entries = [
+            (10u16, 128u16, false),
+            (11, 256, true),
+            (0, 0, false),
+            (0, 0, false),
+            (0, 0, false),
+            (0, 0, false),
+            (0, 0, false),
+            (0, 0, false),
+        ];
+        let mem_before = hal.inner.mem.borrow().clone();
+        st.flush_bridge_batch(&hal, &cfg, &entries, 2);
+        assert_eq!(hal.inner.txq_locks.get(), 1);
+        assert_eq!(*hal.inner.mem.borrow(), mem_before, "shared TXQ/MSEG memory must not mutate when unlocked");
+        assert_eq!(st.txq_widx[1], 0);
+        assert_eq!(st.mseg_widx[1], 0);
+        assert_eq!(st.stats.single_seg_enqueued, 0);
+        assert_eq!(st.stats.multi_seg_enqueued, 0);
+        assert_eq!(st.stats.txq_full_drops, 0);
     }
 }

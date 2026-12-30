@@ -139,17 +139,18 @@ fn hw_mutex_non_aliasing_and_guard() {
     let mut h0 = unsafe { HartContext::<0>::new_unchecked() };
     assert_eq!(h0.hart_id(), 0);
     {
-        let mut g = TEST_MTX.lock(&mut h0.lock_token);
+        let mut g = TEST_MTX.lock(&mut h0.lock_token).expect("valid slot must lock");
         *g += 1;
         assert_eq!(*g, 42);
     }
     let g_raw = h0.try_lock(18).unwrap();
     assert_eq!(g_raw.mutex_id(), 18);
     assert_eq!(g_raw.owner_hart(), 0);
+    assert!(g_raw.is_locked());
     g_raw.unlock();
 
     let mut h7 = unsafe { HartContext::<7>::new_unchecked() };
-    let g7 = TEST_MTX.lock(&mut h7.lock_token);
+    let g7 = TEST_MTX.lock(&mut h7.lock_token).expect("valid slot must lock");
     assert_eq!(*g7, 42);
     g7.release();
 

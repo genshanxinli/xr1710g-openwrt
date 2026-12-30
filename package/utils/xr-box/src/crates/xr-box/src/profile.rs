@@ -5,18 +5,20 @@
 //! `SIGKILL` orphan recovery, and cgroup v2 `memory.events` `epoll(EPOLLPRI)`
 //! zero-polling monitor.
 
-use std::fs::{self, File, OpenOptions};
+use std::cell::{Cell, RefCell};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use xr_sys::{monotonic_ns, FileLock, MemoryEventsWatcher};
+use xr_sys::{monotonic_ns, FileLock, MemoryEventsWatcher, O_NOFOLLOW};
 
 use crate::ctl::{
-    check_canon042_env_excluded, is_canon042_flag, read_aot_loaded_mask, zero_dp_arena_s2_s3,
+    check_canon042_env_excluded, is_canon042_flag, read_aot_loaded_mask, verify_dp_arena_s5_zero,
+    verify_s5_guard_bytes, zero_dp_arena_s2_s3, S5VerificationStatus,
     DP_ARENA_S2_S3_BYTES as CTL_S2_S3_BYTES, DP_ARENA_S2_S3_OFFSET as CTL_S2_S3_OFFSET,
     DP_ARENA_S5_OFFSET as CTL_S5_OFFSET, NPU_CLK_LOCKED_MHZ,
 };
@@ -25,6 +27,7 @@ use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
 pub const DEFAULT_RUN_DIR: &str = "/run/xr-box";
 pub const LOCK_FILENAME: &str = "xr-profile.lock";
 pub const TXN_FILENAME: &str = "xr-profile.txn";
+pub const DRYRUN_TXN_FILENAME: &str = "xr-profile.dryrun.txn";
 
 // S3-04 §1.3 deterministic timeout budget (ms).
 pub const T_QUIESCE_MS: u64 = 3_000;
@@ -37,12 +40,36 @@ pub const ROLLBACK_BACKOFF_MS: [u64; 3] = [200, 500, 1_000];
 pub const T_ROLLBACK_BACKOFF_MS: u64 = 200 + 500 + 1_000;
 pub const T_WORST_MS: u64 = T_TOTAL_MS + T_ROLLBACK_BACKOFF_MS;
 
-// S3-04 §4.2 + GRILL-04 B exact slice byte budgets.
+// S3-04 §4.2 + GRILL-04 B exact slice byte budgets (SSOT with xr-cgroup2).
 pub const MAINLINE_EDGE_HIGH_BYTES: u64 = 335_544_320; // 320 MiB
 pub const MAINLINE_EDGE_MAX_BYTES: u64 = 402_653_184; // 384 MiB
+pub const MAINLINE_PROXY_HIGH_BYTES: u64 = 134_217_728; // 128 MiB
+pub const MAINLINE_PROXY_MAX_BYTES: u64 = 167_772_160; // 160 MiB
+pub const MAINLINE_VPN_HIGH_BYTES: u64 = 100_663_296; // 96 MiB
+pub const MAINLINE_VPN_MAX_BYTES: u64 = 134_217_728; // 128 MiB
+pub const MAINLINE_DNS_HIGH_BYTES: u64 = 33_554_432; // 32 MiB
+pub const MAINLINE_DNS_MAX_BYTES: u64 = 67_108_864; // 64 MiB
+
 pub const VPN_EDGE_HIGH_BYTES: u64 = 436_207_616; // 416 MiB
 pub const VPN_EDGE_MAX_BYTES: u64 = 536_870_912; // 512 MiB
+pub const VPN_EDGE_PROXY_HIGH_BYTES: u64 = 134_217_728; // 128 MiB
+pub const VPN_EDGE_PROXY_MAX_BYTES: u64 = 167_772_160; // 160 MiB
+pub const VPN_EDGE_VPN_HIGH_BYTES: u64 = 134_217_728; // 128 MiB
+pub const VPN_EDGE_VPN_MAX_BYTES: u64 = 167_772_160; // 160 MiB
+pub const VPN_EDGE_DNS_HIGH_BYTES: u64 = 50_331_648; // 48 MiB
+pub const VPN_EDGE_DNS_MAX_BYTES: u64 = 67_108_864; // 64 MiB
+
 pub const EDGE_CHILD_MAX_CAP_BYTES: u64 = 167_772_160; // 160 MiB (IDEA-EDGE-17)
+pub const EDGE_PARENT_MAX_CAP_BYTES: u64 = 536_870_912; // 512 MiB (GRILL-04 B)
+
+// OOM score adjustments (F-S304-02 / GRILL-04 B / S3-15 §3.1, SSOT with xr-cgroup2).
+pub const OOM_CTL_NPUD: i32 = -500;
+pub const OOM_EDGE_SVC: i32 = 600;
+pub const OOM_EDGE_DNS: i32 = 800;
+
+// Parent app.slice (edge.slice) cpu.max budgets (SSOT with xr-cgroup2).
+pub const MAINLINE_APP_CPU_MAX: &str = "160000 100000";
+pub const ULTRA_IDLE_APP_CPU_MAX: &str = "80000 100000";
 
 pub const DP_ARENA_S2_S3_BYTES: usize = 262_144; // 256 KiB (0x80000..0xBFFFF)
 pub const DP_ARENA_S5_BYTES: usize = 131_072; // 128 KiB (0xE0000..0xFFFFF)
@@ -124,6 +151,23 @@ const _: () = {
     assert!(LAB_BENCH_S5_BYTES == 131_072);
     assert!(LAB_BENCH_MAX_DURATION_SECS == 60);
     assert!(LAB_BENCH_MAX_EFF_TEMP_MC == 65_000);
+    assert!(MAINLINE_EDGE_HIGH_BYTES <= MAINLINE_EDGE_MAX_BYTES);
+    assert!(MAINLINE_EDGE_MAX_BYTES <= EDGE_PARENT_MAX_CAP_BYTES);
+    assert!(VPN_EDGE_HIGH_BYTES <= VPN_EDGE_MAX_BYTES);
+    assert!(VPN_EDGE_MAX_BYTES <= EDGE_PARENT_MAX_CAP_BYTES);
+    assert!(MAINLINE_PROXY_HIGH_BYTES <= MAINLINE_PROXY_MAX_BYTES);
+    assert!(MAINLINE_PROXY_MAX_BYTES <= EDGE_CHILD_MAX_CAP_BYTES);
+    assert!(MAINLINE_VPN_HIGH_BYTES <= MAINLINE_VPN_MAX_BYTES);
+    assert!(MAINLINE_VPN_MAX_BYTES <= EDGE_CHILD_MAX_CAP_BYTES);
+    assert!(MAINLINE_DNS_HIGH_BYTES <= MAINLINE_DNS_MAX_BYTES);
+    assert!(MAINLINE_DNS_MAX_BYTES <= EDGE_CHILD_MAX_CAP_BYTES);
+    assert!(VPN_EDGE_PROXY_HIGH_BYTES <= VPN_EDGE_PROXY_MAX_BYTES);
+    assert!(VPN_EDGE_PROXY_MAX_BYTES <= EDGE_CHILD_MAX_CAP_BYTES);
+    assert!(VPN_EDGE_VPN_HIGH_BYTES <= VPN_EDGE_VPN_MAX_BYTES);
+    assert!(VPN_EDGE_VPN_MAX_BYTES <= EDGE_CHILD_MAX_CAP_BYTES);
+    assert!(VPN_EDGE_DNS_HIGH_BYTES <= VPN_EDGE_DNS_MAX_BYTES);
+    assert!(VPN_EDGE_DNS_MAX_BYTES <= EDGE_CHILD_MAX_CAP_BYTES);
+    assert!(OOM_CTL_NPUD == -500 && OOM_EDGE_SVC == 600 && OOM_EDGE_DNS == 800);
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +207,54 @@ impl Profile {
             Profile::Mainline24x7 | Profile::UltraIdle | Profile::LabBench => {
                 (MAINLINE_EDGE_HIGH_BYTES, MAINLINE_EDGE_MAX_BYTES)
             }
+        }
+    }
+
+    /// Return nested child slice `(name, memory.high, memory.max)` budgets aligned with `xr-cgroup2`.
+    pub const fn edge_child_slice_budgets(self) -> [(&'static str, u64, u64); 3] {
+        match self {
+            Profile::VpnEdge => [
+                ("proxy.slice", VPN_EDGE_PROXY_HIGH_BYTES, VPN_EDGE_PROXY_MAX_BYTES),
+                ("vpn.slice", VPN_EDGE_VPN_HIGH_BYTES, VPN_EDGE_VPN_MAX_BYTES),
+                ("dns.slice", VPN_EDGE_DNS_HIGH_BYTES, VPN_EDGE_DNS_MAX_BYTES),
+            ],
+            Profile::Mainline24x7 | Profile::UltraIdle | Profile::LabBench => [
+                ("proxy.slice", MAINLINE_PROXY_HIGH_BYTES, MAINLINE_PROXY_MAX_BYTES),
+                ("vpn.slice", MAINLINE_VPN_HIGH_BYTES, MAINLINE_VPN_MAX_BYTES),
+                ("dns.slice", MAINLINE_DNS_HIGH_BYTES, MAINLINE_DNS_MAX_BYTES),
+            ],
+        }
+    }
+
+    /// Return `cpu.max` quota string for `app.slice` (`edge.slice`), aligned with `xr-cgroup2`.
+    pub const fn edge_slice_cpu_max(self) -> &'static str {
+        match self {
+            Profile::UltraIdle => ULTRA_IDLE_APP_CPU_MAX,
+            Profile::Mainline24x7 | Profile::VpnEdge | Profile::LabBench => MAINLINE_APP_CPU_MAX,
+        }
+    }
+
+    /// Canonical lowercase profile token written to `/var/run/xr-box/edge-profile` (`xr-cgroup2` compatible).
+    pub const fn canonical_edge_profile(self) -> &'static str {
+        match self {
+            Profile::Mainline24x7 => "mainline-24x7",
+            Profile::VpnEdge => "vpn-edge",
+            Profile::UltraIdle => "ultra-idle",
+            Profile::LabBench => "lab-bench",
+        }
+    }
+
+    /// Parse canonical `edge-profile` token written by `xr-profile` or `xr-cgroup2` (case-insensitive).
+    /// Strictly rejects unknown tokens (Fail-Closed).
+    pub fn parse_edge_token(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mainline" | "mainline-24x7" => Ok(Profile::Mainline24x7),
+            "vpn-edge" => Ok(Profile::VpnEdge),
+            "ultra-idle" => Ok(Profile::UltraIdle),
+            "lab-bench" => Ok(Profile::LabBench),
+            other => Err(format!(
+                "EINVAL: unknown edge-profile token '{other}' (expected mainline | mainline-24x7 | vpn-edge | ultra-idle | lab-bench)"
+            )),
         }
     }
 
@@ -482,48 +574,61 @@ pub enum SafeReadOutcome {
     Rejected(String),
 }
 
-/// Bounded read helper that rejects symlinks, non-regular files, TOCTOU swaps,
-/// and files exceeding `max_bytes` (returns `Missing` for Fail-Open on `ENOENT`).
-pub fn read_file_bounded_no_symlink(path: &Path, max_bytes: usize) -> SafeReadOutcome {
+/// Bounded byte-read helper that rejects symlinks (`O_NOFOLLOW` + `lstat`), non-regular files,
+/// TOCTOU swaps, and content exceeding `max_bytes`. Note: does NOT reject based on `lstat.len()`
+/// alone because Linux sysfs/procfs pseudo-files report `st_size == 4096` (page size) even for
+/// 8-byte values like `"nct7802\n"`; `file.take(max_bytes + 1)` bounds memory strictly to `O(max_bytes)`.
+fn read_bytes_bounded_no_symlink(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     let lmeta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return SafeReadOutcome::Missing,
-        Err(e) => return SafeReadOutcome::Rejected(format!("lstat failed: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("lstat failed: {e}")),
     };
     if lmeta.file_type().is_symlink() {
-        return SafeReadOutcome::Rejected("symlink rejected".to_string());
+        return Err("symlink rejected".to_string());
     }
     if !lmeta.file_type().is_file() {
-        return SafeReadOutcome::Rejected("non-regular file rejected".to_string());
-    }
-    if lmeta.len() > max_bytes as u64 {
-        return SafeReadOutcome::Rejected(format!("file exceeds {max_bytes} B limit"));
+        return Err("non-regular file rejected".to_string());
     }
 
-    let file = match File::open(path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+    {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return SafeReadOutcome::Missing,
-        Err(e) => return SafeReadOutcome::Rejected(format!("open failed: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open failed: {e}")),
     };
     let fmeta = match file.metadata() {
         Ok(m) => m,
-        Err(e) => return SafeReadOutcome::Rejected(format!("fstat failed: {e}")),
+        Err(e) => return Err(format!("fstat failed: {e}")),
     };
     if !fmeta.file_type().is_file() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-        return SafeReadOutcome::Rejected("path changed or non-regular on open".to_string());
+        return Err("path changed or non-regular on open".to_string());
     }
 
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
     if let Err(e) = file.take(limit).read_to_end(&mut buf) {
-        return SafeReadOutcome::Rejected(format!("read failed: {e}"));
+        return Err(format!("read failed: {e}"));
     }
     if buf.len() > max_bytes {
-        return SafeReadOutcome::Rejected(format!("content exceeds {max_bytes} B limit"));
+        return Err(format!("content exceeds {max_bytes} B limit"));
     }
-    match String::from_utf8(buf) {
-        Ok(s) => SafeReadOutcome::Ok(s),
-        Err(_) => SafeReadOutcome::Rejected("non-UTF8 content rejected".to_string()),
+    Ok(Some(buf))
+}
+
+/// Bounded UTF-8 read helper that rejects symlinks (`O_NOFOLLOW` + `lstat`), non-regular files,
+/// TOCTOU swaps, and content exceeding `max_bytes` (returns `Missing` for `ENOENT`).
+pub fn read_file_bounded_no_symlink(path: &Path, max_bytes: usize) -> SafeReadOutcome {
+    match read_bytes_bounded_no_symlink(path, max_bytes) {
+        Ok(None) => SafeReadOutcome::Missing,
+        Err(r) => SafeReadOutcome::Rejected(r),
+        Ok(Some(buf)) => match String::from_utf8(buf) {
+            Ok(s) => SafeReadOutcome::Ok(s),
+            Err(_) => SafeReadOutcome::Rejected("non-UTF8 content rejected".to_string()),
+        },
     }
 }
 
@@ -540,50 +645,91 @@ struct XrExpNpuFlags {
     therm_dvfs: Option<String>,
 }
 
-fn unquote_uci_val(raw: &str) -> &str {
-    let t = raw.trim();
-    if t.len() >= 2
-        && ((t.starts_with('\'') && t.ends_with('\''))
-            || (t.starts_with('"') && t.ends_with('"')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
+/// Quote-aware UCI line tokenizer: strips `#` comments only outside quotes,
+/// supports single-quoted `'...'` and double-quoted `"..."` tokens (with `\"` escapes).
+fn tokenize_uci_line(raw_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw_line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '#' => break,
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            },
+        }
     }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
 }
 
-fn parse_xr_exp_night_flags(text: &str) -> XrExpNightFlags {
-    let mut flags = XrExpNightFlags::default();
+/// Parse UCI text into `(section_type, option_key, option_value)` tuples with strict section tracking.
+fn parse_uci_options(text: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
     let mut current_section = String::new();
     for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(kw) = parts.next() else {
+        let toks = tokenize_uci_line(raw_line);
+        let Some(kw) = toks.first().map(|s| s.as_str()) else {
             continue;
         };
         match kw {
             "config" => {
-                if let Some(sec_type) = parts.next() {
-                    current_section = unquote_uci_val(sec_type).to_string();
-                }
+                current_section = toks.get(1).cloned().unwrap_or_default();
             }
             "option" => {
-                let Some(key) = parts.next() else {
-                    continue;
-                };
-                let Some(val_raw) = parts.next() else {
-                    continue;
-                };
-                let val = unquote_uci_val(val_raw).to_string();
-                match (current_section.as_str(), key) {
-                    ("wifi", "pcie_aspm_night") => flags.pcie_aspm_night = Some(val),
-                    ("pwr", "night_minimal") => flags.night_minimal = Some(val),
-                    _ => {}
+                if let (Some(key), Some(val)) = (toks.get(1), toks.get(2)) {
+                    out.push((current_section.clone(), key.clone(), val.clone()));
                 }
             }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_xr_exp_night_flags(text: &str) -> XrExpNightFlags {
+    let mut flags = XrExpNightFlags::default();
+    for (sec, key, val) in parse_uci_options(text) {
+        match (sec.as_str(), key.as_str()) {
+            ("wifi", "pcie_aspm_night") => flags.pcie_aspm_night = Some(val),
+            ("pwr", "night_minimal") => flags.night_minimal = Some(val),
             _ => {}
         }
     }
@@ -592,62 +738,49 @@ fn parse_xr_exp_night_flags(text: &str) -> XrExpNightFlags {
 
 fn parse_xr_exp_npu_flags(text: &str) -> XrExpNpuFlags {
     let mut flags = XrExpNpuFlags::default();
-    let mut current_section = String::new();
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(kw) = parts.next() else {
-            continue;
-        };
-        match kw {
-            "config" => {
-                if let Some(sec_type) = parts.next() {
-                    current_section = unquote_uci_val(sec_type).to_string();
-                }
-            }
-            "option" => {
-                let Some(key) = parts.next() else {
-                    continue;
-                };
-                let Some(val_raw) = parts.next() else {
-                    continue;
-                };
-                let val = unquote_uci_val(val_raw).to_string();
-                match (current_section.as_str(), key) {
-                    ("npu", "micro_orch") => flags.micro_orch = Some(val),
-                    ("npu", "clk_dvfs") => flags.clk_dvfs = Some(val),
-                    ("npu", "therm_dvfs") => flags.therm_dvfs = Some(val),
-                    _ => {}
-                }
-            }
+    for (sec, key, val) in parse_uci_options(text) {
+        match (sec.as_str(), key.as_str()) {
+            ("npu", "micro_orch") => flags.micro_orch = Some(val),
+            ("npu", "clk_dvfs") => flags.clk_dvfs = Some(val),
+            ("npu", "therm_dvfs") => flags.therm_dvfs = Some(val),
             _ => {}
         }
     }
     flags
 }
 
+/// Returns `true` iff a kernel cmdline / state value explicitly represents OFF (`0`, `00`, `false`, `no`, `off`, `n`).
+fn value_is_explicitly_off(v: &str) -> bool {
+    let t = v.trim();
+    (!t.is_empty() && t.bytes().all(|b| b == b'0'))
+        || matches!(t.to_ascii_lowercase().as_str(), "n" | "no" | "false" | "off")
+}
+
+/// Evaluate whether a `/proc/cmdline` token matches `key` and is active.
+/// Bare flags (`key` without `=`) are treated as active; `key=0` / `key=00` / `key=off` are inactive.
+fn cmdline_tok_is_active(tok: &str, key: &str) -> bool {
+    if tok == key {
+        return true;
+    }
+    if let Some((k, v)) = tok.split_once('=') {
+        if k == key {
+            return !value_is_explicitly_off(v);
+        }
+    }
+    false
+}
+
 fn parse_cmdline_night_flags(cmdline: &str) -> (bool, bool) {
     let mut aspm_enabled = false;
     let mut night_min_enabled = false;
     for tok in cmdline.split_whitespace() {
-        if let Some((k, v)) = tok.split_once('=') {
-            let active = v.trim() != "0";
-            match k {
-                "xr_exp.pcie_aspm_night" => {
-                    if active {
-                        aspm_enabled = true;
-                    }
-                }
-                "xr_exp.night_minimal_mode" | "xr_exp.night_minimal" => {
-                    if active {
-                        night_min_enabled = true;
-                    }
-                }
-                _ => {}
-            }
+        if cmdline_tok_is_active(tok, "xr_exp.pcie_aspm_night") {
+            aspm_enabled = true;
+        }
+        if cmdline_tok_is_active(tok, "xr_exp.night_minimal_mode")
+            || cmdline_tok_is_active(tok, "xr_exp.night_minimal")
+        {
+            night_min_enabled = true;
         }
     }
     (aspm_enabled, night_min_enabled)
@@ -658,17 +791,14 @@ fn parse_cmdline_npu_flags(cmdline: &str) -> (bool, bool, bool) {
     let mut clk_dvfs = false;
     let mut therm_dvfs = false;
     for tok in cmdline.split_whitespace() {
-        if let Some((k, v)) = tok.split_once('=') {
-            let active = v.trim() != "0";
-            if !active {
-                continue;
-            }
-            match k {
-                "xr_exp.npu_micro_orch" => micro_orch = true,
-                "xr_exp.npu_clk_dvfs" => clk_dvfs = true,
-                "xr_exp.npu_therm_dvfs" => therm_dvfs = true,
-                _ => {}
-            }
+        if cmdline_tok_is_active(tok, "xr_exp.npu_micro_orch") {
+            micro_orch = true;
+        }
+        if cmdline_tok_is_active(tok, "xr_exp.npu_clk_dvfs") {
+            clk_dvfs = true;
+        }
+        if cmdline_tok_is_active(tok, "xr_exp.npu_therm_dvfs") {
+            therm_dvfs = true;
         }
     }
     (micro_orch, clk_dvfs, therm_dvfs)
@@ -690,20 +820,207 @@ fn resolve_under_sysroot(sysroot: Option<&Path>, abs_path: &str) -> PathBuf {
     }
 }
 
-fn discover_pwm_enable_path(sysroot: Option<&Path>) -> PathBuf {
+/// Discover `pwm1_enable` strictly under the verified `nct7802` hwmon device (`name == "nct7802"`).
+const MAX_SYSFS_SCAN_ENTRIES: usize = 256;
+
+/// Returns `None` if no `nct7802` hwmon directory exists (fail-closed; never falls back to unverified `hwmon0`).
+pub fn discover_pwm_enable_path(sysroot: Option<&Path>) -> Option<PathBuf> {
     let hwmon_root = resolve_under_sysroot(sysroot, "/sys/class/hwmon");
-    if let Ok(entries) = fs::read_dir(&hwmon_root) {
-        let mut names: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path().join("pwm1_enable"))
-            .filter(|p| fs::symlink_metadata(p).is_ok())
-            .collect();
-        names.sort();
-        if let Some(first) = names.into_iter().next() {
-            return first;
+    let entries = fs::read_dir(&hwmon_root).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .take(MAX_SYSFS_SCAN_ENTRIES)
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let name_p = dir.join("name");
+        if let SafeReadOutcome::Ok(name) = read_file_bounded_no_symlink(&name_p, 64) {
+            if name.trim() == "nct7802" {
+                return Some(dir.join("pwm1_enable"));
+            }
         }
     }
-    resolve_under_sysroot(sysroot, "/sys/class/hwmon/hwmon0/pwm1_enable")
+    None
+}
+
+/// Read the maximum effective temperature (mC) across `/sys/class/thermal/thermal_zone*/temp`
+/// and `nct7802` `hwmon*/temp*_input`. Rejects symlinks, oversized (>64 B) files,
+/// out-of-range values (`[-40_000, 150_000]` mC), and missing sensors (fail-closed).
+pub fn read_max_effective_temp_mc(sysroot: Option<&Path>) -> Result<i32, String> {
+    let mut max_mc: Option<i32> = None;
+
+    let mut read_sensor = |p: &Path| -> Result<(), String> {
+        match read_file_bounded_no_symlink(p, 64) {
+            SafeReadOutcome::Missing => Ok(()),
+            SafeReadOutcome::Rejected(r) => Err(format!(
+                "EPERM: untrusted thermal sensor {}: {r}",
+                p.display()
+            )),
+            SafeReadOutcome::Ok(s) => {
+                let raw = s.trim().parse::<i32>().map_err(|_| {
+                    format!(
+                        "EIO: unparseable thermal reading '{}' in {}",
+                        s.trim(),
+                        p.display()
+                    )
+                })?;
+                if !(-40_000..=150_000).contains(&raw) {
+                    return Err(format!(
+                        "EIO: out-of-range thermal reading {raw} mC in {} (expected -40000..=150000)",
+                        p.display()
+                    ));
+                }
+                max_mc = Some(max_mc.map_or(raw, |cur| cur.max(raw)));
+                Ok(())
+            }
+        }
+    };
+
+    // 1. Scan /sys/class/thermal/thermal_zone*/temp (sorted, bounded).
+    let thermal_root = resolve_under_sysroot(sysroot, "/sys/class/thermal");
+    if let Ok(entries) = fs::read_dir(&thermal_root) {
+        let mut zones: Vec<PathBuf> = entries
+            .take(MAX_SYSFS_SCAN_ENTRIES)
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("thermal_zone"))
+            })
+            .map(|e| e.path().join("temp"))
+            .collect();
+        zones.sort();
+        for z in zones {
+            read_sensor(&z)?;
+        }
+    }
+
+    // 2. Scan verified nct7802 hwmon temp*_input sensors (sorted, bounded).
+    let hwmon_root = resolve_under_sysroot(sysroot, "/sys/class/hwmon");
+    if let Ok(entries) = fs::read_dir(&hwmon_root) {
+        let mut dirs: Vec<PathBuf> = entries
+            .take(MAX_SYSFS_SCAN_ENTRIES)
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let name_p = dir.join("name");
+            if let SafeReadOutcome::Ok(name) = read_file_bounded_no_symlink(&name_p, 64) {
+                if name.trim() != "nct7802" {
+                    continue;
+                }
+                if let Ok(files) = fs::read_dir(&dir) {
+                    let mut temps: Vec<PathBuf> = files
+                        .take(MAX_SYSFS_SCAN_ENTRIES)
+                        .filter_map(|e| e.ok())
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|n| n.starts_with("temp") && n.ends_with("_input"))
+                        })
+                        .map(|e| e.path())
+                        .collect();
+                    temps.sort();
+                    for t in temps {
+                        read_sensor(&t)?;
+                    }
+                }
+            }
+        }
+    }
+
+    max_mc.ok_or_else(|| {
+        "EPERM: no readable thermal sensor found under thermal_zone*/temp or nct7802 hwmon"
+            .to_string()
+    })
+}
+
+/// Detect whether CANON-042 (`AF_XDP` / `XSK` / `xdp_flood_shield`) is active in UCI config
+/// (`/etc/config/xr1710g-flow-cls[.conf]`) or runtime state (`/var/run/xr1710g-flow-cls.state`,
+/// `/run/xr1710g-flow-cls.state`). Fails closed on symlinks or untrusted files.
+pub fn detect_canon042_active(sysroot: Option<&Path>) -> Result<bool, String> {
+    for rel in [
+        "/etc/config/xr1710g-flow-cls",
+        "/etc/config/xr1710g-flow-cls.conf",
+    ] {
+        let p = resolve_under_sysroot(sysroot, rel);
+        match read_file_bounded_no_symlink(&p, MAX_BOUNDED_READ_BYTES) {
+            SafeReadOutcome::Missing => {}
+            SafeReadOutcome::Rejected(r) => {
+                return Err(format!(
+                    "EPERM: untrusted CANON-042 config {}: {r}",
+                    p.display()
+                ));
+            }
+            SafeReadOutcome::Ok(content) => {
+                for (_sec, key, val) in parse_uci_options(&content) {
+                    let k = key.to_ascii_lowercase();
+                    if matches!(
+                        k.as_str(),
+                        "xdp_flood_shield" | "af_xdp_xsk" | "af_xdp" | "xsk" | "canon042"
+                    ) && !value_is_explicitly_off(&val)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    for rel in [
+        "/var/run/xr1710g-flow-cls.state",
+        "/run/xr1710g-flow-cls.state",
+    ] {
+        let p = resolve_under_sysroot(sysroot, rel);
+        match read_file_bounded_no_symlink(&p, MAX_BOUNDED_READ_BYTES) {
+            SafeReadOutcome::Missing => {}
+            SafeReadOutcome::Rejected(r) => {
+                return Err(format!(
+                    "EPERM: untrusted CANON-042 state {}: {r}",
+                    p.display()
+                ));
+            }
+            SafeReadOutcome::Ok(content) => {
+                for line in content.lines() {
+                    let trimmed = line.split('#').next().unwrap_or("").trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                    // Real xr1710g-flow-cls.init record() format: "<dev> <ingress|egress> <prio>"
+                    if toks.len() == 3
+                        && matches!(toks[1].to_ascii_lowercase().as_str(), "ingress" | "egress")
+                        && toks[2].parse::<u32>().is_ok()
+                    {
+                        return Ok(true);
+                    }
+                    for tok in toks {
+                        if let Some((k_raw, v_raw)) = tok.split_once('=') {
+                            let k = k_raw.trim().to_ascii_lowercase();
+                            let v = v_raw.trim().trim_matches(|c| c == '\'' || c == '"');
+                            if (k.contains("xdp") || k.contains("xsk") || k == "canon042")
+                                && !value_is_explicitly_off(v)
+                            {
+                                return Ok(true);
+                            }
+                            if k == "mode"
+                                && matches!(
+                                    v.to_ascii_lowercase().as_str(),
+                                    "xdp" | "af_xdp" | "xsk" | "xdp_flood_shield"
+                                )
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 #[derive(Debug, Clone)]
@@ -888,27 +1205,30 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
         },
     };
 
-    // 5. Check pwm1_enable == 2 (permanent anti-stall guard).
-    let pwm_p = opts
+    // 5. Check pwm1_enable == 2 (permanent anti-stall guard under verified nct7802 hwmon).
+    let pwm1_enable = match opts
         .pwm_enable_path
         .clone()
-        .unwrap_or_else(|| discover_pwm_enable_path(sr));
-    let pwm1_enable = match read_file_bounded_no_symlink(&pwm_p, MAX_BOUNDED_READ_BYTES) {
-        SafeReadOutcome::Missing => "unavailable".to_string(),
-        SafeReadOutcome::Rejected(reason) => {
-            findings.push(format!("pwm_enable_untrusted_path:{reason}"));
-            "untrusted".to_string()
-        }
-        SafeReadOutcome::Ok(content) => match content.trim().parse::<u32>() {
-            Ok(PWM1_ENABLE_AUTO_REQUIRED) => "2".to_string(),
-            Ok(other) => {
-                findings.push(format!("fan_guard_violation:pwm1_enable={other}"));
-                other.to_string()
+        .or_else(|| discover_pwm_enable_path(sr))
+    {
+        None => "unavailable".to_string(),
+        Some(pwm_p) => match read_file_bounded_no_symlink(&pwm_p, MAX_BOUNDED_READ_BYTES) {
+            SafeReadOutcome::Missing => "unavailable".to_string(),
+            SafeReadOutcome::Rejected(reason) => {
+                findings.push(format!("pwm_enable_untrusted_path:{reason}"));
+                "untrusted".to_string()
             }
-            Err(_) => {
-                findings.push("fan_guard_violation:unparseable".to_string());
-                "unparseable".to_string()
-            }
+            SafeReadOutcome::Ok(content) => match content.trim().parse::<u32>() {
+                Ok(PWM1_ENABLE_AUTO_REQUIRED) => "2".to_string(),
+                Ok(other) => {
+                    findings.push(format!("fan_guard_violation:pwm1_enable={other}"));
+                    other.to_string()
+                }
+                Err(_) => {
+                    findings.push("fan_guard_violation:unparseable".to_string());
+                    "unparseable".to_string()
+                }
+            },
         },
     };
 
@@ -1059,28 +1379,41 @@ fn lock_path(run_dir: &Path) -> PathBuf {
     run_dir.join(LOCK_FILENAME)
 }
 
+fn txn_filename(dry_run: bool) -> &'static str {
+    if dry_run {
+        DRYRUN_TXN_FILENAME
+    } else {
+        TXN_FILENAME
+    }
+}
+
 fn txn_path(run_dir: &Path) -> PathBuf {
     run_dir.join(TXN_FILENAME)
 }
 
-pub fn read_txn(run_dir: &Path) -> Result<Option<TxnRecord>, String> {
-    let p = txn_path(run_dir);
-    match fs::read_to_string(&p) {
-        Ok(content) => TxnRecord::parse_kv(&content).map(Some),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("read {}: {e}", p.display())),
+fn read_txn_file(run_dir: &Path, filename: &str) -> Result<Option<TxnRecord>, String> {
+    let p = run_dir.join(filename);
+    match read_file_bounded_no_symlink(&p, MAX_BOUNDED_READ_BYTES) {
+        SafeReadOutcome::Missing => Ok(None),
+        SafeReadOutcome::Rejected(reason) => Err(format!("read {}: {reason}", p.display())),
+        SafeReadOutcome::Ok(content) => TxnRecord::parse_kv(&content).map(Some),
     }
 }
 
-/// Atomically quarantine a corrupt/truncated `<run_dir>/xr-profile.txn` by renaming it out of the way.
-pub fn quarantine_corrupt_txn(run_dir: &Path) -> Result<Option<PathBuf>, String> {
+pub fn read_txn(run_dir: &Path) -> Result<Option<TxnRecord>, String> {
+    read_txn_file(run_dir, TXN_FILENAME)
+}
+
+fn quarantine_corrupt_txn_file(run_dir: &Path, filename: &str) -> Result<Option<PathBuf>, String> {
     static CORRUPT_SEQ: AtomicU64 = AtomicU64::new(0);
-    let src = txn_path(run_dir);
-    if !src.exists() {
-        return Ok(None);
+    let src = run_dir.join(filename);
+    match fs::symlink_metadata(&src) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("lstat {}: {e}", src.display())),
     }
     let seq = CORRUPT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dst = run_dir.join(format!("{TXN_FILENAME}.corrupt.{}.{seq}", std::process::id()));
+    let dst = run_dir.join(format!("{filename}.corrupt.{}.{seq}", std::process::id()));
     match fs::rename(&src, &dst) {
         Ok(()) => Ok(Some(dst)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1092,26 +1425,160 @@ pub fn quarantine_corrupt_txn(run_dir: &Path) -> Result<Option<PathBuf>, String>
     }
 }
 
-/// Atomically persist `record` to `<run_dir>/xr-profile.txn` via tmp + `sync_all` + `rename`.
-pub fn write_txn_atomic(run_dir: &Path, record: &TxnRecord) -> Result<(), String> {
-    fs::create_dir_all(run_dir).map_err(|e| format!("mkdir {}: {e}", run_dir.display()))?;
-    let target = txn_path(run_dir);
-    let tmp = run_dir.join(format!("{TXN_FILENAME}.tmp.{}", std::process::id()));
-    let body = record.format_kv();
+/// Atomically quarantine a corrupt/truncated/untrusted `<run_dir>/xr-profile.txn` by renaming it out of the way.
+#[allow(dead_code)]
+pub fn quarantine_corrupt_txn(run_dir: &Path) -> Result<Option<PathBuf>, String> {
+    quarantine_corrupt_txn_file(run_dir, TXN_FILENAME)
+}
+
+/// Atomically write `body` to `<dir>/<filename>` with `O_CREAT | O_EXCL | O_NOFOLLOW`,
+/// mode `0o600`, unique `.tmp.<pid>.<seq>` staging, `sync_all`, and atomic `rename`.
+fn write_atomic_private(dir: &Path, filename: &str, body: &str) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let target = dir.join(filename);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
     let mut f = OpenOptions::new()
-        .create(true)
         .write(true)
-        .truncate(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| format!("open {}: {e}", tmp.display()))?;
-    f.write_all(body.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("write/sync {}: {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(body.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write/sync {}: {e}", tmp.display()));
+    }
     drop(f);
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename {} -> {}: {e}", tmp.display(), target.display())
-    })
+    })?;
+    if let Ok(dir_fd) = OpenOptions::new().read(true).open(dir) {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(())
+}
+
+fn write_txn_file_atomic(run_dir: &Path, filename: &str, record: &TxnRecord) -> Result<(), String> {
+    let body = record.format_kv();
+    write_atomic_private(run_dir, filename, &body)
+}
+
+/// Atomically persist `record` to `<run_dir>/xr-profile.txn` via private tmp + `sync_all` + `rename`.
+#[allow(dead_code)]
+pub fn write_txn_atomic(run_dir: &Path, record: &TxnRecord) -> Result<(), String> {
+    write_txn_file_atomic(run_dir, TXN_FILENAME, record)
+}
+
+/// Deterministic SSOT effective profile state derived from `xr-profile.txn` + `edge-profile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveProfile {
+    pub profile: Profile,
+    pub state: String,
+    pub txn: Option<TxnRecord>,
+}
+
+/// Read `<run_dir>/edge-profile` with `O_NOFOLLOW` symlink refusal and Fail-Closed token parsing.
+pub fn read_edge_profile(run_dir: &Path) -> Result<Option<Profile>, String> {
+    let p = run_dir.join(EDGE_PROFILE_FILENAME);
+    match read_file_bounded_no_symlink(&p, MAX_BOUNDED_READ_BYTES) {
+        SafeReadOutcome::Missing => Ok(None),
+        SafeReadOutcome::Rejected(reason) => Err(format!("read {}: {reason}", p.display())),
+        SafeReadOutcome::Ok(content) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Profile::parse_edge_token(trimmed).map(Some)
+            }
+        }
+    }
+}
+
+/// Pure-logic deterministic SSOT effective profile derivation (zero `mtime` race).
+///
+/// - When `dry_run == true`, prefers isolated `xr-profile.dryrun.txn` if present, otherwise inherits
+///   the current live effective profile as the simulation starting point.
+/// - When `dry_run == false`, ignores `xr-profile.dryrun.txn` completely, keeps in-flight `BEGIN` /
+///   `ROLLING_BACK` txn states visible for recovery, and reconciles terminal txn state with
+///   `edge-profile` so external `xr-cgroup2 set_profile` transitions are always observed (`EXTERNAL_SYNC`).
+fn txn_active_profile(t: &TxnRecord) -> Profile {
+    match t.state {
+        TxnState::Committed => t.to,
+        TxnState::RolledBack | TxnState::Begin | TxnState::RollingBack => Profile::Mainline24x7,
+    }
+}
+
+pub fn resolve_effective_profile(
+    run_dir: &Path,
+    dry_run: bool,
+) -> Result<EffectiveProfile, String> {
+    if dry_run {
+        if let Some(dtxn) = read_txn_file(run_dir, DRYRUN_TXN_FILENAME)? {
+            let profile = txn_active_profile(&dtxn);
+            return Ok(EffectiveProfile {
+                profile,
+                state: dtxn.state.as_str().to_string(),
+                txn: Some(dtxn),
+            });
+        }
+    }
+
+    let txn = read_txn(run_dir)?;
+    if let Some(ref t) = txn {
+        if matches!(t.state, TxnState::Begin | TxnState::RollingBack) {
+            return Ok(EffectiveProfile {
+                profile: Profile::Mainline24x7,
+                state: t.state.as_str().to_string(),
+                txn,
+            });
+        }
+    }
+
+    let edge = read_edge_profile(run_dir)?;
+    match (txn, edge) {
+        (None, None) => Ok(EffectiveProfile {
+            profile: Profile::Mainline24x7,
+            state: "IDLE".to_string(),
+            txn: None,
+        }),
+        (None, Some(edge_p)) => Ok(EffectiveProfile {
+            profile: edge_p,
+            state: if edge_p == Profile::Mainline24x7 {
+                "IDLE".to_string()
+            } else {
+                "EXTERNAL_SYNC".to_string()
+            },
+            txn: None,
+        }),
+        (Some(t), Some(edge_p)) => {
+            let txn_active = txn_active_profile(&t);
+            if edge_p != txn_active {
+                Ok(EffectiveProfile {
+                    profile: edge_p,
+                    state: "EXTERNAL_SYNC".to_string(),
+                    txn: Some(t),
+                })
+            } else {
+                Ok(EffectiveProfile {
+                    profile: txn_active,
+                    state: t.state.as_str().to_string(),
+                    txn: Some(t),
+                })
+            }
+        }
+        (Some(t), None) => {
+            let txn_active = txn_active_profile(&t);
+            Ok(EffectiveProfile {
+                profile: txn_active,
+                state: t.state.as_str().to_string(),
+                txn: Some(t),
+            })
+        }
+    }
 }
 
 fn acquire_profile_lock(run_dir: &Path) -> Result<FileLock, String> {
@@ -1137,6 +1604,13 @@ pub trait ProfileBackend {
     fn release_quiesce(&mut self) -> Result<(), String>;
     fn zero_dp_arena_s2_s3(&mut self, timeout_ms: u64) -> Result<(), String>;
     fn verify_s5_zero(&self) -> Result<(), String>;
+    /// Check only debugfs S5 readback nodes (`/sys/kernel/debug/airoha_npu/dp_arena_s5` raw bytes
+    /// or legacy `/sys/kernel/debug/xr1710g_dp_arena_s5_bytes`). Returns `Ok(Some(status))` when a
+    /// debugfs S5 node exists and is verified zero, `Ok(None)` when absent, or `Err` on corruption.
+    fn verify_s5_debugfs_only(&self) -> Result<Option<S5VerificationStatus>, String> {
+        self.verify_s5_zero()
+            .map(|()| Some(S5VerificationStatus::ByteVerifiedZero))
+    }
     fn apply_profile_limits(&mut self, target: Profile, timeout_ms: u64) -> Result<(), String>;
     fn verify_invariants(&self, target: Profile, timeout_ms: u64) -> Result<(), String>;
     fn arm_watchdog(&mut self, target: Profile, timeout_ms: u64) -> Result<(), String>;
@@ -1144,42 +1618,145 @@ pub trait ProfileBackend {
     /// Release orphan HW_MUTEX slots matching `owner_pid` (MUST never touch slot 30 or 0..7).
     fn release_orphan_hw_mutex(&mut self, owner_pid: u32) -> Result<(), String>;
     fn set_active_profile(&mut self, target: Profile) -> Result<(), String>;
+    /// Return `true` if this backend is executing a `--dry-run` simulation (isolates live txn/state).
+    fn is_dry_run(&self) -> bool {
+        false
+    }
 }
 
-/// Safe pure-Rust sysroot / `--dry-run` backend for the 5-step atomic switch engine.
-/// Zero `fork`, zero Flash writes (only tmpfs `xr-profile.{lock,txn}` in `run_dir`).
+const QUIESCE_STATE_FILENAME: &str = "xr-profile.quiesce";
+const WATCHDOG_STATE_FILENAME: &str = "xr-profile.watchdog";
+const RECOVERY_STATE_FILENAME: &str = "xr-profile.recovery";
+const EDGE_PROFILE_FILENAME: &str = "edge-profile";
+
+/// Production pure-Rust sysroot / device backend for the 5-step atomic switch engine.
+/// Zero `fork`, zero Flash writes (only tmpfs state in `run_dir` + kernel sysfs/cgroup2 + ABI v2 ioctl).
 pub struct SysrootProfileBackend {
+    run_dir: PathBuf,
     sysroot: Option<PathBuf>,
     dry_run: bool,
     active: Profile,
+    init_err: Option<String>,
     quiesce_held: bool,
+    transport: RefCell<Option<Box<dyn NpuTransport>>>,
+    last_zeroed_bytes: u32,
+    last_s5_status: Cell<S5VerificationStatus>,
 }
 
 impl SysrootProfileBackend {
     pub fn new(run_dir: &Path, sysroot: Option<PathBuf>, dry_run: bool) -> Self {
-        let active = match read_txn(run_dir) {
-            Ok(Some(txn)) if txn.state == TxnState::Committed => txn.to,
-            _ => Profile::Mainline24x7,
+        let transport: Option<Box<dyn NpuTransport>> = if dry_run {
+            None
+        } else {
+            Some(Box::new(DeviceTransport::new(None, 0)))
+        };
+        Self::with_optional_transport(run_dir, sysroot, dry_run, transport)
+    }
+
+    pub fn with_transport(
+        run_dir: &Path,
+        sysroot: Option<PathBuf>,
+        dry_run: bool,
+        transport: Box<dyn NpuTransport>,
+    ) -> Self {
+        Self::with_optional_transport(run_dir, sysroot, dry_run, Some(transport))
+    }
+
+    pub fn with_optional_transport(
+        run_dir: &Path,
+        sysroot: Option<PathBuf>,
+        dry_run: bool,
+        transport: Option<Box<dyn NpuTransport>>,
+    ) -> Self {
+        let (active, init_err) = match resolve_effective_profile(run_dir, dry_run) {
+            Ok(eff) => (eff.profile, None),
+            Err(e) => {
+                // Corrupt/untrusted txn is quarantined by `recover_orphan_txn()`; however an invalid
+                // or symlink `edge-profile` MUST fail closed on `current_profile()`.
+                let edge_err = read_edge_profile(run_dir).err();
+                (Profile::Mainline24x7, edge_err.or_else(|| {
+                    if dry_run {
+                        Some(e)
+                    } else {
+                        None
+                    }
+                }))
+            }
         };
         Self {
+            run_dir: run_dir.to_path_buf(),
             sysroot,
             dry_run,
             active,
+            init_err,
             quiesce_held: false,
+            transport: RefCell::new(transport),
+            last_zeroed_bytes: 0,
+            last_s5_status: Cell::new(if dry_run {
+                S5VerificationStatus::DryRunUnverified
+            } else {
+                S5VerificationStatus::AbiHealthOnlyNoRoDramWindow
+            }),
         }
     }
 
-    fn write_sysfs_if_regular(&self, rel: &str, value: &str) -> Result<(), String> {
+    pub fn last_zeroed_bytes(&self) -> u32 {
+        self.last_zeroed_bytes
+    }
+
+    #[allow(dead_code)]
+    pub fn last_s5_status(&self) -> S5VerificationStatus {
+        self.last_s5_status.get()
+    }
+
+    fn effective_root(&self) -> &Path {
+        self.sysroot.as_deref().unwrap_or_else(|| Path::new("/"))
+    }
+
+    fn resolve_edge_cgroup_dir(&self) -> Option<PathBuf> {
+        let root = self.effective_root();
+        let edge = resolve_under_sysroot(Some(root), "/sys/fs/cgroup/edge.slice");
+        if edge.is_dir() {
+            return Some(edge);
+        }
+        let app = resolve_under_sysroot(Some(root), "/sys/fs/cgroup/app.slice");
+        if app.is_dir() {
+            return Some(app);
+        }
+        None
+    }
+
+    fn verify_nct7802_pwm_auto(&self) -> Result<(), String> {
+        let root = self.effective_root();
+        let pwm_p = discover_pwm_enable_path(Some(root)).ok_or_else(|| {
+            "EPERM: verified nct7802 hwmon pwm1_enable node not found".to_string()
+        })?;
+        match read_file_bounded_no_symlink(&pwm_p, MAX_BOUNDED_READ_BYTES) {
+            SafeReadOutcome::Missing => Err(format!(
+                "EPERM: nct7802 pwm1_enable missing at {}",
+                pwm_p.display()
+            )),
+            SafeReadOutcome::Rejected(r) => Err(format!("pwm1_enable untrusted: {r}")),
+            SafeReadOutcome::Ok(s) => match s.trim().parse::<u32>() {
+                Ok(PWM1_ENABLE_AUTO_REQUIRED) => Ok(()),
+                Ok(v) => Err(format!("EPERM: pwm1_enable={v} != 2")),
+                Err(_) => Err("EPERM: pwm1_enable unparseable".to_string()),
+            },
+        }
+    }
+
+    fn write_regular_file(&self, p: &Path, value: &str, required: bool) -> Result<(), String> {
         if self.dry_run {
             return Ok(());
         }
-        let Some(sr) = self.sysroot.as_deref() else {
-            return Ok(());
-        };
-        let p = resolve_under_sysroot(Some(sr), rel);
-        let lmeta = match fs::symlink_metadata(&p) {
+        let lmeta = match fs::symlink_metadata(p) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if required {
+                    return Err(format!("ENOENT: required node missing: {}", p.display()));
+                }
+                return Ok(());
+            }
             Err(e) => return Err(format!("lstat {}: {e}", p.display())),
         };
         if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
@@ -1187,7 +1764,8 @@ impl SysrootProfileBackend {
         }
         let mut f = OpenOptions::new()
             .write(true)
-            .open(&p)
+            .custom_flags(O_NOFOLLOW)
+            .open(p)
             .map_err(|e| format!("open {}: {e}", p.display()))?;
         let fmeta = f
             .metadata()
@@ -1196,89 +1774,532 @@ impl SysrootProfileBackend {
         {
             return Err(format!("path changed on open {}", p.display()));
         }
-        f.set_len(0)
-            .map_err(|e| format!("truncate {}: {e}", p.display()))?;
+        if let Err(e) = f.set_len(0) {
+            if e.kind() != io::ErrorKind::InvalidInput {
+                return Err(format!("truncate {}: {e}", p.display()));
+            }
+        }
         f.write_all(value.as_bytes())
             .map_err(|e| format!("write {}: {e}", p.display()))
+    }
+
+    fn has_child_slices(cg: &Path) -> bool {
+        ["proxy.slice", "vpn.slice", "dns.slice"]
+            .iter()
+            .any(|s| cg.join(s).is_dir())
+    }
+
+    fn verify_cgroup_node_eq(&self, p: &Path, expected: &str, required: bool) -> Result<(), String> {
+        match read_file_bounded_no_symlink(p, 64) {
+            SafeReadOutcome::Ok(s) if s.trim() == expected => Ok(()),
+            SafeReadOutcome::Ok(s) => Err(format!(
+                "EPERM: cgroup2 {}='{}' != '{expected}' at {}",
+                p.file_name().and_then(|n| n.to_str()).unwrap_or("node"),
+                s.trim(),
+                p.display()
+            )),
+            SafeReadOutcome::Missing => {
+                if required {
+                    Err(format!("ENOENT: required cgroup2 node missing at {}", p.display()))
+                } else {
+                    Ok(())
+                }
+            }
+            SafeReadOutcome::Rejected(r) => {
+                Err(format!("EPERM: cgroup2 node untrusted at {}: {r}", p.display()))
+            }
+        }
+    }
+
+    /// Refresh `/proc/<pid>/oom_score_adj` for live PIDs in `slice_dir/cgroup.procs`
+    /// using pure-Rust `O_NOFOLLOW` writes (zero `fork`). Transiently exited PIDs
+    /// (`NotFound`/`ESRCH`) are skipped; symlinks are strictly rejected.
+    fn refresh_slice_oom_scores(&self, slice_dir: &Path, score: i32) -> Result<(), String> {
+        if self.dry_run {
+            return Ok(());
+        }
+        let procs_p = slice_dir.join("cgroup.procs");
+        let content = match read_file_bounded_no_symlink(&procs_p, MAX_BOUNDED_READ_BYTES) {
+            SafeReadOutcome::Missing => return Ok(()),
+            SafeReadOutcome::Rejected(r) => {
+                return Err(format!("EPERM: cgroup.procs untrusted at {}: {r}", procs_p.display()));
+            }
+            SafeReadOutcome::Ok(c) => c,
+        };
+        let root = self.effective_root();
+        let val = format!("{score}\n");
+        for tok in content.split_whitespace() {
+            let Ok(pid) = tok.parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            let proc_pid_dir = resolve_under_sysroot(Some(root), &format!("/proc/{pid}"));
+            match fs::symlink_metadata(&proc_pid_dir) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!(
+                        "EPERM: refusing symlink proc dir {}",
+                        proc_pid_dir.display()
+                    ));
+                }
+                Ok(m) if !m.file_type().is_dir() => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("lstat {}: {e}", proc_pid_dir.display())),
+            }
+            let adj_p = proc_pid_dir.join("oom_score_adj");
+            let lmeta = match fs::symlink_metadata(&adj_p) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("lstat {}: {e}", adj_p.display())),
+            };
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                return Err(format!(
+                    "EPERM: refusing to write non-regular/symlink {}",
+                    adj_p.display()
+                ));
+            }
+            let mut f = match OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NOFOLLOW)
+                .open(&adj_p)
+            {
+                Ok(f) => f,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(3 /* ESRCH */) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(format!("open {}: {e}", adj_p.display())),
+            };
+            let fmeta = match f.metadata() {
+                Ok(m) => m,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(3 /* ESRCH */) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(format!("fstat {}: {e}", adj_p.display())),
+            };
+            if !fmeta.file_type().is_file()
+                || fmeta.dev() != lmeta.dev()
+                || fmeta.ino() != lmeta.ino()
+            {
+                return Err(format!("EPERM: path changed on open {}", adj_p.display()));
+            }
+            if let Err(e) = f.set_len(0) {
+                if e.kind() != io::ErrorKind::InvalidInput
+                    && e.kind() != io::ErrorKind::NotFound
+                    && e.raw_os_error() != Some(3 /* ESRCH */)
+                {
+                    return Err(format!("truncate {}: {e}", adj_p.display()));
+                }
+            }
+            if let Err(e) = f.write_all(val.as_bytes()) {
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(3 /* ESRCH */)
+                {
+                    continue;
+                }
+                return Err(format!("write {}: {e}", adj_p.display()));
+            }
+        }
+        Ok(())
     }
 }
 
 impl ProfileBackend for SysrootProfileBackend {
     fn current_profile(&self) -> Result<Profile, String> {
+        if let Some(ref err) = self.init_err {
+            return Err(err.clone());
+        }
         Ok(self.active)
     }
 
-    fn quiesce(&mut self, _timeout_ms: u64) -> Result<(), String> {
-        self.quiesce_held = true;
+    fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    fn quiesce(&mut self, timeout_ms: u64) -> Result<(), String> {
+        if !self.dry_run {
+            let Some(cg) = self.resolve_edge_cgroup_dir() else {
+                return Err(
+                    "ENOENT: required cgroup2 edge.slice/app.slice directory missing; start xr-cgroup2 first"
+                        .to_string(),
+                );
+            };
+            let freeze_p = cg.join("cgroup.freeze");
+            self.write_regular_file(&freeze_p, "1\n", true)?;
+            self.quiesce_held = true;
+            let events_p = cg.join("cgroup.events");
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+            loop {
+                match read_file_bounded_no_symlink(&events_p, MAX_BOUNDED_READ_BYTES) {
+                    SafeReadOutcome::Ok(ev) => {
+                        let frozen_ok = ev.lines().any(|line| {
+                            let mut it = line.split_whitespace();
+                            it.next() == Some("frozen") && it.next() == Some("1")
+                        });
+                        if frozen_ok {
+                            break;
+                        }
+                    }
+                    SafeReadOutcome::Missing => {
+                        // Mock/minimal sysroot without cgroup.events: verify cgroup.freeze readback == "1".
+                        match read_file_bounded_no_symlink(&freeze_p, 64) {
+                            SafeReadOutcome::Ok(v) if v.trim() == "1" => break,
+                            SafeReadOutcome::Ok(v) => {
+                                return Err(format!(
+                                    "EIO: cgroup.freeze readback '{}' != '1' at {}",
+                                    v.trim(),
+                                    freeze_p.display()
+                                ));
+                            }
+                            SafeReadOutcome::Missing => {
+                                return Err(format!(
+                                    "ENOENT: cgroup.freeze vanished at {}",
+                                    freeze_p.display()
+                                ));
+                            }
+                            SafeReadOutcome::Rejected(r) => {
+                                return Err(format!("EPERM: cgroup.freeze untrusted: {r}"));
+                            }
+                        }
+                    }
+                    SafeReadOutcome::Rejected(r) => {
+                        return Err(format!("EPERM: cgroup.events untrusted: {r}"));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "ETIMEDOUT: cgroup2 slice {} did not reach frozen=1 within {} ms",
+                        cg.display(),
+                        timeout_ms
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let body = format!(
+                "held=1 owner_pid={} ts_ms={}\n",
+                std::process::id(),
+                now_ms()
+            );
+            write_atomic_private(&self.run_dir, QUIESCE_STATE_FILENAME, &body)?;
+        } else {
+            self.quiesce_held = true;
+        }
         Ok(())
     }
 
     fn release_quiesce(&mut self) -> Result<(), String> {
+        if !self.dry_run {
+            let mut first_err: Option<String> = None;
+            if let Some(cg) = self.resolve_edge_cgroup_dir() {
+                if let Err(e) = self.write_regular_file(&cg.join("cgroup.freeze"), "0\n", true) {
+                    first_err = Some(format!("unfreeze {}: {e}", cg.display()));
+                }
+            }
+            let qp = self.run_dir.join(QUIESCE_STATE_FILENAME);
+            if let Err(e) = fs::remove_file(&qp) {
+                if e.kind() != io::ErrorKind::NotFound && first_err.is_none() {
+                    first_err = Some(format!("remove {}: {e}", qp.display()));
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
         self.quiesce_held = false;
         Ok(())
     }
 
     fn zero_dp_arena_s2_s3(&mut self, _timeout_ms: u64) -> Result<(), String> {
+        if self.dry_run {
+            self.last_zeroed_bytes = 0;
+            return Ok(());
+        }
+        let mut guard = self.transport.borrow_mut();
+        let Some(ref mut t) = *guard else {
+            self.last_zeroed_bytes = 0;
+            return Err(
+                "EIO: DP_Arena S2+S3 zero-out requires an active ABI v2 NPU transport".to_string(),
+            );
+        };
+        let n = zero_dp_arena_s2_s3(t.as_mut())?;
+        if n != LAB_BENCH_S2_S3_BYTES {
+            self.last_zeroed_bytes = n;
+            return Err(format!(
+                "incomplete DP_Arena S2+S3 zero-out: {n} != {LAB_BENCH_S2_S3_BYTES}"
+            ));
+        }
+        self.last_zeroed_bytes = n;
         Ok(())
     }
 
-    fn verify_s5_zero(&self) -> Result<(), String> {
-        let Some(sr) = self.sysroot.as_deref() else {
-            return Ok(());
-        };
-        let p = resolve_under_sysroot(Some(sr), "/sys/kernel/debug/xr1710g_dp_arena_s5_bytes");
+    fn verify_s5_debugfs_only(&self) -> Result<Option<S5VerificationStatus>, String> {
+        let root = self.effective_root();
+        // 1. Prefer real 128 KiB raw S5 byte readback if kernel debugfs exposes it.
+        let raw_p = resolve_under_sysroot(Some(root), "/sys/kernel/debug/airoha_npu/dp_arena_s5");
+        match read_bytes_bounded_no_symlink(&raw_p, DP_ARENA_S5_BYTES as usize) {
+            Ok(Some(bytes)) => {
+                let _ = verify_s5_guard_bytes(&bytes)?;
+                self.last_s5_status.set(S5VerificationStatus::ByteVerifiedZero);
+                return Ok(Some(S5VerificationStatus::ByteVerifiedZero));
+            }
+            Err(r) => return Err(format!("S5 raw debugfs check rejected: {r}")),
+            Ok(None) => {}
+        }
+        // 2. Legacy decimal counter node MUST NOT masquerade as byte-level S5 verification.
+        //    Only reject symlink/untrusted/non-zero/unparseable nodes; otherwise return Ok(None)
+        //    so callers truthfully report unverified/ABI-health-only status.
+        let p = resolve_under_sysroot(Some(root), "/sys/kernel/debug/xr1710g_dp_arena_s5_bytes");
         match read_file_bounded_no_symlink(&p, MAX_BOUNDED_READ_BYTES) {
-            SafeReadOutcome::Missing => Ok(()),
+            SafeReadOutcome::Missing => Ok(None),
             SafeReadOutcome::Rejected(r) => Err(format!("S5 check rejected: {r}")),
             SafeReadOutcome::Ok(s) => match s.trim().parse::<u32>() {
-                Ok(DP_ARENA_S5_GUARD_REQUIRED_BYTES) => Ok(()),
+                Ok(DP_ARENA_S5_GUARD_REQUIRED_BYTES) => Ok(None),
                 Ok(n) => Err(format!("S5 guard band non-zero ({n} B)")),
                 Err(_) => Err("S5 guard band unparseable".to_string()),
             },
         }
     }
 
-    fn apply_profile_limits(&mut self, target: Profile, _timeout_ms: u64) -> Result<(), String> {
-        if target.pwm1_enable_required() != PWM1_ENABLE_AUTO_REQUIRED {
-            return Err("fan guard violation: pwm1_enable_required != 2".to_string());
+    fn verify_s5_zero(&self) -> Result<(), String> {
+        let debugfs_status = self.verify_s5_debugfs_only()?;
+
+        let mut guard = self.transport.borrow_mut();
+        if let Some(ref mut t) = *guard {
+            let transport_status = verify_dp_arena_s5_zero(t.as_mut())?;
+            self.last_s5_status
+                .set(debugfs_status.unwrap_or(transport_status));
+            return Ok(());
         }
-        let (_min_khz, max_khz) = target.cpufreq_target_khz();
+
+        if let Some(st) = debugfs_status {
+            self.last_s5_status.set(st);
+            Ok(())
+        } else if self.dry_run {
+            self.last_s5_status.set(S5VerificationStatus::DryRunUnverified);
+            Ok(())
+        } else {
+            Err(
+                "EIO: S5 guard moat verification failed closed (no debugfs S5 node and no NPU transport)"
+                    .to_string(),
+            )
+        }
+    }
+
+    fn apply_profile_limits(&mut self, target: Profile, _timeout_ms: u64) -> Result<(), String> {
+        let (min_khz, max_khz) = target.cpufreq_target_khz();
         if max_khz > CPUFREQ_MAINLINE_MAX_KHZ {
             return Err(format!("cpufreq max {max_khz} exceeds 1350000 kHz"));
         }
-        self.write_sysfs_if_regular(
-            "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+        // Fail closed on missing cpufreq nodes for live non-Mainline targets.
+        let cpufreq_required = !self.dry_run && target != Profile::Mainline24x7;
+        let root = self.effective_root().to_path_buf();
+        self.write_regular_file(
+            &resolve_under_sysroot(
+                Some(&root),
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+            ),
             &format!("{}\n", target.cpufreq_governor()),
+            cpufreq_required,
         )?;
-        self.write_sysfs_if_regular(
-            "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq",
+        self.write_regular_file(
+            &resolve_under_sysroot(
+                Some(&root),
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq",
+            ),
+            &format!("{min_khz}\n"),
+            cpufreq_required,
+        )?;
+        self.write_regular_file(
+            &resolve_under_sysroot(
+                Some(&root),
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq",
+            ),
             &format!("{max_khz}\n"),
+            cpufreq_required,
         )?;
+        let (mem_high, mem_max) = target.edge_slice_budget();
+        let cpu_max = target.edge_slice_cpu_max();
+        let child_budgets = target.edge_child_slice_budgets();
+        // M2: Fail closed on missing cgroup2 slice/nodes for ALL live non-Mainline targets
+        // (VPN-EDGE, ULTRA-IDLE, LAB-BENCH).
+        let cg_required = !self.dry_run && target != Profile::Mainline24x7;
+        if let Some(cg) = self.resolve_edge_cgroup_dir() {
+            let has_children = Self::has_child_slices(&cg);
+            // Safe write ordering prevents transient parent/child cgroup2 quota inversion:
+            // - Relaxing (VpnEdge): widen parent (max -> high -> cpu.max) BEFORE children (max -> high).
+            // - Tightening (Mainline/UltraIdle/LabBench): tighten children (high -> max) BEFORE parent (high -> max -> cpu.max).
+            if target == Profile::VpnEdge {
+                self.write_regular_file(&cg.join("memory.max"), &format!("{mem_max}\n"), cg_required)?;
+                self.write_regular_file(&cg.join("memory.high"), &format!("{mem_high}\n"), cg_required)?;
+                self.write_regular_file(&cg.join("cpu.max"), &format!("{cpu_max}\n"), cg_required)?;
+                if has_children {
+                    for (child, ch_high, ch_max) in child_budgets {
+                        let cdir = cg.join(child);
+                        self.write_regular_file(&cdir.join("memory.max"), &format!("{ch_max}\n"), cg_required)?;
+                        self.write_regular_file(&cdir.join("memory.high"), &format!("{ch_high}\n"), cg_required)?;
+                    }
+                }
+            } else {
+                if has_children {
+                    for (child, ch_high, ch_max) in child_budgets {
+                        let cdir = cg.join(child);
+                        self.write_regular_file(&cdir.join("memory.high"), &format!("{ch_high}\n"), cg_required)?;
+                        self.write_regular_file(&cdir.join("memory.max"), &format!("{ch_max}\n"), cg_required)?;
+                    }
+                }
+                self.write_regular_file(&cg.join("memory.high"), &format!("{mem_high}\n"), cg_required)?;
+                self.write_regular_file(&cg.join("memory.max"), &format!("{mem_max}\n"), cg_required)?;
+                self.write_regular_file(&cg.join("cpu.max"), &format!("{cpu_max}\n"), cg_required)?;
+            }
+            if !self.dry_run {
+                let cg_root = resolve_under_sysroot(Some(&root), "/sys/fs/cgroup");
+                self.refresh_slice_oom_scores(&cg_root.join("ctl.slice"), OOM_CTL_NPUD)?;
+                if has_children {
+                    self.refresh_slice_oom_scores(&cg.join("proxy.slice"), OOM_EDGE_SVC)?;
+                    self.refresh_slice_oom_scores(&cg.join("vpn.slice"), OOM_EDGE_SVC)?;
+                    self.refresh_slice_oom_scores(&cg.join("dns.slice"), OOM_EDGE_DNS)?;
+                }
+            }
+        } else if cg_required {
+            return Err(format!(
+                "ENOENT: required cgroup2 edge.slice/app.slice directory missing for {} (start xr-cgroup2 first)",
+                target.as_str()
+            ));
+        }
+        if !self.dry_run {
+            write_atomic_private(
+                &self.run_dir,
+                EDGE_PROFILE_FILENAME,
+                &format!("{}\n", target.canonical_edge_profile()),
+            )?;
+        }
         Ok(())
     }
 
     fn verify_invariants(&self, target: Profile, _timeout_ms: u64) -> Result<(), String> {
-        if target.pwm1_enable_required() != PWM1_ENABLE_AUTO_REQUIRED {
-            return Err("pwm1_enable_required != 2".to_string());
-        }
-        // Mainline24x7 is the safe retreat target; do not block rollback on host sysfs drift.
+        // Mainline24x7 is the safe retreat target: do not block rollback on missing mock/sysfs,
+        // but when live cgroup2 memory.max exists, verify parent (and existing children) actually tightened.
         if target == Profile::Mainline24x7 {
+            if !self.dry_run {
+                if let Some(cg) = self.resolve_edge_cgroup_dir() {
+                    let mem_max_p = cg.join("memory.max");
+                    if fs::symlink_metadata(&mem_max_p).is_ok() {
+                        let (exp_high, exp_max) = target.edge_slice_budget();
+                        self.verify_cgroup_node_eq(
+                            &cg.join("memory.high"),
+                            &exp_high.to_string(),
+                            false,
+                        )?;
+                        self.verify_cgroup_node_eq(&mem_max_p, &exp_max.to_string(), true)?;
+                        self.verify_cgroup_node_eq(
+                            &cg.join("cpu.max"),
+                            target.edge_slice_cpu_max(),
+                            false,
+                        )?;
+                        if Self::has_child_slices(&cg) {
+                            for (child, ch_high, ch_max) in target.edge_child_slice_budgets() {
+                                let cdir = cg.join(child);
+                                if cdir.is_dir() {
+                                    self.verify_cgroup_node_eq(
+                                        &cdir.join("memory.high"),
+                                        &ch_high.to_string(),
+                                        false,
+                                    )?;
+                                    self.verify_cgroup_node_eq(
+                                        &cdir.join("memory.max"),
+                                        &ch_max.to_string(),
+                                        false,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
-        let Some(sr) = self.sysroot.as_deref() else {
-            return Ok(());
-        };
-        let pwm_p = discover_pwm_enable_path(Some(sr));
-        match read_file_bounded_no_symlink(&pwm_p, MAX_BOUNDED_READ_BYTES) {
-            SafeReadOutcome::Missing => {}
-            SafeReadOutcome::Rejected(r) => return Err(format!("pwm1_enable untrusted: {r}")),
-            SafeReadOutcome::Ok(s) => match s.trim().parse::<u32>() {
-                Ok(PWM1_ENABLE_AUTO_REQUIRED) => {}
-                Ok(v) => return Err(format!("pwm1_enable={v} != 2")),
-                Err(_) => return Err("pwm1_enable unparseable".to_string()),
-            },
+        self.verify_nct7802_pwm_auto()?;
+        let root = self.effective_root();
+        // Verify cpufreq caps readback on live non-Mainline targets.
+        if !self.dry_run {
+            let max_p = resolve_under_sysroot(
+                Some(root),
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq",
+            );
+            match read_file_bounded_no_symlink(&max_p, 64) {
+                SafeReadOutcome::Missing => {
+                    return Err(format!("ENOENT: scaling_max_freq missing at {}", max_p.display()));
+                }
+                SafeReadOutcome::Rejected(r) => {
+                    return Err(format!("EPERM: scaling_max_freq untrusted: {r}"));
+                }
+                SafeReadOutcome::Ok(s) => match s.trim().parse::<u32>() {
+                    Ok(v) if v <= target.cpufreq_target_khz().1 => {}
+                    Ok(v) => {
+                        return Err(format!(
+                            "EPERM: scaling_max_freq={v} > {} kHz",
+                            target.cpufreq_target_khz().1
+                        ));
+                    }
+                    Err(_) => return Err("EIO: scaling_max_freq unparseable".to_string()),
+                },
+            }
+            let gov_p = resolve_under_sysroot(
+                Some(root),
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+            );
+            match read_file_bounded_no_symlink(&gov_p, 64) {
+                SafeReadOutcome::Ok(s) if s.trim() == target.cpufreq_governor() => {}
+                SafeReadOutcome::Ok(s) => {
+                    return Err(format!(
+                        "EPERM: scaling_governor='{}' != '{}'",
+                        s.trim(),
+                        target.cpufreq_governor()
+                    ));
+                }
+                SafeReadOutcome::Missing => {
+                    return Err(format!("ENOENT: scaling_governor missing at {}", gov_p.display()));
+                }
+                SafeReadOutcome::Rejected(r) => {
+                    return Err(format!("EPERM: scaling_governor untrusted: {r}"));
+                }
+            }
+            // M2: Read back cgroup2 parent & nested child slice quotas on live non-Mainline targets.
+            let Some(cg) = self.resolve_edge_cgroup_dir() else {
+                return Err(format!(
+                    "ENOENT: required cgroup2 edge.slice/app.slice directory missing during verify for {}",
+                    target.as_str()
+                ));
+            };
+            let (exp_mem_high, exp_mem_max) = target.edge_slice_budget();
+            let exp_cpu_max = target.edge_slice_cpu_max();
+            self.verify_cgroup_node_eq(&cg.join("memory.high"), &exp_mem_high.to_string(), true)?;
+            self.verify_cgroup_node_eq(&cg.join("memory.max"), &exp_mem_max.to_string(), true)?;
+            self.verify_cgroup_node_eq(&cg.join("cpu.max"), exp_cpu_max, true)?;
+            if Self::has_child_slices(&cg) {
+                for (child, ch_high, ch_max) in target.edge_child_slice_budgets() {
+                    let cdir = cg.join(child);
+                    self.verify_cgroup_node_eq(
+                        &cdir.join("memory.high"),
+                        &ch_high.to_string(),
+                        true,
+                    )?;
+                    self.verify_cgroup_node_eq(
+                        &cdir.join("memory.max"),
+                        &ch_max.to_string(),
+                        true,
+                    )?;
+                }
+            }
         }
-        let aspm_p = resolve_under_sysroot(Some(sr), "/sys/module/pcie_aspm/parameters/policy");
+        let aspm_p = resolve_under_sysroot(Some(root), "/sys/module/pcie_aspm/parameters/policy");
         match read_file_bounded_no_symlink(&aspm_p, MAX_BOUNDED_READ_BYTES) {
             SafeReadOutcome::Missing => {}
             SafeReadOutcome::Rejected(r) => return Err(format!("aspm policy untrusted: {r}")),
@@ -1288,47 +2309,86 @@ impl ProfileBackend for SysrootProfileBackend {
                 }
             }
         }
-        let xr_exp_p = resolve_under_sysroot(Some(sr), "/etc/config/xr_exp");
+        let xr_exp_p = resolve_under_sysroot(Some(root), "/etc/config/xr_exp");
         match read_file_bounded_no_symlink(&xr_exp_p, MAX_BOUNDED_READ_BYTES) {
             SafeReadOutcome::Missing => {}
             SafeReadOutcome::Rejected(r) => return Err(format!("xr_exp untrusted: {r}")),
             SafeReadOutcome::Ok(s) => {
-                let flags = parse_xr_exp_night_flags(&s);
-                if flags.pcie_aspm_night.as_deref().is_some_and(|v| v != "0") {
-                    return Err("IDEA-WIFI-14 (pcie_aspm_night) enabled in xr_exp".to_string());
+                let (_cnt, non_zero) = check_all_13_xr_exp_options(&s);
+                if !non_zero.is_empty() {
+                    return Err(format!(
+                        "EPERM: xr_exp experimental gate violation: {}",
+                        non_zero.join(",")
+                    ));
                 }
-                if flags.night_minimal.as_deref().is_some_and(|v| v != "0") {
-                    return Err("IDEA-PWR-20 (night_minimal) enabled in xr_exp".to_string());
-                }
-                let npu_flags = parse_xr_exp_npu_flags(&s);
-                if npu_flags.micro_orch.as_deref().is_some_and(|v| v != "0") {
-                    return Err("IDEA-EDGE-24 (npu.micro_orch) enabled in xr_exp".to_string());
-                }
-                if npu_flags.clk_dvfs.as_deref().is_some_and(|v| v != "0") {
-                    return Err("IDEA-NPU-15 (npu.clk_dvfs) enabled in xr_exp".to_string());
-                }
-                if npu_flags.therm_dvfs.as_deref().is_some_and(|v| v != "0") {
-                    return Err("IDEA-PWR-22 (npu.therm_dvfs) enabled in xr_exp".to_string());
+            }
+        }
+        let cmdline_p = resolve_under_sysroot(Some(root), "/proc/cmdline");
+        match read_file_bounded_no_symlink(&cmdline_p, MAX_BOUNDED_READ_BYTES) {
+            SafeReadOutcome::Missing => {}
+            SafeReadOutcome::Rejected(r) => return Err(format!("cmdline untrusted: {r}")),
+            SafeReadOutcome::Ok(s) => {
+                let (aspm_on, night_min_on) = parse_cmdline_night_flags(&s);
+                let (micro_orch_on, clk_dvfs_on, therm_dvfs_on) = parse_cmdline_npu_flags(&s);
+                if aspm_on || night_min_on || micro_orch_on || clk_dvfs_on || therm_dvfs_on {
+                    return Err("EPERM: /proc/cmdline xr_exp experimental override active".to_string());
                 }
             }
         }
         Ok(())
     }
 
-    fn arm_watchdog(&mut self, _target: Profile, _timeout_ms: u64) -> Result<(), String> {
+    /// Re-verify `nct7802 pwm1_enable == 2` and persist `0600` `xr-profile.watchdog`
+    /// in tmpfs for thermal-retreat and monitoring audit (no kernel watchdog ioctl claimed).
+    fn arm_watchdog(&mut self, target: Profile, timeout_ms: u64) -> Result<(), String> {
+        if !self.dry_run {
+            self.verify_nct7802_pwm_auto()?;
+            let body = format!(
+                "profile={} state=armed pwm1_enable=2 timeout_ms={} ts_ms={}\n",
+                target.as_str(),
+                timeout_ms,
+                now_ms()
+            );
+            write_atomic_private(&self.run_dir, WATCHDOG_STATE_FILENAME, &body)?;
+        }
         Ok(())
     }
 
+    /// Persist `0600` `xr-profile.watchdog` back to `MAINLINE-24X7` state for monitoring audit.
     fn restore_mainline_watchdog(&mut self) -> Result<(), String> {
+        if !self.dry_run {
+            let body = format!(
+                "profile=MAINLINE-24X7 state=mainline ts_ms={}\n",
+                now_ms()
+            );
+            write_atomic_private(&self.run_dir, WATCHDOG_STATE_FILENAME, &body)?;
+        }
         Ok(())
     }
 
-    fn release_orphan_hw_mutex(&mut self, _owner_pid: u32) -> Result<(), String> {
+    fn release_orphan_hw_mutex(&mut self, owner_pid: u32) -> Result<(), String> {
+        if !self.dry_run {
+            if let Some(cg) = self.resolve_edge_cgroup_dir() {
+                self.write_regular_file(&cg.join("cgroup.freeze"), "0\n", true)?;
+            }
+            let qp = self.run_dir.join(QUIESCE_STATE_FILENAME);
+            if let Err(e) = fs::remove_file(&qp) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(format!("remove {}: {e}", qp.display()));
+                }
+            }
+            let body = format!(
+                "released_owner_pid={owner_pid} slots_untouched=0..7,30 ts_ms={}\n",
+                now_ms()
+            );
+            write_atomic_private(&self.run_dir, RECOVERY_STATE_FILENAME, &body)?;
+        }
         Ok(())
     }
 
     fn set_active_profile(&mut self, target: Profile) -> Result<(), String> {
         self.active = target;
+        self.init_err = None;
         Ok(())
     }
 }
@@ -1354,6 +2414,9 @@ pub fn rollback_to_mainline<F>(
 where
     F: FnMut(Duration),
 {
+    let dry_run = backend.is_dry_run();
+    let txn_file = txn_filename(dry_run);
+
     // Step 1: Idempotent fast-exit if already rolled back to MAINLINE-24X7.
     if txn.state == TxnState::RolledBack
         && backend.current_profile() == Ok(Profile::Mainline24x7)
@@ -1366,7 +2429,14 @@ where
     txn.state = TxnState::RollingBack;
     txn.step = failed_step;
     txn.ts_ms = now_ms();
-    let _ = write_txn_atomic(run_dir, txn);
+    let _ = write_txn_file_atomic(run_dir, txn_file, txn);
+
+    // If rollback exited before Step 3 (e.g. failed_step == 2 or orphan recovery) while an
+    // external non-mainline `edge-profile` already existed, restore MAINLINE cgroup/sysfs limits
+    // inside the retry loop so N4 verify_invariants(Mainline24x7) and `edge-profile` stay coherent.
+    let external_non_mainline_edge = !dry_run
+        && failed_step < 3
+        && matches!(read_edge_profile(run_dir), Ok(Some(p)) if p != Profile::Mainline24x7);
 
     // Steps 3 & 4: Reverse undo with bounded 3-attempt exponential backoff (200/500/1000 ms).
     let mut last_err = None;
@@ -1377,7 +2447,7 @@ where
                 errs.push(format!("restore_watchdog: {e}"));
             }
         }
-        if failed_step >= 3 {
+        if failed_step >= 3 || external_non_mainline_edge {
             if let Err(e) = backend.apply_profile_limits(Profile::Mainline24x7, T_ASSIGN_MS) {
                 errs.push(format!("restore_limits: {e}"));
             }
@@ -1426,10 +2496,20 @@ where
         ));
     }
 
+    // Ensure live `edge-profile` is synchronized with rolled-back MAINLINE-24X7 state even for
+    // mock backends whose `apply_profile_limits` does not write `edge-profile`.
+    if external_non_mainline_edge {
+        write_atomic_private(
+            run_dir,
+            EDGE_PROFILE_FILENAME,
+            &format!("{}\n", Profile::Mainline24x7.canonical_edge_profile()),
+        )?;
+    }
+
     // Step 5: Persist ROLLED_BACK terminal state.
     txn.state = TxnState::RolledBack;
     txn.ts_ms = now_ms();
-    write_txn_atomic(run_dir, txn)?;
+    write_txn_file_atomic(run_dir, txn_file, txn)?;
     Ok(())
 }
 
@@ -1443,11 +2523,12 @@ pub fn recover_orphan_txn<F>(
 where
     F: FnMut(Duration),
 {
-    let mut txn = match read_txn(run_dir) {
+    let txn_file = txn_filename(backend.is_dry_run());
+    let mut txn = match read_txn_file(run_dir, txn_file) {
         Ok(Some(t)) => t,
         Ok(None) => return Ok(false),
         Err(parse_err) => {
-            let quarantined = quarantine_corrupt_txn(run_dir)?;
+            let quarantined = quarantine_corrupt_txn_file(run_dir, txn_file)?;
             let q_desc = quarantined
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -1481,11 +2562,16 @@ fn finish_commit(
     backend: &mut dyn ProfileBackend,
     txn: &mut TxnRecord,
 ) -> Result<(), String> {
+    let dry_run = backend.is_dry_run();
+    let txn_file = txn_filename(dry_run);
     txn.state = TxnState::Committed;
     txn.ts_ms = now_ms();
-    let write_res = write_txn_atomic(run_dir, txn);
-    let _ = backend.release_quiesce();
-    write_res
+    let write_res = write_txn_file_atomic(run_dir, txn_file, txn);
+    let release_res = backend.release_quiesce();
+    if write_res.is_ok() && !dry_run {
+        let _ = fs::remove_file(run_dir.join(DRYRUN_TXN_FILENAME));
+    }
+    write_res.and(release_res)
 }
 
 /// Execute the full 5-step atomic Profile switch with exclusive tmpfs lock & orphan recovery.
@@ -1507,11 +2593,12 @@ where
     F: FnMut(Duration),
 {
     let _lock = acquire_profile_lock(run_dir)?;
+    let txn_file = txn_filename(backend.is_dry_run());
 
     // Recover any orphan transaction left by a previous SIGKILL before accepting new work.
     let _ = recover_orphan_txn(run_dir, backend, &mut sleep_fn)?;
 
-    let prev_txn_id = read_txn(run_dir)?.map(|t| t.txn_id).unwrap_or(0);
+    let prev_txn_id = read_txn_file(run_dir, txn_file)?.map(|t| t.txn_id).unwrap_or(0);
     let from = backend.current_profile()?;
 
     if from == target {
@@ -1534,21 +2621,28 @@ where
         state: TxnState::Begin,
         ts_ms: now_ms(),
     };
-    write_txn_atomic(run_dir, &txn)?;
+    write_txn_file_atomic(run_dir, txn_file, &txn)?;
 
-    // Step 1: Quiesce (timeout MUST reject with ETIMEDOUT and preserve `from`).
+    // Step 1: Quiesce (timeout MUST reject with ETIMEDOUT and preserve `from`; preserve explicit errno prefixes).
     if let Err(e) = backend.quiesce(T_QUIESCE_MS) {
         let _ = backend.release_quiesce();
         txn.state = TxnState::RolledBack;
         txn.ts_ms = now_ms();
-        let _ = write_txn_atomic(run_dir, &txn);
+        let _ = write_txn_file_atomic(run_dir, txn_file, &txn);
+        let has_errno_prefix = e.starts_with("ENOENT:")
+            || e.starts_with("EPERM:")
+            || e.starts_with("EIO:")
+            || e.starts_with("ETIMEDOUT:");
+        if has_errno_prefix {
+            return Err(format!("step 1 quiesce failed: {e}"));
+        }
         return Err(format!("ETIMEDOUT: step 1 quiesce failed: {e}"));
     }
 
     // Step 2: Zero DP_Arena S2/S3 (256 KiB) and verify S5 guard band (128 KiB == 0 B).
     txn.step = 2;
     txn.ts_ms = now_ms();
-    if let Err(e) = write_txn_atomic(run_dir, &txn)
+    if let Err(e) = write_txn_file_atomic(run_dir, txn_file, &txn)
         .and_then(|()| backend.zero_dp_arena_s2_s3(T_ZERO_MS))
         .and_then(|()| backend.verify_s5_zero())
     {
@@ -1559,10 +2653,11 @@ where
         });
     }
 
-    // Step 3: Re-assign cgroup2 slice caps / CPUFreq / CPU3 affinity / Bank A/B / oom_score_adj.
+    // Step 3: Apply cgroup2 parent+child slice quotas, oom_score_adj, CPUFreq policy, and edge-profile persistence
+    // (CPU2/CPU3 static affinity is pinned by xr-cgroup2/qdma-irq-affinity; NPU Bank A/B is not rewritten on this path).
     txn.step = 3;
     txn.ts_ms = now_ms();
-    if let Err(e) = write_txn_atomic(run_dir, &txn)
+    if let Err(e) = write_txn_file_atomic(run_dir, txn_file, &txn)
         .and_then(|()| backend.apply_profile_limits(target, T_ASSIGN_MS))
     {
         let rb = rollback_to_mainline(run_dir, backend, &mut txn, 3, &mut sleep_fn);
@@ -1572,10 +2667,10 @@ where
         });
     }
 
-    // Step 4: Readback verify invariants (pwm1_enable==2, ID 5/28 clear, S5==0, caps, NAND 0).
+    // Step 4: Readback verify invariants (pwm1_enable==2, cpufreq caps, parent+child cgroup2 quotas, ASPM/xr_exp/cmdline).
     txn.step = 4;
     txn.ts_ms = now_ms();
-    if let Err(e) = write_txn_atomic(run_dir, &txn)
+    if let Err(e) = write_txn_file_atomic(run_dir, txn_file, &txn)
         .and_then(|()| backend.verify_invariants(target, T_VERIFY_MS))
     {
         let rb = rollback_to_mainline(run_dir, backend, &mut txn, 4, &mut sleep_fn);
@@ -1585,10 +2680,10 @@ where
         });
     }
 
-    // Step 5: Arm watchdog & thermal retreat hooks.
+    // Step 5: Re-verify nct7802 pwm1_enable==2 and persist 0600 xr-profile.watchdog state for thermal-retreat audit.
     txn.step = 5;
     txn.ts_ms = now_ms();
-    if let Err(e) = write_txn_atomic(run_dir, &txn)
+    if let Err(e) = write_txn_file_atomic(run_dir, txn_file, &txn)
         .and_then(|()| backend.arm_watchdog(target, T_ARM_MS))
         .and_then(|()| backend.set_active_profile(target))
     {
@@ -1691,18 +2786,32 @@ fn run_status(run_dir: &Path, rest: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown status option: {other}")),
         }
     }
-    match read_txn(run_dir) {
-        Ok(Some(txn)) => {
+    // Validate `edge-profile` Fail-Closed first so invalid/symlink `edge-profile` never falls back to MAINLINE.
+    let _ = read_edge_profile(run_dir)?;
+    if let Err(e) = read_txn(run_dir) {
+        if json {
+            println!(
+                "{{\"profile\":\"MAINLINE-24X7\",\"state\":\"CORRUPT_TXN\",\"run_dir\":{},\"detail\":{}}}",
+                json_escape(&run_dir.display().to_string()),
+                json_escape(&e)
+            );
+        } else {
+            println!(
+                "profile=MAINLINE-24X7 state=CORRUPT_TXN run_dir={} detail={}",
+                run_dir.display(),
+                e
+            );
+        }
+        return Ok(());
+    }
+    let eff = resolve_effective_profile(run_dir, false)?;
+    if eff.state != "EXTERNAL_SYNC" {
+        if let Some(txn) = eff.txn {
             if json {
-                let active = if txn.state == TxnState::Committed {
-                    txn.to
-                } else {
-                    Profile::Mainline24x7
-                };
                 println!(
                     "{{\"profile\":{},\"state\":{},\"txn_id\":{},\"owner_pid\":{},\"from\":{},\"to\":{},\"step\":{},\"ts_ms\":{},\"run_dir\":{}}}",
-                    json_escape(active.as_str()),
-                    json_escape(txn.state.as_str()),
+                    json_escape(eff.profile.as_str()),
+                    json_escape(&eff.state),
                     txn.txn_id,
                     txn.owner_pid,
                     json_escape(txn.from.as_str()),
@@ -1714,36 +2823,25 @@ fn run_status(run_dir: &Path, rest: &[String]) -> Result<(), String> {
             } else {
                 print!("{}", txn.format_kv());
             }
-            Ok(())
-        }
-        Ok(None) => {
-            if json {
-                println!(
-                    "{{\"profile\":\"MAINLINE-24X7\",\"state\":\"IDLE\",\"run_dir\":{}}}",
-                    json_escape(&run_dir.display().to_string())
-                );
-            } else {
-                println!("profile=MAINLINE-24X7 state=IDLE run_dir={}", run_dir.display());
-            }
-            Ok(())
-        }
-        Err(e) => {
-            if json {
-                println!(
-                    "{{\"profile\":\"MAINLINE-24X7\",\"state\":\"CORRUPT_TXN\",\"run_dir\":{},\"detail\":{}}}",
-                    json_escape(&run_dir.display().to_string()),
-                    json_escape(&e)
-                );
-            } else {
-                println!(
-                    "profile=MAINLINE-24X7 state=CORRUPT_TXN run_dir={} detail={}",
-                    run_dir.display(),
-                    e
-                );
-            }
-            Ok(())
+            return Ok(());
         }
     }
+    if json {
+        println!(
+            "{{\"profile\":{},\"state\":{},\"run_dir\":{}}}",
+            json_escape(eff.profile.as_str()),
+            json_escape(&eff.state),
+            json_escape(&run_dir.display().to_string())
+        );
+    } else {
+        println!(
+            "profile={} state={} run_dir={}",
+            eff.profile.as_str(),
+            eff.state,
+            run_dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn run_plan(rest: &[String]) -> Result<(), String> {
@@ -2045,6 +3143,7 @@ fn run_switch(run_dir: &Path, rest: &[String]) -> Result<(), String> {
     let mut target_arg: Option<&str> = None;
     let mut sysroot: Option<PathBuf> = None;
     let mut dry_run = false;
+    let mut mock_transport = false;
     let mut json = false;
 
     let mut idx = 1;
@@ -2057,6 +3156,7 @@ fn run_switch(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 ));
             }
             "--dry-run" => dry_run = true,
+            "--mock-transport" => mock_transport = true,
             "--json" => json = true,
             s if s.starts_with('-') => return Err(format!("unknown switch option: {s}")),
             s => {
@@ -2070,7 +3170,83 @@ fn run_switch(run_dir: &Path, rest: &[String]) -> Result<(), String> {
     }
 
     let target = Profile::parse(target_arg.ok_or("switch requires <TARGET>")?)?;
-    let mut backend = SysrootProfileBackend::new(run_dir, sysroot, dry_run);
+    // R2-B1: Enforce full W3-B2 LAB-BENCH admission gate even when entered via `profile switch LAB-BENCH`.
+    if target == Profile::LabBench {
+        check_canon042_env_excluded()?;
+        let cur_profile = resolve_effective_profile(run_dir, dry_run)?.profile;
+        let eff_temp_mc = read_max_effective_temp_mc(sysroot.as_deref())?;
+        let pwm_p = discover_pwm_enable_path(sysroot.as_deref()).ok_or_else(|| {
+            "EPERM: verified nct7802 hwmon pwm1_enable node not found".to_string()
+        })?;
+        let pwm1_enable = match read_file_bounded_no_symlink(&pwm_p, MAX_BOUNDED_READ_BYTES) {
+            SafeReadOutcome::Ok(s) => s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "EPERM: nct7802 pwm1_enable unparseable".to_string())?,
+            SafeReadOutcome::Missing => {
+                return Err(format!("EPERM: nct7802 pwm1_enable missing at {}", pwm_p.display()));
+            }
+            SafeReadOutcome::Rejected(r) => {
+                return Err(format!("EPERM: nct7802 pwm1_enable untrusted: {r}"));
+            }
+        };
+        let canon042_active = detect_canon042_active(sysroot.as_deref())?;
+        let exp_npu_any_enabled = {
+            let xr_exp_p = resolve_under_sysroot(sysroot.as_deref(), "/etc/config/xr_exp");
+            let uci_on = match read_file_bounded_no_symlink(&xr_exp_p, MAX_BOUNDED_READ_BYTES) {
+                SafeReadOutcome::Ok(s) => {
+                    let f = parse_xr_exp_npu_flags(&s);
+                    [f.micro_orch, f.clk_dvfs, f.therm_dvfs]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| !value_is_explicitly_off(&v))
+                }
+                SafeReadOutcome::Missing => false,
+                SafeReadOutcome::Rejected(r) => {
+                    return Err(format!("EPERM: xr_exp untrusted: {r}"));
+                }
+            };
+            let cmdline_p = resolve_under_sysroot(sysroot.as_deref(), "/proc/cmdline");
+            let cmd_on = match read_file_bounded_no_symlink(&cmdline_p, MAX_BOUNDED_READ_BYTES) {
+                SafeReadOutcome::Ok(s) => {
+                    let (a, b, c) = parse_cmdline_npu_flags(&s);
+                    a || b || c
+                }
+                SafeReadOutcome::Missing => false,
+                SafeReadOutcome::Rejected(r) => {
+                    return Err(format!("EPERM: /proc/cmdline untrusted: {r}"));
+                }
+            };
+            uci_on || cmd_on
+        };
+        let aot_mask = if dry_run {
+            0
+        } else if mock_transport {
+            let mut mt = MockTransport::with_abi_v2();
+            read_aot_loaded_mask(&mut mt)?
+        } else {
+            let mut dt = DeviceTransport::new(None, 0);
+            read_aot_loaded_mask(&mut dt)?
+        };
+        evaluate_lab_bench_admission(
+            cur_profile,
+            aot_mask,
+            eff_temp_mc,
+            pwm1_enable,
+            canon042_active,
+            exp_npu_any_enabled,
+        )?;
+    }
+    let mut backend = if mock_transport {
+        SysrootProfileBackend::with_transport(
+            run_dir,
+            sysroot,
+            dry_run,
+            Box::new(MockTransport::with_abi_v2()),
+        )
+    } else {
+        SysrootProfileBackend::new(run_dir, sysroot, dry_run)
+    };
     let outcome = switch_profile(run_dir, &mut backend, target)?;
 
     match outcome {
@@ -2090,19 +3266,21 @@ fn run_switch(run_dir: &Path, rest: &[String]) -> Result<(), String> {
         SwitchOutcome::Committed { txn_id, from, to } => {
             if json {
                 println!(
-                    "{{\"outcome\":\"committed\",\"txn_id\":{},\"from\":{},\"to\":{},\"dry_run\":{},\"dp_arena_bytes\":{},\"pwm1_enable_required\":{}}}",
+                    "{{\"outcome\":\"committed\",\"txn_id\":{},\"from\":{},\"to\":{},\"dry_run\":{},\"dp_arena_bytes\":{},\"pwm1_enable_required\":{},\"s2_s3_zeroed_bytes\":{}}}",
                     txn_id,
                     json_escape(from.as_str()),
                     json_escape(to.as_str()),
                     dry_run,
                     to.dp_arena_target_bytes(),
                     to.pwm1_enable_required(),
+                    backend.last_zeroed_bytes(),
                 );
             } else {
                 println!(
-                    "outcome=committed txn_id={txn_id} from={} to={} dry_run={dry_run}",
+                    "outcome=committed txn_id={txn_id} from={} to={} dry_run={dry_run} s2_s3_zeroed_bytes={}",
                     from.as_str(),
-                    to.as_str()
+                    to.as_str(),
+                    backend.last_zeroed_bytes(),
                 );
             }
         }
@@ -2165,7 +3343,10 @@ impl LabBenchPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LabBenchExitReport {
     pub s2_s3_zeroed_bytes: u32,
-    pub s5_guard_bytes: u32,
+    pub planned_zero_bytes: u32,
+    pub s5_guard_bytes: Option<u32>,
+    pub s5_bytes_verified: bool,
+    pub s5_verify_mode: &'static str,
     pub mainline_restored: bool,
     pub production_residue_bytes: u32,
     pub production_residue_cpu: u32,
@@ -2215,31 +3396,155 @@ pub fn evaluate_lab_bench_admission(
     Ok(())
 }
 
+/// Internal adapter ensuring DP_Arena S2+S3 zero-out & S5 verification happen strictly
+/// inside `switch_profile`'s exclusive `FileLock` + Step 1 `quiesce` gate.
+struct LabBenchExitBackend<'a, 'b> {
+    inner: &'a mut dyn ProfileBackend,
+    transport: RefCell<Option<&'b mut dyn NpuTransport>>,
+    dry_run: bool,
+    zeroed_bytes: u32,
+    s5_status: Cell<S5VerificationStatus>,
+}
+
+impl<'a, 'b> ProfileBackend for LabBenchExitBackend<'a, 'b> {
+    fn current_profile(&self) -> Result<Profile, String> {
+        self.inner.current_profile()
+    }
+    fn quiesce(&mut self, timeout_ms: u64) -> Result<(), String> {
+        self.inner.quiesce(timeout_ms)
+    }
+    fn release_quiesce(&mut self) -> Result<(), String> {
+        self.inner.release_quiesce()
+    }
+    fn zero_dp_arena_s2_s3(&mut self, timeout_ms: u64) -> Result<(), String> {
+        if self.dry_run {
+            self.zeroed_bytes = 0;
+            return self.inner.zero_dp_arena_s2_s3(timeout_ms);
+        }
+        let mut guard = self.transport.borrow_mut();
+        if let Some(ref mut t) = *guard {
+            let n = zero_dp_arena_s2_s3(*t)?;
+            if n != LAB_BENCH_S2_S3_BYTES {
+                self.zeroed_bytes = n;
+                return Err(format!(
+                    "incomplete DP_Arena S2+S3 zero-out: {n} != {LAB_BENCH_S2_S3_BYTES}"
+                ));
+            }
+            self.zeroed_bytes = n;
+            Ok(())
+        } else {
+            Err("EIO: lab-bench exit requires an active ABI v2 NPU transport".to_string())
+        }
+    }
+    fn verify_s5_zero(&self) -> Result<(), String> {
+        if self.dry_run {
+            self.s5_status.set(S5VerificationStatus::DryRunUnverified);
+            return self.inner.verify_s5_zero();
+        }
+        // 1. Check debugfs S5 byte/counter node (or inner mock backend hook) without string suppression.
+        let debugfs_status = self.inner.verify_s5_debugfs_only()?;
+        // 2. Always verify live ABI v2 NPU transport health inside the lock.
+        let transport_status = {
+            let mut guard = self.transport.borrow_mut();
+            if let Some(ref mut t) = *guard {
+                verify_dp_arena_s5_zero(*t)?
+            } else {
+                return Err(
+                    "EIO: S5 verification requires an active ABI v2 NPU transport".to_string(),
+                );
+            }
+        };
+        self.s5_status
+            .set(debugfs_status.unwrap_or(transport_status));
+        Ok(())
+    }
+    fn apply_profile_limits(&mut self, target: Profile, timeout_ms: u64) -> Result<(), String> {
+        self.inner.apply_profile_limits(target, timeout_ms)
+    }
+    fn verify_invariants(&self, target: Profile, timeout_ms: u64) -> Result<(), String> {
+        self.inner.verify_invariants(target, timeout_ms)
+    }
+    fn arm_watchdog(&mut self, target: Profile, timeout_ms: u64) -> Result<(), String> {
+        self.inner.arm_watchdog(target, timeout_ms)
+    }
+    fn restore_mainline_watchdog(&mut self) -> Result<(), String> {
+        self.inner.restore_mainline_watchdog()
+    }
+    fn release_orphan_hw_mutex(&mut self, owner_pid: u32) -> Result<(), String> {
+        self.inner.release_orphan_hw_mutex(owner_pid)
+    }
+    fn set_active_profile(&mut self, target: Profile) -> Result<(), String> {
+        self.inner.set_active_profile(target)
+    }
+    fn is_dry_run(&self) -> bool {
+        self.dry_run || self.inner.is_dry_run()
+    }
+}
+
 /// 4-step zero-residue exit from `PROFILE-LAB-BENCH` back to `MAINLINE-24X7`.
+///
+/// Enforces:
+/// 1. Current active profile MUST be `LAB-BENCH` (else `EINVAL`).
+/// 2. Non-dry-run MUST supply a live ABI v2 transport (fails closed with `EIO`; never fabricates zeroed bytes).
+/// 3. S2+S3 zero-out and S5 verification execute strictly inside `switch_profile`'s exclusive `FileLock` after Step 1 `quiesce`.
+/// 4. In `--dry-run`, reports `s2_s3_zeroed_bytes = 0`, `planned_zero_bytes = 262_144`, `s5_bytes_verified = false`.
 pub fn execute_lab_bench_exit(
     run_dir: &Path,
     backend: &mut dyn ProfileBackend,
     transport: Option<&mut dyn NpuTransport>,
+    dry_run: bool,
 ) -> Result<LabBenchExitReport, String> {
-    // Step 1: Zero DP_Arena S2+S3 (0x80000..0xBFFFF, 262,144 B) via ABI v2 transport if supplied.
-    let zeroed_bytes = if let Some(t) = transport {
-        let n = zero_dp_arena_s2_s3(t)?;
-        if n != LAB_BENCH_S2_S3_BYTES {
+    // Step 1: Verify active profile is strictly LAB-BENCH before touching hardware.
+    let current = backend.current_profile()?;
+    if current != Profile::LabBench {
+        return Err(format!(
+            "EINVAL: LAB-BENCH exit requires active profile LAB-BENCH (current={})",
+            current.as_str()
+        ));
+    }
+    if !dry_run && transport.is_none() {
+        return Err(
+            "EIO: LAB-BENCH exit requires an active ABI v2 NPU transport (pass --dry-run for simulation)"
+                .to_string(),
+        );
+    }
+
+    // Step 2: Atomic 5-step transition back to MAINLINE-24X7 with S2+S3 zero & S5 verify inside lock.
+    let mut wrapped = LabBenchExitBackend {
+        inner: backend,
+        transport: RefCell::new(transport),
+        dry_run,
+        zeroed_bytes: 0,
+        s5_status: Cell::new(if dry_run {
+            S5VerificationStatus::DryRunUnverified
+        } else {
+            S5VerificationStatus::AbiHealthOnlyNoRoDramWindow
+        }),
+    };
+    let outcome = switch_profile(run_dir, &mut wrapped, Profile::Mainline24x7)?;
+    // Verify transition actually originated from LabBench inside the lock (closes pre-lock TOCTOU).
+    match outcome {
+        SwitchOutcome::Committed { from, to, .. }
+            if from == Profile::LabBench && to == Profile::Mainline24x7 => {}
+        SwitchOutcome::NoOp(p) => {
             return Err(format!(
-                "incomplete DP_Arena S2+S3 zero-out: {n} != {LAB_BENCH_S2_S3_BYTES}"
+                "EINVAL: LAB-BENCH exit observed non-LAB-BENCH profile under lock (current={})",
+                p.as_str()
             ));
         }
-        n
-    } else {
-        LAB_BENCH_S2_S3_BYTES
-    };
+        SwitchOutcome::Committed { from, to, .. } => {
+            return Err(format!(
+                "LAB-BENCH exit unexpected transition {} -> {}",
+                from.as_str(),
+                to.as_str()
+            ));
+        }
+    }
+    let zeroed_bytes = wrapped.zeroed_bytes;
+    let s5_status = wrapped.s5_status.get();
 
-    // Step 2: Atomic 5-step transition back to MAINLINE-24X7.
-    let _ = switch_profile(run_dir, backend, Profile::Mainline24x7)?;
-
-    // Step 3: Verify S5 moat == 0 B and final profile is strictly MAINLINE-24X7.
-    backend.verify_s5_zero()?;
-    let final_profile = backend.current_profile()?;
+    // Step 3: Verify final profile is strictly MAINLINE-24X7.
+    let final_profile = wrapped.current_profile()?;
     if final_profile != Profile::Mainline24x7 {
         return Err(format!(
             "LAB-BENCH exit failed to restore MAINLINE-24X7 (got {})",
@@ -2247,10 +3552,17 @@ pub fn execute_lab_bench_exit(
         ));
     }
 
-    // Step 4: Return zero-residue report.
+    // Step 4: Return truthful zero-residue report with honest S5 verification provenance.
     Ok(LabBenchExitReport {
         s2_s3_zeroed_bytes: zeroed_bytes,
-        s5_guard_bytes: DP_ARENA_S5_GUARD_REQUIRED_BYTES,
+        planned_zero_bytes: LAB_BENCH_S2_S3_BYTES,
+        s5_guard_bytes: if s5_status.is_byte_verified() {
+            Some(DP_ARENA_S5_GUARD_REQUIRED_BYTES)
+        } else {
+            None
+        },
+        s5_bytes_verified: s5_status.is_byte_verified(),
+        s5_verify_mode: s5_status.as_str(),
         mainline_restored: true,
         production_residue_bytes: 0,
         production_residue_cpu: 0,
@@ -2274,40 +3586,17 @@ fn check_all_13_xr_exp_options(text: &str) -> (usize, Vec<String>) {
         ("npu", "clk_dvfs"),
         ("npu", "therm_dvfs"),
     ];
-    let mut current_section = String::new();
     let mut seen_mask = 0u16;
     let mut non_zero = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(kw) = parts.next() else {
-            continue;
-        };
-        match kw {
-            "config" => {
-                if let Some(sec) = parts.next() {
-                    current_section = unquote_uci_val(sec).to_string();
-                }
+    for (sec, k, v) in parse_uci_options(text) {
+        if let Some(pos) = KNOWN_13
+            .iter()
+            .position(|&(s, opt)| s == sec.as_str() && opt == k.as_str())
+        {
+            seen_mask |= 1u16 << pos;
+            if v != "0" {
+                non_zero.push(format!("xr_exp_nonzero:{sec}.{k}={v}"));
             }
-            "option" => {
-                let (Some(k), Some(v_raw)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                let v = unquote_uci_val(v_raw);
-                if let Some(pos) = KNOWN_13
-                    .iter()
-                    .position(|&(sec, opt)| sec == current_section.as_str() && opt == k)
-                {
-                    seen_mask |= 1u16 << pos;
-                    if v != "0" {
-                        non_zero.push(format!("xr_exp_nonzero:{current_section}.{k}={v}"));
-                    }
-                }
-            }
-            _ => {}
         }
     }
     (seen_mask.count_ones() as usize, non_zero)
@@ -2398,7 +3687,7 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
             let mut sysroot: Option<PathBuf> = None;
             let mut dry_run = false;
             let mut mock_transport = false;
-            let mut eff_temp_mc: i32 = 45_000;
+            let mut eff_temp_override: Option<i32> = None;
             let mut pwm1_override: Option<u32> = None;
             let mut aot_mask_override: Option<u32> = None;
             let mut json = false;
@@ -2418,9 +3707,10 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                         let v = sub_args
                             .get(idx)
                             .ok_or("--eff-temp-mc requires a number")?;
-                        eff_temp_mc = v
-                            .parse::<i32>()
-                            .map_err(|_| format!("invalid --eff-temp-mc '{v}'"))?;
+                        eff_temp_override = Some(
+                            v.parse::<i32>()
+                                .map_err(|_| format!("invalid --eff-temp-mc '{v}'"))?,
+                        );
                     }
                     "--pwm1-enable" => {
                         idx += 1;
@@ -2443,6 +3733,17 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 idx += 1;
             }
 
+            if !dry_run
+                && (eff_temp_override.is_some()
+                    || pwm1_override.is_some()
+                    || aot_mask_override.is_some())
+            {
+                return Err(
+                    "EPERM: --eff-temp-mc, --pwm1-enable, and --aot-mask overrides are strictly forbidden without --dry-run"
+                        .to_string(),
+                );
+            }
+
             let audit_opts = AuditOptions {
                 run_dir: run_dir.to_path_buf(),
                 sysroot: sysroot.clone(),
@@ -2458,11 +3759,16 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 Some(v) => v,
                 None => audit_rep.pwm1_enable.parse::<u32>().map_err(|_| {
                     format!(
-                        "EPERM: fan anti-stall guard requires readable pwm1_enable={} (got '{}')",
+                        "EPERM: fan anti-stall guard requires readable nct7802 pwm1_enable={} (got '{}')",
                         PWM1_ENABLE_AUTO_REQUIRED, audit_rep.pwm1_enable
                     )
                 })?,
             };
+            let eff_temp_mc = match eff_temp_override {
+                Some(v) => v,
+                None => read_max_effective_temp_mc(sysroot.as_deref())?,
+            };
+            let canon042_active = detect_canon042_active(sysroot.as_deref())?;
             let aot_loaded_mask = match aot_mask_override {
                 Some(v) => v,
                 None if mock_transport => {
@@ -2476,14 +3782,23 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 None => 0,
             };
 
-            let mut backend = SysrootProfileBackend::new(run_dir, sysroot, dry_run);
+            let mut backend = if mock_transport {
+                SysrootProfileBackend::with_transport(
+                    run_dir,
+                    sysroot,
+                    dry_run,
+                    Box::new(MockTransport::with_abi_v2()),
+                )
+            } else {
+                SysrootProfileBackend::new(run_dir, sysroot, dry_run)
+            };
             let current = backend.current_profile()?;
             let precheck = LabBenchPrecheck {
                 current_profile: current,
                 aot_loaded_mask,
                 eff_temp_mc,
                 pwm1_enable,
-                canon042_active: false,
+                canon042_active,
                 exp_npu_any_enabled,
             };
             evaluate_lab_bench_admission(
@@ -2506,23 +3821,36 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 SwitchOutcome::NoOp(_) => ("noop", 0u64),
                 SwitchOutcome::Committed { txn_id, .. } => ("committed", txn_id),
             };
+            let s5_status = backend.last_s5_status.get();
+            let s5_guard_json = match s5_status.is_byte_verified() {
+                true => DP_ARENA_S5_GUARD_REQUIRED_BYTES.to_string(),
+                false => "null".to_string(),
+            };
+            let s5_guard_txt = match s5_status.is_byte_verified() {
+                true => DP_ARENA_S5_GUARD_REQUIRED_BYTES.to_string(),
+                false => "unverified".to_string(),
+            };
             if json {
                 println!(
-                    "{{\"outcome\":{},\"txn_id\":{},\"from\":{},\"to\":\"LAB-BENCH\",\"dry_run\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_bytes\":{},\"s5_guard_bytes\":{},\"aot_loaded_mask\":{},\"eff_temp_mc\":{},\"pwm1_enable\":{},\"canon042_excluded\":true}}",
+                    "{{\"outcome\":{},\"txn_id\":{},\"from\":{},\"to\":\"LAB-BENCH\",\"dry_run\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_bytes\":{},\"s5_guard_bytes\":{},\"s5_bytes_verified\":{},\"s5_verify_mode\":{},\"aot_loaded_mask\":{},\"eff_temp_mc\":{},\"pwm1_enable\":{},\"canon042_excluded\":true}}",
                     json_escape(outcome_str),
                     txn_id,
                     json_escape(current.as_str()),
                     dry_run,
                     LAB_BENCH_S2_S3_BYTES,
-                    DP_ARENA_S5_GUARD_REQUIRED_BYTES,
+                    s5_guard_json,
+                    s5_status.is_byte_verified(),
+                    json_escape(s5_status.as_str()),
                     aot_loaded_mask,
                     eff_temp_mc,
                     pwm1_enable,
                 );
             } else {
                 println!(
-                    "outcome={outcome_str} txn_id={txn_id} from={} to=LAB-BENCH dry_run={dry_run} s2_s3_bytes={LAB_BENCH_S2_S3_BYTES} s5_guard_bytes=0",
-                    current.as_str()
+                    "outcome={outcome_str} txn_id={txn_id} from={} to=LAB-BENCH dry_run={dry_run} s2_s3_bytes={LAB_BENCH_S2_S3_BYTES} s5_guard_bytes={s5_guard_txt} s5_bytes_verified={} s5_verify_mode={}",
+                    current.as_str(),
+                    s5_status.is_byte_verified(),
+                    s5_status.as_str(),
                 );
             }
             Ok(())
@@ -2548,24 +3876,38 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 }
                 idx += 1;
             }
-            let mut backend = SysrootProfileBackend::new(run_dir, sysroot, dry_run);
-            let mut transport_box: Option<Box<dyn NpuTransport>> = if mock_transport {
-                Some(Box::new(MockTransport::with_abi_v2()))
-            } else if !dry_run {
-                Some(Box::new(DeviceTransport::new(None, 0)))
-            } else {
+            // Inner backend uses transport=None so LabBenchExitBackend owns the single transport
+            // handle inside switch_profile's exclusive lock + quiesce window.
+            let mut backend =
+                SysrootProfileBackend::with_optional_transport(run_dir, sysroot, dry_run, None);
+            let mut transport_box: Option<Box<dyn NpuTransport>> = if dry_run {
                 None
+            } else if mock_transport {
+                Some(Box::new(MockTransport::with_abi_v2()))
+            } else {
+                Some(Box::new(DeviceTransport::new(None, 0)))
             };
             let report = match transport_box.as_mut() {
-                Some(b) => execute_lab_bench_exit(run_dir, &mut backend, Some(&mut **b))?,
-                None => execute_lab_bench_exit(run_dir, &mut backend, None)?,
+                Some(b) => execute_lab_bench_exit(run_dir, &mut backend, Some(&mut **b), dry_run)?,
+                None => execute_lab_bench_exit(run_dir, &mut backend, None, dry_run)?,
+            };
+            let s5_guard_json = match report.s5_guard_bytes {
+                Some(v) => v.to_string(),
+                None => "null".to_string(),
+            };
+            let s5_guard_txt = match report.s5_guard_bytes {
+                Some(v) => v.to_string(),
+                None => "unverified".to_string(),
             };
             if json {
                 println!(
-                    "{{\"profile\":\"MAINLINE-24X7\",\"mainline_restored\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_zeroed_bytes\":{},\"s5_guard_bytes\":{},\"production_residue_bytes\":{},\"production_residue_cpu\":{},\"flash_writes\":{},\"dry_run\":{}}}",
+                    "{{\"profile\":\"MAINLINE-24X7\",\"mainline_restored\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_zeroed_bytes\":{},\"planned_zero_bytes\":{},\"s5_guard_bytes\":{},\"s5_bytes_verified\":{},\"s5_verify_mode\":{},\"production_residue_bytes\":{},\"production_residue_cpu\":{},\"flash_writes\":{},\"dry_run\":{}}}",
                     report.mainline_restored,
                     report.s2_s3_zeroed_bytes,
-                    report.s5_guard_bytes,
+                    report.planned_zero_bytes,
+                    s5_guard_json,
+                    report.s5_bytes_verified,
+                    json_escape(report.s5_verify_mode),
                     report.production_residue_bytes,
                     report.production_residue_cpu,
                     report.flash_writes,
@@ -2573,10 +3915,13 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                 );
             } else {
                 println!(
-                    "profile=MAINLINE-24X7 mainline_restored={} s2_s3_zeroed_bytes={} s5_guard_bytes={} production_residue_bytes={} production_residue_cpu={} flash_writes={} dry_run={dry_run}",
+                    "profile=MAINLINE-24X7 mainline_restored={} s2_s3_zeroed_bytes={} planned_zero_bytes={} s5_guard_bytes={} s5_bytes_verified={} s5_verify_mode={} production_residue_bytes={} production_residue_cpu={} flash_writes={} dry_run={dry_run}",
                     report.mainline_restored,
                     report.s2_s3_zeroed_bytes,
-                    report.s5_guard_bytes,
+                    report.planned_zero_bytes,
+                    s5_guard_txt,
+                    report.s5_bytes_verified,
+                    report.s5_verify_mode,
                     report.production_residue_bytes,
                     report.production_residue_cpu,
                     report.flash_writes,
@@ -2652,9 +3997,31 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let be = SysrootProfileBackend::new(run_dir, opts.sysroot.clone(), true);
+            let be = SysrootProfileBackend::with_optional_transport(
+                run_dir,
+                opts.sysroot.clone(),
+                false,
+                None,
+            );
             if let Err(e) = be.verify_s5_zero() {
                 rep.findings.push(format!("s5_guard_violation:{e}"));
+            }
+            let s5_status = be.last_s5_status.get();
+            let s5_bytes_verified = s5_status.is_byte_verified();
+            let s5_guard_json = if s5_bytes_verified {
+                DP_ARENA_S5_GUARD_REQUIRED_BYTES.to_string()
+            } else {
+                "null".to_string()
+            };
+            let s5_guard_txt = if s5_bytes_verified {
+                DP_ARENA_S5_GUARD_REQUIRED_BYTES.to_string()
+            } else {
+                "unverified".to_string()
+            };
+            match detect_canon042_active(sr) {
+                Ok(true) => rep.findings.push("canon042_active".to_string()),
+                Ok(false) => {}
+                Err(e) => rep.findings.push(format!("canon042_untrusted:{e}")),
             }
             let status = if rep.findings.is_empty() {
                 "OK"
@@ -2663,24 +4030,27 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
             };
             if json {
                 println!(
-                    "{{\"status\":{},\"xr_exp\":{},\"xr_exp_options_checked\":{},\"cmdline\":{},\"aspm_policy\":{},\"pwm1_enable\":{},\"s5_guard_bytes\":{},\"npu_clk_locked_mhz\":{},\"canon042_excluded\":true,\"findings\":{}}}",
+                    "{{\"status\":{},\"xr_exp\":{},\"xr_exp_options_checked\":{},\"cmdline\":{},\"aspm_policy\":{},\"pwm1_enable\":{},\"s5_guard_bytes\":{},\"s5_bytes_verified\":{},\"s5_verify_mode\":{},\"npu_clk_locked_mhz\":{},\"canon042_excluded\":true,\"findings\":{}}}",
                     json_escape(status),
                     json_escape(&rep.xr_exp_status),
                     xr_exp_options_checked,
                     json_escape(&rep.cmdline_status),
                     json_escape(&rep.aspm_policy),
                     json_escape(&rep.pwm1_enable),
-                    DP_ARENA_S5_GUARD_REQUIRED_BYTES,
+                    s5_guard_json,
+                    s5_bytes_verified,
+                    json_escape(s5_status.as_str()),
                     NPU_CLK_LOCKED_MHZ,
                     json_str_array(&rep.findings),
                 );
             } else {
                 println!(
-                    "status={status} xr_exp={} xr_exp_options_checked={xr_exp_options_checked} cmdline={} aspm_policy={} pwm1_enable={} s5_guard_bytes=0 npu_clk_locked_mhz={NPU_CLK_LOCKED_MHZ} canon042_excluded=true findings={}",
+                    "status={status} xr_exp={} xr_exp_options_checked={xr_exp_options_checked} cmdline={} aspm_policy={} pwm1_enable={} s5_guard_bytes={s5_guard_txt} s5_bytes_verified={s5_bytes_verified} s5_verify_mode={} npu_clk_locked_mhz={NPU_CLK_LOCKED_MHZ} canon042_excluded=true findings={}",
                     rep.xr_exp_status,
                     rep.cmdline_status,
                     rep.aspm_policy,
                     rep.pwm1_enable,
+                    s5_status.as_str(),
                     if rep.findings.is_empty() {
                         "none".to_string()
                     } else {
@@ -2714,7 +4084,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: xr-box profile [--run-dir DIR] <status [--json] | plan TARGET [--json] | ultra-idle-eval [OPTS] | audit [OPTS] | switch TARGET [--sysroot DIR] [--dry-run] [--json] | watch-events PATH [TIMEOUT_MS] | lab-bench <plan|enter|exit|audit> [OPTS]>"
+                    "Usage: xr-box profile [--run-dir DIR] <status [--json] | plan TARGET [--json] | ultra-idle-eval [OPTS] | audit [OPTS] | switch TARGET [--sysroot DIR] [--dry-run] [--mock-transport] [--json] | watch-events PATH [TIMEOUT_MS] | lab-bench <plan|enter|exit|audit> [OPTS]>"
                 );
                 return Ok(());
             }
@@ -3321,6 +4691,7 @@ mod tests {
             "default [performance] powersave powersupersave\n",
         )
         .unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "nct7802\n").unwrap();
         fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
         fs::write(
             sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"),
@@ -3408,6 +4779,7 @@ mod tests {
         let sr = dir.0.join("sysroot");
         fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
         fs::create_dir_all(sr.join("sys/module/pcie_aspm/parameters")).unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "nct7802\n").unwrap();
         fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
         fs::write(
             sr.join("sys/module/pcie_aspm/parameters/policy"),
@@ -3445,7 +4817,14 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("step 4 verify failed"), "got: {err}");
         assert_eq!(be_bad.current_profile().unwrap(), Profile::Mainline24x7);
-        assert_eq!(read_txn(&run_dir).unwrap().unwrap().state, TxnState::RolledBack);
+        assert!(read_txn(&run_dir).unwrap().is_none());
+        assert_eq!(
+            read_txn_file(&run_dir, DRYRUN_TXN_FILENAME)
+                .unwrap()
+                .unwrap()
+                .state,
+            TxnState::RolledBack
+        );
     }
 
     #[test]
@@ -3508,6 +4887,7 @@ mod tests {
         fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
         fs::create_dir_all(sr.join("sys/module/pcie_aspm/parameters")).unwrap();
         fs::create_dir_all(sr.join("sys/kernel/debug")).unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "nct7802\n").unwrap();
         fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
         fs::write(
             sr.join("sys/module/pcie_aspm/parameters/policy"),
@@ -3545,9 +4925,11 @@ mod tests {
             .insert(crate::abi::WrDramWindow::DpArena as u32, arena);
 
         // 4-step exit restores MAINLINE-24X7 and zeroes 256 KiB S2+S3 with S5 == 0 B.
-        let report = execute_lab_bench_exit(&run_dir, &mut be, Some(&mut mock)).unwrap();
+        let report = execute_lab_bench_exit(&run_dir, &mut be, Some(&mut mock), false).unwrap();
         assert_eq!(report.s2_s3_zeroed_bytes, 262_144);
-        assert_eq!(report.s5_guard_bytes, 0);
+        assert_eq!(report.planned_zero_bytes, 262_144);
+        assert_eq!(report.s5_guard_bytes, None);
+        assert!(!report.s5_bytes_verified);
         assert!(report.mainline_restored);
         assert_eq!(report.production_residue_bytes, 0);
         assert_eq!(report.production_residue_cpu, 0);
@@ -3671,5 +5053,472 @@ mod tests {
         );
         assert_eq!(dedup_cnt, 1);
         assert!(dedup_nz.is_empty());
+    }
+
+    #[test]
+    fn fix_t02_w3_b2_override_rejection_real_thermal_and_canon042_detection() {
+        let dir = TempDir(unique_dir("xr-prof-w3b2"));
+        let sr = dir.0.join("sysroot");
+        let run_dir = dir.0.join("run");
+        fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(sr.join("sys/class/thermal/thermal_zone0")).unwrap();
+        fs::create_dir_all(sr.join("etc/config")).unwrap();
+        fs::create_dir_all(sr.join("var/run")).unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "nct7802\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
+        fs::write(sr.join("sys/class/thermal/thermal_zone0/temp"), "45000\n").unwrap();
+
+        let sr_s = sr.to_string_lossy().into_owned();
+        let rd_s = run_dir.to_string_lossy().into_owned();
+
+        // 1. Override flags without --dry-run MUST be rejected with EPERM.
+        for (flag, val) in [
+            ("--eff-temp-mc", "30000"),
+            ("--pwm1-enable", "2"),
+            ("--aot-mask", "0"),
+        ] {
+            let err = run(&[
+                "--run-dir".into(),
+                rd_s.clone(),
+                "lab-bench".into(),
+                "enter".into(),
+                "--sysroot".into(),
+                sr_s.clone(),
+                "--mock-transport".into(),
+                flag.into(),
+                val.into(),
+            ])
+            .unwrap_err();
+            assert!(
+                err.contains("EPERM") && err.contains("--dry-run"),
+                "flag {flag} got: {err}"
+            );
+        }
+
+        // 2. Real thermal sensor readback: over-temp 65001 mC blocks enter.
+        fs::write(sr.join("sys/class/thermal/thermal_zone0/temp"), "65001\n").unwrap();
+        assert_eq!(read_max_effective_temp_mc(Some(&sr)).unwrap(), 65_001);
+        let err_hot = run(&[
+            "--run-dir".into(),
+            rd_s.clone(),
+            "lab-bench".into(),
+            "enter".into(),
+            "--sysroot".into(),
+            sr_s.clone(),
+            "--mock-transport".into(),
+        ])
+        .unwrap_err();
+        assert!(err_hot.contains("thermal guard"), "got: {err_hot}");
+
+        // Out-of-range thermal sensor fails closed.
+        fs::write(sr.join("sys/class/thermal/thermal_zone0/temp"), "200000\n").unwrap();
+        assert!(read_max_effective_temp_mc(Some(&sr)).is_err());
+
+        // Symlink thermal sensor fails closed.
+        let real_temp = dir.0.join("real_temp");
+        fs::write(&real_temp, "40000\n").unwrap();
+        fs::remove_file(sr.join("sys/class/thermal/thermal_zone0/temp")).unwrap();
+        symlink(&real_temp, sr.join("sys/class/thermal/thermal_zone0/temp")).unwrap();
+        assert!(read_max_effective_temp_mc(Some(&sr)).is_err());
+
+        // Missing thermal sensor fails closed.
+        fs::remove_file(sr.join("sys/class/thermal/thermal_zone0/temp")).unwrap();
+        assert!(read_max_effective_temp_mc(Some(&sr)).is_err());
+
+        // Restore valid thermal sensor (45000 mC) + nct7802 temp1_input (52000 mC -> max=52000).
+        fs::write(sr.join("sys/class/thermal/thermal_zone0/temp"), "45000\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/temp1_input"), "52000\n").unwrap();
+        assert_eq!(read_max_effective_temp_mc(Some(&sr)).unwrap(), 52_000);
+
+        // 3. CANON-042 detection via UCI config & runtime state file.
+        assert!(!detect_canon042_active(Some(&sr)).unwrap());
+        fs::write(
+            sr.join("etc/config/xr1710g-flow-cls"),
+            "config classifier 'classifier'\n\toption xdp_flood_shield '1'\n",
+        )
+        .unwrap();
+        assert!(detect_canon042_active(Some(&sr)).unwrap());
+        let err_c042 = run(&[
+            "--run-dir".into(),
+            rd_s.clone(),
+            "lab-bench".into(),
+            "enter".into(),
+            "--sysroot".into(),
+            sr_s.clone(),
+            "--mock-transport".into(),
+        ])
+        .unwrap_err();
+        assert!(err_c042.contains("CANON-042"), "got: {err_c042}");
+
+        // Clear UCI, activate runtime state file -> still detected.
+        fs::write(
+            sr.join("etc/config/xr1710g-flow-cls"),
+            "config classifier 'classifier'\n\toption xdp_flood_shield '0'\n",
+        )
+        .unwrap();
+        fs::write(sr.join("var/run/xr1710g-flow-cls.state"), "af_xdp_xsk=1\n").unwrap();
+        assert!(detect_canon042_active(Some(&sr)).unwrap());
+
+        // Symlink CANON-042 state file fails closed.
+        let real_state = dir.0.join("real_state");
+        fs::write(&real_state, "af_xdp_xsk=0\n").unwrap();
+        fs::remove_file(sr.join("var/run/xr1710g-flow-cls.state")).unwrap();
+        symlink(&real_state, sr.join("var/run/xr1710g-flow-cls.state")).unwrap();
+        assert!(detect_canon042_active(Some(&sr)).is_err());
+    }
+
+    #[test]
+    fn fix_t02_w1_m2_w2_f03_w3_m7_production_backend_and_lab_bench_exit() {
+        let dir = TempDir(unique_dir("xr-prof-prod"));
+        let sr = dir.0.join("sysroot");
+        let run_dir = dir.0.join("run");
+        fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(sr.join("sys/module/pcie_aspm/parameters")).unwrap();
+        fs::create_dir_all(sr.join("sys/devices/system/cpu/cpufreq/policy0")).unwrap();
+        fs::create_dir_all(sr.join("sys/fs/cgroup/edge.slice")).unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "nct7802\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
+        fs::write(
+            sr.join("sys/module/pcie_aspm/parameters/policy"),
+            "default [performance] powersave\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_governor"),
+            "performance\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq"),
+            "1350000\n",
+        )
+        .unwrap();
+        fs::write(
+            sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"),
+            "1350000\n",
+        )
+        .unwrap();
+        fs::write(sr.join("sys/fs/cgroup/edge.slice/cgroup.freeze"), "0\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/edge.slice/memory.high"), "335544320\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/edge.slice/memory.max"), "402653184\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/edge.slice/cpu.max"), "160000 100000\n").unwrap();
+
+        // 1. Non-dry-run SysrootProfileBackend without transport fails closed on zero & S5 verify.
+        let mut be_no_t =
+            SysrootProfileBackend::with_optional_transport(&run_dir, Some(sr.clone()), false, None);
+        assert!(be_no_t.zero_dp_arena_s2_s3(T_ZERO_MS).is_err());
+        assert!(be_no_t.verify_s5_zero().is_err());
+
+        // 2. Non-dry-run SysrootProfileBackend with ABI v2 transport applies real cgroup2/cpufreq/edge-profile/watchdog.
+        let mut be = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr.clone()),
+            false,
+            Box::new(MockTransport::with_abi_v2()),
+        );
+        let out = switch_profile(&run_dir, &mut be, Profile::VpnEdge).unwrap();
+        assert!(matches!(out, SwitchOutcome::Committed { to: Profile::VpnEdge, .. }));
+        assert_eq!(be.last_zeroed_bytes(), 262_144);
+        assert_eq!(
+            fs::read_to_string(sr.join("sys/fs/cgroup/edge.slice/memory.high")).unwrap().trim(),
+            "436207616"
+        );
+        assert_eq!(
+            fs::read_to_string(sr.join("sys/fs/cgroup/edge.slice/memory.max")).unwrap().trim(),
+            "536870912"
+        );
+        assert_eq!(
+            fs::read_to_string(sr.join("sys/fs/cgroup/edge.slice/cpu.max")).unwrap().trim(),
+            "160000 100000"
+        );
+        assert_eq!(
+            fs::read_to_string(sr.join("sys/fs/cgroup/edge.slice/cgroup.freeze")).unwrap().trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(run_dir.join("edge-profile")).unwrap().trim(),
+            "vpn-edge"
+        );
+        assert!(run_dir.join("xr-profile.watchdog").exists());
+        assert!(!run_dir.join("xr-profile.quiesce").exists());
+
+        // 2b. arm_watchdog fails closed if nct7802 pwm1_enable != 2.
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "1\n").unwrap();
+        assert!(be.arm_watchdog(Profile::VpnEdge, 500).is_err());
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
+
+        // 2c. Real raw 128 KiB debugfs S5 node plugs directly into verify_s5_guard_bytes.
+        let s5_raw = sr.join("sys/kernel/debug/airoha_npu/dp_arena_s5");
+        fs::create_dir_all(s5_raw.parent().unwrap()).unwrap();
+        let mut s5_buf = vec![0u8; DP_ARENA_S5_BYTES];
+        fs::write(&s5_raw, &s5_buf).unwrap();
+        assert_eq!(
+            be.verify_s5_debugfs_only().unwrap(),
+            Some(S5VerificationStatus::ByteVerifiedZero)
+        );
+        s5_buf[4096] = 0x55;
+        fs::write(&s5_raw, &s5_buf).unwrap();
+        assert!(be.verify_s5_debugfs_only().is_err());
+        fs::remove_file(&s5_raw).unwrap();
+
+        // 2d. Legacy decimal counter MUST NOT masquerade as ByteVerifiedZero (DSH M1).
+        let s5_legacy = sr.join("sys/kernel/debug/xr1710g_dp_arena_s5_bytes");
+        fs::write(&s5_legacy, "0\n").unwrap();
+        assert_eq!(be.verify_s5_debugfs_only().unwrap(), None);
+        fs::write(&s5_legacy, "16\n").unwrap();
+        assert!(be.verify_s5_debugfs_only().is_err());
+        fs::remove_file(&s5_legacy).unwrap();
+
+        // 2e. Real xr1710g-flow-cls.init format ("<dev> <dir> <prio>") triggers CANON-042 (DSH m6).
+        let fc_state = sr.join("var/run/xr1710g-flow-cls.state");
+        fs::create_dir_all(fc_state.parent().unwrap()).unwrap();
+        fs::write(&fc_state, "eth0 egress 1000\n").unwrap();
+        assert_eq!(detect_canon042_active(Some(&sr)).unwrap(), true);
+        fs::remove_file(&fc_state).unwrap();
+
+        // Return to Mainline, then enter LabBench.
+        switch_profile(&run_dir, &mut be, Profile::Mainline24x7).unwrap();
+
+        // 3. execute_lab_bench_exit rejects when active profile != LabBench.
+        let mut mock = MockTransport::with_abi_v2();
+        let err_not_lab =
+            execute_lab_bench_exit(&run_dir, &mut be, Some(&mut mock), false).unwrap_err();
+        assert!(err_not_lab.contains("EINVAL"), "got: {err_not_lab}");
+
+        // Enter LabBench.
+        switch_profile(&run_dir, &mut be, Profile::LabBench).unwrap();
+
+        // 4. execute_lab_bench_exit non-dry-run without transport fails closed (never fabricates 262144).
+        let err_no_t = execute_lab_bench_exit(&run_dir, &mut be, None, false).unwrap_err();
+        assert!(err_no_t.contains("EIO"), "got: {err_no_t}");
+
+        // 5. Lock contention prevents S2+S3 zeroing before lock is acquired.
+        let mut arena = vec![0u8; crate::abi::WrDramWindow::DpArena.size_bytes() as usize];
+        arena[LAB_BENCH_S2_S3_OFFSET as usize
+            ..(LAB_BENCH_S2_S3_OFFSET + LAB_BENCH_S2_S3_BYTES) as usize]
+            .fill(0x99);
+        mock.wr_dram
+            .insert(crate::abi::WrDramWindow::DpArena as u32, arena);
+        let held = FileLock::try_lock_exclusive(lock_path(&run_dir).to_str().unwrap()).unwrap();
+        let err_busy =
+            execute_lab_bench_exit(&run_dir, &mut be, Some(&mut mock), false).unwrap_err();
+        assert!(err_busy.contains("EBUSY"), "got: {err_busy}");
+        // S2+S3 MUST NOT have been zeroed before lock was acquired!
+        assert!(mock
+            .wr_dram
+            .get(&(crate::abi::WrDramWindow::DpArena as u32))
+            .unwrap()[LAB_BENCH_S2_S3_OFFSET as usize
+            ..(LAB_BENCH_S2_S3_OFFSET + LAB_BENCH_S2_S3_BYTES) as usize]
+            .iter()
+            .all(|&b| b == 0x99));
+        drop(held);
+
+        // 6. Dry-run exit reports truthful s2_s3_zeroed_bytes == 0, planned_zero_bytes == 262_144, s5_bytes_verified == false.
+        let mut be_dry =
+            SysrootProfileBackend::with_optional_transport(&run_dir, Some(sr.clone()), true, None);
+        let dry_rep = execute_lab_bench_exit(&run_dir, &mut be_dry, None, true).unwrap();
+        assert_eq!(dry_rep.s2_s3_zeroed_bytes, 0);
+        assert_eq!(dry_rep.planned_zero_bytes, 262_144);
+        assert!(!dry_rep.s5_bytes_verified);
+        assert_eq!(dry_rep.s5_verify_mode, "dry_run_unverified");
+        assert!(dry_rep.mainline_restored);
+
+        // 6b. Live exit without debugfs S5 node honestly reports s5_bytes_verified == false & abi_health_only_no_ro_dram_window.
+        let live_rep = execute_lab_bench_exit(&run_dir, &mut be, Some(&mut mock), false).unwrap();
+        assert_eq!(live_rep.s2_s3_zeroed_bytes, 262_144);
+        assert_eq!(live_rep.planned_zero_bytes, 262_144);
+        assert!(!live_rep.s5_bytes_verified);
+        assert_eq!(live_rep.s5_verify_mode, "abi_health_only_no_ro_dram_window");
+        assert!(live_rep.mainline_restored);
+
+        // 6c. R2-B1: `run_switch LAB-BENCH` enforces W3-B2 admission gate (rejects when CANON-042 active).
+        fs::create_dir_all(sr.join("sys/class/thermal/thermal_zone0")).unwrap();
+        fs::write(sr.join("sys/class/thermal/thermal_zone0/temp"), "45000\n").unwrap();
+        fs::create_dir_all(sr.join("etc/config")).unwrap();
+        fs::write(
+            sr.join("etc/config/xr1710g-flow-cls"),
+            "config main 'global'\n\toption xdp_flood_shield '1'\n",
+        )
+        .unwrap();
+        let sw_args: Vec<String> = vec![
+            "switch".into(),
+            "--sysroot".into(),
+            sr.to_str().unwrap().into(),
+            "--mock-transport".into(),
+            "LAB-BENCH".into(),
+        ];
+        let err_sw_canon = run_switch(&run_dir, &sw_args).unwrap_err();
+        assert!(err_sw_canon.contains("CANON-042"), "got: {err_sw_canon}");
+
+        // 7. Missing nct7802 hwmon fails verify_invariants closed for non-Mainline targets.
+        let sr_no_fan = dir.0.join("sysroot-nofan");
+        fs::create_dir_all(sr_no_fan.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::write(sr_no_fan.join("sys/class/hwmon/hwmon0/name"), "cpu_thermal\n").unwrap();
+        let be_nofan =
+            SysrootProfileBackend::with_optional_transport(&run_dir, Some(sr_no_fan), true, None);
+        let err_nofan = be_nofan.verify_invariants(Profile::UltraIdle, T_VERIFY_MS).unwrap_err();
+        assert!(err_nofan.contains("nct7802"), "got: {err_nofan}");
+    }
+
+    #[test]
+    fn fix_t02_w1_m5_w2_m05_uci_cmdline_hwmon_and_txn_hardening() {
+        let dir = TempDir(unique_dir("xr-prof-m5"));
+        let run_dir = dir.0.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        // 1. write_txn_atomic sets 0o600 permissions; read_txn rejects symlinks.
+        let rec = TxnRecord {
+            txn_id: 1,
+            owner_pid: std::process::id(),
+            from: Profile::Mainline24x7,
+            to: Profile::UltraIdle,
+            step: 5,
+            state: TxnState::Committed,
+            ts_ms: 123,
+        };
+        write_txn_atomic(&run_dir, &rec).unwrap();
+        let mode = fs::symlink_metadata(txn_path(&run_dir)).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "txn file must be mode 0600");
+
+        let real_txn = dir.0.join("real.txn");
+        fs::write(&real_txn, rec.format_kv()).unwrap();
+        fs::remove_file(txn_path(&run_dir)).unwrap();
+        symlink(&real_txn, txn_path(&run_dir)).unwrap();
+        let err_sym = read_txn(&run_dir).unwrap_err();
+        assert!(err_sym.contains("symlink"), "got: {err_sym}");
+
+        // 2. Quote-aware UCI parsing: # inside quotes preserved, section reset on bare config.
+        let uci = "config wifi 'wifi'\n\toption note \"keep # hash\"\n\toption pcie_aspm_night '0' # trailing comment\nconfig\n\toption clk_dvfs '1'\nconfig npu 'npu'\n\toption clk_dvfs '0'\n";
+        let night = parse_xr_exp_night_flags(uci);
+        assert_eq!(night.pcie_aspm_night.as_deref(), Some("0"));
+        let npu = parse_xr_exp_npu_flags(uci);
+        assert_eq!(npu.clk_dvfs.as_deref(), Some("0"));
+
+        // 3. Cmdline bare flags == active; "00" / "off" / "false" == inactive.
+        assert_eq!(parse_cmdline_night_flags("xr_exp.pcie_aspm_night"), (true, false));
+        assert_eq!(parse_cmdline_night_flags("xr_exp.pcie_aspm_night=00 xr_exp.night_minimal=off"), (false, false));
+        assert_eq!(parse_cmdline_npu_flags("xr_exp.npu_clk_dvfs xr_exp.npu_therm_dvfs=00"), (false, true, false));
+
+        // 4. discover_pwm_enable_path skips non-nct7802 hwmon0 and selects nct7802 hwmon1.
+        let sr = dir.0.join("sr-hwmon");
+        fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(sr.join("sys/class/hwmon/hwmon1")).unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "cpu_thermal\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "0\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon1/name"), "nct7802\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon1/pwm1_enable"), "2\n").unwrap();
+        let found = discover_pwm_enable_path(Some(&sr)).unwrap();
+        assert!(found.ends_with("hwmon1/pwm1_enable"), "got: {}", found.display());
+    }
+
+    #[test]
+    fn fix_t11_ssot_child_slices_oom_external_sync_dryrun_and_errno() {
+        let dir = TempDir(unique_dir("xr-prof-t11"));
+        let run_dir = dir.0.join("run");
+        let sr = dir.0.join("sr");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(sr.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(sr.join("sys/devices/system/cpu/cpufreq/policy0")).unwrap();
+        for s in [
+            "ctl.slice",
+            "app.slice",
+            "app.slice/proxy.slice",
+            "app.slice/vpn.slice",
+            "app.slice/dns.slice",
+        ] {
+            fs::create_dir_all(sr.join("sys/fs/cgroup").join(s)).unwrap();
+        }
+        for (pid, init_score) in [(101u32, "0\n"), (202, "0\n"), (303, "0\n"), (404, "0\n")] {
+            let pdir = sr.join(format!("proc/{pid}"));
+            fs::create_dir_all(&pdir).unwrap();
+            fs::write(pdir.join("oom_score_adj"), init_score).unwrap();
+        }
+        fs::write(sr.join("sys/fs/cgroup/ctl.slice/cgroup.procs"), "101\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/proxy.slice/cgroup.procs"), "202\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/vpn.slice/cgroup.procs"), "303\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/dns.slice/cgroup.procs"), "404\n99999\n").unwrap();
+
+        fs::write(sr.join("sys/class/hwmon/hwmon0/name"), "nct7802\n").unwrap();
+        fs::write(sr.join("sys/class/hwmon/hwmon0/pwm1_enable"), "2\n").unwrap();
+        fs::write(sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_governor"), "performance\n").unwrap();
+        fs::write(sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq"), "1350000\n").unwrap();
+        fs::write(sr.join("sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"), "1350000\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/cgroup.freeze"), "0\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/cpu.max"), "160000 100000\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/memory.high"), "335544320\n").unwrap();
+        fs::write(sr.join("sys/fs/cgroup/app.slice/memory.max"), "402653184\n").unwrap();
+        for (child, h, m) in Profile::Mainline24x7.edge_child_slice_budgets() {
+            fs::write(sr.join("sys/fs/cgroup/app.slice").join(child).join("memory.high"), format!("{h}\n")).unwrap();
+            fs::write(sr.join("sys/fs/cgroup/app.slice").join(child).join("memory.max"), format!("{m}\n")).unwrap();
+        }
+
+        // 1. N2: --dry-run isolates live xr-profile.txn & edge-profile via xr-profile.dryrun.txn.
+        let mut be_dry = SysrootProfileBackend::with_optional_transport(&run_dir, Some(sr.clone()), true, None);
+        let dry_out = switch_profile(&run_dir, &mut be_dry, Profile::VpnEdge).unwrap();
+        assert!(matches!(dry_out, SwitchOutcome::Committed { to: Profile::VpnEdge, .. }));
+        assert!(!run_dir.join(TXN_FILENAME).exists(), "dry-run must not write live txn");
+        assert!(!run_dir.join(EDGE_PROFILE_FILENAME).exists(), "dry-run must not write edge-profile");
+        assert!(run_dir.join(DRYRUN_TXN_FILENAME).exists(), "dry-run writes isolated dryrun txn");
+
+        // 2. P-M2-1: Live switch to VPN-EDGE updates parent + child slices + OOM scores and cleans stale dryrun txn.
+        let mut be = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr.clone()),
+            false,
+            Box::new(MockTransport::with_abi_v2()),
+        );
+        let out = switch_profile(&run_dir, &mut be, Profile::VpnEdge).unwrap();
+        assert!(matches!(out, SwitchOutcome::Committed { to: Profile::VpnEdge, .. }));
+        assert!(!run_dir.join(DRYRUN_TXN_FILENAME).exists(), "live commit clears stale dryrun txn");
+        assert_eq!(fs::read_to_string(sr.join("sys/fs/cgroup/app.slice/vpn.slice/memory.high")).unwrap().trim(), "134217728");
+        assert_eq!(fs::read_to_string(sr.join("sys/fs/cgroup/app.slice/vpn.slice/memory.max")).unwrap().trim(), "167772160");
+        assert_eq!(fs::read_to_string(sr.join("sys/fs/cgroup/app.slice/dns.slice/memory.high")).unwrap().trim(), "50331648");
+        assert_eq!(fs::read_to_string(sr.join("proc/101/oom_score_adj")).unwrap().trim(), "-500");
+        assert_eq!(fs::read_to_string(sr.join("proc/202/oom_score_adj")).unwrap().trim(), "600");
+        assert_eq!(fs::read_to_string(sr.join("proc/303/oom_score_adj")).unwrap().trim(), "600");
+        assert_eq!(fs::read_to_string(sr.join("proc/404/oom_score_adj")).unwrap().trim(), "800");
+
+        // 3. Tighten back to MAINLINE-24X7 verifies child & parent tightening (N4).
+        switch_profile(&run_dir, &mut be, Profile::Mainline24x7).unwrap();
+        assert_eq!(fs::read_to_string(sr.join("sys/fs/cgroup/app.slice/vpn.slice/memory.high")).unwrap().trim(), "100663296");
+        assert_eq!(fs::read_to_string(sr.join("sys/fs/cgroup/app.slice/vpn.slice/memory.max")).unwrap().trim(), "134217728");
+        assert_eq!(fs::read_to_string(sr.join("sys/fs/cgroup/app.slice/dns.slice/memory.high")).unwrap().trim(), "33554432");
+
+        // 4. P-M2-3: External xr-cgroup2 write of `edge-profile=vpn-edge` is observed as EXTERNAL_SYNC
+        //    and subsequent switch to MAINLINE-24X7 commits instead of noop.
+        fs::write(run_dir.join(EDGE_PROFILE_FILENAME), "vpn-edge\n").unwrap();
+        let eff = resolve_effective_profile(&run_dir, false).unwrap();
+        assert_eq!(eff.profile, Profile::VpnEdge);
+        assert_eq!(eff.state, "EXTERNAL_SYNC");
+        let mut be_ext = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr.clone()),
+            false,
+            Box::new(MockTransport::with_abi_v2()),
+        );
+        let out_ret = switch_profile(&run_dir, &mut be_ext, Profile::Mainline24x7).unwrap();
+        assert!(matches!(
+            out_ret,
+            SwitchOutcome::Committed { from: Profile::VpnEdge, to: Profile::Mainline24x7, .. }
+        ));
+
+        // 5. Unknown edge-profile token fails closed.
+        fs::write(run_dir.join(EDGE_PROFILE_FILENAME), "bogus\n").unwrap();
+        assert!(resolve_effective_profile(&run_dir, false).is_err());
+        assert!(Profile::parse_edge_token("bogus").is_err());
+        fs::write(run_dir.join(EDGE_PROFILE_FILENAME), "mainline-24x7\n").unwrap();
+
+        // 6. N5: Step 1 quiesce preserves ENOENT without misreporting ETIMEDOUT.
+        let sr_nocg = dir.0.join("sr-nocg");
+        fs::create_dir_all(&sr_nocg).unwrap();
+        let mut be_nocg = SysrootProfileBackend::with_transport(
+            &run_dir,
+            Some(sr_nocg),
+            false,
+            Box::new(MockTransport::with_abi_v2()),
+        );
+        let err_q = switch_profile(&run_dir, &mut be_nocg, Profile::VpnEdge).unwrap_err();
+        assert!(err_q.contains("ENOENT:"), "got: {err_q}");
+        assert!(!err_q.contains("ETIMEDOUT"), "ENOENT must not be mislabeled ETIMEDOUT: {err_q}");
     }
 }

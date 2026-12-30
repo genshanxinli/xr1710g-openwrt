@@ -273,6 +273,17 @@
 	pmsg-size = <0x4000>;
 };
 
+&eth {
+	/*
+	 * W3-m16: Extend FE MMIO window from 0x2600 to 0x3000 (0x1fb50000..0x1fb53000)
+	 * so REG_CDM5_RX_OQ1_DROP_CNT (0x29d4) stays strictly inside the declared DT
+	 * resource without relying on page rounding; zero overlap with qdma0@1fb54000.
+	 */
+	reg = <0 0x1fb50000 0 0x3000>,
+	      <0 0x1fb54000 0 0x2000>,
+	      <0 0x1fb56000 0 0x2000>;
+};
+
 &afe {
 	/*
 	 * CANON-116 / CNF-006 permanent board lock:
@@ -280,15 +291,10 @@
 	 * (0x1fbe2200..0x1fbeb200), which overlaps pbus_csr@1fbe3400
 	 * (PCIe0/2 PBUS decoder). Keep &afe unconditionally disabled on
 	 * XR1710G so no driver can ever claim or disturb pbus_csr.
-	 */
-	status = "disabled";
-};
-
-&pcie1 {
-	/*
-	 * CANON-116 permanent board lock:
-	 * Keep unused PCIe1 controller unconditionally disabled on XR1710G
-	 * (PCIC bit 1 = 1 mux-off; 0x21000000/16 MiB window governance guard).
+	 *
+	 * Note (W3-M12): Unused &pcie1 is already locked status = "disabled"
+	 * in an7581-gemtek-common.dtsi (single source of truth); do not
+	 * re-declare &pcie1 here so W1-T04 Invariant 1 stays strictly satisfied.
 	 */
 	status = "disabled";
 };

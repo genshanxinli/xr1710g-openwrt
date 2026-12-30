@@ -796,35 +796,46 @@ pub fn parse_ppe_health_reply(buf: &[u8]) -> Result<AirohaPpeHealthStats, String
     Err("AIROHA_PPE_ATTR_HEALTH missing in reply".to_string())
 }
 
+/// Per-request outcome returned by [`reweight_batch_resilient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PpeReqOutcome {
+    Matched,
+    Missed,
+    Failed,
+    RateLimited,
+}
+
 /// Summary returned by [`reweight_batch_resilient`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PpeBatchResilientResult {
     pub applied: u32,
     pub missed: u32,
     pub failed: u32,
     pub fallback_singles: u32,
     pub chunks: u32,
+    pub per_req: Vec<PpeReqOutcome>,
+    pub rate_limited: bool,
+    pub last_err: Option<String>,
 }
 
 fn is_rate_limited_err(err: &str) -> bool {
     err.contains("rate-limited/backoff")
 }
 
-/// Returns true for kernel per-request validation/policy rejections where a
-/// single bad entry in a batch may be isolated via single-entry fallback
-/// without tripping global socket/family backoff.
+/// Returns true for kernel per-request validation rejections where a single
+/// bad entry in a batch may be isolated via single-entry fallback without
+/// tripping global socket/family backoff (`-EINVAL`, `-E2BIG`, `-ERANGE`).
+/// Permission/policy errors (`-EACCES`) still trigger normal backoff.
 fn is_batch_entry_err(err: &str) -> bool {
-    matches!(
-        parse_nl_err_code(err),
-        Some(-22) | Some(-7) | Some(-13) | Some(-34)
-    )
+    matches!(parse_nl_err_code(err), Some(-22) | Some(-7) | Some(-34))
 }
 
 /// Submit reweight requests in chunks of `AIROHA_PPE_MAX_REWEIGHT_BATCH` (32).
 /// If a chunk returns `Err` (non-backoff) or lacks `matched_present` (legacy
 /// kernel), fall back to submitting each request in that chunk individually so
 /// a single bad entry never drops healthy flows in the same batch.
-#[allow(dead_code)]
+/// On rate-limit/backoff, preserves all completed outcomes and marks the
+/// remaining requests as [`PpeReqOutcome::RateLimited`].
 pub fn reweight_batch_resilient(
     backend: &mut dyn PpeControlBackend,
     reqs: &[AirohaPpeReweightReq],
@@ -833,22 +844,41 @@ pub fn reweight_batch_resilient(
     if reqs.is_empty() {
         return Ok(out);
     }
+    out.per_req.reserve(reqs.len());
     for chunk in reqs.chunks(AIROHA_PPE_MAX_REWEIGHT_BATCH) {
         out.chunks = out.chunks.saturating_add(1);
         match backend.reweight_batch(chunk) {
             Ok(res) if res.matched_present => {
                 out.applied = out.applied.saturating_add(res.applied);
                 out.missed = out.missed.saturating_add(res.missed);
+                for i in 0..chunk.len() {
+                    let matched = (res.matched_mask & (1u32 << i)) != 0;
+                    out.per_req.push(if matched {
+                        PpeReqOutcome::Matched
+                    } else {
+                        PpeReqOutcome::Missed
+                    });
+                }
             }
             Err(ref e) if is_rate_limited_err(e) => {
-                return Err(e.clone());
+                out.rate_limited = true;
+                out.last_err = Some(e.clone());
+                out.per_req.resize(reqs.len(), PpeReqOutcome::RateLimited);
+                return Ok(out);
             }
             Ok(res) if chunk.len() == 1 => {
                 out.applied = out.applied.saturating_add(res.applied);
                 out.missed = out.missed.saturating_add(res.missed);
+                out.per_req.push(if res.applied > 0 || res.matched_mask != 0 {
+                    PpeReqOutcome::Matched
+                } else {
+                    PpeReqOutcome::Missed
+                });
             }
-            Err(_) if chunk.len() == 1 => {
+            Err(e) if chunk.len() == 1 => {
                 out.failed = out.failed.saturating_add(1);
+                out.last_err = Some(e);
+                out.per_req.push(PpeReqOutcome::Failed);
             }
             Ok(_) | Err(_) => {
                 for single in chunk {
@@ -857,12 +887,22 @@ pub fn reweight_batch_resilient(
                         Ok(sr) => {
                             out.applied = out.applied.saturating_add(sr.applied);
                             out.missed = out.missed.saturating_add(sr.missed);
+                            out.per_req.push(if sr.applied > 0 || sr.matched_mask != 0 {
+                                PpeReqOutcome::Matched
+                            } else {
+                                PpeReqOutcome::Missed
+                            });
                         }
                         Err(ref e) if is_rate_limited_err(e) => {
-                            return Err(e.clone());
+                            out.rate_limited = true;
+                            out.last_err = Some(e.clone());
+                            out.per_req.resize(reqs.len(), PpeReqOutcome::RateLimited);
+                            return Ok(out);
                         }
-                        Err(_) => {
+                        Err(e) => {
                             out.failed = out.failed.saturating_add(1);
+                            out.last_err = Some(e);
+                            out.per_req.push(PpeReqOutcome::Failed);
                         }
                     }
                 }
@@ -1021,10 +1061,10 @@ impl PpeGenlBackend {
         self.limiter.record_err(err_now);
     }
 
-    /// Record an error from `reweight_batch`: per-entry validation/policy
-    /// rejections (`-EINVAL`/`-E2BIG`/`-EACCES`/`-ERANGE`) do NOT trigger
-    /// global backoff so `reweight_batch_resilient`'s single-entry fallback is
-    /// not starved by its own preceding batch rejection.
+    /// Record an error from `reweight_batch`: per-entry validation rejections
+    /// (`-EINVAL`/`-E2BIG`/`-ERANGE`) do NOT trigger global backoff so
+    /// `reweight_batch_resilient`'s single-entry fallback is not starved by its
+    /// own preceding batch rejection. `-EACCES` triggers normal backoff.
     fn note_reweight_err(&mut self, err: &str, fallback_now: u64) {
         if !is_batch_entry_err(err) {
             self.note_err(err, fallback_now);
@@ -1865,8 +1905,8 @@ mod tests {
         assert_eq!(backend.family_id, None);
         assert!(!backend.limiter.try_acquire(1_000_000_000, 1));
 
-        // M1: Per-entry batch rejections (-EINVAL/-EACCES) must NOT trigger global
-        // backoff that starves reweight_batch_resilient's single-entry fallback.
+        // W1-m12: Per-entry batch rejections (-EINVAL) must NOT trigger global
+        // backoff, while -EACCES (-13) IS a permission/policy error and MUST back off.
         let mut rw_backend = PpeGenlBackend::new();
         rw_backend.family_id = Some(55);
         let einval = parse_ppe_applied_missed(&build_nlmsg_error_pkt(-22)).unwrap_err();
@@ -1874,7 +1914,11 @@ mod tests {
         assert_eq!(rw_backend.family_id, Some(55));
         assert!(rw_backend.limiter.try_acquire(1_000_000_000, 1));
 
-        // True transport/family error (-ENOENT) still backs off.
+        let eacces = parse_ppe_applied_missed(&build_nlmsg_error_pkt(-13)).unwrap_err();
+        rw_backend.note_reweight_err(&eacces, 1_000_000_000);
+        assert!(!rw_backend.limiter.try_acquire(1_000_000_000, 1));
+
+        // True transport/family error (-ENOENT) still clears family_id & backs off.
         rw_backend.note_reweight_err(&enoent, 1_000_000_000);
         assert_eq!(rw_backend.family_id, None);
         assert!(!rw_backend.limiter.try_acquire(1_000_000_000, 1));
@@ -1898,16 +1942,14 @@ mod tests {
             })
             .collect();
         let res = reweight_batch_resilient(&mut mock, &reqs).unwrap();
-        assert_eq!(
-            res,
-            PpeBatchResilientResult {
-                applied: 70,
-                missed: 0,
-                failed: 0,
-                fallback_singles: 0,
-                chunks: 3,
-            }
-        );
+        assert_eq!(res.applied, 70);
+        assert_eq!(res.missed, 0);
+        assert_eq!(res.failed, 0);
+        assert_eq!(res.fallback_singles, 0);
+        assert_eq!(res.chunks, 3);
+        assert!(!res.rate_limited);
+        assert_eq!(res.per_req.len(), 70);
+        assert!(res.per_req.iter().all(|&o| o == PpeReqOutcome::Matched));
         assert_eq!(mock.reweights.len(), 70);
 
         // 3. Batch error falls back to singles and isolates bad entry (qid == 7).
@@ -1941,15 +1983,19 @@ mod tests {
             AirohaPpeReweightReq { family: AF_INET, proto: 6, qid: 2, ..Default::default() },
         ];
         let fres = reweight_batch_resilient(&mut faulty, &mixed).unwrap();
+        assert_eq!(fres.applied, 2);
+        assert_eq!(fres.missed, 0);
+        assert_eq!(fres.failed, 1);
+        assert_eq!(fres.fallback_singles, 3);
+        assert_eq!(fres.chunks, 1);
+        assert!(!fres.rate_limited);
         assert_eq!(
-            fres,
-            PpeBatchResilientResult {
-                applied: 2,
-                missed: 0,
-                failed: 1,
-                fallback_singles: 3,
-                chunks: 1,
-            }
+            fres.per_req,
+            vec![
+                PpeReqOutcome::Matched,
+                PpeReqOutcome::Failed,
+                PpeReqOutcome::Matched
+            ]
         );
         assert_eq!(faulty.calls, vec![3, 1, 1, 1]);
 
@@ -1976,15 +2022,14 @@ mod tests {
         }
         let mut old = LegacyMatchedBackend { calls: Vec::new() };
         let lres = reweight_batch_resilient(&mut old, &mixed[..2]).unwrap();
+        assert_eq!(lres.applied, 2);
+        assert_eq!(lres.missed, 0);
+        assert_eq!(lres.failed, 0);
+        assert_eq!(lres.fallback_singles, 2);
+        assert_eq!(lres.chunks, 1);
         assert_eq!(
-            lres,
-            PpeBatchResilientResult {
-                applied: 2,
-                missed: 0,
-                failed: 0,
-                fallback_singles: 2,
-                chunks: 1,
-            }
+            lres.per_req,
+            vec![PpeReqOutcome::Matched, PpeReqOutcome::Matched]
         );
         assert_eq!(old.calls, vec![2, 1, 1]);
 
@@ -1992,16 +2037,12 @@ mod tests {
         let mut single_fail = FaultyBatchBackend { calls: Vec::new() };
         let one_bad = [AirohaPpeReweightReq { family: AF_INET, proto: 6, qid: 7, ..Default::default() }];
         let sres = reweight_batch_resilient(&mut single_fail, &one_bad).unwrap();
-        assert_eq!(
-            sres,
-            PpeBatchResilientResult {
-                applied: 0,
-                missed: 0,
-                failed: 1,
-                fallback_singles: 0,
-                chunks: 1,
-            }
-        );
+        assert_eq!(sres.applied, 0);
+        assert_eq!(sres.missed, 0);
+        assert_eq!(sres.failed, 1);
+        assert_eq!(sres.fallback_singles, 0);
+        assert_eq!(sres.chunks, 1);
+        assert_eq!(sres.per_req, vec![PpeReqOutcome::Failed]);
         assert_eq!(single_fail.calls, vec![1]);
 
         let mut boundary_mock = MockPpeBackend::default();
@@ -2012,14 +2053,25 @@ mod tests {
         assert_eq!(b33.chunks, 2);
         assert_eq!(b33.applied, 33);
 
-        // 6. Real rate-limit/backoff stops fan-out immediately without spamming singles.
+        // 6. Real rate-limit/backoff stops fan-out immediately and preserves partial outcomes.
         struct BackoffBackend {
             calls: usize,
+            fail_from_call: usize,
         }
         impl PpeControlBackend for BackoffBackend {
-            fn reweight_batch(&mut self, _reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String> {
+            fn reweight_batch(&mut self, reqs: &[AirohaPpeReweightReq]) -> Result<PpeBatchResult, String> {
                 self.calls += 1;
-                Err("ppe genl rate-limited/backoff".to_string())
+                if self.calls >= self.fail_from_call {
+                    return Err("ppe genl rate-limited/backoff".to_string());
+                }
+                let n = reqs.len();
+                let mask = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+                Ok(PpeBatchResult {
+                    applied: n as u32,
+                    missed: 0,
+                    matched_mask: mask,
+                    matched_present: true,
+                })
             }
             fn migrate_host(&mut self, _req: &AirohaPpeMigrateHostReq) -> Result<PpeBatchResult, String> {
                 Ok(PpeBatchResult::default())
@@ -2028,10 +2080,22 @@ mod tests {
                 Ok(AirohaPpeReweightStats::default())
             }
         }
-        let mut bo = BackoffBackend { calls: 0 };
-        let bo_err = reweight_batch_resilient(&mut bo, &mixed);
-        assert!(bo_err.unwrap_err().contains("rate-limited/backoff"));
+        let mut bo = BackoffBackend { calls: 0, fail_from_call: 1 };
+        let bo_res = reweight_batch_resilient(&mut bo, &mixed).unwrap();
+        assert!(bo_res.rate_limited);
+        assert!(bo_res.last_err.as_deref().unwrap().contains("rate-limited/backoff"));
+        assert_eq!(bo_res.per_req, vec![PpeReqOutcome::RateLimited; 3]);
         assert_eq!(bo.calls, 1);
+
+        // Chunk 1 succeeds (32 matched), chunk 2 hits rate-limit -> preserve chunk 1!
+        let mut partial = BackoffBackend { calls: 0, fail_from_call: 2 };
+        let pres = reweight_batch_resilient(&mut partial, &reqs[..35]).unwrap();
+        assert!(pres.rate_limited);
+        assert_eq!(pres.applied, 32);
+        assert_eq!(pres.per_req.len(), 35);
+        assert!(pres.per_req[..32].iter().all(|&o| o == PpeReqOutcome::Matched));
+        assert!(pres.per_req[32..].iter().all(|&o| o == PpeReqOutcome::RateLimited));
+        assert_eq!(partial.calls, 2);
     }
 
     #[test]

@@ -15,6 +15,7 @@ MGLRU_MIN_TTL_MS="${XR1710G_MGLRU_MIN_TTL_MS:-1000}"
 MGLRU_DEBUGFS="${XR1710G_MGLRU_DEBUGFS:-/sys/kernel/debug/lru_gen}"
 PROC_VMSTAT="${XR1710G_PROC_VMSTAT:-/proc/vmstat}"
 PAGE_POOL_STATS="${XR1710G_PAGE_POOL_STATS:-}"
+PROC_KALLSYMS="${XR1710G_PROC_KALLSYMS:-/proc/kallsyms}"
 
 _mglru_board_name() {
 	if [ -n "${XR1710G_BOARD_NAME:-}" ]; then
@@ -138,7 +139,7 @@ stats() {
 	local p enabled_val="unavailable" ttl_val="unavailable"
 	local debugfs_state="unavailable" debugfs_nodes=0 debugfs_preview=""
 	local vmstat_summary="pgscan_total=unavailable pgsteal_total=unavailable"
-	local pp_state="kernel_kconfig_enabled" pp_lines=0
+	local pp_state="unverified_no_probe" pp_lines=0
 
 	for p in "$MGLRU_ENABLED" "$MGLRU_MIN_TTL" "$MGLRU_DEBUGFS" "$PROC_VMSTAT" "$PAGE_POOL_STATS"; do
 		if [ -n "$p" ] && [ -L "$p" ]; then
@@ -146,6 +147,10 @@ stats() {
 			return 2
 		fi
 	done
+	if [ -z "$PAGE_POOL_STATS" ] && [ -n "$PROC_KALLSYMS" ] && [ -L "$PROC_KALLSYMS" ]; then
+		printf 'mglru_stats=symlink_refused path=%s\n' "$PROC_KALLSYMS" >&2
+		return 2
+	fi
 
 	if [ -f "$MGLRU_ENABLED" ] && [ -r "$MGLRU_ENABLED" ]; then
 		enabled_val="$(tr -d ' \t\r\n' < "$MGLRU_ENABLED" 2>/dev/null || true)"
@@ -194,6 +199,19 @@ stats() {
 		else
 			pp_state="unavailable"
 		fi
+	elif [ -n "$PROC_KALLSYMS" ] && [ -f "$PROC_KALLSYMS" ] && [ -r "$PROC_KALLSYMS" ]; then
+		if awk '
+			$3 == "page_pool_ethtool_stats_get" || $3 == "page_pool_get_stats" {
+				found = 1; exit 0
+			}
+			END { exit (found ? 0 : 1) }
+		' "$PROC_KALLSYMS" 2>/dev/null; then
+			pp_state="kernel_runtime_active"
+		else
+			pp_state="kernel_not_detected"
+		fi
+	else
+		pp_state="unverified_no_probe"
 	fi
 
 	printf 'mglru_enabled=%s min_ttl_ms=%s lru_gen_stats=%s lru_gen_nodes=%s %s page_pool_stats=%s\n' \

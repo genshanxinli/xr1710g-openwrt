@@ -1,14 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# W3-T08 / W3-20 (CANON-125 / IDEA-EDGE-21): PROFILE-VPN-EDGE Guest/IoT Isolation Sandbox
+# W3-T08 / FIX-T04 (CANON-125 / IDEA-EDGE-21): PROFILE-VPN-EDGE Guest/IoT Isolation Sandbox
 # Pure POSIX / BusyBox ash; zero Flash writes; zero persistent UCI commits.
 #
 # Hardware & contract guarantees:
 #   - Strictly OFF by default (option enabled '0'); zero mainline impact until opted in
-#   - MT7530 GSW VLAN isolation + ERLCR_P(x) hardware egress TBF (Linux 7.4 mt7530.c:3388-3422)
-#   - Dedicated inet-family nftables table (xr_guest_sandbox); zero bridge-family tables
-#   - Zero skb->mark contract bits 29/30/31 writes; never touches or flushes inet fw4
+#   - Real L2 isolation: migrates guest port(s) out of br-lan into dedicated vlan_filtering=1
+#     bridge (br-guest), activating MT7530 GSW hardware VLAN filtering (mt7530_port_vlan_filtering)
+#   - Egress TBF rate limiter with unique handle 7530: (ERLCR offload requested; never deletes external qdiscs)
+#   - Real L3 IPv4+IPv6 zero-trust isolation via dedicated inet-family nftables table
+#     (xr_guest_sandbox) keyed on iifname "$CFG_BRIDGE_DEV" + hard oifname "br-lan" drop
+#   - Zero bridge-family nftables tables (CNF-008); zero skb->mark bits 29/30/31 writes
+#   - Never touches or flushes inet fw4; lossless rollback restores original master bridge & PVID
 #   - Strict MT7530 DSA user-port whitelist (lan3 lan4); rejects wan/lan2/cpu/br-*/eth*/phy*/lo
 #   - Hard isolation from CANON-042 (AF_XDP/XSK) and IDEA-QOS-15 (Native XDP)
 #   - Read-only linkage with W3-T03 2.4 GHz TWT/BTWT IoT power-saving state
@@ -18,9 +22,15 @@ set -euf
 
 ALLOWED_PORTS="lan3 lan4"
 REQUIRED_NFT_TABLE="xr_guest_sandbox"
+SANDBOX_TC_HANDLE="7530:"
+LAN_BRIDGE_DEV="br-lan"
+STATE_VERSION="1"
+RFC1918_LL_DROP_SET="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16"
+DEFAULT_IPV6_DROP_SET="fc00::/7, fe80::/10, ff00::/8"
+MGMT_DROP_PORTS="22, 80, 443, 8080, 8443"
 CONF_FILE="/etc/config/xr_guest_sandbox"
-STATE_FILE="/var/run/xr1710g-guest-sandbox.state"
-LOCK_FILE="/var/run/xr1710g-guest-sandbox.lock"
+STATE_FILE="/tmp/run/xr1710g-guest-sandbox.state"
+LOCK_FILE="/tmp/run/xr1710g-guest-sandbox.lock"
 TC_BIN="tc"
 BRIDGE_BIN="bridge"
 NFT_BIN="nft"
@@ -63,7 +73,7 @@ Usage:
 
 Exit codes:
   0  OK
-  1  Operational failure (missing binary/netdev, kernel apply failed & rolled back)
+  1  Operational failure (missing binary/netdev, kernel apply/audit failed & rolled back)
   2  Usage, config validation, or symlink/non-regular file refusal error
   3  Isolation or redline violation (XDP/XSK conflict, forbidden env/flag, audit breach)
   5  Sandbox disabled by default (enabled='0' without --force)
@@ -111,6 +121,21 @@ check_regular_or_absent() {
 	return 0
 }
 
+check_dir_not_symlink() {
+	local dir="$1"
+	local label="$2"
+
+	if [ -L "$dir" ]; then
+		err_msg "refusing symlink directory for $label: $dir"
+		return "$RC_USAGE"
+	fi
+	if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+		err_msg "refusing non-directory for $label: $dir"
+		return "$RC_USAGE"
+	fi
+	return 0
+}
+
 is_uint_in_range() {
 	local val="$1"
 	local min="$2"
@@ -130,16 +155,25 @@ is_uint_in_range() {
 	return 0
 }
 
-validate_port_syntax() {
+validate_netdev_name() {
 	local dev="$1"
 
 	if [ -z "$dev" ] || [ "${#dev}" -gt 15 ]; then
 		return 1
 	fi
 	case "$dev" in
-	*..*|*/*|*[!a-zA-Z0-9_-]*)
+	-*|*..*|*/*|*[!a-zA-Z0-9_-]*)
 		return 1
 		;;
+	esac
+	return 0
+}
+
+validate_port_syntax() {
+	local dev="$1"
+
+	validate_netdev_name "$dev" || return 1
+	case "$dev" in
 	wan|lan2|cpu|br-*|phy*|eth*|pppoe-*|tun*|lo)
 		return 1
 		;;
@@ -163,13 +197,8 @@ is_allowed_port() {
 validate_bridge_dev() {
 	local dev="$1"
 
-	if [ -z "$dev" ] || [ "${#dev}" -gt 15 ]; then
-		return 1
-	fi
+	validate_netdev_name "$dev" || return 1
 	case "$dev" in
-	*[!a-zA-Z0-9_-]*)
-		return 1
-		;;
 	br-lan|wan|lan2|lo|cpu|eth*|phy*)
 		return 1
 		;;
@@ -215,6 +244,95 @@ validate_ipv4_cidr() {
 	is_uint_in_range "$o2" 0 255 || return 1
 	is_uint_in_range "$o3" 0 255 || return 1
 	is_uint_in_range "$o4" 0 255 || return 1
+	return 0
+}
+
+validate_ipv6_cidr() {
+	local cidr="$1"
+	local addr prefix rest left right grp count=0
+
+	case "$cidr" in
+	''|*[!0-9a-fA-F:/]*|*/*/*|*:::*)
+		return 1
+		;;
+	*:*/*) ;;
+	*)
+		return 1
+		;;
+	esac
+
+	addr="${cidr%%/*}"
+	prefix="${cidr#*/}"
+	is_uint_in_range "$prefix" 1 128 || return 1
+
+	case "$addr" in
+	:[!:]*) return 1 ;;
+	*[!:]:) return 1 ;;
+	*::*::*) return 1 ;;
+	*::*)
+		left="${addr%%::*}"
+		right="${addr#*::}"
+		rest="$left"
+		while [ -n "$rest" ]; do
+			case "$rest" in
+			*:*)
+				grp="${rest%%:*}"
+				rest="${rest#*:}"
+				;;
+			*)
+				grp="$rest"
+				rest=""
+				;;
+			esac
+			if [ -z "$grp" ] || [ "${#grp}" -gt 4 ]; then
+				return 1
+			fi
+			count=$((count + 1))
+		done
+		rest="$right"
+		while [ -n "$rest" ]; do
+			case "$rest" in
+			*:*)
+				grp="${rest%%:*}"
+				rest="${rest#*:}"
+				;;
+			*)
+				grp="$rest"
+				rest=""
+				;;
+			esac
+			if [ -z "$grp" ] || [ "${#grp}" -gt 4 ]; then
+				return 1
+			fi
+			count=$((count + 1))
+		done
+		if [ "$count" -gt 7 ]; then
+			return 1
+		fi
+		;;
+	*)
+		rest="$addr"
+		while [ -n "$rest" ]; do
+			case "$rest" in
+			*:*)
+				grp="${rest%%:*}"
+				rest="${rest#*:}"
+				;;
+			*)
+				grp="$rest"
+				rest=""
+				;;
+			esac
+			if [ -z "$grp" ] || [ "${#grp}" -gt 4 ]; then
+				return 1
+			fi
+			count=$((count + 1))
+		done
+		if [ "$count" -ne 8 ]; then
+			return 1
+		fi
+		;;
+	esac
 	return 0
 }
 
@@ -271,21 +389,20 @@ parse_uci_section_file() {
 
 	cr=$(printf '\r')
 	while IFS= read -r line || [ -n "$line" ]; do
-		# Strip CR if present and leading whitespace
 		line="${line%"$cr"}"
 		trimmed="${line#"${line%%[! 	]*}"}"
 		case "$trimmed" in
 		''|'#'*) continue ;;
-		config[[:space:]]*)
+		config' '*|config'	'*)
 			rest="${trimmed#config}"
 			rest="${rest#"${rest%%[! 	]*}"}"
-			sec_type="${rest%%[[:space:]]*}"
+			sec_type="${rest%%[ 	]*}"
 			if [ "$rest" = "$sec_type" ]; then
 				sec_name=""
 			else
 				sec_name="${rest#"$sec_type"}"
 				sec_name="${sec_name#"${sec_name%%[! 	]*}"}"
-				sec_name="${sec_name%%[[:space:]#]*}"
+				sec_name="${sec_name%%[ 	#]*}"
 				strip_uci_quotes "$sec_name"
 				sec_name="$_UNQUOTED"
 			fi
@@ -295,21 +412,33 @@ parse_uci_section_file() {
 				in_sec=0
 			fi
 			;;
-		option[[:space:]]*)
+		option' '*|option'	'*)
 			[ "$in_sec" -eq 1 ] || continue
 			rest="${trimmed#option}"
 			rest="${rest#"${rest%%[! 	]*}"}"
-			key="${rest%%[[:space:]]*}"
+			key="${rest%%[ 	]*}"
 			if [ "$rest" = "$key" ]; then
-				raw_val=""
+				val=""
 			else
 				raw_val="${rest#"$key"}"
 				raw_val="${raw_val#"${raw_val%%[! 	]*}"}"
-				# Trim trailing whitespace
-				raw_val="${raw_val%"${raw_val##*[! 	]}"}"
+				case "$raw_val" in
+				\'*\'*)
+					raw_val="${raw_val#\'}"
+					val="${raw_val%%\'*}"
+					;;
+				\"*\"*)
+					raw_val="${raw_val#\"}"
+					val="${raw_val%%\"*}"
+					;;
+				*)
+					raw_val="${raw_val%%#*}"
+					raw_val="${raw_val%"${raw_val##*[! 	]}"}"
+					strip_uci_quotes "$raw_val"
+					val="$_UNQUOTED"
+					;;
+				esac
 			fi
-			strip_uci_quotes "$raw_val"
-			val="$_UNQUOTED"
 			case "$want_type:$key" in
 			sandbox:enabled) CFG_ENABLED="$val" ;;
 			sandbox:profile) CFG_PROFILE="$val" ;;
@@ -321,6 +450,8 @@ parse_uci_section_file() {
 			sandbox:latency_ms) CFG_LATENCY_MS="$val" ;;
 			sandbox:guest_subnet) CFG_GUEST_SUBNET="$val" ;;
 			sandbox:lan_subnet) CFG_LAN_SUBNET="$val" ;;
+			sandbox:guest_ipv6_ula) CFG_GUEST_IPV6_ULA="$val" ;;
+			sandbox:lan_ipv6_prefixes) CFG_LAN_IPV6_PREFIXES="$val" ;;
 			sandbox:twt_iot_link) CFG_TWT_IOT_LINK="$val" ;;
 			sandbox:twt_wifi_iface) CFG_TWT_WIFI_IFACE="$val" ;;
 			sandbox:fw4_table) CFG_FW4_TABLE="$val" ;;
@@ -333,7 +464,7 @@ parse_uci_section_file() {
 }
 
 load_and_validate_config() {
-	local p norm_ports seen
+	local p norm_ports seen pfx norm_v6
 
 	CFG_ENABLED="0"
 	CFG_PROFILE="PROFILE-VPN-EDGE"
@@ -345,6 +476,8 @@ load_and_validate_config() {
 	CFG_LATENCY_MS="50"
 	CFG_GUEST_SUBNET="192.168.20.0/24"
 	CFG_LAN_SUBNET="192.168.1.0/24"
+	CFG_GUEST_IPV6_ULA="fd00:20::/64"
+	CFG_LAN_IPV6_PREFIXES="fc00::/7"
 	CFG_TWT_IOT_LINK="1"
 	CFG_TWT_WIFI_IFACE="default_radio0"
 	CFG_FW4_TABLE="xr_guest_sandbox"
@@ -433,6 +566,25 @@ load_and_validate_config() {
 		err_msg "guest_subnet ($CFG_GUEST_SUBNET) must not overlap lan_subnet ($CFG_LAN_SUBNET)"
 		return "$RC_USAGE"
 	fi
+
+	if [ -z "$CFG_GUEST_IPV6_ULA" ] || ! validate_ipv6_cidr "$CFG_GUEST_IPV6_ULA"; then
+		err_msg "invalid or empty guest_ipv6_ula CIDR: $CFG_GUEST_IPV6_ULA"
+		return "$RC_USAGE"
+	fi
+
+	norm_v6=""
+	for pfx in $CFG_LAN_IPV6_PREFIXES; do
+		if ! validate_ipv6_cidr "$pfx"; then
+			err_msg "invalid lan_ipv6_prefixes CIDR: $pfx"
+			return "$RC_USAGE"
+		fi
+		norm_v6="${norm_v6:+$norm_v6 }$pfx"
+	done
+	if [ -z "$norm_v6" ]; then
+		err_msg "lan_ipv6_prefixes must contain at least one valid IPv6 CIDR"
+		return "$RC_USAGE"
+	fi
+	CFG_LAN_IPV6_PREFIXES="$norm_v6"
 
 	case "$CFG_TWT_IOT_LINK" in
 	0|1) ;;
@@ -537,42 +689,257 @@ check_twt_iot_link() {
 	return 0
 }
 
+# Hardened lock acquisition: refuses symlink directories/files, checks directory ownership
+# when running as root, uses noclobber O_EXCL for creation, opens read-only fd 9 without
+# redirecting process stderr, and verifies /proc/self/fd/9 identity after open and flock.
 acquire_lock() {
-	local lock_dir
+	local lock_dir lock_base dir_uid fd_path dir_real expected_real
 
+	lock_dir=$(dirname "$LOCK_FILE")
+	lock_base=$(basename "$LOCK_FILE")
+	check_dir_not_symlink "$lock_dir" "lock directory" || return "$RC_USAGE"
 	check_regular_or_absent "$LOCK_FILE" "lock file" || return "$RC_USAGE"
+
 	if ! command -v "$FLOCK_BIN" >/dev/null 2>&1; then
 		err_msg "flock binary not found ($FLOCK_BIN); fail-closed"
 		return "$RC_ERR"
 	fi
-	lock_dir=$(dirname "$LOCK_FILE")
+
 	if [ ! -d "$lock_dir" ]; then
-		mkdir -p "$lock_dir" 2>/dev/null || {
+		(umask 077 && mkdir -p "$lock_dir") 2>/dev/null || {
 			err_msg "cannot create lock directory: $lock_dir"
 			return "$RC_ERR"
 		}
 	fi
-	umask 077
-	exec 9>"$LOCK_FILE"
+	check_dir_not_symlink "$lock_dir" "lock directory" || return "$RC_USAGE"
+
+	# Outside test mode, verify root owns the lock directory when running as uid 0
+	if [ "${XR_SANDBOX_TEST_MODE:-0}" != "1" ] && [ "$(id -u 2>/dev/null || printf '1')" = "0" ] && command -v stat >/dev/null 2>&1; then
+		dir_uid=$(stat -c '%u' "$lock_dir" 2>/dev/null || printf '')
+		if [ -n "$dir_uid" ] && [ "$dir_uid" != "0" ]; then
+			err_msg "untrusted lock directory owner uid=$dir_uid (expected 0): $lock_dir"
+			return "$RC_USAGE"
+		fi
+	fi
+
+	if [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+		(umask 077 && set -C && : > "$LOCK_FILE") 2>/dev/null || {
+			# Another process may have created it; verify it is a regular file below.
+			true
+		}
+	fi
+
+	check_regular_or_absent "$LOCK_FILE" "lock file" || return "$RC_USAGE"
+	if [ ! -f "$LOCK_FILE" ]; then
+		err_msg "lock file unavailable or non-regular: $LOCK_FILE"
+		return "$RC_ERR"
+	fi
+
+	# Never attach 2>/dev/null to exec in POSIX sh (would permanently mute process stderr).
+	if ! exec 9<"$LOCK_FILE"; then
+		err_msg "failed to open lock file: $LOCK_FILE"
+		return "$RC_ERR"
+	fi
+	if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
+		exec 9<&-
+		err_msg "symlink/non-regular race detected on lock file: $LOCK_FILE"
+		return "$RC_USAGE"
+	fi
+	if [ -e "/proc/self/fd/9" ] && command -v readlink >/dev/null 2>&1; then
+		fd_path=$(readlink /proc/self/fd/9 2>/dev/null || printf '')
+		dir_real=$(readlink -f "$lock_dir" 2>/dev/null || printf '%s' "$lock_dir")
+		expected_real="${dir_real%/}/${lock_base}"
+		if [ -n "$fd_path" ] && [ "$fd_path" != "$expected_real" ] && [ "$fd_path" != "$LOCK_FILE" ]; then
+			exec 9<&-
+			err_msg "lock fd target mismatch ($fd_path != $expected_real): $LOCK_FILE"
+			return "$RC_USAGE"
+		fi
+	fi
+
 	"$FLOCK_BIN" -x 9 || {
+		exec 9<&-
 		err_msg "failed to acquire flock on $LOCK_FILE"
 		return "$RC_ERR"
 	}
+
+	if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
+		exec 9<&-
+		err_msg "post-lock symlink/non-regular violation on lock file: $LOCK_FILE"
+		return "$RC_USAGE"
+	fi
 	return 0
 }
 
+detect_port_master() {
+	local port="$1"
+	local target="" master="" line="" tok prev=""
+
+	if [ -L "$SYS_NET_DIR/$port/master" ]; then
+		target=$(readlink "$SYS_NET_DIR/$port/master" 2>/dev/null || true)
+		if [ -n "$target" ]; then
+			master="${target##*/}"
+		fi
+	fi
+
+	if [ -z "$master" ] && command -v "$IP_BIN" >/dev/null 2>&1; then
+		line=$("$IP_BIN" -o link show dev "$port" 2>/dev/null || true)
+		prev=""
+		for tok in $line; do
+			if [ "$prev" = "master" ]; then
+				master="$tok"
+				break
+			fi
+			prev="$tok"
+		done
+	fi
+
+	if [ -n "$master" ] && validate_netdev_name "$master"; then
+		printf '%s' "$master"
+	else
+		printf 'none'
+	fi
+}
+
+detect_port_pvid() {
+	local port="$1"
+	local out="" line tok found=""
+
+	if command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
+		out=$("$BRIDGE_BIN" vlan show dev "$port" 2>/dev/null || true)
+		while IFS= read -r line; do
+			case "$line" in
+			*PVID*)
+				for tok in $line; do
+					if is_uint_in_range "$tok" 1 4094; then
+						found="$tok"
+						break
+					fi
+				done
+				;;
+			esac
+			[ -n "$found" ] && break
+		done <<EOF
+$out
+EOF
+	fi
+
+	if [ -n "$found" ]; then
+		printf '%s' "$found"
+	else
+		printf '1'
+	fi
+}
+
+lookup_port_map() {
+	local map_str="$1"
+	local want_port="$2"
+	local def_val="$3"
+	local pair k v
+
+	for pair in $map_str; do
+		case "$pair" in
+		*:*)
+			k="${pair%%:*}"
+			v="${pair#*:}"
+			if [ "$k" = "$want_port" ] && [ -n "$v" ]; then
+				printf '%s' "$v"
+				return 0
+			fi
+			;;
+		esac
+	done
+	printf '%s' "$def_val"
+}
+
+tc_has_sandbox_handle() {
+	local port="$1"
+	local out
+
+	if ! command -v "$TC_BIN" >/dev/null 2>&1; then
+		return 1
+	fi
+	if ! out=$("$TC_BIN" qdisc show dev "$port" 2>/dev/null); then
+		return 1
+	fi
+	printf '%s\n' "$out" | grep -qE "(^|[[:space:]])tbf[[:space:]]+${SANDBOX_TC_HANDLE}"
+}
+
+bridge_has_vlan_filtering() {
+	local br_dev="$1"
+	local vf_file="$SYS_NET_DIR/$br_dev/bridge/vlan_filtering"
+	local vf_val="" out=""
+
+	if ! command -v "$IP_BIN" >/dev/null 2>&1; then
+		return 1
+	fi
+	if ! out=$("$IP_BIN" -details link show dev "$br_dev" 2>/dev/null); then
+		return 1
+	fi
+	if ! printf '%s\n' "$out" | grep -qE '(^|[[:space:]])vlan_filtering[[:space:]]+1([[:space:]]|$)'; then
+		return 1
+	fi
+	if [ -f "$vf_file" ] && [ ! -L "$vf_file" ]; then
+		vf_val=$(cat "$vf_file" 2>/dev/null || true)
+		if [ "$vf_val" != "1" ]; then
+			return 1
+		fi
+	fi
+	return 0
+}
+
+vlan_out_has_pvid() {
+	local out="$1"
+	local want_vid="$2"
+	local line tok
+
+	while IFS= read -r line; do
+		case "$line" in
+		*PVID*)
+			for tok in $line; do
+				if [ "$tok" = "$want_vid" ]; then
+					return 0
+				fi
+			done
+			;;
+		esac
+	done <<EOF
+$out
+EOF
+	return 1
+}
+
+vlan_out_has_vid() {
+	local out="$1"
+	local want_vid="$2"
+	local line tok
+
+	while IFS= read -r line; do
+		case "$line" in
+		''|port' '*|port'	'*) continue ;;
+		esac
+		for tok in $line; do
+			if [ "$tok" = "$want_vid" ]; then
+				return 0
+			fi
+		done
+	done <<EOF
+$out
+EOF
+	return 1
+}
+
 read_state_fields() {
-	local line key val p safe_ports
+	local line key val p safe_ports pair k v safe_masters safe_pvids
 
 	ST_ACTIVE=0
+	ST_VERSION=""
 	ST_VLAN_ID=""
 	ST_PORTS=""
 	ST_RATE=""
-	ST_BURST=""
-	ST_LATENCY=""
 	ST_BRIDGE=""
-	ST_GUEST_SUBNET=""
-	ST_LAN_SUBNET=""
+	ST_BRIDGE_CREATED="0"
+	ST_ORIG_MASTERS=""
+	ST_ORIG_PVIDS=""
 	ST_TABLE=""
 	ST_TWT_LINK=""
 
@@ -585,14 +952,14 @@ read_state_fields() {
 			key="${line%%=*}"
 			val="${line#*=}"
 			case "$key" in
+			state_version) ST_VERSION="$val" ;;
 			vlan_id) ST_VLAN_ID="$val" ;;
 			ports) ST_PORTS="$val" ;;
 			egress_rate_mbps) ST_RATE="$val" ;;
-			burst_kbit) ST_BURST="$val" ;;
-			latency_ms) ST_LATENCY="$val" ;;
 			bridge_dev) ST_BRIDGE="$val" ;;
-			guest_subnet) ST_GUEST_SUBNET="$val" ;;
-			lan_subnet) ST_LAN_SUBNET="$val" ;;
+			bridge_created) ST_BRIDGE_CREATED="$val" ;;
+			orig_masters) ST_ORIG_MASTERS="$val" ;;
+			orig_pvids) ST_ORIG_PVIDS="$val" ;;
 			table) ST_TABLE="$val" ;;
 			twt_link_status) ST_TWT_LINK="$val" ;;
 			esac
@@ -609,6 +976,42 @@ read_state_fields() {
 	done
 	ST_PORTS="$safe_ports"
 
+	if ! validate_bridge_dev "$ST_BRIDGE"; then
+		ST_BRIDGE=""
+	fi
+	case "$ST_BRIDGE_CREATED" in
+	0|1) ;;
+	*) ST_BRIDGE_CREATED="0" ;;
+	esac
+
+	safe_masters=""
+	for pair in $ST_ORIG_MASTERS; do
+		case "$pair" in
+		*:*)
+			k="${pair%%:*}"
+			v="${pair#*:}"
+			if is_allowed_port "$k" && { [ "$v" = "none" ] || validate_netdev_name "$v"; }; then
+				safe_masters="${safe_masters:+$safe_masters }${k}:${v}"
+			fi
+			;;
+		esac
+	done
+	ST_ORIG_MASTERS="$safe_masters"
+
+	safe_pvids=""
+	for pair in $ST_ORIG_PVIDS; do
+		case "$pair" in
+		*:*)
+			k="${pair%%:*}"
+			v="${pair#*:}"
+			if is_allowed_port "$k" && is_uint_in_range "$v" 1 4094; then
+				safe_pvids="${safe_pvids:+$safe_pvids }${k}:${v}"
+			fi
+			;;
+		esac
+	done
+	ST_ORIG_PVIDS="$safe_pvids"
+
 	if ! is_uint_in_range "$ST_RATE" 1 1000; then
 		ST_RATE=""
 	fi
@@ -616,78 +1019,333 @@ read_state_fields() {
 	linked|advisory_twt_off|disabled|unavailable) ;;
 	*) ST_TWT_LINK="" ;;
 	esac
+	if [ -n "$ST_VERSION" ] && [ "$ST_VERSION" != "$STATE_VERSION" ]; then
+		err_msg "unsupported state_version '$ST_VERSION' (expected '$STATE_VERSION')"
+		return "$RC_USAGE"
+	fi
 
 	if is_uint_in_range "$ST_VLAN_ID" 2 4094 && \
 	   [ -n "$ST_PORTS" ] && \
+	   [ -n "$ST_BRIDGE" ] && \
 	   [ "$ST_TABLE" = "$REQUIRED_NFT_TABLE" ]; then
 		ST_ACTIVE=1
 	fi
 	return 0
 }
 
-teardown_resources() {
-	local vlan_id="$1"
-	local vlan_ports="$2"
-	local tc_ports="$3"
-	local has_nft="$4"
-	local table_name="$5"
-	local p
+# Rollback ledger state (populated by cmd_apply or cmd_rollback before teardown_ledger)
+RB_VLAN_ID=""
+RB_MIGRATED_PORTS=""
+RB_VLAN_PORTS=""
+RB_TC_PORTS=""
+RB_HAS_NFT=0
+RB_TABLE=""
+RB_BRIDGE_DEV=""
+RB_BRIDGE_CREATED=0
+RB_ORIG_MASTERS=""
+RB_ORIG_PVIDS=""
 
-	if [ "$has_nft" -eq 1 ] && [ "$table_name" = "$REQUIRED_NFT_TABLE" ]; then
+reset_rollback_ledger() {
+	RB_VLAN_ID="${1:-}"
+	RB_MIGRATED_PORTS="${2:-}"
+	RB_VLAN_PORTS="${3:-}"
+	RB_TC_PORTS="${4:-}"
+	RB_HAS_NFT="${5:-0}"
+	RB_TABLE="${6:-}"
+	RB_BRIDGE_DEV="${7:-}"
+	RB_BRIDGE_CREATED="${8:-0}"
+	RB_ORIG_MASTERS="${9:-}"
+	RB_ORIG_PVIDS="${10:-}"
+}
+
+# Lossless reverse-order teardown using RB_* ledger; propagates errors (non-zero return)
+# instead of silently swallowing failures:
+#   1. Delete dedicated inet xr_guest_sandbox table (never touches fw4)
+#   2. Delete root qdisc ONLY when handle 7530: is confirmed (never deletes external qdiscs)
+#   3. Remove guest VLAN ID from port(s)
+#   4. Restore original master bridge (e.g. br-lan) and original PVID (e.g. 1)
+#   5. Tear down br-guest ONLY if created by sandbox (RB_BRIDGE_CREATED == 1)
+teardown_ledger() {
+	local p orig_m orig_pvid td_rc=0 vlan_out=""
+
+	if [ "$RB_HAS_NFT" -eq 1 ] && [ "$RB_TABLE" = "$REQUIRED_NFT_TABLE" ]; then
 		if command -v "$NFT_BIN" >/dev/null 2>&1; then
-			"$NFT_BIN" delete table inet "$table_name" 2>/dev/null || true
+			if "$NFT_BIN" list table inet "$RB_TABLE" >/dev/null 2>&1; then
+				if ! "$NFT_BIN" delete table inet "$RB_TABLE" 2>/dev/null; then
+					err_msg "teardown failed: cannot delete nft table inet $RB_TABLE"
+					td_rc="$RC_ERR"
+				fi
+			fi
 		fi
 	fi
 
-	for p in $tc_ports; do
-		if is_allowed_port "$p" && [ -e "$SYS_NET_DIR/$p" ] && command -v "$TC_BIN" >/dev/null 2>&1; then
-			"$TC_BIN" qdisc del dev "$p" root 2>/dev/null || true
+	for p in $RB_TC_PORTS; do
+		if is_allowed_port "$p" && [ -e "$SYS_NET_DIR/$p" ]; then
+			if ! tc_out=$("$TC_BIN" qdisc show dev "$p" 2>/dev/null); then
+				err_msg "teardown failed: cannot inspect tc qdisc on $p"
+				td_rc="$RC_ERR"
+			elif printf '%s\n' "$tc_out" | grep -qE "(^|[[:space:]])tbf[[:space:]]+${SANDBOX_TC_HANDLE}"; then
+				if ! "$TC_BIN" qdisc del dev "$p" root 2>/dev/null; then
+					err_msg "teardown failed: cannot delete tc handle $SANDBOX_TC_HANDLE on $p"
+					td_rc="$RC_ERR"
+				fi
+			fi
 		fi
 	done
 
-	for p in $vlan_ports; do
+	for p in $RB_VLAN_PORTS; do
 		if is_allowed_port "$p" && [ -e "$SYS_NET_DIR/$p" ] && command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
-			"$BRIDGE_BIN" vlan del dev "$p" vid "$vlan_id" 2>/dev/null || true
+			if vlan_out=$("$BRIDGE_BIN" vlan show dev "$p" 2>/dev/null); then
+				if vlan_out_has_vid "$vlan_out" "$RB_VLAN_ID"; then
+					if ! "$BRIDGE_BIN" vlan del dev "$p" vid "$RB_VLAN_ID" 2>/dev/null; then
+						err_msg "teardown failed: cannot remove VLAN $RB_VLAN_ID on $p"
+						td_rc="$RC_ERR"
+					fi
+				fi
+			else
+				if ! "$BRIDGE_BIN" vlan del dev "$p" vid "$RB_VLAN_ID" 2>/dev/null; then
+					err_msg "teardown failed: cannot inspect/remove VLAN $RB_VLAN_ID on $p"
+					td_rc="$RC_ERR"
+				fi
+			fi
 		fi
 	done
+
+	for p in $RB_MIGRATED_PORTS; do
+		if is_allowed_port "$p" && [ -e "$SYS_NET_DIR/$p" ] && command -v "$IP_BIN" >/dev/null 2>&1; then
+			orig_m=$(lookup_port_map "$RB_ORIG_MASTERS" "$p" "none")
+			orig_pvid=$(lookup_port_map "$RB_ORIG_PVIDS" "$p" "1")
+			if [ "$orig_m" != "none" ] && validate_netdev_name "$orig_m" && [ -e "$SYS_NET_DIR/$orig_m" ]; then
+				if ! "$IP_BIN" link set dev "$p" master "$orig_m" 2>/dev/null; then
+					err_msg "teardown failed: cannot restore master $orig_m on $p"
+					td_rc="$RC_ERR"
+				fi
+				if command -v "$BRIDGE_BIN" >/dev/null 2>&1 && is_uint_in_range "$orig_pvid" 1 4094; then
+					if ! "$BRIDGE_BIN" vlan add dev "$p" vid "$orig_pvid" pvid untagged 2>/dev/null; then
+						err_msg "teardown failed: cannot restore PVID $orig_pvid on $p"
+						td_rc="$RC_ERR"
+					fi
+				fi
+			else
+				if ! "$IP_BIN" link set dev "$p" nomaster 2>/dev/null; then
+					err_msg "teardown failed: cannot detach master on $p"
+					td_rc="$RC_ERR"
+				fi
+			fi
+		fi
+	done
+
+	if [ "$RB_BRIDGE_CREATED" = "1" ] && validate_bridge_dev "$RB_BRIDGE_DEV" && command -v "$IP_BIN" >/dev/null 2>&1; then
+		if [ -e "$SYS_NET_DIR/$RB_BRIDGE_DEV" ] || "$IP_BIN" link show dev "$RB_BRIDGE_DEV" >/dev/null 2>&1; then
+			if ! "$IP_BIN" link set dev "$RB_BRIDGE_DEV" down 2>/dev/null || \
+			   ! "$IP_BIN" link del dev "$RB_BRIDGE_DEV" 2>/dev/null; then
+				err_msg "teardown failed: cannot remove bridge $RB_BRIDGE_DEV"
+				td_rc="$RC_ERR"
+			fi
+		fi
+	fi
+	return "$td_rc"
+}
+
+rollback_apply() {
+	local rb_rc=0
+
+	teardown_ledger || rb_rc="$?"
+	if [ "$rb_rc" -ne 0 ]; then
+		err_msg "rollback_failed: teardown_ledger rc=${rb_rc}; state preserved for retry"
+		return "$rb_rc"
+	fi
+	if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+		rm -f "$STATE_FILE"
+	fi
+	return 0
+}
+
+fail_and_rollback() {
+	local msg="$1"
+	local ret_rc="${2:-$RC_ERR}"
+
+	if rollback_apply; then
+		err_msg "${msg}; rolled back"
+	else
+		err_msg "${msg}; rollback FAILED (manual intervention required)"
+	fi
+	return "$ret_rc"
+}
+
+# Verify nftables ruleset semantics per chain for both live Linux nft output
+# (counter packets N bytes M drop) and mock/template output (counter drop).
+nft_rules_verify_isolation() {
+	local rules="$1"
+	local br_dev="$2"
+	local counter_re='counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]+drop'
+	local cur_chain="" line
+	local fwd_has_early=0 fwd_has_oif_drop=0 fwd_oif_line=0 fwd_est_line=0
+	local fwd_has_v4_daddr_drop=0 fwd_has_v4_spoof_drop=0
+	local fwd_has_v6_ula_drop=0 fwd_has_v6_ll_drop=0 fwd_has_v6_mc_drop=0 fwd_has_v6_spoof_drop=0
+	local in_has_early=0 in_has_v4_spoof_drop=0 in_has_v6_spoof_drop=0
+	local in_has_icmpv6=0 in_has_mgmt_tcp_drop=0 in_mgmt_line=0 in_est_line=0
+	local in_has_default_drop=0 last_in_rule=""
+	local lno=0
+
+	while IFS= read -r line; do
+		lno=$((lno + 1))
+		case "$line" in
+		*"chain forward {"*) cur_chain="forward"; continue ;;
+		*"chain input {"*) cur_chain="input"; continue ;;
+		esac
+		if [ -n "$cur_chain" ] && printf '%s\n' "$line" | grep -qE '^[[:space:]]*\}[[:space:]]*$'; then
+			cur_chain=""
+			continue
+		fi
+		[ -n "$cur_chain" ] || continue
+
+		if [ "$cur_chain" = "forward" ]; then
+			printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+!=[[:space:]]+\"${br_dev}\"[[:space:]]+return" && fwd_has_early=1
+			if printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+oifname[[:space:]]+\"${LAN_BRIDGE_DEV}\"[[:space:]]+${counter_re}"; then
+				fwd_has_oif_drop=1
+				[ "$fwd_oif_line" -eq 0 ] && fwd_oif_line="$lno"
+			fi
+			if printf '%s\n' "$line" | grep -qE 'ct[[:space:]]+state[[:space:]]+established,related[[:space:]]+accept'; then
+				[ "$fwd_est_line" -eq 0 ] && fwd_est_line="$lno"
+			fi
+			printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+ip[[:space:]]+daddr[[:space:]]+.*[[:space:]]+${counter_re}" && fwd_has_v4_daddr_drop=1
+			printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+ip[[:space:]]+saddr[[:space:]]+!=[[:space:]]+.*[[:space:]]+${counter_re}" && fwd_has_v4_spoof_drop=1
+			if printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+ip6[[:space:]]+daddr[[:space:]]+.*[[:space:]]+${counter_re}"; then
+				case "$line" in *"fc00::/7"*) fwd_has_v6_ula_drop=1 ;; esac
+				case "$line" in *"fe80::/10"*) fwd_has_v6_ll_drop=1 ;; esac
+				case "$line" in *"ff00::/8"*) fwd_has_v6_mc_drop=1 ;; esac
+			fi
+			printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+ip6[[:space:]]+saddr[[:space:]]+!=[[:space:]]+.*[[:space:]]+${counter_re}" && fwd_has_v6_spoof_drop=1
+		elif [ "$cur_chain" = "input" ]; then
+			case "$line" in
+			*[![:space:]]*) last_in_rule="$line" ;;
+			esac
+			printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+!=[[:space:]]+\"${br_dev}\"[[:space:]]+return" && in_has_early=1
+			printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+ip[[:space:]]+saddr[[:space:]]+!=[[:space:]]+.*[[:space:]]+${counter_re}" && in_has_v4_spoof_drop=1
+			printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+ip6[[:space:]]+saddr[[:space:]]+!=[[:space:]]+.*[[:space:]]+${counter_re}" && in_has_v6_spoof_drop=1
+			printf '%s\n' "$line" | grep -qE 'icmpv6' && in_has_icmpv6=1
+			if printf '%s\n' "$line" | grep -qE "iifname[[:space:]]+\"${br_dev}\"[[:space:]]+tcp[[:space:]]+dport[[:space:]]+\{.*22.*80.*443.*8080.*8443.*\}[[:space:]]+${counter_re}"; then
+				in_has_mgmt_tcp_drop=1
+				[ "$in_mgmt_line" -eq 0 ] && in_mgmt_line="$lno"
+			fi
+			if printf '%s\n' "$line" | grep -qE 'ct[[:space:]]+state[[:space:]]+established,related[[:space:]]+accept'; then
+				[ "$in_est_line" -eq 0 ] && in_est_line="$lno"
+			fi
+		fi
+	done <<EOF
+$rules
+EOF
+
+	if [ -n "$last_in_rule" ] && printf '%s\n' "$last_in_rule" | grep -qE "^[[:space:]]*iifname[[:space:]]+\"${br_dev}\"[[:space:]]+${counter_re}[[:space:]]*$"; then
+		in_has_default_drop=1
+	fi
+
+	[ "$fwd_has_early" -eq 1 ] && \
+	[ "$fwd_has_oif_drop" -eq 1 ] && \
+	[ "$fwd_oif_line" -gt 0 ] && [ "$fwd_est_line" -gt 0 ] && [ "$fwd_oif_line" -lt "$fwd_est_line" ] && \
+	[ "$fwd_has_v4_daddr_drop" -eq 1 ] && \
+	[ "$fwd_has_v4_spoof_drop" -eq 1 ] && \
+	[ "$fwd_has_v6_ula_drop" -eq 1 ] && \
+	[ "$fwd_has_v6_ll_drop" -eq 1 ] && \
+	[ "$fwd_has_v6_mc_drop" -eq 1 ] && \
+	[ "$fwd_has_v6_spoof_drop" -eq 1 ] && \
+	[ "$in_has_early" -eq 1 ] && \
+	[ "$in_has_v4_spoof_drop" -eq 1 ] && \
+	[ "$in_has_v6_spoof_drop" -eq 1 ] && \
+	[ "$in_has_icmpv6" -eq 1 ] && \
+	[ "$in_has_mgmt_tcp_drop" -eq 1 ] && \
+	[ "$in_mgmt_line" -gt 0 ] && [ "$in_est_line" -gt 0 ] && [ "$in_mgmt_line" -lt "$in_est_line" ] && \
+	[ "$in_has_default_drop" -eq 1 ]
+}
+
+build_ipv6_drop_set() {
+	# Disjoint built-in IPv6 isolation prefixes (ULA, Link-Local, all Multicast; superset of ff02::/16)
+	local set_str="$DEFAULT_IPV6_DROP_SET"
+	local pfx
+
+	for pfx in $CFG_LAN_IPV6_PREFIXES; do
+		case ", $set_str," in
+		*", $pfx,"*) ;;
+		*) set_str="${set_str}, ${pfx}" ;;
+		esac
+	done
+	printf '%s' "$set_str"
 }
 
 apply_nft_sandbox_table() {
+	local extra_v6_rules="" pfx
+
+	# Emit custom LAN IPv6 prefixes as individual rules so prefixes overlapping
+	# built-in DEFAULT_IPV6_DROP_SET never trigger nft interval conflicts.
+	for pfx in $CFG_LAN_IPV6_PREFIXES; do
+		case ", $DEFAULT_IPV6_DROP_SET," in
+		*", $pfx,"*) ;;
+		*)
+			extra_v6_rules="${extra_v6_rules}		iifname \"${CFG_BRIDGE_DEV}\" ip6 daddr ${pfx} counter drop
+"
+			;;
+		esac
+	done
+
 	# Dedicated inet-only zero-trust table: never touches inet fw4,
-	# never uses bridge family, and never touches skb->mark.
-	"$NFT_BIN" -f - <<EOF
+	# never uses bridge family (CNF-008), and never touches skb->mark.
+	# Single-check early-return protects mainline br-lan/wan performance;
+	# hard oifname "br-lan" drop precedes established,related for strict zero-trust;
+	# both forward and input enforce IPv4 + IPv6 anti-spoofing (with DHCP/ND bootstrap).
+	{
+		cat <<EOF
 add table inet ${CFG_FW4_TABLE}
 flush table inet ${CFG_FW4_TABLE}
 table inet ${CFG_FW4_TABLE} {
 	chain forward {
 		type filter hook forward priority 0; policy accept;
-		ip saddr ${CFG_GUEST_SUBNET} ct state established,related accept
-		ip saddr ${CFG_GUEST_SUBNET} ip daddr ${CFG_LAN_SUBNET} counter drop
-		ip saddr ${CFG_GUEST_SUBNET} ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+		iifname != "${CFG_BRIDGE_DEV}" return
+		iifname "${CFG_BRIDGE_DEV}" oifname "${LAN_BRIDGE_DEV}" counter drop
+		iifname "${CFG_BRIDGE_DEV}" ct state established,related accept
+		iifname "${CFG_BRIDGE_DEV}" ip daddr ${CFG_LAN_SUBNET} counter drop
+		iifname "${CFG_BRIDGE_DEV}" ip daddr { ${RFC1918_LL_DROP_SET} } counter drop
+		iifname "${CFG_BRIDGE_DEV}" ip saddr != ${CFG_GUEST_SUBNET} counter drop
+		iifname "${CFG_BRIDGE_DEV}" ip6 daddr { ${DEFAULT_IPV6_DROP_SET} } counter drop
+EOF
+		if [ -n "$extra_v6_rules" ]; then
+			printf '%s' "$extra_v6_rules"
+		fi
+		cat <<EOF
+		iifname "${CFG_BRIDGE_DEV}" ip6 saddr != ${CFG_GUEST_IPV6_ULA} counter drop
 	}
 	chain input {
 		type filter hook input priority 0; policy accept;
-		ip saddr ${CFG_GUEST_SUBNET} ct state established,related accept
-		ip saddr ${CFG_GUEST_SUBNET} udp dport 67 accept
-		ip saddr ${CFG_GUEST_SUBNET} udp dport 53 accept
-		ip saddr ${CFG_GUEST_SUBNET} tcp dport 53 accept
-		ip saddr ${CFG_GUEST_SUBNET} icmp type echo-request accept
-		ip saddr ${CFG_GUEST_SUBNET} tcp dport { 22, 80, 443, 8080, 8443 } counter drop
-		ip saddr ${CFG_GUEST_SUBNET} counter drop
+		iifname != "${CFG_BRIDGE_DEV}" return
+		iifname "${CFG_BRIDGE_DEV}" udp sport 68 udp dport 67 accept
+		iifname "${CFG_BRIDGE_DEV}" ip6 saddr fe80::/10 udp sport 546 udp dport 547 accept
+		iifname "${CFG_BRIDGE_DEV}" ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit } accept
+		iifname "${CFG_BRIDGE_DEV}" ip6 saddr { ${CFG_GUEST_IPV6_ULA}, fe80::/10 } ip6 hoplimit 255 icmpv6 type nd-neighbor-advert accept
+		iifname "${CFG_BRIDGE_DEV}" ip saddr != ${CFG_GUEST_SUBNET} counter drop
+		iifname "${CFG_BRIDGE_DEV}" ip6 saddr != { ${CFG_GUEST_IPV6_ULA}, fe80::/10 } counter drop
+		iifname "${CFG_BRIDGE_DEV}" tcp dport { ${MGMT_DROP_PORTS} } counter drop
+		iifname "${CFG_BRIDGE_DEV}" udp dport { ${MGMT_DROP_PORTS} } counter drop
+		iifname "${CFG_BRIDGE_DEV}" ct state established,related accept
+		iifname "${CFG_BRIDGE_DEV}" udp dport 53 accept
+		iifname "${CFG_BRIDGE_DEV}" tcp dport 53 accept
+		iifname "${CFG_BRIDGE_DEV}" icmp type echo-request accept
+		iifname "${CFG_BRIDGE_DEV}" icmpv6 type { echo-request, packet-too-big, time-exceeded, destination-unreachable } accept
+		iifname "${CFG_BRIDGE_DEV}" counter drop
 	}
 }
 EOF
+	} | "$NFT_BIN" -f -
 }
 
-ports_to_json_array() {
-	local ports="$1"
-	local p out=""
+strings_to_json_array() {
+	local items="$1"
+	local item out=""
 
-	for p in $ports; do
+	for item in $items; do
 		if [ -z "$out" ]; then
-			out="\"$p\""
+			out="\"$item\""
 		else
-			out="${out},\"$p\""
+			out="${out},\"$item\""
 		fi
 	done
 	printf '[%s]' "$out"
@@ -702,8 +1360,19 @@ erlcr_tick_mode() {
 	fi
 }
 
+probe_ports_tc_attached() {
+	local ports="$1"
+	local p
+
+	[ -n "$ports" ] || return 1
+	for p in $ports; do
+		tc_has_sandbox_handle "$p" || return 1
+	done
+	return 0
+}
+
 cmd_plan() {
-	local json_mode=0 p tick_mode ports_json
+	local json_mode=0 p tick_mode ports_json ipv6_drop_set
 
 	while [ "$#" -gt 0 ]; do
 		if is_forbidden_flag "$1"; then
@@ -725,9 +1394,10 @@ cmd_plan() {
 	check_twt_iot_link || return $?
 
 	tick_mode=$(erlcr_tick_mode "$CFG_EGRESS_RATE_MBPS")
+	ipv6_drop_set=$(build_ipv6_drop_set)
 	if [ "$json_mode" -eq 1 ]; then
-		ports_json=$(ports_to_json_array "$CFG_GSW_PORTS")
-		printf '{"enabled":%s,"profile":"%s","vlan_id":%s,"bridge_dev":"%s","ports":%s,"egress_rate_mbps":%s,"burst_kbit":%s,"latency_ms":%s,"erlcr_hw_offload":true,"erlcr_tick":"%s","guest_subnet":"%s","lan_subnet":"%s","fw4_table":"%s","twt_link_status":"%s","cnf008_zero_bridge_table":true,"skb_mark_untouched":true,"flash_writes":0}\n' \
+		ports_json=$(strings_to_json_array "$CFG_GSW_PORTS")
+		printf '{"enabled":%s,"profile":"%s","vlan_id":%s,"bridge_dev":"%s","bridge_vlan_filtering":true,"ports":%s,"egress_rate_mbps":%s,"burst_kbit":%s,"latency_ms":%s,"erlcr_offload_requested":true,"erlcr_qdisc_handle":"%s","erlcr_tick":"%s","guest_subnet":"%s","lan_subnet":"%s","guest_ipv6_ula":"%s","lan_ipv6_prefixes":"%s","ipv6_isolated":true,"fw4_table":"%s","twt_link_status":"%s","cnf008_zero_bridge_table":true,"skb_mark_untouched":true,"flash_writes":0}\n' \
 			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
 			"$CFG_PROFILE" \
 			"$CFG_VLAN_ID" \
@@ -736,31 +1406,37 @@ cmd_plan() {
 			"$CFG_EGRESS_RATE_MBPS" \
 			"$CFG_BURST_KBIT" \
 			"$CFG_LATENCY_MS" \
+			"$SANDBOX_TC_HANDLE" \
 			"$tick_mode" \
 			"$CFG_GUEST_SUBNET" \
 			"$CFG_LAN_SUBNET" \
+			"$CFG_GUEST_IPV6_ULA" \
+			"$CFG_LAN_IPV6_PREFIXES" \
 			"$CFG_FW4_TABLE" \
 			"$TWT_LINK_STATUS"
 	else
-		printf 'plan: enabled=%s profile=%s vlan_id=%s bridge_dev=%s ports="%s" rate=%smbit burst=%skbit latency=%sms erlcr_tick=%s table=inet:%s twt_link=%s flash_writes=0\n' \
+		printf 'plan: enabled=%s profile=%s vlan_id=%s bridge_dev=%s bridge_vlan_filtering=true ports="%s" rate=%smbit burst=%skbit latency=%sms tc_handle=%s erlcr_tick=%s ipv6_isolated=true table=inet:%s twt_link=%s flash_writes=0\n' \
 			"$CFG_ENABLED" "$CFG_PROFILE" "$CFG_VLAN_ID" "$CFG_BRIDGE_DEV" \
 			"$CFG_GSW_PORTS" "$CFG_EGRESS_RATE_MBPS" "$CFG_BURST_KBIT" "$CFG_LATENCY_MS" \
-			"$tick_mode" "$CFG_FW4_TABLE" "$TWT_LINK_STATUS"
+			"$SANDBOX_TC_HANDLE" "$tick_mode" "$CFG_FW4_TABLE" "$TWT_LINK_STATUS"
+		printf '  step1_bridge: ip link add name %s type bridge vlan_filtering 1 && ip link set dev %s up\n' \
+			"$CFG_BRIDGE_DEV" "$CFG_BRIDGE_DEV"
 		for p in $CFG_GSW_PORTS; do
-			printf '  step1_vlan: bridge vlan add dev %s vid %s pvid untagged\n' "$p" "$CFG_VLAN_ID"
-			printf '  step2_erlcr: tc qdisc replace dev %s root tbf rate %smbit burst %skbit latency %sms\n' \
-				"$p" "$CFG_EGRESS_RATE_MBPS" "$CFG_BURST_KBIT" "$CFG_LATENCY_MS"
+			printf '  step2_migrate_vlan: ip link set dev %s master %s && bridge vlan add dev %s vid %s pvid untagged && bridge vlan del dev %s vid 1\n' \
+				"$p" "$CFG_BRIDGE_DEV" "$p" "$CFG_VLAN_ID" "$p"
+			printf '  step3_erlcr: tc qdisc replace dev %s root handle %s tbf rate %smbit burst %skbit latency %sms\n' \
+				"$p" "$SANDBOX_TC_HANDLE" "$CFG_EGRESS_RATE_MBPS" "$CFG_BURST_KBIT" "$CFG_LATENCY_MS"
 		done
-		printf '  step3_nft: inet %s (drop %s -> %s + RFC1918; allow DHCP/DNS/ICMP; drop mgmt 22/80/443)\n' \
-			"$CFG_FW4_TABLE" "$CFG_GUEST_SUBNET" "$CFG_LAN_SUBNET"
-		printf '  step4_twt: read-only wireless.radio0.he_twt_responder & wireless.%s.btwt => %s\n' \
+		printf '  step4_nft: inet %s (iifname "%s"; drop oifname "%s" + %s + RFC1918/LL + IPv6 {%s}; allow DHCP/DHCPv6/DNS/ICMP/ICMPv6; drop mgmt 22/80/443/8080/8443)\n' \
+			"$CFG_FW4_TABLE" "$CFG_BRIDGE_DEV" "$LAN_BRIDGE_DEV" "$CFG_LAN_SUBNET" "$ipv6_drop_set"
+		printf '  step5_twt: read-only wireless.radio0.he_twt_responder & wireless.%s.btwt => %s\n' \
 			"$CFG_TWT_WIFI_IFACE" "$TWT_LINK_STATUS"
 	fi
 	return "$RC_OK"
 }
 
 cmd_apply() {
-	local force_mode=0 p applied_vlans="" applied_tcs="" applied_nft=0
+	local force_mode=0 p orig_m orig_pvid vlan_out=""
 	local state_dir tmp_state
 
 	while [ "$#" -gt 0 ]; do
@@ -786,9 +1462,13 @@ cmd_apply() {
 		return "$RC_DISABLED"
 	fi
 
-	# Pre-flight binary, symlink, netdev, and XDP isolation checks before any mutation
+	# Step 0: Pre-flight binary, symlink, netdev, and XDP isolation checks before any mutation
 	check_twt_iot_link || return $?
 
+	if ! command -v "$IP_BIN" >/dev/null 2>&1; then
+		err_msg "ip binary not found: $IP_BIN"
+		return "$RC_ERR"
+	fi
 	if ! command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
 		err_msg "bridge binary not found: $BRIDGE_BIN"
 		return "$RC_ERR"
@@ -813,106 +1493,158 @@ cmd_apply() {
 	acquire_lock || return $?
 	read_state_fields || return $?
 
-	# Idempotent re-apply: cleanly tear down any prior active sandbox first
+	# Idempotent re-apply: tear down prior active sandbox first so ports return to original topology
 	if [ "$ST_ACTIVE" -eq 1 ]; then
-		teardown_resources "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" 1 "$ST_TABLE"
+		reset_rollback_ledger "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" "$ST_PORTS" 1 \
+			"$ST_TABLE" "$ST_BRIDGE" "$ST_BRIDGE_CREATED" "$ST_ORIG_MASTERS" "$ST_ORIG_PVIDS"
+		if ! teardown_ledger; then
+			err_msg "idempotent re-apply failed: could not cleanly tear down prior sandbox state"
+			return "$RC_ERR"
+		fi
 		rm -f "$STATE_FILE"
 	fi
 
-	# Step 1: MT7530 GSW hardware VLAN isolation
+	reset_rollback_ledger "$CFG_VLAN_ID" "" "" "" 0 "$CFG_FW4_TABLE" "$CFG_BRIDGE_DEV" 0 "" ""
+
+	# Snapshot original port master & PVID for lossless rollback
 	for p in $CFG_GSW_PORTS; do
-		if ! "$BRIDGE_BIN" vlan add dev "$p" vid "$CFG_VLAN_ID" pvid untagged; then
-			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
-			rm -f "$STATE_FILE"
-			err_msg "Step 1 failed: bridge vlan add on $p vid $CFG_VLAN_ID; rolled back"
-			return "$RC_ERR"
+		orig_m=$(detect_port_master "$p")
+		if [ "$orig_m" = "$CFG_BRIDGE_DEV" ]; then
+			orig_m="none"
 		fi
-		applied_vlans="${applied_vlans:+$applied_vlans }$p"
+		orig_pvid=$(detect_port_pvid "$p")
+		RB_ORIG_MASTERS="${RB_ORIG_MASTERS:+$RB_ORIG_MASTERS }${p}:${orig_m}"
+		RB_ORIG_PVIDS="${RB_ORIG_PVIDS:+$RB_ORIG_PVIDS }${p}:${orig_pvid}"
 	done
 
-	# Step 2: MT7530 ERLCR_P(x) hardware egress TBF rate limiter (0 CPU)
+	# Step 1: Create dedicated vlan_filtering=1 isolation bridge (or enforce on pre-existing)
+	if [ -e "$SYS_NET_DIR/$CFG_BRIDGE_DEV" ] || "$IP_BIN" link show dev "$CFG_BRIDGE_DEV" >/dev/null 2>&1; then
+		RB_BRIDGE_CREATED=0
+		if ! "$IP_BIN" link set dev "$CFG_BRIDGE_DEV" type bridge vlan_filtering 1 || \
+		   ! "$IP_BIN" link set dev "$CFG_BRIDGE_DEV" up; then
+			err_msg "Step 1 failed: cannot enable vlan_filtering=1 and UP on existing bridge $CFG_BRIDGE_DEV"
+			return "$RC_ERR"
+		fi
+	else
+		if ! "$IP_BIN" link add name "$CFG_BRIDGE_DEV" type bridge vlan_filtering 1; then
+			err_msg "Step 1 failed: ip link add $CFG_BRIDGE_DEV type bridge vlan_filtering 1"
+			return "$RC_ERR"
+		fi
+		RB_BRIDGE_CREATED=1
+		if ! "$IP_BIN" link set dev "$CFG_BRIDGE_DEV" up; then
+			fail_and_rollback "Step 1 failed: ip link set dev $CFG_BRIDGE_DEV up"
+			return "$RC_ERR"
+		fi
+	fi
+
+	# Step 2: Migrate guest port(s) out of br-lan into br-guest + MT7530 hardware VLAN isolation
 	for p in $CFG_GSW_PORTS; do
-		if ! "$TC_BIN" qdisc replace dev "$p" root tbf \
+		if ! "$IP_BIN" link set dev "$p" master "$CFG_BRIDGE_DEV"; then
+			fail_and_rollback "Step 2 failed: ip link set dev $p master $CFG_BRIDGE_DEV"
+			return "$RC_ERR"
+		fi
+		RB_MIGRATED_PORTS="${RB_MIGRATED_PORTS:+$RB_MIGRATED_PORTS }$p"
+
+		if ! "$BRIDGE_BIN" vlan add dev "$p" vid "$CFG_VLAN_ID" pvid untagged; then
+			fail_and_rollback "Step 2 failed: bridge vlan add on $p vid $CFG_VLAN_ID"
+			return "$RC_ERR"
+		fi
+		RB_VLAN_PORTS="${RB_VLAN_PORTS:+$RB_VLAN_PORTS }$p"
+
+		# Remove default VLAN 1 from isolated port to prevent cross-zone leakage (strict fail-closed)
+		if ! vlan_out=$("$BRIDGE_BIN" vlan show dev "$p" 2>/dev/null); then
+			fail_and_rollback "Step 2 failed: cannot inspect VLAN table on $p before removing default VLAN 1"
+			return "$RC_ERR"
+		fi
+		if vlan_out_has_vid "$vlan_out" "1"; then
+			if ! "$BRIDGE_BIN" vlan del dev "$p" vid 1; then
+				fail_and_rollback "Step 2 failed: cannot remove default VLAN 1 on $p"
+				return "$RC_ERR"
+			fi
+		fi
+	done
+
+	# Step 3: Egress TBF rate limiter with unique handle 7530: (ERLCR offload requested)
+	for p in $CFG_GSW_PORTS; do
+		if ! "$TC_BIN" qdisc replace dev "$p" root handle "$SANDBOX_TC_HANDLE" tbf \
 			rate "${CFG_EGRESS_RATE_MBPS}mbit" \
 			burst "${CFG_BURST_KBIT}kbit" \
 			latency "${CFG_LATENCY_MS}ms"; then
-			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
-			rm -f "$STATE_FILE"
-			err_msg "Step 2 failed: tc tbf ERLCR_P(x) offload on $p; rolled back"
+			fail_and_rollback "Step 3 failed: tc tbf handle $SANDBOX_TC_HANDLE on $p"
 			return "$RC_ERR"
 		fi
-		applied_tcs="${applied_tcs:+$applied_tcs }$p"
+		RB_TC_PORTS="${RB_TC_PORTS:+$RB_TC_PORTS }$p"
 	done
 
-	# Step 3: Dedicated inet nftables zero-trust table (zero bridge table, zero fw4 touch)
+	# Step 4: Dedicated inet nftables zero-trust table (IPv4 + IPv6, zero bridge table, zero fw4 touch)
 	if ! apply_nft_sandbox_table; then
-		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
-		rm -f "$STATE_FILE"
-		err_msg "Step 3 failed: nftables apply for inet $CFG_FW4_TABLE; rolled back"
+		fail_and_rollback "Step 4 failed: nftables apply for inet $CFG_FW4_TABLE"
 		return "$RC_ERR"
 	fi
-	applied_nft=1
+	RB_HAS_NFT=1
 
-	# Step 4: Read-only TWT/BTWT linkage already verified in pre-flight (zero wireless writes)
-
-	# Step 5: Atomic RAM state persistence (tmpfs, umask 077, symlink refused)
+	# Step 5: Atomic RAM state persistence (tmpfs, umask 077, symlink refused, full rollback on error)
 	state_dir=$(dirname "$STATE_FILE")
+	check_dir_not_symlink "$state_dir" "state directory" || {
+		rollback_apply || true
+		return "$RC_USAGE"
+	}
 	if [ ! -d "$state_dir" ]; then
-		if ! mkdir -p "$state_dir" 2>/dev/null; then
-			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
-			err_msg "Step 5 failed: cannot create state directory $state_dir; rolled back"
+		if ! (umask 077 && mkdir -p "$state_dir") 2>/dev/null; then
+			fail_and_rollback "Step 5 failed: cannot create state directory $state_dir"
 			return "$RC_ERR"
 		fi
 	fi
 	check_regular_or_absent "$STATE_FILE" "state file" || {
-		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+		rollback_apply || true
 		return "$RC_USAGE"
 	}
 
 	umask 077
 	if command -v mktemp >/dev/null 2>&1; then
-		tmp_state=$(mktemp "${STATE_FILE}.tmp.XXXXXX") || {
-			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
-			err_msg "Step 5 failed: mktemp failed; rolled back"
+		tmp_state=$(mktemp "${STATE_FILE}.tmp.XXXXXX" 2>/dev/null) || {
+			fail_and_rollback "Step 5 failed: mktemp failed"
 			return "$RC_ERR"
 		}
 	else
 		tmp_state="${STATE_FILE}.tmp.$$"
 		check_regular_or_absent "$tmp_state" "temp state file" || {
-			teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
+			rollback_apply || true
 			return "$RC_USAGE"
 		}
-		: > "$tmp_state"
+		if ! (set -C && : > "$tmp_state") 2>/dev/null; then
+			fail_and_rollback "Step 5 failed: fallback temp state file creation failed"
+			return "$RC_ERR"
+		fi
 	fi
 
 	if ! cat > "$tmp_state" <<EOF
+state_version=${STATE_VERSION}
 vlan_id=${CFG_VLAN_ID}
 ports=${CFG_GSW_PORTS}
 egress_rate_mbps=${CFG_EGRESS_RATE_MBPS}
-burst_kbit=${CFG_BURST_KBIT}
-latency_ms=${CFG_LATENCY_MS}
 bridge_dev=${CFG_BRIDGE_DEV}
-guest_subnet=${CFG_GUEST_SUBNET}
-lan_subnet=${CFG_LAN_SUBNET}
+bridge_created=${RB_BRIDGE_CREATED}
+orig_masters=${RB_ORIG_MASTERS}
+orig_pvids=${RB_ORIG_PVIDS}
 table=${CFG_FW4_TABLE}
 twt_link_status=${TWT_LINK_STATUS}
 EOF
 	then
-		rm -f "$tmp_state" "$STATE_FILE"
-		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
-		err_msg "Step 5 failed: state write error; rolled back"
+		rm -f "$tmp_state"
+		fail_and_rollback "Step 5 failed: state write error"
 		return "$RC_ERR"
 	fi
 
 	if ! mv -f "$tmp_state" "$STATE_FILE"; then
-		rm -f "$tmp_state" "$STATE_FILE"
-		teardown_resources "$CFG_VLAN_ID" "$applied_vlans" "$applied_tcs" "$applied_nft" "$CFG_FW4_TABLE"
-		err_msg "Step 5 failed: atomic rename failed; rolled back"
+		rm -f "$tmp_state"
+		fail_and_rollback "Step 5 failed: atomic rename failed"
 		return "$RC_ERR"
 	fi
 
-	printf 'applied: vlan_id=%s ports="%s" rate=%smbit table=inet:%s twt_link=%s flash_writes=0\n' \
-		"$CFG_VLAN_ID" "$CFG_GSW_PORTS" "$CFG_EGRESS_RATE_MBPS" "$CFG_FW4_TABLE" "$TWT_LINK_STATUS"
+	printf 'applied: bridge=%s vlan_id=%s ports="%s" rate=%smbit tc_handle=%s ipv6_isolated=true table=inet:%s twt_link=%s flash_writes=0\n' \
+		"$CFG_BRIDGE_DEV" "$CFG_VLAN_ID" "$CFG_GSW_PORTS" "$CFG_EGRESS_RATE_MBPS" \
+		"$SANDBOX_TC_HANDLE" "$CFG_FW4_TABLE" "$TWT_LINK_STATUS"
 	return "$RC_OK"
 }
 
@@ -943,19 +1675,26 @@ cmd_rollback() {
 		return "$RC_OK"
 	fi
 
-	teardown_resources "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" 1 "$ST_TABLE"
+	reset_rollback_ledger "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" "$ST_PORTS" 1 \
+		"$ST_TABLE" "$ST_BRIDGE" "$ST_BRIDGE_CREATED" "$ST_ORIG_MASTERS" "$ST_ORIG_PVIDS"
+	if ! teardown_ledger; then
+		err_msg "rollback incomplete: state file preserved at $STATE_FILE for retry"
+		return "$RC_ERR"
+	fi
 	rm -f "$STATE_FILE"
-	printf 'rollback: cleared vlan_id=%s ports="%s" table=inet:%s flash_writes=0\n' \
-		"$ST_VLAN_ID" "$ST_PORTS" "$ST_TABLE"
+	printf 'rollback: cleared bridge=%s vlan_id=%s ports="%s" table=inet:%s flash_writes=0\n' \
+		"$ST_BRIDGE" "$ST_VLAN_ID" "$ST_PORTS" "$ST_TABLE"
 	return "$RC_OK"
 }
 
 cmd_status() {
-	local json_mode=0 out_vlan out_ports out_rate out_twt ports_json
+	local json_mode=0 out_vlan out_ports out_rate out_twt out_bridge out_table ports_json
+	local live_vf="false" live_tc="false" live_v6="false" live_cnf008="false" live_skb="false"
+	local en_bool="false" act_bool="false" nft_tables="" nft_rules=""
 
 	while [ "$#" -gt 0 ]; do
 		if is_forbidden_flag "$1"; then
-			err_msg "forbidden flag '$1'"
+			err_msg "forbidden flag '$1': CANON-042/IDEA-QOS-15 strictly isolated"
 			return "$RC_ISOLATION"
 		fi
 		case "$1" in
@@ -968,51 +1707,77 @@ cmd_status() {
 		esac
 	done
 
+	check_forbidden_env || return $?
 	load_and_validate_config || return $?
 	check_twt_iot_link || return $?
 	read_state_fields || return $?
 
+	[ "$CFG_ENABLED" = "1" ] && en_bool="true"
+	if command -v "$NFT_BIN" >/dev/null 2>&1 && nft_tables=$("$NFT_BIN" list tables 2>/dev/null); then
+		if ! printf '%s\n' "$nft_tables" | grep -qE '^table[[:space:]]+bridge[[:space:]]'; then
+			live_cnf008="true"
+		fi
+	fi
+
 	if [ "$ST_ACTIVE" -eq 1 ]; then
+		act_bool="true"
 		out_vlan="$ST_VLAN_ID"
 		out_ports="$ST_PORTS"
 		out_rate="${ST_RATE:-$CFG_EGRESS_RATE_MBPS}"
 		out_twt="${ST_TWT_LINK:-$TWT_LINK_STATUS}"
+		out_bridge="$ST_BRIDGE"
+		out_table="$ST_TABLE"
+		if bridge_has_vlan_filtering "$out_bridge"; then
+			live_vf="true"
+		fi
+		if probe_ports_tc_attached "$out_ports"; then
+			live_tc="true"
+		fi
+		if command -v "$NFT_BIN" >/dev/null 2>&1 && nft_rules=$("$NFT_BIN" list table inet "$out_table" 2>/dev/null); then
+			if ! printf '%s\n' "$nft_rules" | grep -qE 'meta[[:space:]]+mark'; then
+				live_skb="true"
+			fi
+			if nft_rules_verify_isolation "$nft_rules" "$out_bridge"; then
+				live_v6="true"
+			fi
+		fi
 	else
 		out_vlan="$CFG_VLAN_ID"
 		out_ports="$CFG_GSW_PORTS"
 		out_rate="$CFG_EGRESS_RATE_MBPS"
 		out_twt="$TWT_LINK_STATUS"
+		out_bridge="$CFG_BRIDGE_DEV"
+		live_skb="true"
 	fi
 
 	if [ "$json_mode" -eq 1 ]; then
-		ports_json=$(ports_to_json_array "$out_ports")
-		printf '{"enabled":%s,"active":%s,"vlan_id":%s,"ports":%s,"egress_rate_mbps":%s,"erlcr_hw_offload":true,"twt_link_status":"%s","cnf008_zero_bridge_table":true,"skb_mark_untouched":true,"flash_writes":0}\n' \
-			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
-			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$out_vlan" \
-			"$ports_json" \
-			"$out_rate" \
-			"$out_twt"
+		ports_json=$(strings_to_json_array "$out_ports")
+		printf '{"enabled":%s,"active":%s,"bridge_dev":"%s","bridge_vlan_filtering":%s,"vlan_id":%s,"ports":%s,"egress_rate_mbps":%s,"erlcr_offload_requested":true,"erlcr_qdisc_attached":%s,"ipv6_isolated":%s,"twt_link_status":"%s","cnf008_zero_bridge_table":%s,"skb_mark_untouched":%s,"flash_writes":0}\n' \
+			"$en_bool" "$act_bool" "$out_bridge" "$live_vf" "$out_vlan" \
+			"$ports_json" "$out_rate" "$live_tc" "$live_v6" "$out_twt" \
+			"$live_cnf008" "$live_skb"
 	else
-		printf 'enabled=%s active=%s vlan_id=%s ports="%s" egress_rate_mbps=%s erlcr_hw_offload=true twt_link_status=%s cnf008_zero_bridge_table=true skb_mark_untouched=true flash_writes=0\n' \
-			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
-			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$out_vlan" \
-			"$out_ports" \
-			"$out_rate" \
-			"$out_twt"
+		printf 'enabled=%s active=%s bridge_dev=%s bridge_vlan_filtering=%s vlan_id=%s ports="%s" egress_rate_mbps=%s erlcr_offload_requested=true erlcr_qdisc_attached=%s ipv6_isolated=%s twt_link_status=%s cnf008_zero_bridge_table=%s skb_mark_untouched=%s flash_writes=0\n' \
+			"$en_bool" "$act_bool" "$out_bridge" "$live_vf" "$out_vlan" \
+			"$out_ports" "$out_rate" "$live_tc" "$live_v6" "$out_twt" \
+			"$live_cnf008" "$live_skb"
 	fi
 	return "$RC_OK"
 }
 
 cmd_audit() {
-	local json_mode=0 rc=0 p nft_tables=""
+	local json_mode=0 rc=0 p nft_tables="" nft_rules="" vlan_out="" cur_master="" tc_out="" xdp_rc=0
 	local env_violation=0 config_violation=0 xdp_violation=0 bridge_table_violation=0
-	local out_vlan out_ports out_rate out_twt ports_json
+	local skb_mark_violation=0 cmd_failure=0 nft_list_ok=0 nft_table_ok=0
+	local bridge_vf_ok=0 erlcr_qdisc_ok=0 ipv6_isolated_ok=0
+	local audit_findings=""
+	local out_vlan out_ports out_rate out_twt out_bridge out_table ports_json findings_json
+	local st_str="ok" en_bool="false" act_bool="false" vf_bool="false" tc_bool="false" v6_bool="false"
+	local cnf008_bool="false" skb_bool="false" btv_bool="false" cfgv_bool="false" xdpv_bool="false" envv_bool="false" cmdf_bool="false"
 
 	while [ "$#" -gt 0 ]; do
 		if is_forbidden_flag "$1"; then
-			err_msg "forbidden flag '$1'"
+			err_msg "forbidden flag '$1': CANON-042/IDEA-QOS-15 strictly isolated"
 			return "$RC_ISOLATION"
 		fi
 		case "$1" in
@@ -1031,16 +1796,20 @@ cmd_audit() {
 
 	if ! check_forbidden_env; then
 		env_violation=1
+		audit_findings="${audit_findings:+$audit_findings }forbidden_env"
 		rc="$RC_ISOLATION"
 	fi
 
 	if ! load_and_validate_config; then
 		config_violation=1
+		audit_findings="${audit_findings:+$audit_findings }invalid_config"
 		rc="$RC_ISOLATION"
 		CFG_ENABLED="0"
 		CFG_VLAN_ID="0"
+		CFG_BRIDGE_DEV="br-guest"
 		CFG_GSW_PORTS=""
 		CFG_EGRESS_RATE_MBPS="0"
+		CFG_FW4_TABLE="$REQUIRED_NFT_TABLE"
 		TWT_LINK_STATUS="unavailable"
 	else
 		if ! check_twt_iot_link; then
@@ -1052,19 +1821,42 @@ cmd_audit() {
 
 	for p in $ALLOWED_PORTS; do
 		if [ -e "$SYS_NET_DIR/$p" ]; then
-			if ! check_dev_no_xdp "$p"; then
+			xdp_rc=0
+			check_dev_no_xdp "$p" || xdp_rc=$?
+			if [ "$xdp_rc" -eq "$RC_USAGE" ]; then
+				return "$RC_USAGE"
+			elif [ "$xdp_rc" -eq "$RC_ISOLATION" ]; then
 				xdp_violation=1
+				audit_findings="${audit_findings:+$audit_findings }xdp_violation_${p}"
 				rc="$RC_ISOLATION"
+			elif [ "$xdp_rc" -ne 0 ]; then
+				cmd_failure=1
+				audit_findings="${audit_findings:+$audit_findings }ip_link_inspect_failed_${p}"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
 			fi
 		fi
 	done
 
-	if command -v "$NFT_BIN" >/dev/null 2>&1; then
-		nft_tables=$("$NFT_BIN" list tables 2>/dev/null || true)
-		if printf '%s\n' "$nft_tables" | grep -qE '^table[[:space:]]+bridge[[:space:]]+.*(xr_guest|sandbox)'; then
-			err_msg "CNF-008 violation: illegal bridge-family sandbox table detected in nftables"
-			bridge_table_violation=1
-			rc="$RC_ISOLATION"
+	# Strict Fail-Closed nftables system audit: NEVER swallow errors with || true
+	if ! command -v "$NFT_BIN" >/dev/null 2>&1; then
+		err_msg "nft binary not found ($NFT_BIN); audit fail-closed"
+		cmd_failure=1
+		audit_findings="${audit_findings:+$audit_findings }nft_binary_missing"
+		[ "$rc" -eq 0 ] && rc="$RC_ERR"
+	else
+		if ! nft_tables=$("$NFT_BIN" list tables 2>/dev/null); then
+			err_msg "nft list tables failed; audit fail-closed"
+			cmd_failure=1
+			audit_findings="${audit_findings:+$audit_findings }nft_list_tables_failed"
+			[ "$rc" -eq 0 ] && rc="$RC_ERR"
+		else
+			nft_list_ok=1
+			if printf '%s\n' "$nft_tables" | grep -qE '^table[[:space:]]+bridge[[:space:]]'; then
+				err_msg "CNF-008 violation: illegal bridge-family table detected in nftables"
+				bridge_table_violation=1
+				audit_findings="${audit_findings:+$audit_findings }cnf008_bridge_table_present"
+				rc="$RC_ISOLATION"
+			fi
 		fi
 	fi
 
@@ -1073,42 +1865,131 @@ cmd_audit() {
 		out_ports="$ST_PORTS"
 		out_rate="${ST_RATE:-$CFG_EGRESS_RATE_MBPS}"
 		out_twt="${ST_TWT_LINK:-$TWT_LINK_STATUS}"
+		out_bridge="$ST_BRIDGE"
+		out_table="$ST_TABLE"
+
+		# Active check 1: dedicated bridge exists and vlan_filtering == 1
+		if bridge_has_vlan_filtering "$out_bridge"; then
+			bridge_vf_ok=1
+		else
+			err_msg "audit failed: bridge $out_bridge missing or vlan_filtering!=1"
+			audit_findings="${audit_findings:+$audit_findings }bridge_vlan_filtering_inactive"
+			[ "$rc" -eq 0 ] && rc="$RC_ERR"
+		fi
+
+		# Active checks 2, 3, 4: port master == br-guest, VLAN vid==out_vlan (PVID) & no vid 1, tc handle 7530:
+		erlcr_qdisc_ok=1
+		for p in $out_ports; do
+			cur_master=$(detect_port_master "$p")
+			if [ "$cur_master" != "$out_bridge" ]; then
+				err_msg "audit failed: port $p master is '$cur_master' (expected '$out_bridge')"
+				audit_findings="${audit_findings:+$audit_findings }port_${p}_wrong_master"
+				rc="$RC_ISOLATION"
+			fi
+
+			if ! command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
+				err_msg "bridge binary not found ($BRIDGE_BIN); audit fail-closed"
+				cmd_failure=1
+				audit_findings="${audit_findings:+$audit_findings }bridge_binary_missing"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			elif ! vlan_out=$("$BRIDGE_BIN" vlan show dev "$p" 2>/dev/null); then
+				err_msg "bridge vlan show failed for $p; audit fail-closed"
+				cmd_failure=1
+				audit_findings="${audit_findings:+$audit_findings }bridge_vlan_show_failed_${p}"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			else
+				if ! vlan_out_has_pvid "$vlan_out" "$out_vlan"; then
+					err_msg "audit failed: port $p missing PVID $out_vlan"
+					audit_findings="${audit_findings:+$audit_findings }port_${p}_missing_pvid_${out_vlan}"
+					rc="$RC_ISOLATION"
+				fi
+				if vlan_out_has_vid "$vlan_out" "1"; then
+					err_msg "audit failed: port $p still carries default VLAN 1"
+					audit_findings="${audit_findings:+$audit_findings }port_${p}_vid1_leak"
+					rc="$RC_ISOLATION"
+				fi
+			fi
+
+			if ! command -v "$TC_BIN" >/dev/null 2>&1; then
+				err_msg "tc binary not found ($TC_BIN); audit fail-closed"
+				cmd_failure=1
+				erlcr_qdisc_ok=0
+				audit_findings="${audit_findings:+$audit_findings }tc_binary_missing"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			elif ! tc_out=$("$TC_BIN" qdisc show dev "$p" 2>/dev/null); then
+				err_msg "tc qdisc show failed for $p; audit fail-closed"
+				cmd_failure=1
+				erlcr_qdisc_ok=0
+				audit_findings="${audit_findings:+$audit_findings }tc_qdisc_show_failed_${p}"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			elif ! printf '%s\n' "$tc_out" | grep -qE "(^|[[:space:]])tbf[[:space:]]+${SANDBOX_TC_HANDLE}"; then
+				err_msg "audit failed: port $p missing tc tbf handle $SANDBOX_TC_HANDLE"
+				erlcr_qdisc_ok=0
+				audit_findings="${audit_findings:+$audit_findings }port_${p}_tc_handle_missing"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			fi
+		done
+
+		# Active checks 5 & 6: inet xr_guest_sandbox table exists with ordered IPv4+IPv6+oifname+mgmt rules & 0 skb->mark
+		if [ "$nft_list_ok" -eq 1 ] && command -v "$NFT_BIN" >/dev/null 2>&1; then
+			if ! nft_rules=$("$NFT_BIN" list table inet "$out_table" 2>/dev/null); then
+				err_msg "audit failed: nft list table inet $out_table failed"
+				cmd_failure=1
+				audit_findings="${audit_findings:+$audit_findings }nft_table_missing_or_failed"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			else
+				nft_table_ok=1
+				if printf '%s\n' "$nft_rules" | grep -qE 'meta[[:space:]]+mark'; then
+					err_msg "audit failed: forbidden meta mark write detected in inet $out_table"
+					skb_mark_violation=1
+					audit_findings="${audit_findings:+$audit_findings }skb_mark_violation"
+					rc="$RC_ISOLATION"
+				fi
+				if nft_rules_verify_isolation "$nft_rules" "$out_bridge"; then
+					ipv6_isolated_ok=1
+				else
+					err_msg "audit failed: inet $out_table missing required ordered drop/anti-spoof/IPv4/IPv6/mgmt isolation rules"
+					audit_findings="${audit_findings:+$audit_findings }nft_rules_incomplete"
+					rc="$RC_ISOLATION"
+				fi
+			fi
+		fi
 	else
 		out_vlan="$CFG_VLAN_ID"
 		out_ports="$CFG_GSW_PORTS"
 		out_rate="$CFG_EGRESS_RATE_MBPS"
 		out_twt="$TWT_LINK_STATUS"
+		out_bridge="$CFG_BRIDGE_DEV"
 	fi
 
+	[ "$rc" -ne 0 ] && st_str="violation"
+	[ "$CFG_ENABLED" = "1" ] && en_bool="true"
+	[ "$ST_ACTIVE" -eq 1 ] && act_bool="true"
+	[ "$bridge_vf_ok" -eq 1 ] && vf_bool="true"
+	[ "$erlcr_qdisc_ok" -eq 1 ] && tc_bool="true"
+	[ "$ipv6_isolated_ok" -eq 1 ] && v6_bool="true"
+	[ "$nft_list_ok" -eq 1 ] && [ "$bridge_table_violation" -eq 0 ] && cnf008_bool="true"
+	{ [ "$ST_ACTIVE" -ne 1 ] || [ "$nft_table_ok" -eq 1 ]; } && [ "$skb_mark_violation" -eq 0 ] && skb_bool="true"
+	[ "$bridge_table_violation" -eq 1 ] && btv_bool="true"
+	[ "$config_violation" -eq 1 ] && cfgv_bool="true"
+	[ "$xdp_violation" -eq 1 ] && xdpv_bool="true"
+	[ "$env_violation" -eq 1 ] && envv_bool="true"
+	[ "$cmd_failure" -eq 1 ] && cmdf_bool="true"
+
 	if [ "$json_mode" -eq 1 ]; then
-		ports_json=$(ports_to_json_array "$out_ports")
-		printf '{"status":"%s","enabled":%s,"active":%s,"vlan_id":%s,"ports":%s,"egress_rate_mbps":%s,"erlcr_hw_offload":true,"twt_link_status":"%s","cnf008_zero_bridge_table":%s,"skb_mark_untouched":true,"bridge_table_violation":%s,"config_violation":%s,"xdp_violation":%s,"env_violation":%s,"flash_writes":0}\n' \
-			"$([ "$rc" -eq 0 ] && printf 'ok' || printf 'violation')" \
-			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
-			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$out_vlan" \
-			"$ports_json" \
-			"$out_rate" \
-			"$out_twt" \
-			"$([ "$bridge_table_violation" -eq 0 ] && printf 'true' || printf 'false')" \
-			"$([ "$bridge_table_violation" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$([ "$config_violation" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$([ "$xdp_violation" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$([ "$env_violation" -eq 1 ] && printf 'true' || printf 'false')"
+		ports_json=$(strings_to_json_array "$out_ports")
+		findings_json=$(strings_to_json_array "$audit_findings")
+		printf '{"status":"%s","enabled":%s,"active":%s,"bridge_dev":"%s","bridge_vlan_filtering":%s,"vlan_id":%s,"ports":%s,"egress_rate_mbps":%s,"erlcr_offload_requested":true,"erlcr_qdisc_attached":%s,"ipv6_isolated":%s,"twt_link_status":"%s","cnf008_zero_bridge_table":%s,"skb_mark_untouched":%s,"bridge_table_violation":%s,"config_violation":%s,"xdp_violation":%s,"env_violation":%s,"cmd_failure":%s,"audit_findings":%s,"flash_writes":0}\n' \
+			"$st_str" "$en_bool" "$act_bool" "$out_bridge" "$vf_bool" "$out_vlan" \
+			"$ports_json" "$out_rate" "$tc_bool" "$v6_bool" "$out_twt" \
+			"$cnf008_bool" "$skb_bool" "$btv_bool" "$cfgv_bool" "$xdpv_bool" \
+			"$envv_bool" "$cmdf_bool" "$findings_json"
 	else
-		printf 'audit=%s enabled=%s active=%s vlan_id=%s ports="%s" egress_rate_mbps=%s erlcr_hw_offload=true twt_link_status=%s cnf008_zero_bridge_table=%s skb_mark_untouched=true bridge_table_violation=%s config_violation=%s xdp_violation=%s env_violation=%s flash_writes=0\n' \
-			"$([ "$rc" -eq 0 ] && printf 'ok' || printf 'violation')" \
-			"$([ "$CFG_ENABLED" = "1" ] && printf 'true' || printf 'false')" \
-			"$([ "$ST_ACTIVE" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$out_vlan" \
-			"$out_ports" \
-			"$out_rate" \
-			"$out_twt" \
-			"$([ "$bridge_table_violation" -eq 0 ] && printf 'true' || printf 'false')" \
-			"$([ "$bridge_table_violation" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$([ "$config_violation" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$([ "$xdp_violation" -eq 1 ] && printf 'true' || printf 'false')" \
-			"$([ "$env_violation" -eq 1 ] && printf 'true' || printf 'false')"
+		printf 'audit=%s enabled=%s active=%s bridge_dev=%s bridge_vlan_filtering=%s vlan_id=%s ports="%s" egress_rate_mbps=%s erlcr_offload_requested=true erlcr_qdisc_attached=%s ipv6_isolated=%s twt_link_status=%s cnf008_zero_bridge_table=%s skb_mark_untouched=%s bridge_table_violation=%s config_violation=%s xdp_violation=%s env_violation=%s cmd_failure=%s findings="%s" flash_writes=0\n' \
+			"$st_str" "$en_bool" "$act_bool" "$out_bridge" "$vf_bool" "$out_vlan" \
+			"$out_ports" "$out_rate" "$tc_bool" "$v6_bool" "$out_twt" \
+			"$cnf008_bool" "$skb_bool" "$btv_bool" "$cfgv_bool" "$xdpv_bool" \
+			"$envv_bool" "$cmdf_bool" "$audit_findings"
 	fi
 	return "$rc"
 }

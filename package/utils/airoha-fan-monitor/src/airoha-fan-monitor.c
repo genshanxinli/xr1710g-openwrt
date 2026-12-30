@@ -121,6 +121,8 @@ enum fan_profile {
 
 /* CANON-111: cross-seasonal LTD temp4 ambient adaptation bounds & hysteresis. */
 #define AMBIENT_VALID_MIN_MC 5000
+#define AMBIENT_LOW_TAPER_END_MC 10000
+#define AMBIENT_HIGH_TAPER_START_MC 60000
 #define AMBIENT_VALID_MAX_MC 65000
 #define AMBIENT_REF_MC 25000
 #define SEASONAL_SHIFT_MAX_POS_MC 3000
@@ -203,6 +205,7 @@ static const struct fan_profile_spec FAN_PROFILES[PROFILE_COUNT] = {
 /* CANON-120 (W3-25): 60s in-RAM subhealth ring & ramoops pmsg blackbox limits. */
 #define SUBHEALTH_RING_SLOTS 8
 #define SUBHEALTH_DUMP_COOLDOWN_SAMPLES 38 /* ~304s at 8s default interval */
+#define SUBHEALTH_RETRY_BACKOFF_SAMPLES 4  /* ~32s short backoff on write failure (W3-m17) */
 #define SUBHEALTH_RECORD_MAX_BYTES 1536    /* strict ceiling inside 64 KiB ramoops */
 
 #define SUBHEALTH_VOLT_RAIL (1U << 0)
@@ -292,6 +295,11 @@ _Static_assert(QUIET_STEP_UP_MS >= STEP_TIME_MIN_MS && QUIET_STEP_UP_MS <= STEP_
 	       "acoustic ramp step times must stay within [0, 10000] ms");
 _Static_assert(AMBIENT_VALID_MIN_MC < AMBIENT_REF_MC && AMBIENT_REF_MC < AMBIENT_VALID_MAX_MC,
 	       "ambient reference must lie inside valid range");
+_Static_assert(AMBIENT_VALID_MIN_MC < AMBIENT_LOW_TAPER_END_MC &&
+	       AMBIENT_LOW_TAPER_END_MC < AMBIENT_REF_MC &&
+	       AMBIENT_REF_MC < AMBIENT_HIGH_TAPER_START_MC &&
+	       AMBIENT_HIGH_TAPER_START_MC < AMBIENT_VALID_MAX_MC,
+	       "ambient taper thresholds must be strictly ordered inside valid range");
 _Static_assert(SEASONAL_SHIFT_MAX_NEG_MC < 0 && SEASONAL_SHIFT_MAX_POS_MC > 0 &&
 	       SEASONAL_REAPPLY_HYST_MC > 0 && SEASONAL_COOLDOWN_SAMPLES_DEFAULT >= 30,
 	       "seasonal shift and hysteresis constants invalid");
@@ -394,6 +402,9 @@ _Static_assert(SUBHEALTH_RECORD_MAX_BYTES <= 1536,
 	       "subhealth record must stay <= 1536 bytes for 64 KiB ramoops");
 _Static_assert(SUBHEALTH_DUMP_COOLDOWN_SAMPLES >= 30,
 	       "subhealth dump cooldown must prevent pmsg flooding");
+_Static_assert(SUBHEALTH_RETRY_BACKOFF_SAMPLES > 0 &&
+	       SUBHEALTH_RETRY_BACKOFF_SAMPLES <= SUBHEALTH_DUMP_COOLDOWN_SAMPLES,
+	       "subhealth retry backoff must be bounded by dump cooldown");
 
 _Static_assert(_Alignof(struct nct_fds) == XR_CACHELINE_BYTES,
 	       "struct nct_fds must be 64B cacheline-aligned");
@@ -974,6 +985,8 @@ static void apply_env_fan_overrides(struct fan_uci_cfg *out)
 	}
 }
 
+static bool curve_temps_valid(const int temps_mc[STOCK_POINT_COUNT]);
+
 static void load_fan_uci(const struct monitor_cfg *cfg, struct fan_uci_cfg *out)
 {
 	struct uci_context *ctx;
@@ -1050,6 +1063,21 @@ static void load_fan_uci(const struct monitor_cfg *cfg, struct fan_uci_cfg *out)
 				}
 				out->point_pwm[i] = pwm;
 			}
+		}
+		if (valid && !curve_temps_valid(out->point_temp_mc)) {
+			syslog(LOG_WARNING,
+			       "UCI custom curve '%s' failed curve_temps_valid (min=%d max=%d min_gap=%d mC), falling back to built-in profile '%s'",
+			       preset, CURVE_MIN_TEMP_MC, CURVE_MAX_TEMP_MC,
+			       CURVE_MIN_GAP_MC, fan_profile_name(out->profile));
+			valid = false;
+		} else if (!valid) {
+			syslog(LOG_WARNING,
+			       "UCI custom curve '%s' invalid or incomplete, falling back to built-in profile '%s'",
+			       preset, fan_profile_name(out->profile));
+		}
+		if (!valid) {
+			memset(out->point_temp_mc, 0, sizeof(out->point_temp_mc));
+			memset(out->point_pwm, 0, sizeof(out->point_pwm));
 		}
 		out->has_curve = valid;
 	}
@@ -1178,6 +1206,23 @@ static int compute_seasonal_shift_mc(bool enabled, bool has_ambient, int ambient
 		shift = SEASONAL_SHIFT_MAX_POS_MC;
 	else if (shift < SEASONAL_SHIFT_MAX_NEG_MC)
 		shift = SEASONAL_SHIFT_MAX_NEG_MC;
+
+	/*
+	 * W2-m01: smoothly taper shift to 0 at both edges of [AMBIENT_VALID_MIN_MC,
+	 * AMBIENT_VALID_MAX_MC] so crossing 65000<->65001 mC (or 5000<->4999 mC)
+	 * never introduces a discontinuous step jump.
+	 */
+	if (ambient_mc > AMBIENT_HIGH_TAPER_START_MC) {
+		long rem = (long)AMBIENT_VALID_MAX_MC - (long)ambient_mc;
+		long span = (long)AMBIENT_VALID_MAX_MC - (long)AMBIENT_HIGH_TAPER_START_MC;
+
+		shift = (int)(((long)shift * rem) / span);
+	} else if (ambient_mc < AMBIENT_LOW_TAPER_END_MC) {
+		long rem = (long)ambient_mc - (long)AMBIENT_VALID_MIN_MC;
+		long span = (long)AMBIENT_LOW_TAPER_END_MC - (long)AMBIENT_VALID_MIN_MC;
+
+		shift = (int)(((long)shift * rem) / span);
+	}
 	return shift;
 }
 
@@ -1432,9 +1477,19 @@ static bool restore_fan_control(struct nct_fds *nct, const struct monitor_cfg *c
 
 	if (uci_cfg->has_config) {
 		if (uci_cfg->manual_mode && allow_manual && uci_cfg->manual_pwm >= 0) {
-			if (write_fd_int(nct->pwm1_en_fd, 1) &&
-			    write_fd_int(nct->pwm1_fd, uci_cfg->manual_pwm) &&
-			    read_pwm_state(nct, &en, &pwm) && en == 1) {
+			bool matched = false;
+			int attempt;
+
+			for (attempt = 0; attempt < 2; attempt++) {
+				if (write_fd_int(nct->pwm1_en_fd, 1) &&
+				    write_fd_int(nct->pwm1_fd, uci_cfg->manual_pwm) &&
+				    read_pwm_state(nct, &en, &pwm) &&
+				    en == 1 && pwm == uci_cfg->manual_pwm) {
+					matched = true;
+					break;
+				}
+			}
+			if (matched) {
 				if (out_applied_shift)
 					*out_applied_shift = 0;
 				syslog(LOG_INFO,
@@ -1442,6 +1497,9 @@ static bool restore_fan_control(struct nct_fds *nct, const struct monitor_cfg *c
 				       reason, en, pwm, temp_mc);
 				return true;
 			}
+			syslog(LOG_WARNING,
+			       "UCI manual restore readback mismatch (%s): want pwm1_enable=1 pwm1=%d, got pwm1_enable=%d pwm1=%d; falling back",
+			       reason, uci_cfg->manual_pwm, en, pwm);
 		} else if (!uci_cfg->manual_mode && uci_cfg->has_curve) {
 			if (apply_curve_profile_fds(nct, uci_cfg->point_temp_mc,
 						    uci_cfg->point_pwm, uci_cfg->profile) &&
@@ -1926,9 +1984,10 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 	int sh_cooldown = (cfg->subhealth_cooldown_samples > 0) ?
 		cfg->subhealth_cooldown_samples : SUBHEALTH_DUMP_COOLDOWN_SAMPLES;
 	unsigned int last_dumped_reason = 0;
+	bool subhealth_retry_backoff = false;
 	unsigned long subhealth_dumps = 0;
 	bool reported_missing = false, late_bind_applied = false, tach_missing = false;
-	bool fan1_min_applied = false;
+	bool fan1_min_applied = false, uci_reload_pending_apply = false;
 	bool has_applied_curve = false, applied_has_curve = false, applied_has_ambient = false;
 	enum fan_profile applied_profile = PROFILE_BALANCED;
 	int applied_shift_mc = 0, applied_ambient_mc = AMBIENT_REF_MC;
@@ -1975,8 +2034,10 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			fan_alarm_warn_cd--;
 		if (subhealth_dump_cd > 0) {
 			subhealth_dump_cd--;
-			if (subhealth_dump_cd == 0)
+			if (subhealth_dump_cd == 0) {
 				last_dumped_reason = 0;
+				subhealth_retry_backoff = false;
+			}
 		}
 
 		if (!nct.valid || has_missing_optional_sensors(slots)) {
@@ -2023,6 +2084,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					applied_has_ambient = lb_has_amb;
 					applied_ambient_mc = lb_has_amb ? lb_amb : AMBIENT_REF_MC;
 					last_curve_apply_sample = samples;
+					uci_reload_pending_apply = false;
 				}
 			}
 		}
@@ -2090,7 +2152,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 			bool s_tmp = false;
 
 			(void)maybe_reload_fan_uci(cfg, &uci_watch, &uci_cfg, false, &s_tmp);
-			if (s_tmp)
+			if (s_tmp || uci_reload_pending_apply)
 				sighup_reloaded = true;
 		}
 		target_shift_mc = uci_cfg.has_curve ? 0 :
@@ -2110,6 +2172,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 
 		/* Tier-3 overtemp safety floor for manual_mode (even when pwm > 0). */
 		if (uci_cfg.manual_mode) {
+			uci_reload_pending_apply = false;
 			if (manual_overtemp_forced &&
 			    eff_temp_mc < (MANUAL_OVERTEMP_FORCE_MC - MANUAL_OVERTEMP_HYST_MC)) {
 				if (restore_fan_control(&nct, cfg, &uci_cfg,
@@ -2158,6 +2221,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 				applied_has_ambient = has_ambient;
 				applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
 				last_curve_apply_sample = samples;
+				uci_reload_pending_apply = false;
 			}
 			read_pwm_state(&nct, &enable, &pwm);
 		}
@@ -2216,6 +2280,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					applied_has_ambient = has_ambient;
 					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
 					last_curve_apply_sample = samples;
+					uci_reload_pending_apply = false;
 					read_pwm_state(&nct, &enable, &pwm);
 				}
 			}
@@ -2288,6 +2353,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					applied_has_ambient = has_ambient;
 					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
 					last_curve_apply_sample = samples;
+					uci_reload_pending_apply = false;
 					read_pwm_state(&nct, &enable, &pwm);
 					syslog(LOG_INFO,
 					       "adaptive curve applied: profile=%s shift_mc=%d ambient_temp4_mc=%d",
@@ -2295,6 +2361,8 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					       applied_shift_mc,
 					       has_ambient ? ambient_mc : -1);
 				}
+			} else {
+				uci_reload_pending_apply = false;
 			}
 		}
 
@@ -2353,6 +2421,7 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 					applied_has_ambient = has_ambient;
 					applied_ambient_mc = has_ambient ? ambient_mc : AMBIENT_REF_MC;
 					last_curve_apply_sample = samples;
+					uci_reload_pending_apply = false;
 					read_pwm_state(&nct, &enable, &pwm);
 				} else {
 					unstall = cfg->unstall_samples - 1;
@@ -2361,6 +2430,18 @@ static int monitor_fan(const struct monitor_cfg *cfg)
 		}
 
 next_sample:
+		/*
+		 * W3-M13: unconditionally consume pending SIGHUP before sleeping even
+		 * on !nct.valid or read_sample() early-exit paths so sleep_interruptible()
+		 * never spins at 100% CPU. Retain uci_reload_pending_apply until applied.
+		 */
+		if (g_reload_requested) {
+			bool s_tmp = false;
+
+			(void)maybe_reload_fan_uci(cfg, &uci_watch, &uci_cfg, false, &s_tmp);
+			if (s_tmp)
+				uci_reload_pending_apply = true;
+		}
 		if (sample_valid) {
 			struct timespec sh_ts;
 			struct subhealth_sample sh;
@@ -2396,11 +2477,18 @@ next_sample:
 				reason_mask |= SUBHEALTH_FAN_STALL;
 
 			if (reason_mask != 0 &&
-			    (subhealth_dump_cd == 0 || (reason_mask & ~last_dumped_reason) != 0)) {
-				if (write_subhealth_blackbox(cfg, &sh_ring, slots, reason_mask))
+			    (subhealth_dump_cd == 0 ||
+			     (!subhealth_retry_backoff && (reason_mask & ~last_dumped_reason) != 0))) {
+				if (write_subhealth_blackbox(cfg, &sh_ring, slots, reason_mask)) {
 					subhealth_dumps++;
-				subhealth_dump_cd = sh_cooldown;
-				last_dumped_reason |= reason_mask;
+					subhealth_dump_cd = sh_cooldown;
+					last_dumped_reason |= reason_mask;
+					subhealth_retry_backoff = false;
+				} else {
+					subhealth_dump_cd = (sh_cooldown < SUBHEALTH_RETRY_BACKOFF_SAMPLES) ?
+						sh_cooldown : SUBHEALTH_RETRY_BACKOFF_SAMPLES;
+					subhealth_retry_backoff = true;
+				}
 			}
 		}
 		if (sample_valid && cfg->status_path && *cfg->status_path) {

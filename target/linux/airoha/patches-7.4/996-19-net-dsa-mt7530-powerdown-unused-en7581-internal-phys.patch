@@ -35,7 +35,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  #include <linux/etherdevice.h>
  #include <linux/if_bridge.h>
  #include <linux/delay.h>
-@@ -3431,9 +3432,95 @@ static int mt753x_setup_tc(struct dsa_switch *ds, int port,
+@@ -3431,9 +3432,99 @@ static int mt753x_setup_tc(struct dsa_switch *ds, int port,
  	}
  }
  
@@ -80,6 +80,10 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +		return;
 +
 +	mdio_np = of_get_child_by_name(priv->dev->of_node, "mdio");
++	if (!mdio_np || !of_device_is_available(mdio_np)) {
++		of_node_put(mdio_np);
++		return;
++	}
 +
 +	for (port = EN7581_INTERNAL_GPHY_PORT_MIN;
 +	     port <= EN7581_INTERNAL_GPHY_PORT_MAX && port < ds->num_ports;
@@ -131,7 +135,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
  	/* Reset the switch */
  	reset_control_assert(priv->rstc);
-@@ -3454,7 +3541,14 @@ static int mt7988_setup(struct dsa_switch *ds)
+@@ -3454,7 +3545,14 @@ static int mt7988_setup(struct dsa_switch *ds)
  	/* Reset the switch PHYs */
  	regmap_write(priv->regmap, MT7530_SYS_CTRL, SYS_CTRL_PHY_RST);
  

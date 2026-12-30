@@ -7,7 +7,7 @@
 //!   Host SW token space (`>= 8,192`) and are not NPU-owned. Mutexes `3` (alloc) / `4` (free).
 //! - MSDU PG pool: `8,192` × `128 B` pages (`256 × u32` bitmap), mutex `19`
 
-use npu_hal_iface::{hw_mutex_id, CacheOps, HwMutexOps, MmioOps};
+use npu_hal_iface::{hw_mutex_id, CacheOps, HwMutexGuard, HwMutexOps, MmioOps};
 
 pub const RX_BUFID_COUNT: u32 = 12_288;
 pub const TX_TOKEN_COUNT: u32 = 8_192;
@@ -168,7 +168,10 @@ impl RxBufIdPool {
         if self.capacity <= 1 || out.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::RX_BUFID_ALLOC);
+        let guard = hal.lock(hw_mutex_id::RX_BUFID_ALLOC);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut head = hal.read32(self.ring_base.wrapping_add(Self::HEAD_OFF));
         if head >= self.capacity {
             head = 0;
@@ -206,7 +209,10 @@ impl RxBufIdPool {
         if self.capacity <= 1 || out.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::RX_BUFID_ALLOC);
+        let guard = hal.lock(hw_mutex_id::RX_BUFID_ALLOC);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut head = hal.read32(self.ring_base.wrapping_add(Self::HEAD_OFF));
         if head >= self.capacity {
             head = 0;
@@ -274,7 +280,10 @@ impl RxBufIdPool {
         if self.capacity <= 1 || ids.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::RX_BUFID_FREE);
+        let guard = hal.lock(hw_mutex_id::RX_BUFID_FREE);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut tail = hal.read32(self.ring_base.wrapping_add(Self::TAIL_OFF));
         if tail >= self.capacity {
             tail = 0;
@@ -334,7 +343,10 @@ impl RxBufIdPool {
         if self.capacity <= 1 || ids.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::RX_BUFID_FREE);
+        let guard = hal.lock(hw_mutex_id::RX_BUFID_FREE);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut tail = hal.read32(self.ring_base.wrapping_add(Self::TAIL_OFF));
         if tail >= self.capacity {
             tail = 0;
@@ -580,7 +592,10 @@ impl TxTokenPool {
         if self.jumbo_stack_base == 0 {
             return None;
         }
-        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        let guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        if !guard.is_locked() {
+            return None;
+        }
         let mut top = hal.read32(self.jumbo_stack_base.wrapping_add(Self::JUMBO_TOP_OFF));
         if top == 0 || top > TX_JUMBO_PAIRS {
             return None;
@@ -624,7 +639,10 @@ impl TxTokenPool {
         if self.jumbo_stack_base == 0 || !Self::is_jumbo_pair_head(tok) {
             return false;
         }
-        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        let guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        if !guard.is_locked() {
+            return false;
+        }
         let pair_idx = ((tok - TX_JUMBO_FIRST) as u32) >> 1;
         let bm_addr = self
             .jumbo_stack_base
@@ -664,7 +682,10 @@ impl TxTokenPool {
         if self.capacity <= 1 || out.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        let guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut head = hal.read32(self.ring_base.wrapping_add(Self::HEAD_OFF));
         if head >= self.capacity {
             head = 0;
@@ -701,7 +722,10 @@ impl TxTokenPool {
         if self.capacity <= 1 || out.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        let guard = hal.lock(hw_mutex_id::TX_TOKEN_ALLOC);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut head = hal.read32(self.ring_base.wrapping_add(Self::HEAD_OFF));
         if head >= self.capacity {
             head = 0;
@@ -815,7 +839,10 @@ impl TxTokenPool {
         if self.capacity <= 1 || ids.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_FREE);
+        let guard = hal.lock(hw_mutex_id::TX_TOKEN_FREE);
+        if !guard.is_locked() {
+            return 0;
+        }
         self.free_batch_quiesced(hal, ids)
     }
 
@@ -828,7 +855,10 @@ impl TxTokenPool {
         if self.capacity <= 1 || ids.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::TX_TOKEN_FREE);
+        let guard = hal.lock(hw_mutex_id::TX_TOKEN_FREE);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut tail = hal.read32(self.ring_base.wrapping_add(Self::TAIL_OFF));
         if tail >= self.capacity {
             tail = 0;
@@ -1420,7 +1450,10 @@ impl MsduPgPool {
         if self.word_count == 0 {
             return None;
         }
-        let _guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        let guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        if !guard.is_locked() {
+            return None;
+        }
         let mut checked = 0u32;
         let mut w = *cursor;
         if w >= self.word_count {
@@ -1456,7 +1489,10 @@ impl MsduPgPool {
         if word_cap == 0 || out.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        let guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut got = 0usize;
         let mut checked = 0u32;
         let mut w = *cursor;
@@ -1527,7 +1563,10 @@ impl MsduPgPool {
         }
         let bit = (pg_id as u32) & 31;
         let mask = 1u32 << bit;
-        let _guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        let guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        if !guard.is_locked() {
+            return false;
+        }
         let addr = self.bitmap_base.wrapping_add(w << 2);
         let word = hal.read32(addr);
         if (word & mask) != 0 {
@@ -1545,7 +1584,10 @@ impl MsduPgPool {
         if word_cap == 0 || ids.is_empty() {
             return 0;
         }
-        let _guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        let guard = hal.lock(hw_mutex_id::MSDU_PG_BITMAP);
+        if !guard.is_locked() {
+            return 0;
+        }
         let mut freed = 0usize;
         let mut cached_w = u32::MAX;
         let mut cached_addr = 0u32;
@@ -1912,5 +1954,85 @@ mod tests {
         assert_eq!(hal.locks.borrow().as_slice(), &[hw_mutex_id::MSDU_PG_BITMAP]);
         // All 16 bits restored -> double-free returns 0.
         assert_eq!(pool.free_batch(&hal, &got), 0);
+    }
+
+    #[test]
+    fn test_all_pools_fail_closed_when_hw_mutex_guard_not_locked() {
+        use npu_hal_iface::CacheOps;
+
+        struct UnlockedGuard(u8);
+        impl HwMutexGuard for UnlockedGuard {
+            fn mutex_id(&self) -> u8 {
+                self.0
+            }
+            fn is_locked(&self) -> bool {
+                false
+            }
+        }
+
+        struct UnlockedHal {
+            inner: MockHal,
+        }
+        impl MmioOps for UnlockedHal {
+            fn read8(&self, addr: u32) -> u8 { self.inner.read8(addr) }
+            fn write8(&self, addr: u32, val: u8) { self.inner.write8(addr, val) }
+            fn read16(&self, addr: u32) -> u16 { self.inner.read16(addr) }
+            fn write16(&self, addr: u32, val: u16) { self.inner.write16(addr, val) }
+            fn read32(&self, addr: u32) -> u32 { self.inner.read32(addr) }
+            fn write32(&self, addr: u32, val: u32) { self.inner.write32(addr, val) }
+        }
+        impl CacheOps for UnlockedHal {
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+            fn fence_rw(&self) {}
+            fn rmb(&self) {}
+            fn wmb(&self) {}
+        }
+        impl HwMutexOps for UnlockedHal {
+            type Guard<'a> = UnlockedGuard where Self: 'a;
+            fn try_lock(&self, _mutex_id: u8) -> Option<Self::Guard<'_>> { None }
+            fn lock(&self, mutex_id: u8) -> Self::Guard<'_> {
+                self.inner.locks.borrow_mut().push(mutex_id);
+                UnlockedGuard(mutex_id)
+            }
+        }
+
+        let hal = UnlockedHal { inner: MockHal::new() };
+        let rx_pool = RxBufIdPool::new(0x10_0000, 64);
+        rx_pool.init(&hal, 32);
+        let tx_pool = TxTokenPool::new(0x20_0000, 64, 0x28_0000);
+        tx_pool.init(&hal, 32);
+        tx_pool.init_jumbo(&hal);
+        let pg_pool = MsduPgPool::new(0x30_0000, 0x8900_0000, 4);
+        pg_pool.init(&hal);
+
+        let mem_snapshot = hal.inner.mem.borrow().clone();
+        let mut out = [0xBEEFu16; 4];
+        let mut drops = 0u32;
+        let mut cursor = 0u32;
+
+        assert_eq!(rx_pool.alloc_batch_fenced(&hal, &mut out), 0);
+        assert_eq!(rx_pool.alloc_batch(&hal, &mut out), 0);
+        assert_eq!(rx_pool.free_batch_fenced_checked(&hal, &[0, 1], &mut drops), 0);
+        assert_eq!(rx_pool.free_batch_checked(&hal, &[0, 1], &mut drops), 0);
+        assert_eq!(drops, 0);
+
+        assert_eq!(tx_pool.alloc_jumbo(&hal), None);
+        assert!(!tx_pool.free_jumbo(&hal, 8_192));
+        assert_eq!(tx_pool.alloc_batch_fenced(&hal, &mut out), 0);
+        assert_eq!(tx_pool.alloc_batch(&hal, &mut out), 0);
+        assert_eq!(tx_pool.free_batch_fenced(&hal, &[0, 1]), 0);
+        assert_eq!(tx_pool.free_batch(&hal, &[0, 1]), 0);
+
+        assert_eq!(pg_pool.alloc_one(&hal, &mut cursor), None);
+        assert_eq!(pg_pool.alloc_batch(&hal, &mut cursor, &mut out), 0);
+        assert!(!pg_pool.free_one(&hal, 0));
+        assert_eq!(pg_pool.free_batch(&hal, &[0, 1]), 0);
+
+        assert_eq!(out, [0xBEEFu16; 4], "output buffer must stay untouched when lock fails");
+        assert_eq!(
+            *hal.inner.mem.borrow(),
+            mem_snapshot,
+            "shared pool memory must have zero mutations when is_locked() == false"
+        );
     }
 }

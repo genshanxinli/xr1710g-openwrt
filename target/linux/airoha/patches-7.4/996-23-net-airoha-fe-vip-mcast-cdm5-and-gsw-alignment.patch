@@ -5,10 +5,10 @@ Origin: local, xr1710g wave-3 w3-t05 (CANON-003/047/050/052)
 Deepen wired 10G FE/PSE/PPE/GSW hardware alignment on EN7581 without adding
 any hot-path locks, allocations, or register writes:
 
-- CANON-003 (W3-08): Add read-only module parameter fe_pce_mc_en (default true)
-  to enable PCE_MC_EN_MASK in REG_FE_PCE_CFG alongside PCE_DPI_EN_MASK and
-  PCE_KA_EN_MASK during airoha_fe_init(), preserving REG_MC_VLAN_EN and
-  airoha_fe_mc_vlan_clear() with zero-code boot-param rollback.
+- CANON-003 (W3-08): Add read-only module parameter fe_pce_mc_en (default: false,
+  opt-in, aligned with upstream 142-04) to enable PCE_MC_EN_MASK in REG_FE_PCE_CFG
+  alongside PCE_DPI_EN_MASK and PCE_KA_EN_MASK during airoha_fe_init(), preserving
+  REG_MC_VLAN_EN and airoha_fe_mc_vlan_clear() with zero-code boot-param rollback.
 - CANON-050 (W3-14): Keep all 12 stock FE VIP slots intact and program
   control-plane keepalive rules in disjoint free slots 13..15 (ARP EtherType
   0x0806, DNS UDP dport 53, DNS UDP sport 53) gated by fe_ctrl_vip_en (default
@@ -28,10 +28,10 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  		 "Static PSE OQ reserve pages for CDM4 q0..1 (Wi-Fi 7 WDMA NBQ 0..1; "
  		 "default: 128, 64=legacy, range: 64..256)");
  
-+static bool fe_pce_mc_en = true;
++static bool fe_pce_mc_en;
 +module_param(fe_pce_mc_en, bool, 0444);
 +MODULE_PARM_DESC(fe_pce_mc_en,
-+		 "Enable FE Packet Copy Engine multicast replication (PCE_MC_EN; default: true)");
++		 "Enable FE Packet Copy Engine multicast replication (PCE_MC_EN; default: false, opt-in, aligned with upstream 142-04)");
 +
 +static bool fe_ctrl_vip_en = true;
 +module_param(fe_ctrl_vip_en, bool, 0444);

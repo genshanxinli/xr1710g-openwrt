@@ -154,29 +154,89 @@ static mut HART_SAFE: [u32; 8] = [0; 8];
 /// Per-hart Wi-Fi active-poll busy flags (`1..=5` written by owning hart, read by Hart 0).
 static mut HART_WIFI_BUSY: [u32; 8] = [0; 8];
 /// Release/acquire flag published by Hart 0 (`1` = Wi-Fi datapath active, `0` = quiescent).
-static mut WIFI_ACTIVE: u32 = 0;
+static WIFI_ACTIVE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Boot-detected NPU CPU clock in MHz (read once from `PLL_CFG_REG 0x1FA2_01FC` by Hart 0
 /// before `NPU_CTRL_READY`, clamped to `[75, 1000]` MHz with `800 MHz` safe fallback).
 /// Zero-initialized in `.bss` so `.data` stays strictly `104 B` (`0x68`).
-static mut BOOT_CPU_CLK_MHZ: u32 = 0;
+static BOOT_CPU_CLK_MHZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Control-hart `PLIC x wfi` enable flag in `.bss` (`0` = Fail-Open `delay_cycles`
 /// default on cold boot; non-zero = `ULTRA-IDLE` / control-plane enabled).
-static mut CTRL_WFI_ENABLED: u32 = 0;
+/// Uses `AtomicU32` load/store (`Acquire`/`Release`) -> plain RV32I `lw`/`sw` + `fence` (0 `RV32A`, 0 `unsafe`).
+static CTRL_WFI_ENABLED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Control-hart static `NPU_TIMER0_BASE` enable mask in `.bss` (excluding AOT Timer 1).
-static mut CTRL_WFI_TIMER_KEEP: u32 = 0;
+static CTRL_WFI_TIMER_KEEP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Hart 6 AOT active/loaded flag in `.bss` (`0` = inactive, `1` = active/loaded;
 /// forces control harts to Fail-Open `delay_cycles` so `op_sandbox` owns Timer 1 exclusively).
-static mut HART6_AOT_ACTIVE: u32 = 0;
+static HART6_AOT_ACTIVE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Hart 0 latched `MIB15` bit 6 (`THERMAL_PAUSE_NONCRIT`) broadcast to Harts 0/6/7 (`W3-M2`).
+static THERMAL_PAUSE_LATCHED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Hart 0 latched `MIB15` bit 8 (`HART3_SRC95_WFI_EN`) broadcast to Hart 3 (`W3-M2`/`W3-M10`).
+static HART3_SRC95_WFI_ENABLED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Hart 7 windowed `FastTable` pressure hint (`0..=100`) broadcast to Hart 0 `EmlsrLinkScorer` (`W3-M4`).
+/// Single writer: Hart 7 (`latch-max` until Hart 0 advances `FASTTAB_PRESSURE_ACK_SEQ`).
+static FASTTAB_PRESSURE_HINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Hart 0 consumer acknowledgement sequence for `FASTTAB_PRESSURE_HINT` (SPSC, zero RV32A).
+/// Single writer: Hart 0; Hart 7 resets its latched window baseline only when this advances.
+static FASTTAB_PRESSURE_ACK_SEQ: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+// FIX-T05 single-source compile-time lock: `npu-abi-spec::mib::MIB15_*` == `npu-supervisor::w3::W3_MIB_*`
+// and `MIB30_VALID_FLAGS_MASK` remains frozen at `0x000F`.
+const _: () = {
+    assert!(npu_abi_spec::mib::MIB15_W3_MAGIC == npu_supervisor::w3::W3_MIB_MAGIC);
+    assert!(npu_abi_spec::mib::MIB15_VALID_FLAGS_MASK == 0x01FF);
+    assert!(npu_supervisor::w3::W3_MIB_VALID_FLAGS == npu_abi_spec::mib::MIB15_VALID_FLAGS_MASK);
+    assert!(npu_abi_spec::mib::MIB15_FLAG_ARM == npu_supervisor::w3::W3_MIB_FLAG_ARM);
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_CLEAR_EVENTS == npu_supervisor::w3::W3_MIB_FLAG_CLEAR_EVENTS
+    );
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_STRICT_LOSSLESS
+            == npu_supervisor::w3::W3_MIB_FLAG_STRICT_LOSSLESS
+    );
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_ARM_INJECT == npu_supervisor::w3::W3_MIB_FLAG_ARM_INJECT
+    );
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_Q8_COALESCE_V2
+            == npu_supervisor::w3::W3_MIB_FLAG_Q8_COALESCE_V2
+    );
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_CLEAR_INJECT
+            == npu_supervisor::w3::W3_MIB_FLAG_CLEAR_INJECT
+    );
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+            == npu_supervisor::w3::W3_MIB_FLAG_THERMAL_PAUSE_NONCRIT
+    );
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_CTRL_WFI_EN == npu_supervisor::w3::W3_MIB_FLAG_CTRL_WFI_EN
+    );
+    assert!(
+        npu_abi_spec::mib::MIB15_FLAG_HART3_SRC95_WFI_EN
+            == npu_supervisor::w3::W3_MIB_FLAG_HART3_SRC95_WFI_EN
+    );
+    assert!(npu_abi_spec::mib::MIB30_VALID_FLAGS_MASK == 0x000F);
+    // FIX-T05 N1: cross-crate lock proving EMLSR slot ledger (24) is disjoint from
+    // BRIDGE_INIT_MUTEX_ID (17) and SRAM_BUF_MUTEX_ID (18).
+    assert!(
+        npu_supervisor::emlsr::EMLSR_SCORE_LOCK_MUTEX_ID
+            != npu_ppe_bridge::bridge::BRIDGE_INIT_MUTEX_ID
+    );
+    assert!(
+        npu_supervisor::emlsr::EMLSR_SCORE_LOCK_MUTEX_ID
+            != npu_mbox_sram::sram_alloc::SRAM_BUF_MUTEX_ID
+    );
+};
 
 #[inline(always)]
 fn ctrl_wfi_state() -> (bool, bool, u32) {
-    unsafe {
-        (
-            read_volatile(&raw const CTRL_WFI_ENABLED) != 0,
-            read_volatile(&raw const HART6_AOT_ACTIVE) != 0,
-            read_volatile(&raw const CTRL_WFI_TIMER_KEEP),
-        )
-    }
+    use core::sync::atomic::Ordering;
+    (
+        CTRL_WFI_ENABLED.load(Ordering::Acquire) != 0,
+        HART6_AOT_ACTIVE.load(Ordering::Acquire) != 0,
+        CTRL_WFI_TIMER_KEEP.load(Ordering::Acquire),
+    )
 }
 
 /// Pure decision predicate for control-hart `PLIC x wfi` entry (`CANON-075` / `S305-F05`).
@@ -194,15 +254,40 @@ const fn ctrl_hart_should_wfi(
         && npu_plic_timer::ctrl_hart_idle_timer(hart_id, hart6_op_active).is_some()
 }
 
-/// Control-hart idle wait: enters `PLIC x wfi` when explicitly enabled and at max
-/// idle backoff with AOT inactive; otherwise 100% Fail-Open to `delay_cycles`.
-/// Zero `HW_MUTEX`, zero data-plane (`H1..H5`) contact.
+/// Control-hart idle wait: configures and readback-verifies this hart's own PLIC
+/// timer wakeup context before entering `PLIC x wfi` (`W2-F04`); otherwise 100%
+/// Fail-Open to `delay_cycles`. Zero `HW_MUTEX`, zero data-plane (`H1..H5`) contact.
 #[inline(never)]
-fn ctrl_hart_idle_wait(hal: &DynHartHal, hart_id: u8, idle_delay: u32, idle_max: u32) {
+fn ctrl_hart_idle_wait(
+    hal: &DynHartHal,
+    hart_id: u8,
+    idle_delay: u32,
+    idle_max: u32,
+    configured_verified: &mut bool,
+    init_failed: &mut bool,
+) {
     let (wfi_enabled, hart6_op_active, ctrl_keep) = ctrl_wfi_state();
     if ctrl_hart_should_wfi(wfi_enabled, hart_id, hart6_op_active, idle_delay, idle_max) {
         let plic = npu_plic_timer::An7581Plic::new();
         let timer = npu_plic_timer::An7581Timer::new();
+        if !*configured_verified {
+            if *init_failed {
+                delay_cycles(hal, idle_delay);
+                return;
+            }
+            if !npu_plic_timer::configure_ctrl_hart_wfi_timer(
+                &plic,
+                hal,
+                hart_id,
+                hart6_op_active,
+                0,
+            ) {
+                *init_failed = true;
+                delay_cycles(hal, idle_delay);
+                return;
+            }
+            *configured_verified = true;
+        }
         let _ = npu_plic_timer::ctrl_hart_wfi_cycle(
             &plic,
             &timer,
@@ -235,7 +320,7 @@ fn detect_boot_cpu_clk_mhz<M: MmioOps>(mmio: &M) -> u32 {
 
 #[inline(always)]
 fn boot_cpu_clk_mhz() -> u32 {
-    let cached = unsafe { read_volatile(&raw const BOOT_CPU_CLK_MHZ) };
+    let cached = BOOT_CPU_CLK_MHZ.load(core::sync::atomic::Ordering::Acquire);
     sanitize_cpu_clk_mhz(cached)
 }
 
@@ -376,8 +461,17 @@ impl MmioOps for DynHartHal {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DYN_GUARD_UNLOCK_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Compact 4-byte RAII hardware mutex guard (fits in a single RV32 register, zero `sret` spills).
-/// Bit layout: `[7:0] = mutex_id`, `[15:8] = hart_id`, `[23:16] = saved_mie (mstatus & 8)`.
+/// Bit layout:
+/// - `[7:0]`   = raw `mutex_id` (never wrapped via `id & 31`)
+/// - `[15:8]`  = `hart_id` (`0..=7`)
+/// - `[23:16]` = `saved_mie` (`saved_mstatus & 0x8`, cleared on error)
+/// - `[31]`    = `lock_failed` (`1` iff `!hw_mutex_id_valid(id)` or `HW_MUTEX_LOCK_ERR_MASK` set)
 #[repr(transparent)]
 struct DynHwMutexGuard<'a> {
     packed: u32,
@@ -387,11 +481,31 @@ struct DynHwMutexGuard<'a> {
 impl<'a> DynHwMutexGuard<'a> {
     #[inline(always)]
     const fn new(id: u8, hart_id: u8, saved_mstatus: u32) -> Self {
-        let packed = (id as u32) | ((hart_id as u32) << 8) | ((saved_mstatus & 0x8) << 16);
+        let failed = !an7581_npu_hal::hw_mutex_id_valid(id)
+            || (saved_mstatus & an7581_npu_hal::HW_MUTEX_LOCK_ERR_MASK) != 0;
+        let err_bit = if failed {
+            an7581_npu_hal::HW_MUTEX_LOCK_ERR_MASK
+        } else {
+            0
+        };
+        let mie_bits = if failed { 0 } else { (saved_mstatus & 0x8) << 16 };
+        let packed = (id as u32) | (((hart_id & 7) as u32) << 8) | mie_bits | err_bit;
         Self {
             packed,
             _lt: core::marker::PhantomData,
         }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    const fn unlock_params(&self) -> Option<(u8, u8, u32)> {
+        if (self.packed & an7581_npu_hal::HW_MUTEX_LOCK_ERR_MASK) != 0 {
+            return None;
+        }
+        let id = (self.packed & 0xFF) as u8;
+        let hart_id = ((self.packed >> 8) & 0xFF) as u8;
+        let saved_mstatus = (self.packed >> 16) & 0x8;
+        Some((hart_id, id, saved_mstatus))
     }
 }
 
@@ -405,15 +519,25 @@ impl HwMutexGuard for DynHwMutexGuard<'_> {
     fn owner_hart(&self) -> u8 {
         ((self.packed >> 8) & 0xFF) as u8
     }
+
+    #[inline(always)]
+    fn is_locked(&self) -> bool {
+        (self.packed & an7581_npu_hal::HW_MUTEX_LOCK_ERR_MASK) == 0
+    }
 }
 
 impl Drop for DynHwMutexGuard<'_> {
     #[cfg_attr(target_arch = "riscv32", link_section = ".text.hot")]
     #[inline(never)]
     fn drop(&mut self) {
+        if (self.packed & an7581_npu_hal::HW_MUTEX_LOCK_ERR_MASK) != 0 {
+            return;
+        }
         let id = (self.packed & 0xFF) as u8;
         let hart_id = ((self.packed >> 8) & 0xFF) as u8;
         let saved_mstatus = (self.packed >> 16) & 0x8;
+        #[cfg(test)]
+        TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.set(c.get() + 1));
         hw_mutex_unlock_raw(hart_id, id, saved_mstatus);
     }
 }
@@ -434,7 +558,7 @@ impl HwMutexOps for DynHartHal {
     #[inline(never)]
     fn lock(&self, id: u8) -> Self::Guard<'_> {
         let saved_mstatus = hw_mutex_lock_raw(self.hart_id, id);
-        DynHwMutexGuard::new(id & 31, self.hart_id & 7, saved_mstatus)
+        DynHwMutexGuard::new(id, self.hart_id & 7, saved_mstatus)
     }
 }
 
@@ -1014,6 +1138,8 @@ struct FirmwareCluster {
     ndbg: NdbgWindow,
     wifi_init: WifiInitContext,
     ppe_hwnat: npu_ppe_bridge::ppe::PpeHwnatController,
+    emlsr_scorer: npu_supervisor::emlsr::EmlsrLinkScorer,
+    thermal_guard: npu_supervisor::operator::ThermalFeedforwardGuard,
     wifi_cfg_gen: u32,
     wifi_reinit_gen: u32,
     wifi_rro_tbl_gen: u32,
@@ -1044,6 +1170,8 @@ impl FirmwareCluster {
             ndbg: NdbgWindow::new(),
             wifi_init: WifiInitContext::new(),
             ppe_hwnat: npu_ppe_bridge::ppe::PpeHwnatController::new(),
+            emlsr_scorer: npu_supervisor::emlsr::EmlsrLinkScorer::new(),
+            thermal_guard: npu_supervisor::operator::ThermalFeedforwardGuard::new(),
             wifi_cfg_gen: 0,
             wifi_reinit_gen: 0,
             wifi_rro_tbl_gen: 0,
@@ -1253,17 +1381,23 @@ unsafe fn init_cluster_in_place() {
     core::ptr::write(core::ptr::addr_of_mut!((*c).ndbg), NdbgWindow::new());
     init_maybe_wifi_init(&mut *(core::ptr::addr_of_mut!((*c).wifi_init) as *mut _));
     init_maybe_ppe(&mut *(core::ptr::addr_of_mut!((*c).ppe_hwnat) as *mut _));
+    core::ptr::write(
+        core::ptr::addr_of_mut!((*c).thermal_guard),
+        npu_supervisor::operator::ThermalFeedforwardGuard::new(),
+    );
+    let scorer = &*core::ptr::addr_of!((*c).emlsr_scorer);
+    let mut em_slot = 0usize;
+    while em_slot < npu_supervisor::emlsr::EMLSR_SLOTS {
+        scorer.reset_slot(em_slot);
+        em_slot += 1;
+    }
     core::ptr::write(core::ptr::addr_of_mut!((*c).wifi_needs_reset), true);
     fence_rw();
 }
 
 #[inline(always)]
 fn wifi_active_epoch() -> u32 {
-    let v = unsafe { read_volatile(&raw const WIFI_ACTIVE) };
-    if v != 0 {
-        fence_r();
-    }
-    v
+    WIFI_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
 }
 
 #[inline(always)]
@@ -1273,11 +1407,7 @@ fn wifi_is_active() -> bool {
 
 #[inline(always)]
 fn set_wifi_active_epoch(epoch: u32) {
-    fence_rw();
-    unsafe {
-        write_volatile(&raw mut WIFI_ACTIVE, epoch);
-    }
-    fence_rw();
+    WIFI_ACTIVE.store(epoch, core::sync::atomic::Ordering::Release);
 }
 
 #[inline(always)]
@@ -1846,6 +1976,7 @@ unsafe fn publish_eagle_telemetry(
 
 #[inline(never)]
 fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
+    use core::sync::atomic::Ordering;
     const MAX_MBOX_STREAK_BEFORE_W3: u32 = 16;
     const HART0_IDLE_BASE: u32 = 8_000;
     const HART0_IDLE_MAX: u32 = 64_000;
@@ -1856,9 +1987,24 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
     let mut beats = [0u32; 8];
     let mut safe = [false; 8];
     let mut last_cyc = hal.mcycle();
-    let mut mbq8_mon = npu_plic_timer::Mbq8HeartbeatMonitor::new(boot_cpu_clk_mhz(), last_cyc);
+    // Bank A Timer 0 runs at BUS/APB clock (~CPU/4, 0 runtime division).
+    let timer0_clk_mhz = (boot_cpu_clk_mhz() >> 2).max(1);
+    let timer = npu_plic_timer::An7581Timer::new();
+    let mut mbq8_mon = npu_plic_timer::Mbq8HeartbeatMonitor::new(timer0_clk_mhz, 0);
+    let _ = mbq8_mon.arm_hart0_timer0(&timer, &hal, timer0_clk_mhz, 50);
+    // W2-F04: arm Bank A Timer 2 (Hart 7 irq=20) and Timer 3 (Hart 6 idle irq=21) from Hart 0
+    // before any control hart can opt in to `PLIC x wfi` (single writer, never touches Timer 1).
+    let ctrl_idle_ticks = npu_plic_timer::timer_ticks_for_ms(timer0_clk_mhz, 50);
+    let _ = timer.arm_raw(&hal, npu_plic_timer::CTRL_HART7_TIMER_ID, ctrl_idle_ticks);
+    let _ = timer.arm_raw(&hal, npu_plic_timer::CTRL_HART6_IDLE_TIMER_ID, ctrl_idle_ticks);
+    // W3-M2: track host-written `header.host_ack_seq` (+0x28), NOT `ring_ctl.tail` (+0x244).
+    let mut pressure_ack_seq = 0u32;
+    let mut last_host_ack_seq =
+        hal.read32(regs::W3_BASE + npu_supervisor::w3::W3_SH_HOST_ACK_SEQ_OFF);
     let mut mbq8_l3_alerts = 0u32;
     let mut mbq8_was_alerted = false;
+    let mut wfi_configured = false;
+    let mut wfi_init_failed = false;
     let mut acc_busy = 0u32;
     let mut acc_total = 0u32;
     let mut acc_iters = 0u32;
@@ -1874,8 +2020,6 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
         if had_mail {
             mail_streak = mail_streak.wrapping_add(1);
             idle_delay = HART0_IDLE_BASE;
-            mbq8_mon.record_host_ack(p0);
-            mbq8_was_alerted = false;
         } else {
             mail_streak = 0;
         }
@@ -1884,15 +2028,6 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
         // Prevent continuous mailbox bursts from starving W3 supervision.
         if !had_mail || mail_streak >= MAX_MBOX_STREAK_BEFORE_W3 {
             mail_streak = 0;
-            let mbq8_state = mbq8_mon.poll_heartbeat(p0, had_mail);
-            if mbq8_state == npu_plic_timer::Mbq8LivenessState::L3CheckEscalated {
-                if !mbq8_was_alerted {
-                    mbq8_l3_alerts = mbq8_l3_alerts.wrapping_add(1);
-                    mbq8_was_alerted = true;
-                }
-            } else {
-                mbq8_was_alerted = false;
-            }
             let mut h = 0usize;
             while h < 8 {
                 unsafe {
@@ -1905,20 +2040,44 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
             }
             let ticked = unsafe {
                 let hot = sram_hot::sram_hot_ptr();
-                write_volatile(
-                    &raw mut (*hot).shared.hot_counters[sram_hot::HOT_CNT_H0_HEARTBEAT],
-                    mbq8_mon.heartbeat_seq,
-                );
-                write_volatile(
-                    &raw mut (*hot).shared.hot_counters[sram_hot::HOT_CNT_MBQ8_L3_ALERTS],
-                    mbq8_l3_alerts,
-                );
                 let _ = (*cluster).rt.w3.sync_mib30_v2(&hal);
                 let tlm_summary = read_tlm_summary_uncached(&hal, TLM_CTL_UNCACHED_BASE);
+                let pre_mib15 = hal.read32(regs::npu_mib(15));
+                let pre_mib15_rej = (*cluster).rt.w3.mib15_rejected;
                 let ticked = (*cluster)
                     .rt
                     .w3
                     .hart0_poll_with_tlm(&hal, &beats, &safe, tlm_summary);
+                let mib15_accepted = pre_mib15 != 0
+                    && hal.read32(regs::npu_mib(15)) == 0
+                    && (*cluster).rt.w3.mib15_rejected == pre_mib15_rej;
+                let thermal_paused = (*cluster).rt.w3.thermal_pause_noncrit();
+                THERMAL_PAUSE_LATCHED.store(if thermal_paused { 1 } else { 0 }, Ordering::Release);
+                CTRL_WFI_ENABLED.store(
+                    if (*cluster).rt.w3.ctrl_wfi_en() { 1 } else { 0 },
+                    Ordering::Release,
+                );
+                HART3_SRC95_WFI_ENABLED.store(
+                    if (*cluster).rt.w3.hart3_src95_wfi_en() { 1 } else { 0 },
+                    Ordering::Release,
+                );
+                let cur_host_ack_seq =
+                    hal.read32(regs::W3_BASE + npu_supervisor::w3::W3_SH_HOST_ACK_SEQ_OFF);
+                let q8_host_acked = cur_host_ack_seq != last_host_ack_seq;
+                if q8_host_acked {
+                    last_host_ack_seq = cur_host_ack_seq;
+                }
+                // W3-M10: clear Bank A Timer 0 level-interrupt pending bit from Hart 0
+                // so Hart 3's read-only Timer 0 timeout fallback never enters a wake storm
+                // (even in bit8-only mode when bit7 CTRL_WFI_EN is 0).
+                if (*cluster).rt.w3.hart3_src95_wfi_en() || (*cluster).rt.w3.ctrl_wfi_en() {
+                    let _ = npu_plic_timer::ack_timer0_irq_stateless(
+                        &timer,
+                        &hal,
+                        CTRL_WFI_TIMER_KEEP.load(Ordering::Acquire),
+                        HART6_AOT_ACTIVE.load(Ordering::Acquire) != 0,
+                    );
+                }
                 if ticked {
                     if (*cluster).rt.w3.last_tick_critical_trigger
                         != npu_supervisor::w3::T6_TRIGGER_NONE
@@ -1931,11 +2090,77 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                         let _ = (*cluster).ndbg.inc_counter(&hal, NdbgCounter::TrapErrs);
                         hal.fence_rw();
                     }
-                    (*cluster).rt.emlsr.scan_tick(&hal, &mut (*cluster).rt.w3);
+                    let hot_idx = &mut (*hot).shared.emlsr_hot_idx;
+                    (*cluster)
+                        .rt
+                        .emlsr
+                        .scan_tick_with_hot_idx(&hal, &mut (*cluster).rt.w3, hot_idx);
+                    let pressure = FASTTAB_PRESSURE_HINT.load(Ordering::Acquire) as u8;
+                    if pressure != 0 {
+                        pressure_ack_seq = pressure_ack_seq.wrapping_add(1);
+                        FASTTAB_PRESSURE_ACK_SEQ.store(pressure_ack_seq, Ordering::Release);
+                    }
+                    let mut reroute_recs = 0u32;
+                    let mut reroute_clears = 0u32;
+                    let mut wcid = 0usize;
+                    while wcid < 256 {
+                        if let Some(slot) = npu_supervisor::emlsr::EmlsrMonitor::lookup_hot_slot(
+                            hot_idx,
+                            wcid as u16,
+                        ) {
+                            let inp = (*cluster).rt.emlsr.read_score_input(
+                                &hal,
+                                slot,
+                                wcid as u16,
+                                pressure,
+                                thermal_paused,
+                            );
+                            match (*cluster).emlsr_scorer.evaluate_slot(slot, &inp) {
+                                npu_supervisor::emlsr::EmlsrLinkDecision::RecommendReroute {
+                                    ..
+                                } => {
+                                    reroute_recs = reroute_recs.wrapping_add(1);
+                                }
+                                npu_supervisor::emlsr::EmlsrLinkDecision::ClearReroute { .. } => {
+                                    reroute_clears = reroute_clears.wrapping_add(1);
+                                }
+                                npu_supervisor::emlsr::EmlsrLinkDecision::Hold => {}
+                            }
+                        }
+                        wcid += 1;
+                    }
+                    if reroute_recs != 0 {
+                        let p = &raw mut (*hot).shared.h0_counters
+                            [sram_hot::HOT_CNT_H0_EMLSR_REROUTES];
+                        write_volatile(p, read_volatile(p).wrapping_add(reroute_recs));
+                    }
+                    if reroute_clears != 0 {
+                        let p = &raw mut (*hot).shared.h0_counters
+                            [sram_hot::HOT_CNT_H0_EMLSR_CLEARS];
+                        write_volatile(p, read_volatile(p).wrapping_add(reroute_clears));
+                    }
                     npu_eagle_wifi::set_emlsr_armed_count(
                         (*cluster).rt.emlsr.stats.active_entries,
                     );
                 }
+                let host_mbq8_ack = q8_host_acked || mib15_accepted;
+                let mbq8_state = mbq8_mon.poll_heartbeat_timer0(&timer, &hal, host_mbq8_ack);
+                if mbq8_state == npu_plic_timer::Mbq8LivenessState::L3CheckEscalated {
+                    if !mbq8_was_alerted {
+                        mbq8_l3_alerts = mbq8_l3_alerts.wrapping_add(1);
+                        mbq8_was_alerted = true;
+                    }
+                } else {
+                    mbq8_was_alerted = false;
+                }
+                write_volatile(
+                    &raw mut (*hot).shared.h0_counters[sram_hot::HOT_CNT_H0_HEARTBEAT],
+                    mbq8_mon.heartbeat_seq,
+                );
+                write_volatile(
+                    &raw mut (*hot).shared.h0_counters[sram_hot::HOT_CNT_MBQ8_L3_ALERTS],
+                    mbq8_l3_alerts,
+                );
                 ticked
             };
             if !had_mail {
@@ -1959,7 +2184,14 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
         }
         record_local_beat(0, beat, true);
         if should_sleep {
-            ctrl_hart_idle_wait(&hal, 0, idle_delay, HART0_IDLE_MAX);
+            ctrl_hart_idle_wait(
+                &hal,
+                0,
+                idle_delay,
+                HART0_IDLE_MAX,
+                &mut wfi_configured,
+                &mut wfi_init_failed,
+            );
             idle_delay = idle_backoff_step(idle_delay, HART0_IDLE_MAX);
         }
     }
@@ -2146,8 +2378,74 @@ fn run_hart2_etxf(hot: *mut sram_hot::HotDatapathSram) -> ! {
     }
 }
 
+/// Cold-path Hart 3 idle wrapper (`delay_cycles` leaf matches Wave9 M4 outer-loop idle allowlist).
+/// Delegates to `hart3_cold_src95_idle_wait` when `HART3_SRC95_WFI_ENABLED != 0`, preserving
+/// `H3_hot <= 4,096 B` and zero `NPU_TIMER0_BASE` writes.
+mod hart3_idle {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn delay_cycles(
+        hal: &super::DynHartHal,
+        hot: *mut super::sram_hot::HotDatapathSram,
+        gate: &mut npu_plic_timer::Hart3PlicSrc95Gate,
+        init_failed: &mut bool,
+        idle_delay: u32,
+    ) {
+        super::hart3_cold_src95_idle_wait(hal, hot, gate, init_failed, idle_delay);
+    }
+}
+
+/// Cold-path Hart 3 PLIC `src=95` (PPE_WIFI_BUF) + Timer 0 `irq=18` timeout-guarded WFI wait.
+/// Strictly `#[cold] #[inline(never)]` so `run_hart3_ec3l` stays compact (`H3_hot <= 4,096 B`).
+/// Zero `NPU_TIMER0_BASE` writes; writes only Hart 3's dedicated cache-line `h3_counters`.
+#[cold]
+#[inline(never)]
+fn hart3_cold_src95_idle_wait(
+    hal: &DynHartHal,
+    hot: *mut sram_hot::HotDatapathSram,
+    gate: &mut npu_plic_timer::Hart3PlicSrc95Gate,
+    init_failed: &mut bool,
+    idle_delay: u32,
+) {
+    let plic = npu_plic_timer::An7581Plic::new();
+    if !gate.is_configured_verified() {
+        if *init_failed {
+            delay_cycles(hal, idle_delay);
+            return;
+        }
+        if !gate.configure_hart3_src95(&plic, hal, 0) {
+            *init_failed = true;
+            delay_cycles(hal, idle_delay);
+            return;
+        }
+    }
+    let buf_cnt = npu_eagle_wifi::Ec3lState::ppe_wifi_buf_pending(hal);
+    let dec = gate.step_src95_wait_or_poll(&plic, hal, true, buf_cnt, boot::cpu_wfi_meie_masked);
+    let idx = match dec {
+        npu_plic_timer::Hart3Src95Decision::WokeOnSrc95 => Some(sram_hot::HOT_CNT_H3_SRC95_WAKEUPS),
+        npu_plic_timer::Hart3Src95Decision::WokeSpurious => {
+            Some(sram_hot::HOT_CNT_H3_SRC95_SPURIOUS)
+        }
+        npu_plic_timer::Hart3Src95Decision::WokeTimeout => {
+            Some(sram_hot::HOT_CNT_H3_SRC95_TIMEOUTS)
+        }
+        npu_plic_timer::Hart3Src95Decision::DrainNow
+        | npu_plic_timer::Hart3Src95Decision::FallbackPoll => {
+            delay_cycles(hal, idle_delay);
+            None
+        }
+    };
+    if let Some(i) = idx {
+        unsafe {
+            let p = &raw mut (*hot).shared.h3_counters[i];
+            write_volatile(p, read_volatile(p).wrapping_add(1));
+        }
+    }
+}
+
 #[inline(never)]
 fn run_hart3_ec3l(hot: *mut sram_hot::HotDatapathSram) -> ! {
+    use core::sync::atomic::Ordering;
     const H3_IDLE_BASE: u32 = 256;
     const H3_IDLE_MAX: u32 = 2_048;
     let hal = DynHartHal { hart_id: 3 };
@@ -2159,6 +2457,8 @@ fn run_hart3_ec3l(hot: *mut sram_hot::HotDatapathSram) -> ! {
     let mut acc_total = 0u32;
     let mut acc_iters = 0u32;
     let mut seen_epoch = 0u32;
+    let mut src95_gate = npu_plic_timer::Hart3PlicSrc95Gate::new();
+    let mut src95_init_failed = false;
     loop {
         beat = beat.wrapping_add(1);
         record_local_beat(3, beat, false);
@@ -2226,8 +2526,18 @@ fn run_hart3_ec3l(hot: *mut sram_hot::HotDatapathSram) -> ! {
         }
         record_local_beat(3, beat, true);
         if work == 0 {
-            delay_cycles(&hal, idle_delay);
-            idle_delay = idle_backoff_step(idle_delay, H3_IDLE_MAX);
+            if idle_delay >= H3_IDLE_MAX && HART3_SRC95_WFI_ENABLED.load(Ordering::Acquire) != 0 {
+                hart3_idle::delay_cycles(
+                    &hal,
+                    hot,
+                    &mut src95_gate,
+                    &mut src95_init_failed,
+                    idle_delay,
+                );
+            } else {
+                delay_cycles(&hal, idle_delay);
+                idle_delay = idle_backoff_step(idle_delay, H3_IDLE_MAX);
+            }
         }
     }
 }
@@ -2418,13 +2728,17 @@ fn run_hart6_governance(
     rt: *mut NpuRuntime,
     sandbox: *mut Hart6SandboxHook,
     wifi: *mut HotEagleWifiHooks,
+    thermal_guard: *mut npu_supervisor::operator::ThermalFeedforwardGuard,
 ) -> ! {
+    use core::sync::atomic::Ordering;
     const HART6_IDLE_BASE: u32 = 16_000;
     const HART6_IDLE_MAX: u32 = 128_000;
     let hal = DynHartHal { hart_id: 6 };
     let ndbg = NdbgWindow::new();
     let mut beat = 0u32;
     let mut idle_delay = HART6_IDLE_BASE;
+    let mut wfi_configured = false;
+    let mut wfi_init_failed = false;
     let mut seen_sig: [(u32, u32, u32); 4] = [(0, 0, 0); 4];
     let mut scan_div: u32 = 0;
     let mut last_telemetry_cycle = hal.mcycle();
@@ -2475,6 +2789,10 @@ fn run_hart6_governance(
                                 (*rt).operator.bypass_stats().state as u32,
                             );
                         } else if magic == npu_supervisor::operator::OP_SLOT_MAGIC {
+                            // M3: conservatively publish `HART6_AOT_ACTIVE = 1` BEFORE loading/arming
+                            // Timer 1 so Hart 0's stateless Timer 0 ack never clears Timer 1 enable_bit
+                            // during slot load or AOT sandbox entry.
+                            HART6_AOT_ACTIVE.store(1, Ordering::Release);
                             match (*rt)
                                 .operator
                                 .load_and_verify_opa2_slot(&hal, &hal, s as u8, read_base)
@@ -2499,6 +2817,9 @@ fn run_hart6_governance(
                                 }
                                 Err(fault) => {
                                     (*rt).operator.unload_slot(s as u8);
+                                    if (*rt).operator.loaded_mask() == 0 {
+                                        HART6_AOT_ACTIVE.store(0, Ordering::Release);
+                                    }
                                     let _ = ndbg.inc_counter(&hal, NdbgCounter::AotFaultCount);
                                     ndbg.set_counter(
                                         &hal,
@@ -2521,10 +2842,21 @@ fn run_hart6_governance(
         let is_bypass = unsafe {
             let _ = (*rt).dp_arena.poll_mib30(&hal);
             sync_dp_arena_resident_slots(&mut (*rt).dp_arena);
-            match (*rt)
-                .operator
-                .poll_tick(&hal, &hal, &hal, &mut (*rt).tlm, &mut *sandbox)
-            {
+            let latched_mib15_word = if THERMAL_PAUSE_LATCHED.load(Ordering::Acquire) != 0 {
+                npu_abi_spec::mib::encode_mib15_thermal_pause(0, true)
+            } else {
+                0
+            };
+            match (*rt).operator.poll_tick_with_thermal_guard(
+                &hal,
+                &hal,
+                &hal,
+                &mut (*rt).tlm,
+                &mut *sandbox,
+                &mut *thermal_guard,
+                0,
+                latched_mib15_word,
+            ) {
                 Ok(Some((_slot_id, cycles))) => {
                     had_event = true;
                     let _ = ndbg.inc_counter(&hal, NdbgCounter::AotExecCount);
@@ -2573,8 +2905,7 @@ fn run_hart6_governance(
                 );
             }
             let aot_active = (*rt).operator.loaded_mask() != 0;
-            write_volatile(&raw mut HART6_AOT_ACTIVE, if aot_active { 1 } else { 0 });
-            hal.fence_rw();
+            HART6_AOT_ACTIVE.store(if aot_active { 1 } else { 0 }, Ordering::Release);
             (*rt).operator.is_bypass()
         };
         let p1 = hal.mcycle();
@@ -2593,24 +2924,98 @@ fn run_hart6_governance(
         if had_event {
             idle_delay = HART6_IDLE_BASE;
         }
-        ctrl_hart_idle_wait(&hal, 6, idle_delay, HART6_IDLE_MAX);
+        ctrl_hart_idle_wait(
+            &hal,
+            6,
+            idle_delay,
+            HART6_IDLE_MAX,
+            &mut wfi_configured,
+            &mut wfi_init_failed,
+        );
         if !had_event {
             idle_delay = idle_backoff_step(idle_delay, HART6_IDLE_MAX);
         }
     }
 }
 
+/// Reinit-safe wrapping delta for monotonically incrementing `.sram_hot` counters (`N1`).
+/// True 32-bit rollover (backward jump > `0x8000_0000`) computes `cur.wrapping_sub(last)`;
+/// a Wi-Fi reinit reset to zero (smaller backward jump) safely yields `0` instead of a fake spike.
+#[inline(always)]
+const fn reinit_safe_delta(cur: u32, last: u32) -> u32 {
+    if cur >= last {
+        cur - last
+    } else if last.wrapping_sub(cur) > 0x8000_0000 {
+        cur.wrapping_sub(last)
+    } else {
+        0
+    }
+}
+
+/// Ingest live `.sram_hot` egress backpressure & drop counters into `FastTable` (`W3-M4`)
+/// using SPSC latch-max window ownership: Hart 7 accumulates via `peek_emlsr_pressure_hint()`
+/// and resets the baseline via `take_emlsr_pressure_hint()` ONLY after Hart 0 consumes and
+/// advances `FASTTAB_PRESSURE_ACK_SEQ` (zero RV32A, zero dropped burst peaks).
+#[inline(always)]
+fn ingest_hart7_egress_pressure(
+    ft: &mut npu_tunnel_acl::fasttab::FastTable,
+    cur_busy: u32,
+    cur_drop: u32,
+    last_busy: &mut u32,
+    last_drop: &mut u32,
+    ack_seq: u32,
+    last_ack_seq: &mut u32,
+    window_max_hint: &mut u8,
+) -> u8 {
+    if ack_seq != *last_ack_seq {
+        *last_ack_seq = ack_seq;
+        *window_max_hint = 0;
+        let _ = ft.take_emlsr_pressure_hint();
+    }
+    let d_busy = reinit_safe_delta(cur_busy, *last_busy);
+    let d_drop = reinit_safe_delta(cur_drop, *last_drop);
+    *last_busy = cur_busy;
+    *last_drop = cur_drop;
+    ft.ingest_egress_telemetry_deltas(d_busy, d_drop);
+    let cur_hint = ft.peek_emlsr_pressure_hint();
+    if cur_hint > *window_max_hint {
+        *window_max_hint = cur_hint;
+    }
+    *window_max_hint
+}
+
+/// Preserve a freshly published non-zero pressure peak if Hart 0 advanced
+/// `FASTTAB_PRESSURE_ACK_SEQ` concurrently while Hart 7 was computing/storing `hint`.
+#[inline(always)]
+fn post_publish_ack_sync(last_ack_seq: &mut u32, ack_before: u32, ack_after: u32, hint: u8) {
+    if ack_after != ack_before && hint != 0 {
+        *last_ack_seq = ack_after;
+    }
+}
+
 #[inline(never)]
-fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
+fn run_hart7_tr471(rt: *mut NpuRuntime, hot: *mut sram_hot::HotDatapathSram) -> ! {
+    use core::sync::atomic::Ordering;
     const HART7_IDLE_BASE: u32 = 16_000;
     const HART7_IDLE_MAX: u32 = 128_000;
     let hal = DynHartHal { hart_id: 7 };
     let ndbg = NdbgWindow::new();
-    unsafe {
+    let (mut last_ft_gen, mut last_egress_busy, mut last_egress_drop) = unsafe {
         let _ = (*rt).tr471.init_page(&hal);
-    }
+        (*rt).fasttab.sync_sram_hot_heads(&mut (*hot).shared.fasttab_hash_heads);
+        let b = read_volatile(core::ptr::addr_of!((*hot).h2.etxf.stats.tx_ring_full))
+            .wrapping_add(read_volatile(core::ptr::addr_of!((*hot).h5.etxf1.stats.tx_ring_full)))
+            .wrapping_add(read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.stats.host_out_full)));
+        let d = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.stats.txdone_fwd_drops))
+            .wrapping_add(read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.stats.overflow_drops)));
+        ((*rt).fasttab.generation(), b, d)
+    };
+    let mut last_pressure_ack_seq = FASTTAB_PRESSURE_ACK_SEQ.load(Ordering::Acquire);
+    let mut window_max_hint = 0u8;
     let mut beat = 0u32;
     let mut idle_delay = HART7_IDLE_BASE;
+    let mut wfi_configured = false;
+    let mut wfi_init_failed = false;
     let mut last_cyc = hal.mcycle();
     let mut acc_busy = 0u32;
     let mut acc_total = 0u32;
@@ -2622,18 +3027,74 @@ fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
             let _ = ndbg.beat(&hal, 7);
         }
         let p0 = hal.mcycle();
+        let thermal_paused = THERMAL_PAUSE_LATCHED.load(Ordering::Acquire) != 0;
         // Hart 7 takes over all former Hart 5 control-plane tasks (`fasttab` + `tunnel_h5` MIB25
-        // + `tunnel_h5.frag`) alongside `tunnel_h7` and `tr471` via the shared tick body
-        // (zero Wi-Fi TX, zero HW_MUTEX).
+        // + `tunnel_h5.frag`) alongside `tunnel_h7` and `tr471` (zero Wi-Fi TX, zero HW_MUTEX).
+        // Under `THERMAL_PAUSE_LATCHED`, non-critical synthetic TR-471 egress pauses cleanly.
         let had_event = unsafe {
-            npu_runtime::poll_hart7_consolidated_tick(
-                &mut (*rt).tunnel_h5,
+            // W3-M3: always service FastTable MIB through `.sram_hot::fasttab_hash_heads`
+            // so `Lookup` performs O(1) empty-bucket short-circuiting and mutations stay coherent.
+            let ft_hot_processed = (*rt)
+                .fasttab
+                .poll_mib_with_hot_heads(&hal, &hal, &mut (*hot).shared.fasttab_hash_heads)
+                .is_some();
+            let ev = if !thermal_paused {
+                ft_hot_processed
+                    || npu_runtime::poll_hart7_consolidated_tick(
+                        &mut (*rt).tunnel_h5,
+                        &mut (*rt).fasttab,
+                        &mut (*rt).tunnel_h7,
+                        &mut (*rt).tr471,
+                        &hal,
+                    )
+                    .had_event()
+            } else {
+                let now_cyc = hal.mcycle();
+                let tun5_acked = (*rt).tunnel_h5.poll_mib_cmd_clanker_v1(
+                    &hal,
+                    5,
+                    npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
+                );
+                let frag5_reclaimed = (*rt).tunnel_h5.frag.sweep_timeouts(now_cyc);
+                let tun7_acked = (*rt).tunnel_h7.poll_mib_cmd_clanker_v1(
+                    &hal,
+                    7,
+                    npu_tunnel_acl::tunnel::TUN_CLANKER_FEAT_ALL,
+                );
+                let frag7_reclaimed = (*rt).tunnel_h7.frag.sweep_timeouts(now_cyc);
+                tun5_acked
+                    || ft_hot_processed
+                    || frag5_reclaimed != 0
+                    || tun7_acked
+                    || frag7_reclaimed != 0
+            };
+            let cur_ft_gen = (*rt).fasttab.generation();
+            if cur_ft_gen != last_ft_gen {
+                last_ft_gen = cur_ft_gen;
+                (*rt)
+                    .fasttab
+                    .sync_sram_hot_heads(&mut (*hot).shared.fasttab_hash_heads);
+            }
+            let cur_busy = read_volatile(core::ptr::addr_of!((*hot).h2.etxf.stats.tx_ring_full))
+                .wrapping_add(read_volatile(core::ptr::addr_of!((*hot).h5.etxf1.stats.tx_ring_full)))
+                .wrapping_add(read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.stats.host_out_full)));
+            let cur_drop = read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.stats.txdone_fwd_drops))
+                .wrapping_add(read_volatile(core::ptr::addr_of!((*hot).h3.ec3l.stats.overflow_drops)));
+            let ack_before = FASTTAB_PRESSURE_ACK_SEQ.load(Ordering::Acquire);
+            let hint = ingest_hart7_egress_pressure(
                 &mut (*rt).fasttab,
-                &mut (*rt).tunnel_h7,
-                &mut (*rt).tr471,
-                &hal,
-            )
-            .had_event()
+                cur_busy,
+                cur_drop,
+                &mut last_egress_busy,
+                &mut last_egress_drop,
+                ack_before,
+                &mut last_pressure_ack_seq,
+                &mut window_max_hint,
+            );
+            FASTTAB_PRESSURE_HINT.store(hint as u32, Ordering::Release);
+            let ack_after = FASTTAB_PRESSURE_ACK_SEQ.load(Ordering::Acquire);
+            post_publish_ack_sync(&mut last_pressure_ack_seq, ack_before, ack_after, hint);
+            ev
         };
         let p1 = hal.mcycle();
         acc_busy = acc_busy.wrapping_add(p1.wrapping_sub(p0));
@@ -2651,7 +3112,14 @@ fn run_hart7_tr471(rt: *mut NpuRuntime) -> ! {
         if had_event {
             idle_delay = HART7_IDLE_BASE;
         }
-        ctrl_hart_idle_wait(&hal, 7, idle_delay, HART7_IDLE_MAX);
+        ctrl_hart_idle_wait(
+            &hal,
+            7,
+            idle_delay,
+            HART7_IDLE_MAX,
+            &mut wfi_configured,
+            &mut wfi_init_failed,
+        );
         if !had_event {
             idle_delay = idle_backoff_step(idle_delay, HART7_IDLE_MAX);
         }
@@ -2667,8 +3135,8 @@ fn init_hart0_subsystems(c: &mut FirmwareCluster, hal0: &DynHartHal) {
     // releasing Harts 1..7 via `NPU_CTRL_READY`.
     let clk_mhz = detect_boot_cpu_clk_mhz(hal0);
     c.boot_cpu_clk_mhz = clk_mhz;
+    BOOT_CPU_CLK_MHZ.store(clk_mhz, core::sync::atomic::Ordering::Release);
     unsafe {
-        write_volatile(&raw mut BOOT_CPU_CLK_MHZ, clk_mhz);
         let tr471_clk =
             (core::ptr::addr_of_mut!(c.rt.tr471) as *mut u8).add(TR471_CLOCK_MHZ_BYTE_OFF)
                 as *mut u32;
@@ -2734,14 +3202,21 @@ pub extern "C" fn rust_npu_main() -> ! {
     let boot_mode = unsafe { read_volatile(&raw const NPU_BOOT_DATA.build_mode) };
     core::hint::black_box(boot_mode);
 
-    let (cluster, rt_ptr, sb_ptr, wifi_ptr) = unsafe {
+    let (cluster, rt_ptr, sb_ptr, wifi_ptr, tg_ptr) = unsafe {
         let c = cluster_uncached_ptr();
-        (c, &raw mut (*c).rt, &raw mut (*c).sandbox, &raw mut (*c).wifi)
+        (
+            c,
+            &raw mut (*c).rt,
+            &raw mut (*c).sandbox,
+            &raw mut (*c).wifi,
+            &raw mut (*c).thermal_guard,
+        )
     };
     let hot = sram_hot::sram_hot_ptr();
 
     match read_mhartid() {
         0 => {
+            use core::sync::atomic::Ordering;
             let hal0 = DynHartHal { hart_id: 0 };
             hal0.write32(NPU_SCU_RSTCTRL1, NPU_SCU_RST_ALL);
             delay_ms_mcycle(&hal0, 1);
@@ -2750,17 +3225,20 @@ pub extern "C" fn rust_npu_main() -> ! {
             hal0.write32(NPU_THREAD_ENABLE, 4);
             hal0.write32(NPU_THREAD_ENABLE, 1);
             delay_ms_mcycle(&hal0, 1);
+            CTRL_WFI_ENABLED.store(0, Ordering::Release);
+            CTRL_WFI_TIMER_KEEP.store(
+                npu_plic_timer::CTRL_TIMER_ENABLE_MASK_NO_AOT,
+                Ordering::Release,
+            );
+            HART6_AOT_ACTIVE.store(0, Ordering::Release);
+            THERMAL_PAUSE_LATCHED.store(0, Ordering::Release);
+            HART3_SRC95_WFI_ENABLED.store(0, Ordering::Release);
+            FASTTAB_PRESSURE_HINT.store(0, Ordering::Release);
+            WIFI_ACTIVE.store(0, Ordering::Release);
             unsafe {
                 desc_zero_8w_ptr((&raw mut HART_BEATS) as *mut u32);
                 desc_zero_8w_ptr((&raw mut HART_SAFE) as *mut u32);
                 desc_zero_8w_ptr((&raw mut HART_WIFI_BUSY) as *mut u32);
-                write_volatile(&raw mut WIFI_ACTIVE, 0);
-                write_volatile(&raw mut CTRL_WFI_ENABLED, 0);
-                write_volatile(
-                    &raw mut CTRL_WFI_TIMER_KEEP,
-                    npu_plic_timer::CTRL_TIMER_ENABLE_MASK_NO_AOT,
-                );
-                write_volatile(&raw mut HART6_AOT_ACTIVE, 0);
                 // Zero the whole Wi-Fi Buffer SRAM (0x78000 B) before cluster init.
                 zero_words_8w(
                     regs::NPU_BUFFER_SRAM_BASE as *mut u32,
@@ -2800,11 +3278,11 @@ pub extern "C" fn rust_npu_main() -> ! {
         }
         6 => {
             wait_ctrl_ready();
-            run_hart6_governance(rt_ptr, sb_ptr, wifi_ptr)
+            run_hart6_governance(rt_ptr, sb_ptr, wifi_ptr, tg_ptr)
         }
         7 => {
             wait_ctrl_ready();
-            run_hart7_tr471(rt_ptr)
+            run_hart7_tr471(rt_ptr, hot)
         }
         _ => loop {
             fence_rw();
@@ -2871,7 +3349,65 @@ mod tests {
             drop(g_try);
             let g_lock = qhal.lock(12);
             assert_eq!(g_lock.owner_hart(), 0);
+            assert!(g_lock.is_locked());
             drop(g_lock);
+        }
+    }
+
+    #[test]
+    fn dyn_hw_mutex_guard_fail_closed_invalid_ids_and_error_sentinels_never_unlock() {
+        let hal = DynHartHal { hart_id: 3 };
+
+        // 1. Invalid/banned/OOB IDs: never wrapped via `id & 31`, `is_locked() == false`, 0 unlocks on Drop.
+        for &bad_id in &[30u8, 32, 33, 34, 62, 255] {
+            TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.set(0));
+            let g_direct = DynHwMutexGuard::new(bad_id, 3, 0x8);
+            assert_eq!(g_direct.mutex_id(), bad_id, "id {bad_id} must not wrap");
+            assert!(!g_direct.is_locked());
+            assert_eq!(g_direct.unlock_params(), None);
+            drop(g_direct);
+            assert_eq!(TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.get()), 0);
+
+            let g_hal = hal.lock(bad_id);
+            assert_eq!(g_hal.mutex_id(), bad_id, "DynHartHal::lock must not wrap {bad_id}");
+            assert!(!g_hal.is_locked());
+            assert_eq!(g_hal.unlock_params(), None);
+            drop(g_hal);
+            assert_eq!(TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.get()), 0);
+        }
+
+        // 2. Valid IDs with TIMEOUT / BUS error sentinels: `is_locked() == false`, 0 unlocks on Drop.
+        for &valid_id in &[0u8, 12] {
+            for &err_status in &[
+                an7581_npu_hal::HW_MUTEX_LOCK_ERR_TIMEOUT,
+                an7581_npu_hal::HW_MUTEX_LOCK_ERR_BUS,
+            ] {
+                TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.set(0));
+                let g = DynHwMutexGuard::new(valid_id, 3, err_status);
+                assert_eq!(g.mutex_id(), valid_id);
+                assert!(!g.is_locked());
+                assert_eq!(g.unlock_params(), None);
+                drop(g);
+                assert_eq!(
+                    TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.get()),
+                    0,
+                    "error sentinel {err_status:#x} on slot {valid_id} must never unlock"
+                );
+            }
+        }
+
+        // 3. Valid IDs with saved_mstatus = 0 or 0x8: `is_locked() == true`, exact unlock_params & 1 unlock on Drop.
+        for &valid_id in &[0u8, 12] {
+            for &saved_mie in &[0u32, 0x8u32] {
+                TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.set(0));
+                let g = DynHwMutexGuard::new(valid_id, 3, saved_mie);
+                assert_eq!(g.mutex_id(), valid_id);
+                assert_eq!(g.owner_hart(), 3);
+                assert!(g.is_locked());
+                assert_eq!(g.unlock_params(), Some((3, valid_id, saved_mie)));
+                drop(g);
+                assert_eq!(TEST_DYN_GUARD_UNLOCK_COUNT.with(|c| c.get()), 1);
+            }
         }
     }
 
@@ -3279,12 +3815,18 @@ mod tests {
         assert_eq!(offset_of!(sram_hot::SharedHotRo, rro_addr_elem_bases) & 63, 0);
         assert_eq!(offset_of!(sram_hot::SharedHotRo, emlsr_hot_idx) & 63, 0);
         assert_eq!(offset_of!(sram_hot::SharedHotRo, fasttab_hash_heads) & 63, 0);
-        assert_eq!(offset_of!(sram_hot::SharedHotRo, hot_counters) & 63, 0);
+        assert_eq!(offset_of!(sram_hot::SharedHotRo, h0_counters) & 63, 0);
+        assert_eq!(offset_of!(sram_hot::SharedHotRo, h3_counters) & 63, 0);
+        assert!(
+            offset_of!(sram_hot::SharedHotRo, h3_counters)
+                >= offset_of!(sram_hot::SharedHotRo, h0_counters) + 64
+        );
 
-        // 2. Hart 3 src=95 cold helpers + gate integration
+        // 2. Hart 3 src=95 cold helpers + gate integration (requires verified PLIC readback)
         struct Src95Hal {
             buf_cnt: Cell<u32>,
             claim_val: Cell<u32>,
+            regs: RefCell<BTreeMap<u32, u32>>,
         }
         impl MmioOps for Src95Hal {
             fn read32(&self, addr: u32) -> u32 {
@@ -3295,10 +3837,12 @@ mod tests {
                     self.claim_val.set(0);
                     v
                 } else {
-                    0
+                    *self.regs.borrow().get(&addr).unwrap_or(&0)
                 }
             }
-            fn write32(&self, _addr: u32, _val: u32) {}
+            fn write32(&self, addr: u32, val: u32) {
+                self.regs.borrow_mut().insert(addr, val);
+            }
         }
         impl CacheOps for Src95Hal {
             fn fence_rw(&self) {}
@@ -3308,12 +3852,20 @@ mod tests {
         let hal = Src95Hal {
             buf_cnt: Cell::new(0),
             claim_val: Cell::new(96), // HW 96 -> SW src=95
+            regs: RefCell::new(BTreeMap::new()),
         };
         let plic = An7581Plic::new();
-        let gate = Hart3PlicSrc95Gate::new();
+        let mut gate = Hart3PlicSrc95Gate::new();
         let mut ec3l = npu_eagle_wifi::Ec3lState::new();
         assert!(!HART3_SRC95_DEFAULT_ENABLED);
         assert_eq!(npu_eagle_wifi::Ec3lState::ppe_wifi_buf_pending(&hal), 0);
+        // Before configure_hart3_src95, gate refuses WFI (FallbackPoll).
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, boot::cpu_wfi_meie_masked),
+            Hart3Src95Decision::FallbackPoll
+        );
+        assert!(gate.configure_hart3_src95(&plic, &hal, 0));
+        assert!(gate.is_configured_verified());
         let dec = gate.step_src95_wait_or_poll(&plic, &hal, true, 0, boot::cpu_wfi_meie_masked);
         assert_eq!(dec, Hart3Src95Decision::WokeOnSrc95);
         ec3l.record_src95_outcome(dec == Hart3Src95Decision::WokeOnSrc95);
@@ -3330,5 +3882,503 @@ mod tests {
         assert_eq!(mon.poll_heartbeat(2_400_000_010, true), Mbq8LivenessState::Healthy);
         assert!(!IDEA_EDGE_24_MICRO_ORCH_DEFAULT);
         assert!(!npu_plic_timer::micro_orchestrator_allowed(true, true));
+    }
+
+    #[test]
+    fn fix_t05_e2e_mib15_thermal_pause_and_canary_guard() {
+        use npu_abi_spec::mib::{encode_mib15_thermal_pause, MIB15_FLAG_THERMAL_PAUSE_NONCRIT};
+        use npu_supervisor::operator::{
+            OperatorFault, OperatorGovernance, OperatorSandboxHook, ThermalFeedforwardGuard,
+        };
+        use npu_supervisor::tlm::TlmRing;
+        use npu_supervisor::w3::W3Supervisor;
+
+        struct RegHal {
+            regs: RefCell<BTreeMap<u32, u32>>,
+            cyc: Cell<u32>,
+        }
+        impl RegHal {
+            fn new() -> Self {
+                Self {
+                    regs: RefCell::new(BTreeMap::new()),
+                    cyc: Cell::new(100),
+                }
+            }
+        }
+        impl MmioOps for RegHal {
+            fn read32(&self, addr: u32) -> u32 {
+                *self.regs.borrow().get(&addr).unwrap_or(&0)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.regs.borrow_mut().insert(addr, val);
+            }
+        }
+        impl CacheOps for RegHal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+        impl CycleCounter for RegHal {
+            fn mcycle(&self) -> u32 {
+                let c = self.cyc.get();
+                self.cyc.set(c.wrapping_add(10));
+                c
+            }
+        }
+        struct MockGuard;
+        impl HwMutexGuard for MockGuard {
+            fn mutex_id(&self) -> u8 {
+                0
+            }
+            fn owner_hart(&self) -> u8 {
+                0
+            }
+            fn is_locked(&self) -> bool {
+                true
+            }
+        }
+        impl HwMutexOps for RegHal {
+            type Guard<'a> = MockGuard where Self: 'a;
+            fn try_lock(&self, _id: u8) -> Option<Self::Guard<'_>> {
+                Some(MockGuard)
+            }
+            fn lock(&self, _id: u8) -> Self::Guard<'_> {
+                MockGuard
+            }
+        }
+        struct PanicExec;
+        impl OperatorSandboxHook for PanicExec {
+            fn run_sandbox(
+                &mut self,
+                _slot_id: u8,
+                _entry_addr: u32,
+                _max_cycles: u32,
+            ) -> Result<u32, OperatorFault> {
+                panic!("operator must not execute while thermal-paused or on canary corruption");
+            }
+        }
+
+        let hal = RegHal::new();
+        let mut w3 = W3Supervisor::new(true);
+        w3.init(&hal);
+
+        // Host writes MIB15 = 0x5733_0040 -> accepted (mib15_rejected == 0) -> latched true.
+        let word = encode_mib15_thermal_pause(0, true);
+        assert_eq!(word, 0x5733_0040);
+        hal.write32(regs::npu_mib(15), word);
+        let beats = [1u32; 8];
+        let safe = [true; 8];
+        let _ = w3.hart0_poll(&hal, &beats, &safe);
+        assert_eq!(w3.mib15_rejected, 0);
+        assert!(w3.thermal_pause_noncrit());
+        assert_eq!(
+            w3.latched_mib15_thermal_word(),
+            (npu_abi_spec::mib::MIB15_W3_MAGIC << 16) | MIB15_FLAG_THERMAL_PAUSE_NONCRIT
+        );
+
+        // Hart 6 poll_tick_with_thermal_guard skips execution when paused, and checks canary first.
+        let mut op = OperatorGovernance::new(3);
+        let mut tlm = TlmRing::new();
+        let mut guard = ThermalFeedforwardGuard::new();
+        let mut exec = PanicExec;
+        op.init(&hal, &hal);
+        let res = op.poll_tick_with_thermal_guard(
+            &hal,
+            &hal,
+            &hal,
+            &mut tlm,
+            &mut exec,
+            &mut guard,
+            0,
+            w3.latched_mib15_thermal_word(),
+        );
+        assert_eq!(res, Ok(None));
+        assert_eq!(
+            guard.state(),
+            npu_supervisor::operator::ThermalFeedforwardState::PausedNonCritical
+        );
+
+        // Corrupt canary while thermal pause is active -> MUST fault CanaryCorrupted (W3-m7).
+        hal.write32(regs::SRAM_GUARD1_BASE, 0xBAD0_C0DE);
+        let res_bad = op.poll_tick_with_thermal_guard(
+            &hal,
+            &hal,
+            &hal,
+            &mut tlm,
+            &mut exec,
+            &mut guard,
+            0,
+            w3.latched_mib15_thermal_word(),
+        );
+        assert_eq!(res_bad, Err(OperatorFault::CanaryCorrupted));
+    }
+
+    #[test]
+    fn fix_t05_e2e_mib15_ctrl_wfi_aot_fail_open_and_revoke() {
+        use core::sync::atomic::Ordering;
+        use npu_abi_spec::mib::{try_encode_mib15, MIB15_FLAG_CTRL_WFI_EN};
+        use npu_supervisor::w3::W3Supervisor;
+
+        struct RegHal(RefCell<BTreeMap<u32, u32>>);
+        impl MmioOps for RegHal {
+            fn read32(&self, addr: u32) -> u32 {
+                *self.0.borrow().get(&addr).unwrap_or(&0)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.0.borrow_mut().insert(addr, val);
+            }
+        }
+        impl CacheOps for RegHal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+        impl CycleCounter for RegHal {
+            fn mcycle(&self) -> u32 {
+                1000
+            }
+        }
+
+        struct MockGuard;
+        impl HwMutexGuard for MockGuard {
+            fn mutex_id(&self) -> u8 {
+                0
+            }
+            fn owner_hart(&self) -> u8 {
+                0
+            }
+            fn is_locked(&self) -> bool {
+                true
+            }
+        }
+        impl HwMutexOps for RegHal {
+            type Guard<'a> = MockGuard where Self: 'a;
+            fn try_lock(&self, _id: u8) -> Option<Self::Guard<'_>> {
+                Some(MockGuard)
+            }
+            fn lock(&self, _id: u8) -> Self::Guard<'_> {
+                MockGuard
+            }
+        }
+
+        let hal = RegHal(RefCell::new(BTreeMap::new()));
+        let mut w3 = W3Supervisor::new(true);
+        w3.init(&hal);
+
+        // 1. Host writes 0x5733_0080 -> CTRL_WFI_ENABLED = 1 -> ctrl_hart_should_wfi == true.
+        let enable_word =
+            try_encode_mib15(MIB15_FLAG_CTRL_WFI_EN as u16).expect("valid MIB15");
+        assert_eq!(enable_word, 0x5733_0080);
+        hal.write32(regs::npu_mib(15), enable_word);
+        let _ = w3.hart0_poll(&hal, &[1; 8], &[true; 8]);
+        assert!(w3.ctrl_wfi_en());
+
+        CTRL_WFI_ENABLED.store(if w3.ctrl_wfi_en() { 1 } else { 0 }, Ordering::Release);
+        HART6_AOT_ACTIVE.store(0, Ordering::Release);
+        let (en, aot, _) = ctrl_wfi_state();
+        assert!(en);
+        assert!(!aot);
+        assert!(ctrl_hart_should_wfi(en, 6, aot, 128_000, 128_000));
+
+        // 2. Setting HART6_AOT_ACTIVE = 1 forces immediate Fail-Open (false).
+        HART6_AOT_ACTIVE.store(1, Ordering::Release);
+        let (en2, aot2, _) = ctrl_wfi_state();
+        assert!(en2);
+        assert!(aot2);
+        assert!(!ctrl_hart_should_wfi(en2, 6, aot2, 128_000, 128_000));
+
+        // 3. Host writes 0x5733_0000 -> revokes latched WFI flag back to 0.
+        hal.write32(regs::npu_mib(15), 0x5733_0000);
+        let _ = w3.hart0_poll(&hal, &[1; 8], &[true; 8]);
+        assert!(!w3.ctrl_wfi_en());
+        CTRL_WFI_ENABLED.store(if w3.ctrl_wfi_en() { 1 } else { 0 }, Ordering::Release);
+        HART6_AOT_ACTIVE.store(0, Ordering::Release);
+        let (en3, aot3, _) = ctrl_wfi_state();
+        assert!(!en3);
+        assert!(!ctrl_hart_should_wfi(en3, 6, aot3, 128_000, 128_000));
+    }
+
+    #[test]
+    fn fix_t05_e2e_mib15_hart3_src95_readback_timeout_and_zero_timer0_writes() {
+        use npu_abi_spec::mib::{try_encode_mib15, MIB15_FLAG_HART3_SRC95_WFI_EN};
+        use npu_plic_timer::{
+            An7581Plic, Hart3PlicSrc95Gate, Hart3Src95Decision, NPU_TIMER0_BASE, PLIC_CLAIM_REG,
+            AN7581_TIMERS,
+        };
+        use npu_supervisor::w3::W3Supervisor;
+
+        struct StrictH3Hal {
+            regs: RefCell<BTreeMap<u32, u32>>,
+            timer0_writes: Cell<u32>,
+            claim_val: Cell<u32>,
+            fail_plic_readback: Cell<bool>,
+        }
+        impl MmioOps for StrictH3Hal {
+            fn read32(&self, addr: u32) -> u32 {
+                if addr == PLIC_CLAIM_REG {
+                    let v = self.claim_val.get();
+                    self.claim_val.set(0);
+                    v
+                } else if self.fail_plic_readback.get() && addr != PLIC_CLAIM_REG {
+                    0
+                } else {
+                    *self.regs.borrow().get(&addr).unwrap_or(&0)
+                }
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                if addr == NPU_TIMER0_BASE {
+                    self.timer0_writes.set(self.timer0_writes.get() + 1);
+                }
+                self.regs.borrow_mut().insert(addr, val);
+            }
+        }
+        impl CacheOps for StrictH3Hal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+        impl CycleCounter for StrictH3Hal {
+            fn mcycle(&self) -> u32 {
+                2000
+            }
+        }
+
+        struct MockGuard;
+        impl HwMutexGuard for MockGuard {
+            fn mutex_id(&self) -> u8 {
+                0
+            }
+            fn owner_hart(&self) -> u8 {
+                0
+            }
+            fn is_locked(&self) -> bool {
+                true
+            }
+        }
+        impl HwMutexOps for StrictH3Hal {
+            type Guard<'a> = MockGuard where Self: 'a;
+            fn try_lock(&self, _id: u8) -> Option<Self::Guard<'_>> {
+                Some(MockGuard)
+            }
+            fn lock(&self, _id: u8) -> Self::Guard<'_> {
+                MockGuard
+            }
+        }
+
+        let hal = StrictH3Hal {
+            regs: RefCell::new(BTreeMap::new()),
+            timer0_writes: Cell::new(0),
+            claim_val: Cell::new(AN7581_TIMERS[0].irq + 1), // HW 19 -> SW Timer 0 irq=18
+            fail_plic_readback: Cell::new(false),
+        };
+        let mut w3 = W3Supervisor::new(true);
+        w3.init(&hal);
+
+        // Host writes MIB15 = 0x5733_0100 -> hart3_src95_wfi_en latched true.
+        let word =
+            try_encode_mib15(MIB15_FLAG_HART3_SRC95_WFI_EN as u16).expect("valid MIB15");
+        assert_eq!(word, 0x5733_0100);
+        hal.write32(regs::npu_mib(15), word);
+        let _ = w3.hart0_poll(&hal, &[1; 8], &[true; 8]);
+        assert!(w3.hart3_src95_wfi_en());
+
+        let plic = An7581Plic::new();
+        let mut gate = Hart3PlicSrc95Gate::new();
+        // When PLIC readback fails, configure_hart3_src95 returns false and WFI stays disarmed.
+        hal.fail_plic_readback.set(true);
+        assert!(!gate.configure_hart3_src95(&plic, &hal, 0));
+        assert!(!gate.is_configured_verified());
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, boot::cpu_wfi_meie_masked),
+            Hart3Src95Decision::FallbackPoll
+        );
+
+        // Once PLIC readback succeeds, Timer 0 irq=18 wake returns WokeTimeout with 0 NPU_TIMER0_BASE writes.
+        hal.fail_plic_readback.set(false);
+        assert!(gate.configure_hart3_src95(&plic, &hal, 0));
+        assert!(gate.is_configured_verified());
+        let dec = gate.step_src95_wait_or_poll(&plic, &hal, true, 0, boot::cpu_wfi_meie_masked);
+        assert_eq!(dec, Hart3Src95Decision::WokeTimeout);
+        assert_eq!(hal.timer0_writes.get(), 0);
+    }
+
+    #[test]
+    fn fix_t05_e2e_fasttab_pressure_to_emlsr_reroute_and_clear() {
+        use npu_supervisor::emlsr::{
+            EmlsrLinkDecision, EmlsrLinkScorer, EmlsrScoreInput, EMLSR_SWITCH_MIN_DWELL_TICKS,
+            W3_EM_ACTIVE, W3_EM_ARMED, W3_EM_EMLSR, W3_EM_REQUEST_REROUTE,
+        };
+        use npu_tunnel_acl::fasttab::FastTable;
+
+        let mut ft = FastTable::new();
+        assert_eq!(ft.flags() & npu_tunnel_acl::fasttab::FT_F_ENABLED, 0);
+        // Generate sustained FastTable egress pressure -> high windowed hint.
+        for _ in 0..16 {
+            ft.record_egress_drop();
+            ft.record_egress_busy();
+        }
+        let high_pressure = ft.take_emlsr_pressure_hint();
+        assert!(high_pressure >= 60);
+
+        let scorer = EmlsrLinkScorer::new();
+        let host_ctl = W3_EM_ARMED | W3_EM_EMLSR | W3_EM_ACTIVE | W3_EM_REQUEST_REROUTE;
+        let high_inp = EmlsrScoreInput {
+            wcid: 11,
+            host_ctl,
+            tx_stalled: true,
+            ba_stalled: false,
+            inflight: 64,
+            fasttab_pressure: high_pressure,
+            thermal_paused: false,
+        };
+        let mut rerouted = false;
+        for _ in 0..(EMLSR_SWITCH_MIN_DWELL_TICKS as usize + 2) {
+            if let EmlsrLinkDecision::RecommendReroute { .. } = scorer.evaluate_slot(0, &high_inp) {
+                rerouted = true;
+                break;
+            }
+        }
+        assert!(rerouted, "high FastTable pressure + stall must trigger RecommendReroute");
+
+        // Flush / clear FastTable -> windowed pressure resets to 0 -> ClearReroute.
+        ft.flush(0).expect("flush");
+        let low_pressure = ft.take_emlsr_pressure_hint();
+        assert_eq!(low_pressure, 0);
+        let clear_inp = EmlsrScoreInput {
+            wcid: 11,
+            host_ctl,
+            tx_stalled: false,
+            ba_stalled: false,
+            inflight: 0,
+            fasttab_pressure: low_pressure,
+            thermal_paused: false,
+        };
+        let mut cleared = false;
+        for _ in 0..(EMLSR_SWITCH_MIN_DWELL_TICKS as usize + 2) {
+            if let EmlsrLinkDecision::ClearReroute { .. } = scorer.evaluate_slot(0, &clear_inp) {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "post-flush low pressure must trigger ClearReroute");
+    }
+
+    #[test]
+    fn fix_t05_e2e_sram_egress_telemetry_drives_ft_drops_and_emlsr() {
+        use npu_supervisor::emlsr::{
+            EmlsrLinkDecision, EmlsrLinkScorer, EmlsrScoreInput, EMLSR_SWITCH_MIN_DWELL_TICKS,
+            W3_EM_ACTIVE, W3_EM_ARMED, W3_EM_EMLSR, W3_EM_REQUEST_REROUTE,
+        };
+        use npu_tunnel_acl::fasttab::{
+            FastTable, FT_C_DROPS, FT_C_EGRESS_BUSY, FT_C_EGRESS_DROP,
+        };
+
+        // Cold-boot default FastTable (FT_F_ENABLED == 0): NO set_enabled(1) bypass!
+        let mut ft = FastTable::new();
+        let (mut last_busy, mut last_drop) = (0u32, 0u32);
+        let (mut last_ack, mut window_max) = (0u32, 0u8);
+
+        // Simulate real live Wi-Fi / egress backpressure & drops from `.sram_hot` counters
+        // (tx_ring_full[0]=5, tx_ring_full[1]=4, host_out_full=3, txdone_fwd_drops=6, overflow_drops=2).
+        let pressure = ingest_hart7_egress_pressure(
+            &mut ft,
+            5 + 4 + 3,
+            6 + 2,
+            &mut last_busy,
+            &mut last_drop,
+            0,
+            &mut last_ack,
+            &mut window_max,
+        );
+        assert_eq!(ft.counter(FT_C_EGRESS_BUSY), 12);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 8);
+        assert_eq!(ft.counter(FT_C_DROPS), 0);
+        // 12<<1 (24) + 8<<2 (32) = 56, reachable with FT_F_ENABLED == 0.
+        assert_eq!(pressure, 56);
+
+        // Before Hart 0 acks (ack_seq still 0), idle Hart 7 polls MUST latch-max the burst peak!
+        let latched = ingest_hart7_egress_pressure(
+            &mut ft,
+            12,
+            8,
+            &mut last_busy,
+            &mut last_drop,
+            0,
+            &mut last_ack,
+            &mut window_max,
+        );
+        assert_eq!(latched, 56);
+
+        let scorer = EmlsrLinkScorer::new();
+        let host_ctl = W3_EM_ARMED | W3_EM_EMLSR | W3_EM_ACTIVE | W3_EM_REQUEST_REROUTE;
+        let high_inp = EmlsrScoreInput {
+            wcid: 19,
+            host_ctl,
+            tx_stalled: true,
+            ba_stalled: false,
+            inflight: 64,
+            fasttab_pressure: latched,
+            thermal_paused: false,
+        };
+        let mut rerouted = false;
+        for _ in 0..(EMLSR_SWITCH_MIN_DWELL_TICKS as usize + 2) {
+            if let EmlsrLinkDecision::RecommendReroute { .. } = scorer.evaluate_slot(1, &high_inp) {
+                rerouted = true;
+                break;
+            }
+        }
+        assert!(rerouted, "real SRAM egress pressure must trigger RecommendReroute");
+
+        // Once Hart 0 consumes and bumps ack_seq (0 -> 1), unchanged SRAM counters reset cleanly to 0.
+        let idle_pressure = ingest_hart7_egress_pressure(
+            &mut ft,
+            12,
+            8,
+            &mut last_busy,
+            &mut last_drop,
+            1,
+            &mut last_ack,
+            &mut window_max,
+        );
+        assert_eq!(idle_pressure, 0);
+
+        // Wi-Fi reinit resets counters back to 0 -> reinit_safe_delta yields 0 (no fake spike!).
+        let reinit_pressure = ingest_hart7_egress_pressure(
+            &mut ft,
+            0,
+            0,
+            &mut last_busy,
+            &mut last_drop,
+            2,
+            &mut last_ack,
+            &mut window_max,
+        );
+        assert_eq!(reinit_pressure, 0);
+        assert_eq!(ft.counter(FT_C_EGRESS_BUSY), 12);
+        assert_eq!(ft.counter(FT_C_EGRESS_DROP), 8);
+
+        // Concurrent ack advance (ack_before=2 -> ack_after=3) during non-zero publish
+        // must preserve the peak without resetting until Hart 0 acks again (3 -> 4).
+        let mut sync_ack = 2u32;
+        post_publish_ack_sync(&mut sync_ack, 2, 3, 56);
+        assert_eq!(sync_ack, 3);
+        let mut zero_ack = 2u32;
+        post_publish_ack_sync(&mut zero_ack, 2, 3, 0);
+        assert_eq!(zero_ack, 2);
+
+        let clear_inp = EmlsrScoreInput {
+            wcid: 19,
+            host_ctl,
+            tx_stalled: false,
+            ba_stalled: false,
+            inflight: 0,
+            fasttab_pressure: idle_pressure,
+            thermal_paused: false,
+        };
+        let mut cleared = false;
+        for _ in 0..(EMLSR_SWITCH_MIN_DWELL_TICKS as usize + 2) {
+            if let EmlsrLinkDecision::ClearReroute { .. } = scorer.evaluate_slot(1, &clear_inp) {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "idle SRAM window must trigger ClearReroute");
     }
 }

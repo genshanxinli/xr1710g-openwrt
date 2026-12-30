@@ -196,6 +196,8 @@ fi
 
 require_cmd sha256sum
 require_cmd dd
+require_cmd head
+require_cmd tee
 require_cmd awk
 require_cmd tr
 require_cmd sed
@@ -374,10 +376,13 @@ probe_legacy_rng_daemons() {
 
 EFUSE_STATUS="unavailable_fail_open"
 EFUSE_NVMEM_PATH=""
+EFUSE_EXPECT_LEN=0
 ANCHOR_MODE="soc_trng_degraded"
 
 # Probing eFuse NEVER stores raw eFuse bytes in any shell variable.
 probe_efuse() {
+	EFUSE_NVMEM_PATH=""
+	EFUSE_EXPECT_LEN=0
 	refuse_symlink_or_nondir "$EFUSE_DIR"
 	if [ ! -d "$EFUSE_DIR" ]; then
 		EFUSE_STATUS="unavailable_fail_open"
@@ -406,16 +411,66 @@ probe_efuse() {
 		return 0
 	fi
 
-	# Bounded <=512 B read straight into pipeline; verify >0 non-zero bytes without capturing content.
-	_nz_count=$(dd if="$EFUSE_NVMEM_PATH" bs=1 count=512 2>/dev/null | tr -d '\000' | wc -c | tr -d ' \t\r\n')
-	case "$_nz_count" in
+	# Bounded <=512 B block read straight into pipeline; verify exit status, byte count & >0 non-zero bytes without capturing content.
+	_efuse_stat_size=""
+	if command -v stat >/dev/null 2>&1; then
+		_efuse_stat_size=$(stat -c '%s' "$EFUSE_NVMEM_PATH" 2>/dev/null || true)
+	fi
+	_raw_len=$(
+		{
+			{
+				if ! head -c 512 "$EFUSE_NVMEM_PATH" 2>/dev/null; then
+					printf 'EFUSE_READ_ERR\n' >&3
+					exit 1
+				fi
+			} | wc -c | tr -d ' \t\r\n'
+		} 3>&1
+	)
+	case "$_raw_len" in
+	*EFUSE_READ_ERR*)
+		err "eFuse nvmem read failed during probe"
+		EFUSE_STATUS="unavailable_fail_open"
+		ANCHOR_MODE="soc_trng_degraded"
+		return 0
+		;;
 	""|*[!0-9]*|0)
+		EFUSE_STATUS="unavailable_fail_open"
+		ANCHOR_MODE="soc_trng_degraded"
+		return 0
+		;;
+	esac
+	case "$_efuse_stat_size" in
+	""|*[!0-9]*|0) ;;
+	*)
+		_want_len="$_efuse_stat_size"
+		[ "$_want_len" -gt 512 ] && _want_len=512
+		if [ "$_raw_len" -ne "$_want_len" ]; then
+			err "short read on eFuse nvmem: got $_raw_len bytes, expected $_want_len"
+			EFUSE_STATUS="unavailable_fail_open"
+			ANCHOR_MODE="soc_trng_degraded"
+			return 0
+		fi
+		;;
+	esac
+	_nz_count=$(
+		{
+			{
+				if ! head -c "$_raw_len" "$EFUSE_NVMEM_PATH" 2>/dev/null; then
+					printf 'EFUSE_READ_ERR\n' >&3
+					exit 1
+				fi
+			} | tr -d '\000' | wc -c | tr -d ' \t\r\n'
+		} 3>&1
+	)
+	case "$_nz_count" in
+	*EFUSE_READ_ERR*|""|*[!0-9]*|0)
 		EFUSE_STATUS="unavailable_fail_open"
 		ANCHOR_MODE="soc_trng_degraded"
 		;;
 	*)
 		EFUSE_STATUS="available"
 		ANCHOR_MODE="efuse_soc_trng"
+		EFUSE_EXPECT_LEN="$_raw_len"
 		;;
 	esac
 }
@@ -495,14 +550,65 @@ validate_trust_run_dir() {
 }
 
 compute_fingerprint_sha256() {
-	# Single pipeline: domain separator + SoC/DT identity + bounded <=512 B eFuse -> sha256sum.
-	# Raw eFuse bytes never enter a shell variable, argv, temp file, or stdout.
-	{
-		printf 'xr1710g-hw-trust-anchor-v1:%s:%s:%s:' "$SOC_ID" "$SOC_REVISION" "$DT_COMPAT_VAL"
-		if [ "$EFUSE_STATUS" = "available" ] && [ -n "$EFUSE_NVMEM_PATH" ]; then
-			dd if="$EFUSE_NVMEM_PATH" bs=1 count=512 2>/dev/null || true
+	# Single-read pipeline: domain separator + SoC/DT identity + bounded <=512 B eFuse -> sha256sum.
+	# Uses tee /proc/self/fd/4 to verify exact byte count on the same stream without temp files or plaintext capture.
+	if [ "$EFUSE_STATUS" = "available" ] && [ -n "$EFUSE_NVMEM_PATH" ]; then
+		refuse_symlink_or_nonregular "$EFUSE_NVMEM_PATH"
+		if [ ! -r "$EFUSE_NVMEM_PATH" ] || [ "${EFUSE_EXPECT_LEN:-0}" -le 0 ]; then
+			err "eFuse nvmem unreadable during fingerprint computation"
+			return 1
 		fi
-	} | sha256sum | awk '{print tolower($1)}'
+	fi
+	_cfp_out=$(
+		{
+			{
+				printf 'xr1710g-hw-trust-anchor-v1:%s:%s:%s:' "$SOC_ID" "$SOC_REVISION" "$DT_COMPAT_VAL"
+				if [ "$EFUSE_STATUS" = "available" ] && [ -n "$EFUSE_NVMEM_PATH" ]; then
+					{
+						if ! head -c "$EFUSE_EXPECT_LEN" "$EFUSE_NVMEM_PATH" 2>/dev/null; then
+							printf 'EFUSE_READ_ERR\n' >&3
+							exit 1
+						fi
+					} | {
+						_cfp_got=$(
+							{
+								if ! tee /proc/self/fd/4 2>/dev/null; then
+									printf 'EFUSE_TEE_ERR\n' >&3
+									exit 1
+								fi
+							} | wc -c | tr -d ' \t\r\n'
+						)
+						if [ "$_cfp_got" != "$EFUSE_EXPECT_LEN" ]; then
+							printf 'EFUSE_SHORT_READ:%s\n' "${_cfp_got:-0}" >&3
+							exit 1
+						fi
+					} 4>&1
+				fi
+			} | {
+				if ! sha256sum; then
+					printf 'EFUSE_HASH_ERR\n' >&3
+					exit 1
+				fi
+			} | awk '{print tolower($1)}'
+		} 3>&1
+	)
+	case "$_cfp_out" in
+	*EFUSE_READ_ERR*|*EFUSE_SHORT_READ*|*EFUSE_TEE_ERR*|*EFUSE_HASH_ERR*)
+		err "eFuse nvmem read, tee, or hash verification failed during fingerprint computation"
+		return 1
+		;;
+	esac
+	case "$_cfp_out" in
+	*[!0-9a-f]*|"")
+		err "invalid sha256 fingerprint output"
+		return 1
+		;;
+	esac
+	if [ "${#_cfp_out}" -ne 64 ]; then
+		err "invalid sha256 fingerprint length"
+		return 1
+	fi
+	printf '%s\n' "$_cfp_out"
 }
 
 get_file_mode_octal() {

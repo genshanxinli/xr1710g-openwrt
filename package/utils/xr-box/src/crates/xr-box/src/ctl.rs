@@ -2,14 +2,14 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use crate::abi::{
     crc32_update, decode_mib13_epoch, encode_mib13, RoDramWindow, WrDramWindow,
     AQM_MIB_FLAG_BRIDGE_L4S, AQM_MIB_FLAG_CLASSIC_ECN, AQM_MIB_FLAG_DEBUG, AQM_MIB_FLAG_EN,
-    AQM_MIB_FLAG_STA_DROP, AQM_MIB_FLAG_STA_ECN, CTL_ABI_VERSION_V2, MAX_DRAM_XFER, MIB30_IDX,
-    MIB30_MASK,
+    AQM_MIB_FLAG_STA_DROP, AQM_MIB_FLAG_STA_ECN, CTL_ABI_VERSION_V2, MAX_DRAM_XFER,
+    MIB30_FLAG_DP_ARENA_EN, MIB30_IDX, MIB30_MAGIC_SHIFT, MIB30_MASK, MIB30_V2_MAGIC,
 };
 use crate::common::{normalize_cidr, parse_u32, valid_ifname};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
@@ -19,6 +19,7 @@ pub const DP_ARENA_S2_S3_OFFSET: u32 = 0x0008_0000; // 512 KiB (phys 0x840C_0000
 pub const DP_ARENA_S2_S3_BYTES: u32 = 0x0004_0000; // 256 KiB (0x840C_0000..0x840F_FFFF)
 pub const DP_ARENA_S4_OFFSET: u32 = 0x000C_0000; // 768 KiB (128 KiB, S4 ⊥ (S2 | S3))
 pub const DP_ARENA_S5_OFFSET: u32 = 0x000E_0000; // 896 KiB (128 KiB, permanent 0 B moat)
+pub const DP_ARENA_S5_BYTES: u32 = 0x0002_0000; // 128 KiB (0x8412_0000..0x8413_FFFF)
 pub const DP_ARENA_ZERO_CHUNK_BYTES: usize = MAX_DRAM_XFER; // 4096 B, 64 B aligned
 pub const NPU_CLK_LOCKED_MHZ: u32 = 800;
 
@@ -26,26 +27,189 @@ pub const BENCH_MIN_DURATION_SECS: u32 = 1;
 pub const BENCH_MAX_DURATION_SECS: u32 = 60;
 pub const BENCH_MIN_RATE_MBPS: u32 = 1;
 pub const BENCH_MAX_RATE_MBPS: u32 = 10_000;
+pub const BENCH_MIN_FRAME_LEN: u32 = 64;
+pub const BENCH_MAX_FRAME_LEN: u32 = 1518;
+pub const BENCH_DEFAULT_FRAME_LEN: u32 = 1500;
+pub const TR471_MAX_COUNT: u32 = 0x7fff_ffff;
+pub const TR471_DEFAULT_BURST: u32 = 16;
+pub const TR471_MAX_BURST: u32 = 32;
+pub const TR471_MAX_CHANNEL: u32 = 7;
+pub const TR471_DEFAULT_TEST_ID: u32 = 1;
+pub const TR471_DEFAULT_TIMEOUT_MS: u32 = 1000;
+pub const TR471_MAX_TIMEOUT_MS: u32 = 2000;
+/// S2 scratch base (`0x840C_0000`), matching firmware `Tr471Config::DEFAULT_RFC2544` (`4B`-aligned, non-zero).
+pub const TR471_DEFAULT_TMPL_ADDR: u32 = 0x840C_0000;
+pub const TR471_MIN_TMPL_LEN: u32 = 256;
+pub const TR471_MAX_TMPL_LEN: u32 = 2048;
+/// Sequence number offset (`>= 14` and `<= frame_len - 4` for all `frame_len in 64..=1518`).
+pub const TR471_DEFAULT_SEQ_OFF: u32 = 20;
+/// Kernel `992-50` `airoha_npu_tr471_write` stack buffer `char buf[256]`.
+pub const KERNEL_TR471_BUF_MAX: usize = 256;
+
+/// Exact `u32` key whitelist accepted by kernel `992-50` `airoha_npu_tr471_apply_token`.
+#[allow(dead_code)]
+pub const KERNEL_TR471_ALLOWED_KEYS: &[&str] = &[
+    "mode",
+    "frame_len",
+    "len",
+    "count",
+    "rate_pps",
+    "rate_bps",
+    "burst",
+    "test_id",
+    "id",
+    "channel",
+    "tmpl_addr",
+    "tmpl_len",
+    "seq_off",
+    "patch_cnt",
+    "patch_off0",
+    "patch_val0",
+    "patch_off1",
+    "patch_val1",
+    "timeout_ms",
+];
 
 const _: () = {
     assert!(DP_ARENA_S2_S3_OFFSET % 64 == 0);
     assert!(DP_ARENA_S2_S3_BYTES == 262_144);
     assert!(DP_ARENA_S2_S3_OFFSET + DP_ARENA_S2_S3_BYTES == DP_ARENA_S4_OFFSET);
     assert!(DP_ARENA_S4_OFFSET < DP_ARENA_S5_OFFSET);
+    assert!(DP_ARENA_S5_BYTES == 131_072);
+    assert!(DP_ARENA_S5_OFFSET + DP_ARENA_S5_BYTES == 0x0010_0000);
     assert!(DP_ARENA_ZERO_CHUNK_BYTES == 4096);
     assert!(DP_ARENA_ZERO_CHUNK_BYTES % 64 == 0);
     assert!(DP_ARENA_S2_S3_BYTES as usize / DP_ARENA_ZERO_CHUNK_BYTES == 64);
     assert!(DP_ARENA_S2_S3_BYTES as usize % DP_ARENA_ZERO_CHUNK_BYTES == 0);
+    assert!(DP_ARENA_S5_BYTES as usize / DP_ARENA_ZERO_CHUNK_BYTES == 32);
+    assert!(DP_ARENA_S5_BYTES as usize % DP_ARENA_ZERO_CHUNK_BYTES == 0);
     assert!(NPU_CLK_LOCKED_MHZ == 800);
+    assert!(TR471_DEFAULT_BURST >= 1 && TR471_DEFAULT_BURST <= TR471_MAX_BURST);
+    assert!(TR471_DEFAULT_TIMEOUT_MS <= TR471_MAX_TIMEOUT_MS);
 };
+
+/// Deterministically map `--tx-if` to kernel `992-50` `tr471` channel index (`0..7`).
+pub fn map_tx_if_to_tr471_channel(tx_if: &str) -> Result<u32, String> {
+    if !valid_ifname(tx_if) {
+        return Err(format!("EINVAL: invalid interface name '{tx_if}'"));
+    }
+    match tx_if {
+        "eth0" | "wan" | "0" => Ok(0),
+        "lan2" | "1" => Ok(1),
+        "lan3" | "2" => Ok(2),
+        "lan4" | "3" => Ok(3),
+        "phy0-ap0" | "wlan0" | "4" => Ok(4),
+        "phy1-ap0" | "wlan1" | "5" => Ok(5),
+        "phy2-ap0" | "wlan2" | "6" => Ok(6),
+        other => Err(format!(
+            "EINVAL: unsupported tr471 --tx-if '{other}' (expected eth0|wan|lan2..4|phy0..2-ap0|wlan0..2|0..6)"
+        )),
+    }
+}
+
+/// Validated `tr471` start parameters computed in `u64` to avoid `u32` `rate_bps` overflow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tr471BenchStartSpec {
+    frame_len: u32,
+    rate_pps: u32,
+    count: u32,
+    channel: u32,
+    cmd_line: String,
+}
+
+fn compute_tr471_bench_start(
+    duration_s: u32,
+    rate_mbps: u32,
+    tx_if: &str,
+    frame_len: u32,
+) -> Result<Tr471BenchStartSpec, String> {
+    if !(BENCH_MIN_DURATION_SECS..=BENCH_MAX_DURATION_SECS).contains(&duration_s) {
+        return Err(format!(
+            "EINVAL: bench --duration {duration_s} out of range ({BENCH_MIN_DURATION_SECS}..={BENCH_MAX_DURATION_SECS})"
+        ));
+    }
+    if !(BENCH_MIN_RATE_MBPS..=BENCH_MAX_RATE_MBPS).contains(&rate_mbps) {
+        return Err(format!(
+            "EINVAL: bench --rate-mbps {rate_mbps} out of range ({BENCH_MIN_RATE_MBPS}..={BENCH_MAX_RATE_MBPS})"
+        ));
+    }
+    if !(BENCH_MIN_FRAME_LEN..=BENCH_MAX_FRAME_LEN).contains(&frame_len) {
+        return Err(format!(
+            "EINVAL: bench --frame-len {frame_len} out of range ({BENCH_MIN_FRAME_LEN}..={BENCH_MAX_FRAME_LEN})"
+        ));
+    }
+    let channel = map_tx_if_to_tr471_channel(tx_if)?;
+    debug_assert!(channel < TR471_MAX_CHANNEL);
+    // L1 Ethernet wire bits = (frame_len + 8B preamble/SFD + 12B IFG) * 8.
+    let wire_bits = (frame_len as u64 + 20) * 8;
+    let rate_pps_u64 = ((rate_mbps as u64) * 1_000_000 / wire_bits).max(1);
+    let rate_pps = u32::try_from(rate_pps_u64)
+        .map_err(|_| format!("EINVAL: computed rate_pps {rate_pps_u64} exceeds u32::MAX"))?;
+    let count = rate_pps_u64
+        .saturating_mul(duration_s as u64)
+        .clamp(1, TR471_MAX_COUNT as u64) as u32;
+    let tmpl_len = frame_len.max(TR471_MIN_TMPL_LEN);
+    debug_assert!(tmpl_len >= frame_len && tmpl_len <= TR471_MAX_TMPL_LEN);
+    debug_assert!(TR471_DEFAULT_SEQ_OFF >= 14 && TR471_DEFAULT_SEQ_OFF <= frame_len - 4);
+    let cmd_line = format!(
+        "start mode=1 frame_len={frame_len} count={count} rate_pps={rate_pps} rate_bps=0 burst={TR471_DEFAULT_BURST} channel={channel} test_id={TR471_DEFAULT_TEST_ID} tmpl_addr=0x{TR471_DEFAULT_TMPL_ADDR:08x} tmpl_len={tmpl_len} seq_off={TR471_DEFAULT_SEQ_OFF} timeout_ms={TR471_DEFAULT_TIMEOUT_MS}"
+    );
+    if cmd_line.len() >= KERNEL_TR471_BUF_MAX {
+        return Err(format!(
+            "EINVAL: tr471 start command len {} >= kernel buf limit {}",
+            cmd_line.len(),
+            KERNEL_TR471_BUF_MAX
+        ));
+    }
+    Ok(Tr471BenchStartSpec {
+        frame_len,
+        rate_pps,
+        count,
+        channel,
+        cmd_line,
+    })
+}
+
+/// Build a kernel `992-50` `airoha_npu_tr471_apply_token` compliant `start` payload.
+#[allow(dead_code)]
+pub fn build_tr471_bench_start_cmd(
+    duration_s: u32,
+    rate_mbps: u32,
+    tx_if: &str,
+    frame_len: u32,
+) -> Result<String, String> {
+    compute_tr471_bench_start(duration_s, rate_mbps, tx_if, frame_len).map(|s| s.cmd_line)
+}
 
 /// Reject `CANON-042` (`AF_XDP`/`XSK`) flags — strictly excluded from `SUPER-05` `LAB-BENCH`.
 pub(crate) fn is_canon042_flag(arg: &str) -> bool {
-    matches!(arg, "--xdp" | "--xsk" | "--af-xdp" | "--canon-042")
-        || arg.starts_with("--xdp=")
-        || arg.starts_with("--xsk=")
-        || arg.starts_with("--af-xdp=")
-        || arg.starts_with("--canon-042=")
+    if !arg.starts_with('-') {
+        return false;
+    }
+    let key = arg.split_once('=').map_or(arg, |(k, _)| k);
+    let norm: String = key
+        .trim_start_matches('-')
+        .chars()
+        .map(|c| {
+            if c == '_' {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    matches!(
+        norm.as_str(),
+        "xdp"
+            | "xsk"
+            | "af-xdp"
+            | "canon-042"
+            | "canon042"
+            | "xdp-flood-shield"
+            | "xdp-shield"
+            | "canon042-shield"
+            | "flow-cls"
+    )
 }
 
 /// Reject `CANON-042` / `IDEA-QOS-15` environment overrides.
@@ -403,8 +567,9 @@ fn cmd_ft(transport: &mut dyn NpuTransport, args: &[String], dry_run: bool) -> R
 
 fn print_help() {
     println!(
-        "Usage: xr-box ctl [--debugfs DIR] [--dry-run] [--mock-transport] <command>\n\
-         Commands: status | info | show | read NODE | mib get/set | aqm status/set | ft status/sync | tr471 | aot [status|load SLOT FILE|unload SLOT] | pmu [window_s] | bench <status|start|stop|zero-scratch> [OPTS] | clk <status|lock 800>"
+        "Usage: xr-box ctl [--debugfs DIR] [--mib13-lock PATH] [--dry-run] [--mock-transport] <command>\n\
+         Env:   NPU_MOONSHOT_DEBUGFS (default /sys/kernel/debug), XR_MIB13_LOCK (default /run/xr-mib13.lock)\n\
+         Commands: status | info | show | read NODE | mib get/set | aqm status/set | ft status/sync | tr471 | aot [status|load SLOT FILE|unload SLOT] | pmu [window_s] | bench <status|start [--frame-len <64..1518>]|stop|zero-scratch> [OPTS] | clk <status|lock 800>"
     );
 }
 
@@ -652,6 +817,93 @@ pub fn zero_dp_arena_s2_s3(transport: &mut dyn NpuTransport) -> Result<u32, Stri
     Ok(DP_ARENA_S2_S3_BYTES)
 }
 
+/// Honest verification provenance for the `DP_Arena S5` (`128 KiB`) guard moat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S5VerificationStatus {
+    /// All 131,072 raw bytes of S5 were read back and verified strictly `0x00` via `verify_s5_guard_bytes`.
+    ByteVerifiedZero,
+    /// ABI v2 + MIB30 `DP_Arena` + `NdbgRo` live health verified, but kernel `992-51`/`992-58`
+    /// exposes no `RoDramWindow::DpArena`, so raw S5 bytes were NOT read back.
+    AbiHealthOnlyNoRoDramWindow,
+    /// Dry-run simulation: no hardware verification performed.
+    DryRunUnverified,
+}
+
+impl S5VerificationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ByteVerifiedZero => "byte_verified",
+            Self::AbiHealthOnlyNoRoDramWindow => "abi_health_only_no_ro_dram_window",
+            Self::DryRunUnverified => "dry_run_unverified",
+        }
+    }
+
+    pub const fn is_byte_verified(self) -> bool {
+        matches!(self, Self::ByteVerifiedZero)
+    }
+}
+
+/// Byte-level verifier for `DP_Arena S5` (`0xE0000..0xFFFFF`, `128 KiB` = `32 × 4,096 B`).
+/// Returns `Ok(0)` (zero non-zero bytes) when the entire 128 KiB guard band is strictly `0x00`.
+pub fn verify_s5_guard_bytes(s5_bytes: &[u8]) -> Result<u32, String> {
+    if s5_bytes.len() != DP_ARENA_S5_BYTES as usize {
+        return Err(format!(
+            "EINVAL: S5 guard band slice len {} != {}",
+            s5_bytes.len(),
+            DP_ARENA_S5_BYTES
+        ));
+    }
+    for (chunk_idx, chunk) in s5_bytes.chunks(DP_ARENA_ZERO_CHUNK_BYTES).enumerate() {
+        for (i, &b) in chunk.iter().enumerate() {
+            if b != 0 {
+                let off = DP_ARENA_S5_OFFSET
+                    + (chunk_idx * DP_ARENA_ZERO_CHUNK_BYTES + i) as u32;
+                return Err(format!(
+                    "S5 guard band non-zero at offset 0x{off:x} (byte=0x{b:02x})"
+                ));
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Fail-closed ABI v2 `DP_Arena S5` health & transport probe over `NpuTransport`.
+///
+/// Validates ABI v2 + `MIB30` negotiation, NPU health, `MIB30` magic (`0x5632xxxx`) with
+/// `DP_Arena` enabled, and live `NdbgRo` readback. Because kernel `992-51`/`992-58`
+/// `airoha_npu_ro_win` exposes only 4 RO windows (`TlmRing`, `Tr471Page`, `SharedState`,
+/// `NdbgRo`) without `AIROHA_NPU_RO_DP_ARENA`, this explicitly returns
+/// `Ok(S5VerificationStatus::AbiHealthOnlyNoRoDramWindow)` rather than claiming raw S5
+/// bytes were read back. Byte-level S5 verification runs via `verify_s5_guard_bytes` when
+/// `/sys/kernel/debug/airoha_npu/dp_arena_s5` is present.
+pub fn verify_dp_arena_s5_zero(
+    transport: &mut dyn NpuTransport,
+) -> Result<S5VerificationStatus, String> {
+    let info = transport.get_info()?;
+    let abi_v2_ok = info.abi_version >= CTL_ABI_VERSION_V2 as u32
+        && (info.mib_read_mask & MIB30_MASK) != 0
+        && (info.mib_write_mask & MIB30_MASK) != 0;
+    if !abi_v2_ok {
+        return Err(format!(
+            "EOPNOTSUPP: DP_Arena S5 verification requires ABI v2 with MIB30 support (got abi=v{}, rmask=0x{:08x}, wmask=0x{:08x})",
+            info.abi_version, info.mib_read_mask, info.mib_write_mask
+        ));
+    }
+    if !info.healthy {
+        return Err("EIO: NPU transport unhealthy during DP_Arena S5 verification".to_string());
+    }
+    let mib30 = transport.get_mib(MIB30_IDX)?;
+    let magic = mib30 >> MIB30_MAGIC_SHIFT;
+    if magic != MIB30_V2_MAGIC || (mib30 & MIB30_FLAG_DP_ARENA_EN) == 0 {
+        return Err(format!(
+            "EOPNOTSUPP: DP_Arena S5 verification requires active ABI v2 MIB30 DP_Arena flag (got mib30=0x{mib30:08x})"
+        ));
+    }
+    // Confirm live RO DRAM transport responds cleanly.
+    let _ = read_ndbg_counters(transport)?;
+    Ok(S5VerificationStatus::AbiHealthOnlyNoRoDramWindow)
+}
+
 fn write_debugfs_no_symlink(path: &Path, content: &str) -> Result<(), String> {
     let lmeta = fs::symlink_metadata(path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
     if lmeta.file_type().is_symlink() {
@@ -668,6 +920,7 @@ fn write_debugfs_no_symlink(path: &Path, content: &str) -> Result<(), String> {
     }
     let mut f = fs::OpenOptions::new()
         .write(true)
+        .custom_flags(xr_sys::O_NOFOLLOW)
         .open(path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     let fmeta = f
@@ -724,13 +977,18 @@ fn cmd_bench(
             };
             let s4_conflict = aot_mask != 0;
             let lab_bench_ready = abi_v2 && !s4_conflict && info.healthy;
+            let s5_mode = if abi_v2 {
+                S5VerificationStatus::AbiHealthOnlyNoRoDramWindow.as_str()
+            } else {
+                "unverified"
+            };
             if json {
                 let mib30_json = match mib30 {
                     Some(v) => format!("\"0x{v:08x}\""),
                     None => "null".to_string(),
                 };
                 println!(
-                    "{{\"abi_version\":{},\"abi_v2\":{},\"healthy\":{},\"mib30\":{},\"s4_aot_loaded_mask\":{},\"s4_conflict\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_bytes\":{},\"s5_guard_bytes\":0,\"npu_clk_locked_mhz\":{},\"canon042_excluded\":true,\"lab_bench_ready\":{}}}",
+                    "{{\"abi_version\":{},\"abi_v2\":{},\"healthy\":{},\"mib30\":{},\"s4_aot_loaded_mask\":{},\"s4_conflict\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s2_s3_bytes\":{},\"s5_guard_bytes\":null,\"s5_bytes_verified\":false,\"s5_verify_mode\":\"{}\",\"npu_clk_locked_mhz\":{},\"canon042_excluded\":true,\"lab_bench_ready\":{}}}",
                     info.abi_version,
                     abi_v2,
                     info.healthy,
@@ -738,6 +996,7 @@ fn cmd_bench(
                     aot_mask,
                     s4_conflict,
                     DP_ARENA_S2_S3_BYTES,
+                    s5_mode,
                     NPU_CLK_LOCKED_MHZ,
                     lab_bench_ready
                 );
@@ -747,7 +1006,7 @@ fn cmd_bench(
                     None => "unavailable".to_string(),
                 };
                 println!(
-                    "abi=v{} abi_v2={} healthy={} mib30={} s4_aot_loaded_mask=0x{:x} s4_conflict={} s2_s3_range=0x80000..0xBFFFF s2_s3_bytes={} s5_guard_bytes=0 npu_clk_locked_mhz={} lab_bench_ready={}",
+                    "abi=v{} abi_v2={} healthy={} mib30={} s4_aot_loaded_mask=0x{:x} s4_conflict={} s2_s3_range=0x80000..0xBFFFF s2_s3_bytes={} s5_guard_bytes=unverified s5_bytes_verified=false s5_verify_mode={} npu_clk_locked_mhz={} lab_bench_ready={}",
                     info.abi_version,
                     abi_v2,
                     info.healthy,
@@ -755,6 +1014,7 @@ fn cmd_bench(
                     aot_mask,
                     s4_conflict,
                     DP_ARENA_S2_S3_BYTES,
+                    s5_mode,
                     NPU_CLK_LOCKED_MHZ,
                     lab_bench_ready
                 );
@@ -765,6 +1025,7 @@ fn cmd_bench(
             let mut duration: u32 = 10;
             let mut rate_mbps: u32 = 1000;
             let mut tx_if = "eth0".to_string();
+            let mut frame_len: u32 = BENCH_DEFAULT_FRAME_LEN;
             let mut dry_run = global_dry_run;
             let mut json = false;
             let mut idx = 0;
@@ -791,37 +1052,32 @@ fn cmd_bench(
                             .ok_or("--tx-if requires <IF>")?
                             .clone();
                     }
+                    "--frame-len" => {
+                        idx += 1;
+                        let v = sub_args
+                            .get(idx)
+                            .ok_or("--frame-len requires <64..1518>")?;
+                        frame_len = parse_u32(v)?;
+                    }
                     "--dry-run" => dry_run = true,
                     "--json" => json = true,
                     other => return Err(format!("unknown bench start option: {other}")),
                 }
                 idx += 1;
             }
-            if !(BENCH_MIN_DURATION_SECS..=BENCH_MAX_DURATION_SECS).contains(&duration) {
-                return Err(format!(
-                    "EINVAL: bench --duration {duration} out of range ({BENCH_MIN_DURATION_SECS}..={BENCH_MAX_DURATION_SECS})"
-                ));
-            }
-            if !(BENCH_MIN_RATE_MBPS..=BENCH_MAX_RATE_MBPS).contains(&rate_mbps) {
-                return Err(format!(
-                    "EINVAL: bench --rate-mbps {rate_mbps} out of range ({BENCH_MIN_RATE_MBPS}..={BENCH_MAX_RATE_MBPS})"
-                ));
-            }
-            if !valid_ifname(&tx_if) {
-                return Err(format!("EINVAL: invalid interface name '{tx_if}'"));
-            }
+            let spec = compute_tr471_bench_start(duration, rate_mbps, &tx_if, frame_len)?;
             let aot_mask = read_aot_loaded_mask(transport)?;
             if aot_mask != 0 {
                 return Err(format!(
                     "EBUSY: S4 AOT slot active (loaded_mask=0x{aot_mask:x}); S4 ⊥ (S2 | S3) forbids LAB-BENCH start"
                 ));
             }
-            let cmd_line = format!("start duration={duration} rate_mbps={rate_mbps} tx_if={tx_if}");
+            let cmd_line = spec.cmd_line;
             if dry_run {
                 if json {
                     println!(
-                        "{{\"action\":\"start\",\"dry_run\":true,\"duration\":{},\"rate_mbps\":{},\"tx_if\":\"{}\",\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s4_aot_loaded_mask\":0,\"canon042_excluded\":true}}",
-                        duration, rate_mbps, tx_if
+                        "{{\"action\":\"start\",\"dry_run\":true,\"duration\":{},\"rate_mbps\":{},\"tx_if\":\"{}\",\"frame_len\":{},\"rate_pps\":{},\"count\":{},\"channel\":{},\"tr471_cmd\":\"{}\",\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s4_aot_loaded_mask\":0,\"canon042_excluded\":true}}",
+                        duration, rate_mbps, tx_if, spec.frame_len, spec.rate_pps, spec.count, spec.channel, cmd_line
                     );
                 } else {
                     println!("dry-run: write '{cmd_line}' -> {tr471_path_str}");
@@ -831,8 +1087,8 @@ fn cmd_bench(
             write_debugfs_no_symlink(tr471_path, &format!("{cmd_line}\n"))?;
             if json {
                 println!(
-                    "{{\"action\":\"start\",\"dry_run\":false,\"duration\":{},\"rate_mbps\":{},\"tx_if\":\"{}\",\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s4_aot_loaded_mask\":0,\"canon042_excluded\":true}}",
-                    duration, rate_mbps, tx_if
+                    "{{\"action\":\"start\",\"dry_run\":false,\"duration\":{},\"rate_mbps\":{},\"tx_if\":\"{}\",\"frame_len\":{},\"rate_pps\":{},\"count\":{},\"channel\":{},\"tr471_cmd\":\"{}\",\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s4_aot_loaded_mask\":0,\"canon042_excluded\":true}}",
+                    duration, rate_mbps, tx_if, spec.frame_len, spec.rate_pps, spec.count, spec.channel, cmd_line
                 );
             } else {
                 println!("bench started: {cmd_line}");
@@ -855,12 +1111,12 @@ fn cmd_bench(
                 let planned = if zero_scratch { DP_ARENA_S2_S3_BYTES } else { 0 };
                 if json {
                     println!(
-                        "{{\"action\":\"stop\",\"dry_run\":true,\"zero_scratch\":{},\"zeroed_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":0}}",
+                        "{{\"action\":\"stop\",\"dry_run\":true,\"zero_scratch\":{},\"zeroed_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":null,\"s5_bytes_verified\":false,\"s5_verify_mode\":\"dry_run_unverified\"}}",
                         zero_scratch, planned
                     );
                 } else {
                     println!(
-                        "dry-run: bench stop tr471={tr471_path_str} zero_scratch={zero_scratch} planned_zero_bytes={planned}"
+                        "dry-run: bench stop tr471={tr471_path_str} zero_scratch={zero_scratch} planned_zero_bytes={planned} s5_guard_bytes=unverified s5_bytes_verified=false s5_verify_mode=dry_run_unverified"
                     );
                 }
                 return Ok(());
@@ -877,12 +1133,12 @@ fn cmd_bench(
             };
             if json {
                 println!(
-                    "{{\"action\":\"stop\",\"dry_run\":false,\"zero_scratch\":{},\"zeroed_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":0}}",
+                    "{{\"action\":\"stop\",\"dry_run\":false,\"zero_scratch\":{},\"zeroed_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":null,\"s5_bytes_verified\":false,\"s5_verify_mode\":\"unverified\"}}",
                     zero_scratch, zeroed
                 );
             } else {
                 println!(
-                    "bench stopped: zero_scratch={zero_scratch} zeroed_bytes={zeroed} s2_s3_range=0x80000..0xBFFFF s5_guard_bytes=0"
+                    "bench stopped: zero_scratch={zero_scratch} zeroed_bytes={zeroed} s2_s3_range=0x80000..0xBFFFF s5_guard_bytes=unverified s5_bytes_verified=false s5_verify_mode=unverified"
                 );
             }
             Ok(())
@@ -900,12 +1156,12 @@ fn cmd_bench(
             if dry_run {
                 if json {
                     println!(
-                        "{{\"action\":\"zero-scratch\",\"dry_run\":true,\"planned_zero_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":0}}",
+                        "{{\"action\":\"zero-scratch\",\"dry_run\":true,\"planned_zero_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":null,\"s5_bytes_verified\":false,\"s5_verify_mode\":\"dry_run_unverified\"}}",
                         DP_ARENA_S2_S3_BYTES
                     );
                 } else {
                     println!(
-                        "dry-run: zero DP_Arena S2+S3 (0x80000..0xBFFFF) planned_zero_bytes={DP_ARENA_S2_S3_BYTES}"
+                        "dry-run: zero DP_Arena S2+S3 (0x80000..0xBFFFF) planned_zero_bytes={DP_ARENA_S2_S3_BYTES} s5_guard_bytes=unverified s5_bytes_verified=false s5_verify_mode=dry_run_unverified"
                     );
                 }
                 return Ok(());
@@ -913,12 +1169,12 @@ fn cmd_bench(
             let zeroed = zero_dp_arena_s2_s3(transport)?;
             if json {
                 println!(
-                    "{{\"action\":\"zero-scratch\",\"dry_run\":false,\"zeroed_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":0}}",
+                    "{{\"action\":\"zero-scratch\",\"dry_run\":false,\"zeroed_bytes\":{},\"s2_s3_range\":\"0x80000..0xBFFFF\",\"s5_guard_bytes\":null,\"s5_bytes_verified\":false,\"s5_verify_mode\":\"unverified\"}}",
                     zeroed
                 );
             } else {
                 println!(
-                    "zeroed DP_Arena S2+S3: zeroed_bytes={zeroed} s2_s3_range=0x80000..0xBFFFF s5_guard_bytes=0"
+                    "zeroed DP_Arena S2+S3: zeroed_bytes={zeroed} s2_s3_range=0x80000..0xBFFFF s5_guard_bytes=unverified s5_bytes_verified=false s5_verify_mode=unverified"
                 );
             }
             Ok(())
@@ -1240,5 +1496,162 @@ mod tests {
         assert!(err_600.contains("EPERM"), "got: {err_600}");
         let err_720 = cmd_clk(&["lock".into(), "720".into()]).unwrap_err();
         assert!(err_720.contains("EPERM"), "got: {err_720}");
+    }
+
+    #[test]
+    fn tr471_bench_start_cmd_kernel_992_50_whitelist_and_bounds() {
+        let cases = [
+            (1u32, 1u32, 64u32, "eth0", 0u32),
+            (1000, 10, 1500, "lan2", 1),
+            (10_000, 60, 1518, "lan3", 2),
+            (10_000, 60, 64, "phy0-ap0", 4),
+            (2_500, 30, 1500, "wan", 0),
+        ];
+        for (rate_mbps, duration_secs, frame_len, tx_if, expected_ch) in cases {
+            let cmd = build_tr471_bench_start_cmd(duration_secs, rate_mbps, tx_if, frame_len)
+                .unwrap_or_else(|e| panic!("case ({rate_mbps},{duration_secs},{frame_len},{tx_if}): {e}"));
+            assert!(cmd.len() < 256, "exceeds kernel char buf[256]: len={}", cmd.len());
+            assert!(cmd.starts_with("start "), "cmd={cmd}");
+            assert!(cmd.contains("rate_bps=0"), "must zero rate_bps and pace via rate_pps: {cmd}");
+            assert!(!cmd.contains("duration="), "legacy key leaked: {cmd}");
+            assert!(!cmd.contains("rate_mbps="), "legacy key leaked: {cmd}");
+            assert!(!cmd.contains("tx_if="), "legacy key leaked: {cmd}");
+
+            let mut mode = 0u32;
+            let mut fl = 0u32;
+            let mut count = 0u32;
+            let mut rate_pps = 0u32;
+            let mut burst = 0u32;
+            let mut ch = u32::MAX;
+            let mut test_id = 0u32;
+            let mut tmpl_addr = 0u32;
+            let mut tmpl_len = 0u32;
+            let mut seq_off = 0u32;
+            let mut timeout_ms = u32::MAX;
+
+            for tok in cmd.split_whitespace().skip(1) {
+                let (k, v) = tok.split_once('=').expect("key=val");
+                assert!(
+                    KERNEL_TR471_ALLOWED_KEYS.contains(&k),
+                    "key '{k}' not in kernel 992-50 whitelist: {cmd}"
+                );
+                let num = if let Some(hex) = v.strip_prefix("0x") {
+                    u32::from_str_radix(hex, 16)
+                        .unwrap_or_else(|_| panic!("hex value '{v}' for '{k}' must fit u32"))
+                } else {
+                    v.parse::<u32>()
+                        .unwrap_or_else(|_| panic!("value '{v}' for '{k}' must fit u32"))
+                };
+                match k {
+                    "mode" => mode = num,
+                    "frame_len" => fl = num,
+                    "count" => count = num,
+                    "rate_pps" => rate_pps = num,
+                    "burst" => burst = num,
+                    "channel" => ch = num,
+                    "test_id" => test_id = num,
+                    "tmpl_addr" => tmpl_addr = num,
+                    "tmpl_len" => tmpl_len = num,
+                    "seq_off" => seq_off = num,
+                    "timeout_ms" => timeout_ms = num,
+                    _ => {}
+                }
+            }
+            assert_eq!(mode, 1);
+            assert!((64..=1518).contains(&fl));
+            assert!((1..=0x7fff_ffff).contains(&count));
+            assert!(rate_pps >= 1);
+            assert!((1..=32).contains(&burst));
+            assert_eq!(ch, expected_ch);
+            assert!(ch < 7);
+            assert_ne!(test_id, 0);
+            // Kernel 992-50 validate_cfg invariants (lines 760-768):
+            assert_ne!(tmpl_addr, 0, "tmpl_addr must be non-zero: {cmd}");
+            assert_eq!(tmpl_addr & 3, 0, "tmpl_addr must be 4-byte aligned: {cmd}");
+            assert!(
+                tmpl_len >= fl && tmpl_len <= 2048,
+                "tmpl_len={tmpl_len} must satisfy frame_len({fl})..=2048: {cmd}"
+            );
+            assert!(
+                seq_off >= 14 && seq_off <= fl - 4,
+                "seq_off={seq_off} must satisfy 14..=frame_len-4({}): {cmd}",
+                fl - 4
+            );
+            assert!(timeout_ms <= 2000);
+        }
+
+        // Reject out-of-range frame_len and unknown tx_if.
+        assert!(build_tr471_bench_start_cmd(10, 1000, "eth0", 63).is_err());
+        assert!(build_tr471_bench_start_cmd(10, 1000, "eth0", 1519).is_err());
+        assert!(build_tr471_bench_start_cmd(10, 1000, "br-lan", 1500).is_err());
+        assert!(build_tr471_bench_start_cmd(10, 1000, "../eth0", 1500).is_err());
+        assert!(build_tr471_bench_start_cmd(10, 1000, "eth9", 1500).is_err());
+    }
+
+    #[test]
+    fn verify_s5_guard_bytes_and_dp_arena_s5_zero_fail_closed() {
+        let clean = vec![0u8; DP_ARENA_S5_BYTES as usize];
+        assert_eq!(verify_s5_guard_bytes(&clean).unwrap(), 0);
+
+        // Wrong slice lengths rejected.
+        assert!(verify_s5_guard_bytes(&[]).is_err());
+        assert!(verify_s5_guard_bytes(&clean[..clean.len() - 1]).is_err());
+
+        // Single non-zero byte at start, middle, or end rejected.
+        for pos in [0usize, 65_536, clean.len() - 1] {
+            let mut dirty = clean.clone();
+            dirty[pos] = 0x42;
+            let err = verify_s5_guard_bytes(&dirty).unwrap_err();
+            assert!(err.contains("S5 guard band non-zero"), "pos={pos} got: {err}");
+        }
+
+        // ABI v1 transport rejected fail-closed.
+        let mut v1 = MockTransport::new();
+        let err_v1 = verify_dp_arena_s5_zero(&mut v1).unwrap_err();
+        assert!(err_v1.contains("EOPNOTSUPP"), "got: {err_v1}");
+
+        // ABI v2 healthy with MIB30 DP_ARENA_EN returns AbiHealthOnlyNoRoDramWindow (honest gap).
+        let mut v2 = MockTransport::with_abi_v2();
+        assert_eq!(
+            verify_dp_arena_s5_zero(&mut v2).unwrap(),
+            S5VerificationStatus::AbiHealthOnlyNoRoDramWindow
+        );
+
+        // ABI v2 with DP_ARENA_EN cleared fails closed.
+        v2.mibs.insert(30, 0x5632_0000);
+        let err_revoked = verify_dp_arena_s5_zero(&mut v2).unwrap_err();
+        assert!(err_revoked.contains("EOPNOTSUPP"), "got: {err_revoked}");
+
+        // Unhealthy NPU fails closed.
+        let mut unhealthy = MockTransport::with_abi_v2();
+        unhealthy.info.healthy = false;
+        let err_unhealthy = verify_dp_arena_s5_zero(&mut unhealthy).unwrap_err();
+        assert!(err_unhealthy.contains("EIO"), "got: {err_unhealthy}");
+    }
+
+    #[test]
+    fn is_canon042_flag_covers_all_variants() {
+        for forbidden in [
+            "--xdp",
+            "--xsk",
+            "--af-xdp",
+            "--af_xdp",
+            "--canon-042",
+            "--canon_042",
+            "--canon042",
+            "--xdp-flood-shield",
+            "--xdp_flood_shield",
+            "--xdp-shield",
+            "--canon042-shield",
+            "--flow-cls",
+            "--CANON042=1",
+            "--xdp-flood-shield=true",
+            "--xsk=eth0",
+        ] {
+            assert!(is_canon042_flag(forbidden), "expected forbidden: {forbidden}");
+        }
+        for allowed in ["--duration", "--rate-mbps", "--frame-len", "--tx-if", "--dry-run", "--json", "flow-cls"] {
+            assert!(!is_canon042_flag(allowed), "expected allowed: {allowed}");
+        }
     }
 }

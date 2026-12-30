@@ -283,21 +283,40 @@ pub struct MsiTopology {
     pub parent_irq_by_dev: BTreeMap<String, u32>,
 }
 
+const MAX_ONLINE_CPU_ID: u32 = 63;
+
+/// Parse Linux cpulist strings (e.g. `"0-3"`, `"0,2-3"`) into deduplicated CPU IDs preserving
+/// first-seen order. Fail-closed contract: supports CPU IDs `0..=63` via a stack `u64` bitmask;
+/// any single ID `> 63` or range with `s > e` or `e > 63` (e.g. `"0-64"`, `"0-1000000000"`) is
+/// rejected in whole rather than clamped. Platforms with `> 64` CPUs must widen the bitmask.
 pub fn parse_online_cpus(spec: &str) -> Vec<u32> {
     let mut out = Vec::new();
+    let mut seen_mask: u64 = 0;
     for tok in spec.trim().split(',') {
         let t = tok.trim();
         if t.is_empty() {
             continue;
         }
         if let Some((a, b)) = t.split_once('-') {
-            if let (Ok(s), Ok(e)) = (a.parse::<u32>(), b.parse::<u32>()) {
-                for c in s..=e {
-                    out.push(c);
+            if let (Ok(s), Ok(e)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                if s <= e && e <= MAX_ONLINE_CPU_ID {
+                    for c in s..=e {
+                        let bit = 1u64 << c;
+                        if (seen_mask & bit) == 0 {
+                            seen_mask |= bit;
+                            out.push(c);
+                        }
+                    }
                 }
             }
         } else if let Ok(c) = t.parse::<u32>() {
-            out.push(c);
+            if c <= MAX_ONLINE_CPU_ID {
+                let bit = 1u64 << c;
+                if (seen_mask & bit) == 0 {
+                    seen_mask |= bit;
+                    out.push(c);
+                }
+            }
         }
     }
     out
@@ -644,6 +663,7 @@ pub fn plan_irq_affinity_for_profile(
     actions
 }
 
+#[cfg(test)]
 pub fn plan_irq_affinity(
     cpus: &[u32],
     irqs: &[MatchedIrq],
@@ -1110,5 +1130,14 @@ malformed line ignored
         assert_eq!(rows[1].irq, 64);
         assert!(!rows[1].masked);
         assert_eq!(rows[1].backoff_sec, 0);
+    }
+
+    #[test]
+    fn parse_online_cpus_bounds_and_deduplicates() {
+        assert_eq!(parse_online_cpus("0-1000000000"), Vec::<u32>::new());
+        assert_eq!(parse_online_cpus("64,0-64"), Vec::<u32>::new());
+        assert_eq!(parse_online_cpus("3-1"), Vec::<u32>::new());
+        assert_eq!(parse_online_cpus("0,2,0-3,2"), vec![0, 2, 1, 3]);
+        assert_eq!(parse_online_cpus("63,64,0-1,63"), vec![63, 0, 1]);
     }
 }

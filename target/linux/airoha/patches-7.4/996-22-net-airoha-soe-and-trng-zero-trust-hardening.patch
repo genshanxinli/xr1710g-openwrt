@@ -10,7 +10,7 @@ Harden the EN7581 zero-trust VPN edge crypto stack in two disjoint drivers:
      MMIO write side effects.
    - Add read-only debugfs view soe_sa_status (0444 under fe_debugfs_dir,
      guarded by CONFIG_DEBUG_FS) exposing max_sa/active_sa/free_sa/sa_map,
-     replay_windows=64,128,192,256 esn_supported=0, hw_glb_cfg/enc_en/dec_en/
+     replay_windows=0,64,128,192,256 esn_supported=0, hw_glb_cfg/enc_en/dec_en/
      seq_stopped/dead, and exp_hidden_probe without modifying any data-plane
      hot path or 996-20 BUILD_BUG_ON queue isolation guards.
    - Cleanly remove soe_sa_status at the top of airoha_soe_deinit() and on
@@ -103,7 +103,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +
 +	seq_printf(s, "max_sa=%u active_sa=%u free_sa=%u sa_map=0x%08x\n",
 +		   AIROHA_SOE_NUM_SA, active_sa, free_sa, sa_map);
-+	seq_puts(s, "replay_windows=64,128,192,256 esn_supported=0\n");
++	seq_puts(s, "replay_windows=0,64,128,192,256 esn_supported=0\n");
 +	seq_printf(s, "hw_glb_cfg=0x%08x enc_en=%u dec_en=%u seq_stopped=%u dead=%u\n",
 +		   glb_cfg,
 +		   !!(glb_cfg & AIROHA_SOE_GLB_CFG_ENC_EN),
@@ -246,14 +246,14 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
 +	airoha_trng_irq_mask(trng);
 +	val = readl(trng->base + TRNG_INTR_EN);
-+	val &= ~CONTINUOUS_HEALTH_INITR_EN;
++	val &= ~(CONTINUOUS_HEALTH_INITR_EN | RST_STARTUP_INITR_EN);
 +	writel(val, trng->base + TRNG_INTR_EN);
 +	atomic_set(&trng->startup_done, 0);
 +
  	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
  	val &= ~RNG_EN;
  	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
-@@ -141,13 +171,29 @@
+@@ -141,13 +171,31 @@
  	u32 status;
  	int ret;
  
@@ -274,18 +274,20 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  
 +	if (unlikely(atomic_read(&trng->continuous_fault) ||
 +		     (status & TRNG_CONTINUOUS_HEALTH_FAIL_MASK))) {
-+		atomic_set(&trng->continuous_fault, 1);
-+		atomic64_inc(&trng->continuous_health_fails);
-+		dev_err_ratelimited(trng->dev,
-+				    "TRNG continuous health fault; refusing entropy output (status=0x%08x)\n",
-+				    status);
++		if (!atomic_xchg(&trng->continuous_fault, 1)) {
++			airoha_trng_irq_mask(trng);
++			atomic64_inc(&trng->continuous_health_fails);
++			dev_err_ratelimited(trng->dev,
++					    "TRNG continuous health fault; refusing entropy output (status=0x%08x)\n",
++					    status);
++		}
 +		return -EIO;
 +	}
 +
  	*data = readl(trng->base + TRNG_RAW_DATA_OUT);
  
  	return 4;
-@@ -156,14 +202,62 @@
+@@ -156,14 +204,65 @@
  static irqreturn_t airoha_trng_irq(int irq, void *priv)
  {
  	struct airoha_trng *trng = (struct airoha_trng *)priv;
@@ -303,13 +305,16 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +
 +	status = readl(trng->base + TRNG_HEALTH_TEST_STATUS);
 +	if (status & TRNG_CONTINUOUS_HEALTH_FAIL_MASK) {
-+		atomic_set(&trng->continuous_fault, 1);
-+		atomic64_inc(&trng->continuous_health_fails);
-+		dev_err_ratelimited(trng->dev,
-+				    "TRNG continuous health IRQ fault (ap=%u rc=%u status=0x%08x)\n",
-+				    !!(status & CONTINUOUS_HEALTH_AP_TEST_FAIL),
-+				    !!(status & CONTINUOUS_HEALTH_RC_TEST_FAIL),
-+				    status);
++		if (!atomic_xchg(&trng->continuous_fault, 1)) {
++			atomic64_inc(&trng->continuous_health_fails);
++			dev_err_ratelimited(trng->dev,
++					    "TRNG continuous health IRQ fault (ap=%u rc=%u status=0x%08x)\n",
++					    !!(status & CONTINUOUS_HEALTH_AP_TEST_FAIL),
++					    !!(status & CONTINUOUS_HEALTH_RC_TEST_FAIL),
++					    status);
++		}
++	} else if (!atomic_read(&trng->continuous_fault)) {
++		airoha_trng_irq_unmask(trng);
 +	}
  
  	return IRQ_HANDLED;
@@ -330,7 +335,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 +	return sysfs_emit(buf,
 +			  "startup_done=%d continuous_irq_en=%u ap_fail=%u rc_fail=%u fault_latched=%d fault_count=%lld\n",
 +			  atomic_read(&trng->startup_done),
-+			  !!(intr_en & CONTINUOUS_HEALTH_INITR_EN),
++			  !!((intr_en & CONTINUOUS_HEALTH_INITR_EN) && !(intr_en & INTR_MASK)),
 +			  !!(status & CONTINUOUS_HEALTH_AP_TEST_FAIL),
 +			  !!(status & CONTINUOUS_HEALTH_RC_TEST_FAIL),
 +			  atomic_read(&trng->continuous_fault),
@@ -350,7 +355,7 @@ Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
  static int airoha_trng_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -211,6 +305,14 @@
+@@ -211,6 +310,14 @@
  	trng->rng.read = airoha_trng_read;
  	trng->rng.quality = 900;
  

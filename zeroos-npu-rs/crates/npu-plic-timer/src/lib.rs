@@ -395,6 +395,13 @@ impl An7581Timer {
         let desc = timer_desc(id)?;
         Some(mmio.read32(desc.counter_reg))
     }
+
+    /// Read the configured reload register of one of the 4 AN7581 timers.
+    #[inline(always)]
+    pub fn read_reload<M: MmioOps>(&self, mmio: &M, id: u8) -> Option<u32> {
+        let desc = timer_desc(id)?;
+        Some(mmio.read32(desc.reload_reg))
+    }
 }
 
 // ============================================================================
@@ -438,50 +445,88 @@ pub const HART3_SRC95_DEFAULT_ENABLED: bool = false;
 pub enum Hart3Src95Decision {
     /// `PPE_WIFI_BUF_CNT & 0xFFFF != 0`: drain immediately with zero WFI latency.
     DrainNow,
-    /// Gate is disarmed (cold-boot default): 100% Fail-Open polling.
+    /// Gate is disarmed or PLIC readback verification has not passed: 100% Fail-Open polling.
     FallbackPoll,
     /// Woke from WFI and claimed `PLIC_SRC_PPE_WIFI_BUF` (`src = 95`).
     WokeOnSrc95,
-    /// Woke from WFI without claiming `src = 95` (spurious or unrelated interrupt).
+    /// Woke from WFI via Hart 0 periodic `Timer 0` (`src = 18`) timeout fallback (anti-hang).
+    WokeTimeout,
+    /// Woke from WFI without claiming `src = 95` or `src = 18` (spurious or unrelated interrupt).
     WokeSpurious,
 }
 
-/// Pure-safe Hart 3 `PLIC src=95` event wakeup gate (`CANON-077` / `IDEA-NPU-12`).
+/// Pure-safe Hart 3 `PLIC src=95` event wakeup gate (`CANON-077` / `IDEA-NPU-12` / `W3-M10`).
 ///
 /// Cold-path only (`#[cold] #[inline(never)]`) so Hart 3's `H3_hot` steady-state
-/// L1 I-Cache working set stays strictly untouched.
+/// L1 I-Cache working set stays strictly untouched. Requires PLIC enable readback
+/// verification (`src=95` and `Timer 0 irq=18` enabled, `Timer 1 irq=19` disabled)
+/// before allowing WFI, and NEVER writes `NPU_TIMER0_BASE`.
 #[derive(Copy, Clone, Debug, Default)]
-pub struct Hart3PlicSrc95Gate;
+pub struct Hart3PlicSrc95Gate {
+    configured_verified: bool,
+}
 
 impl Hart3PlicSrc95Gate {
     pub const fn new() -> Self {
-        Self
+        Self {
+            configured_verified: false,
+        }
     }
 
-    /// Configure Hart 3's PLIC for `src=95 (prio 17)` while explicitly ensuring
-    /// Hart 6's reserved AOT watchdog `Timer 1 (src=19)` stays disabled on Hart 3.
+    #[inline(always)]
+    pub const fn is_configured_verified(&self) -> bool {
+        self.configured_verified
+    }
+
+    /// Configure Hart 3's PLIC for `src=95 (prio 17)` and `Timer 0 irq=18 (prio 16)` timeout
+    /// fallback while explicitly disabling Hart 6's reserved AOT watchdog `Timer 1 (src=19)`.
+    /// Performs mandatory PLIC enable register readback verification (`W3-M10`); returns
+    /// `true` ONLY when readback confirms `src=95` & `src=18` set and `src=19` clear.
     #[cold]
     #[inline(never)]
     pub fn configure_hart3_src95<M: MmioOps>(
-        &self,
+        &mut self,
         plic: &An7581Plic,
         mmio: &M,
         threshold: u8,
     ) -> bool {
+        self.configured_verified = false;
         plic.set_threshold(mmio, threshold);
+        let t0_irq = AN7581_TIMERS[CTRL_HART0_TIMER_ID as usize].irq;
         let t1_irq = AN7581_TIMERS[AOT_SANDBOX_TIMER_ID as usize].irq;
+
         let t1_off = plic.disable(mmio, t1_irq);
-        let prio_ok = plic.set_priority(mmio, PLIC_SRC_PPE_WIFI_BUF, PLIC_PRIO_PPE_WIFI_BUF);
-        let en_ok = plic.enable(mmio, PLIC_SRC_PPE_WIFI_BUF);
-        t1_off && prio_ok && en_ok
+        let prio95_ok = plic.set_priority(mmio, PLIC_SRC_PPE_WIFI_BUF, PLIC_PRIO_PPE_WIFI_BUF);
+        let en95_ok = plic.enable(mmio, PLIC_SRC_PPE_WIFI_BUF);
+        let prio18_ok = plic.set_priority(mmio, t0_irq, PLIC_DEFAULT_PRIORITY);
+        let en18_ok = plic.enable(mmio, t0_irq);
+
+        if !(t1_off && prio95_ok && en95_ok && prio18_ok && en18_ok) {
+            return false;
+        }
+
+        // Mandatory PLIC enable readback verification: src=95 & src=18 set, src=19 clear.
+        let (Some((w95, b95)), Some((w18, b18)), Some((w19, b19))) = (
+            plic_word_and_bit(PLIC_SRC_PPE_WIFI_BUF),
+            plic_word_and_bit(t0_irq),
+            plic_word_and_bit(t1_irq),
+        ) else {
+            return false;
+        };
+        let en95_rb = (mmio.read32(plic_enable_reg(w95)) & b95) != 0;
+        let en18_rb = (mmio.read32(plic_enable_reg(w18)) & b18) != 0;
+        let en19_clear_rb = (mmio.read32(plic_enable_reg(w19)) & b19) == 0;
+        let verified = en95_rb && en18_rb && en19_clear_rb;
+        self.configured_verified = verified;
+        verified
     }
 
     /// Execute one Hart 3 `src=95` event-wakeup or Fail-Open poll step:
     /// 1. `buf_cnt & 0xFFFF != 0` -> immediate `DrainNow` (zero WFI latency).
-    /// 2. `!armed` -> immediate `FallbackPoll` (100% Fail-Open cold-boot default).
-    /// 3. `armed && (buf_cnt & 0xFFFF) == 0` -> `wait_fn()`, `hal.fence_rw()`, then
-    ///    bounded (`<= CTRL_WFI_MAX_DRAIN_CLAIMS`) `plic.claim()` + `plic.complete()`
-    ///    without ever touching `NPU_TIMER0_BASE` (never acks `Timer 1 irq=19`).
+    /// 2. `!armed || !self.configured_verified` -> immediate `FallbackPoll` (100% Fail-Open).
+    /// 3. `armed && self.configured_verified && (buf_cnt & 0xFFFF) == 0` -> `wait_fn()`,
+    ///    `hal.fence_rw()`, then bounded (`<= CTRL_WFI_MAX_DRAIN_CLAIMS`) `plic.claim()` +
+    ///    `plic.complete()` without ever touching `NPU_TIMER0_BASE` (never acks `Timer 1 irq=19`).
     #[cold]
     #[inline(never)]
     pub fn step_src95_wait_or_poll<H, FWait>(
@@ -499,13 +544,15 @@ impl Hart3PlicSrc95Gate {
         if (buf_cnt & 0xFFFF) != 0 {
             return Hart3Src95Decision::DrainNow;
         }
-        if !armed {
+        if !armed || !self.configured_verified {
             return Hart3Src95Decision::FallbackPoll;
         }
         wait_fn();
         hal.fence_rw();
 
+        let t0_irq = AN7581_TIMERS[CTRL_HART0_TIMER_ID as usize].irq;
         let mut saw_src95 = false;
+        let mut saw_timeout = false;
         let mut drained = 0u32;
         while drained < CTRL_WFI_MAX_DRAIN_CLAIMS {
             let Some(src) = plic.claim(hal) else {
@@ -513,14 +560,18 @@ impl Hart3PlicSrc95Gate {
             };
             if src == PLIC_SRC_PPE_WIFI_BUF {
                 saw_src95 = true;
+            } else if src == t0_irq {
+                saw_timeout = true;
             }
-            // Never acknowledge `NPU_TIMER0_BASE` from Hart 3 (preserves Timer 1 AOT isolation).
+            // Never write `NPU_TIMER0_BASE` from Hart 3 (preserves Timer 0/1 race-free isolation).
             hal.fence_rw();
             let _ = plic.complete(hal, src);
             drained += 1;
         }
         if saw_src95 {
             Hart3Src95Decision::WokeOnSrc95
+        } else if saw_timeout {
+            Hart3Src95Decision::WokeTimeout
         } else {
             Hart3Src95Decision::WokeSpurious
         }
@@ -638,6 +689,10 @@ pub struct Mbq8HeartbeatMonitor {
     last_poll_ticks: u32,
     stale_elapsed_ticks: u32,
     stale_threshold_ticks: u32,
+    timer0_last_cnt: u32,
+    timer0_reload: u32,
+    timer0_accum_ticks: u32,
+    timer0_sampled: bool,
 }
 
 impl Mbq8HeartbeatMonitor {
@@ -658,6 +713,10 @@ impl Mbq8HeartbeatMonitor {
             last_poll_ticks: initial_ticks,
             stale_elapsed_ticks: 0,
             stale_threshold_ticks: timer_ticks_for_ms(eff_mhz, MBQ8_STALE_TIMEOUT_MS),
+            timer0_last_cnt: 0,
+            timer0_reload: 0,
+            timer0_accum_ticks: initial_ticks,
+            timer0_sampled: false,
         }
     }
 
@@ -696,6 +755,48 @@ impl Mbq8HeartbeatMonitor {
         self.stale_elapsed_ticks = 0;
         self.miss_streak = 0;
         self.l3_alert_raised = false;
+    }
+
+    /// Sample Bank A `Timer 0` (`CTRL_HART0_TIMER_ID = 0`) countdown counter and accumulate
+    /// monotonic elapsed ticks across reload wraparounds (`W3-M10` / `W3-M2`, replaces `mcycle`).
+    /// Safely degrades to zero delta if `Timer 0` is un-armed (`counter == 0 && reload == 0`).
+    #[inline(always)]
+    pub fn sample_timer0_ticks<M: MmioOps>(&mut self, timer: &An7581Timer, mmio: &M) -> u32 {
+        let cur = timer.read_counter(mmio, CTRL_HART0_TIMER_ID).unwrap_or(0);
+        let reload = timer.read_reload(mmio, CTRL_HART0_TIMER_ID).unwrap_or(0);
+        if cur == 0 && reload == 0 {
+            return self.timer0_accum_ticks;
+        }
+        if !self.timer0_sampled {
+            self.timer0_sampled = true;
+            self.timer0_last_cnt = cur;
+            self.timer0_reload = reload;
+            return self.timer0_accum_ticks;
+        }
+        let delta = if self.timer0_last_cnt >= cur {
+            self.timer0_last_cnt - cur
+        } else {
+            let r = if reload > 0 { reload } else { self.timer0_reload };
+            self.timer0_last_cnt.saturating_add(r.saturating_sub(cur))
+        };
+        self.timer0_last_cnt = cur;
+        if reload > 0 {
+            self.timer0_reload = reload;
+        }
+        self.timer0_accum_ticks = self.timer0_accum_ticks.wrapping_add(delta);
+        self.timer0_accum_ticks
+    }
+
+    /// Advance Hart 0's monotonic heartbeat using real hardware `Timer 0` ticks (never `mcycle`).
+    #[inline(always)]
+    pub fn poll_heartbeat_timer0<M: MmioOps>(
+        &mut self,
+        timer: &An7581Timer,
+        mmio: &M,
+        host_acked: bool,
+    ) -> Mbq8LivenessState {
+        let now_ticks = self.sample_timer0_ticks(timer, mmio);
+        self.poll_heartbeat(now_ticks, host_acked)
     }
 
     /// Advance Hart 0's monotonic heartbeat and evaluate `MBQ8` liveness at `now_ticks`.
@@ -777,6 +878,65 @@ pub const fn ctrl_hart_idle_timer(
         6 if !hart6_op_active => Some(&AN7581_TIMERS[CTRL_HART6_IDLE_TIMER_ID as usize]),
         _ => None,
     }
+}
+
+/// Configure a control hart's (`0`, `6`, `7`) own PLIC context for `PLIC x wfi` wakeup
+/// on its dedicated Bank A timer (`0 -> irq=18`, `6 -> irq=21`, `7 -> irq=20`) while
+/// explicitly disabling Hart 6's reserved AOT watchdog (`Timer 1 irq=19`).
+///
+/// Performs mandatory PLIC enable register readback verification (`W2-F04`):
+/// returns `true` ONLY when readback confirms own timer IRQ is enabled AND `irq=19` is clear.
+#[cold]
+#[inline(never)]
+pub fn configure_ctrl_hart_wfi_timer<M: MmioOps>(
+    plic: &An7581Plic,
+    mmio: &M,
+    hart_id: u8,
+    hart6_op_active: bool,
+    threshold: u8,
+) -> bool {
+    let Some(own_timer) = ctrl_hart_idle_timer(hart_id, hart6_op_active) else {
+        return false;
+    };
+    let t1_irq = AN7581_TIMERS[AOT_SANDBOX_TIMER_ID as usize].irq;
+    plic.set_threshold(mmio, threshold);
+    let t1_off = plic.disable(mmio, t1_irq);
+    let prio_ok = plic.set_priority(mmio, own_timer.irq, PLIC_DEFAULT_PRIORITY);
+    let en_ok = plic.enable(mmio, own_timer.irq);
+    if !(t1_off && prio_ok && en_ok) {
+        return false;
+    }
+    let (Some((w_own, b_own)), Some((w19, b19))) = (
+        plic_word_and_bit(own_timer.irq),
+        plic_word_and_bit(t1_irq),
+    ) else {
+        return false;
+    };
+    let own_rb = (mmio.read32(plic_enable_reg(w_own)) & b_own) != 0;
+    let t1_clear_rb = (mmio.read32(plic_enable_reg(w19)) & b19) == 0;
+    own_rb && t1_clear_rb
+}
+
+/// Stateless W1C acknowledge of Bank A `Timer 0` (`irq = 18`) performed solely by Hart 0
+/// (`W3-M10`). Prevents level-interrupt storms when Hart 3 uses `Timer 0` as a read-only
+/// WFI timeout fallback while keeping Hart 3 strictly off `NPU_TIMER0_BASE`.
+#[inline(always)]
+pub fn ack_timer0_irq_stateless<H: MmioOps + npu_hal_iface::CacheOps>(
+    timer: &An7581Timer,
+    hal: &H,
+    ctrl_keep: u32,
+    is_aot_active: bool,
+) -> bool {
+    let t0_irq = AN7581_TIMERS[CTRL_HART0_TIMER_ID as usize].irq;
+    let t1_enable_bit = 1u32 << AN7581_TIMERS[AOT_SANDBOX_TIMER_ID as usize].enable_bit;
+    let effective_keep = if is_aot_active {
+        ctrl_keep | t1_enable_bit
+    } else {
+        ctrl_keep
+    };
+    let ok = timer.ack_irq_stateless(hal, effective_keep, t0_irq);
+    hal.fence_rw();
+    ok
 }
 
 /// Strict 3-step PLIC + Timer wakeup completion (`S3-16 §2.1` contract):
@@ -1260,15 +1420,29 @@ mod tests {
     fn w3_t06_hart3_plic_src95_gate_drain_wakeup_spurious_fail_open_and_timer1_isolation() {
         let hal = FencedTraceMmio::new();
         let plic = An7581Plic::new();
-        let gate = Hart3PlicSrc95Gate::new();
+        let mut gate = Hart3PlicSrc95Gate::new();
 
-        // 0. Configure Hart 3 PLIC for src=95 (prio 17) and verify Timer 1 (src=19) disabled
+        // 0a. Before configure_hart3_src95 readback verification: even armed=true MUST FallbackPoll!
+        assert!(!gate.is_configured_verified());
+        let mut pre_wait = false;
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, || pre_wait = true),
+            Hart3Src95Decision::FallbackPoll
+        );
+        assert!(!pre_wait);
+
+        // 0b. Configure Hart 3 PLIC for src=95 (prio 17) + Timer 0 src=18 (prio 16), Timer 1 src=19 disabled
         assert!(!HART3_SRC95_DEFAULT_ENABLED);
         assert!(gate.configure_hart3_src95(&plic, &hal, 0));
+        assert!(gate.is_configured_verified());
         assert_eq!(plic.get_priority(&hal, PLIC_SRC_PPE_WIFI_BUF), Some(17));
+        assert_eq!(plic.get_priority(&hal, 18), Some(PLIC_DEFAULT_PRIORITY));
         let (w95, b95) = plic_word_and_bit(PLIC_SRC_PPE_WIFI_BUF).unwrap();
         assert_eq!(hal.read32(plic_enable_reg(w95)) & b95, b95);
         assert_eq!(hal.read32(plic_mask_reg(w95)) & b95, 0);
+        let (w18, b18) = plic_word_and_bit(18).unwrap();
+        assert_eq!(hal.read32(plic_enable_reg(w18)) & b18, b18);
+        assert_eq!(hal.read32(plic_mask_reg(w18)) & b18, 0);
         let (w19, b19) = plic_word_and_bit(19).unwrap();
         assert_eq!(hal.read32(plic_enable_reg(w19)) & b19, 0);
         assert_eq!(hal.read32(plic_mask_reg(w19)) & b19, b19);
@@ -1326,6 +1500,20 @@ mod tests {
             Hart3Src95Decision::WokeSpurious
         );
         assert!(hal.ops.borrow().contains(&TraceOp::Write(PLIC_CLAIM_REG, 20)));
+        assert!(!hal
+            .ops
+            .borrow()
+            .iter()
+            .any(|op| matches!(op, TraceOp::Write(NPU_TIMER0_BASE, _))));
+
+        // 5b. Armed + Timer 0 timeout fallback (hw=19 -> sw=18) -> WokeTimeout, NEVER writes NPU_TIMER0_BASE
+        hal.ops.borrow_mut().clear();
+        hal.push_claims(&[19, 0]);
+        assert_eq!(
+            gate.step_src95_wait_or_poll(&plic, &hal, true, 0, || {}),
+            Hart3Src95Decision::WokeTimeout
+        );
+        assert!(hal.ops.borrow().contains(&TraceOp::Write(PLIC_CLAIM_REG, 19)));
         assert!(!hal
             .ops
             .borrow()
@@ -1416,5 +1604,99 @@ mod tests {
         assert!(!micro_orchestrator_allowed(true, false));
         assert!(!micro_orchestrator_allowed(false, true));
         assert!(!micro_orchestrator_allowed(true, true));
+    }
+
+    #[test]
+    fn ctrl_hart_wfi_plic_readback_and_stateless_timer0_ack() {
+        let mmio = MockMmio::new();
+        let plic = An7581Plic::new();
+        let timer = An7581Timer::new();
+
+        // Data-plane hart & Hart 6 when AOT active are strictly rejected.
+        assert!(!configure_ctrl_hart_wfi_timer(&plic, &mmio, 1, false, 0));
+        assert!(!configure_ctrl_hart_wfi_timer(&plic, &mmio, 6, true, 0));
+
+        // Hart 0 (irq=18), Hart 6 idle (irq=21), Hart 7 (irq=20) configure & verify readback
+        // while keeping Timer 1 (irq=19) explicitly disabled.
+        assert!(configure_ctrl_hart_wfi_timer(&plic, &mmio, 0, false, 0));
+        assert!(configure_ctrl_hart_wfi_timer(&plic, &mmio, 6, false, 0));
+        assert!(configure_ctrl_hart_wfi_timer(&plic, &mmio, 7, false, 0));
+        let (w19, b19) = plic_word_and_bit(19).unwrap();
+        assert_eq!(mmio.get(plic_enable_reg(w19)) & b19, 0);
+        for irq in [18u32, 20, 21] {
+            let (w, b) = plic_word_and_bit(irq).unwrap();
+            assert_ne!(mmio.get(plic_enable_reg(w)) & b, 0);
+        }
+
+        // Verify stateless Timer 0 W1C ack clears clr_bit=16 while preserving Timer 1 enable_bit=1
+        // whenever AOT is active.
+        struct Hal(MockMmio);
+        impl MmioOps for Hal {
+            fn read32(&self, addr: u32) -> u32 {
+                self.0.read32(addr)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                self.0.write32(addr, val)
+            }
+        }
+        impl npu_hal_iface::CacheOps for Hal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+        let hal = Hal(mmio);
+        assert!(ack_timer0_irq_stateless(
+            &timer,
+            &hal,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            true
+        ));
+        let wrote = hal.0.get(NPU_TIMER0_BASE);
+        assert_ne!(wrote & (1 << 16), 0); // Timer 0 W1C clr_bit set
+        assert_ne!(wrote & (1 << 1), 0); // Timer 1 enable_bit preserved
+        assert_eq!(wrote & (1 << 17), 0); // Timer 1 clr_bit NOT touched
+    }
+
+    #[test]
+    fn timer0_sampling_unarmed_wraparound_and_phase_boundary() {
+        let mmio = MockMmio::new();
+        let timer = An7581Timer::new();
+        let mut mon = Mbq8HeartbeatMonitor::new(1, 0);
+        let desc = timer_desc(CTRL_HART0_TIMER_ID).unwrap();
+        let cnt_reg = desc.counter_reg;
+        let rel_reg = desc.reload_reg;
+        let thresh = mon.stale_threshold_ticks();
+        let half = thresh / 2;
+
+        // Unarmed Timer 0 (counter == 0 && reload == 0): safely degrades to 0 delta.
+        mmio.write32(cnt_reg, 0);
+        mmio.write32(rel_reg, 0);
+        assert_eq!(mon.sample_timer0_ticks(&timer, &mmio), 0);
+        assert_eq!(
+            mon.poll_heartbeat_timer0(&timer, &mmio, false),
+            Mbq8LivenessState::Healthy
+        );
+
+        // First armed sample seeds baseline without jumping.
+        mmio.write32(rel_reg, thresh);
+        mmio.write32(cnt_reg, thresh - 100);
+        assert_eq!(mon.sample_timer0_ticks(&timer, &mmio), 0);
+
+        // Monotonic countdown within same period: delta = half.
+        mmio.write32(cnt_reg, (thresh - 100) - half);
+        assert_eq!(mon.sample_timer0_ticks(&timer, &mmio), half);
+
+        // Countdown wraparound across reload pushes total > thresh -> L3CheckEscalated.
+        mmio.write32(cnt_reg, thresh - 200);
+        // Wait: (half - 100) + 200 = half + 100 -> total = thresh + 100 > thresh.
+        assert_eq!(
+            mon.poll_heartbeat_timer0(&timer, &mmio, false),
+            Mbq8LivenessState::L3CheckEscalated
+        );
+
+        // Host ack clears L3 alert cleanly at current phase.
+        assert_eq!(
+            mon.poll_heartbeat_timer0(&timer, &mmio, true),
+            Mbq8LivenessState::Healthy
+        );
     }
 }

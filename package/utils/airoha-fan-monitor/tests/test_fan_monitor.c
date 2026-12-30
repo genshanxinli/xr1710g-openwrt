@@ -41,12 +41,21 @@ static struct {
 	const char *manual_pwm;
 	const char *profile;
 	const char *seasonal_adapt;
+	const char *curve_preset;
+	const char *point_temp[5];
+	const char *point_pwm[4];
 	unsigned long alloc_calls;
 	unsigned long load_calls;
-} g_mock_uci = { false, NULL, NULL, NULL, NULL, 0, 0 };
+} g_mock_uci = {
+	false, NULL, NULL, NULL, NULL, NULL,
+	{ NULL, NULL, NULL, NULL, NULL },
+	{ NULL, NULL, NULL, NULL },
+	0, 0
+};
 
 static struct uci_package g_mock_pkg;
 static struct uci_section g_mock_sec = { "settings" };
+static struct uci_section g_mock_curve_sec = { "custom_curve" };
 
 static struct uci_context *uci_alloc_context(void)
 {
@@ -91,8 +100,12 @@ static struct uci_section *uci_lookup_section(struct uci_context *ctx,
 {
 	(void)ctx;
 	(void)p;
-	if (name && strcmp(name, "settings") == 0)
+	if (!name)
+		return NULL;
+	if (strcmp(name, "settings") == 0)
 		return &g_mock_sec;
+	if (g_mock_uci.curve_preset && strcmp(name, g_mock_uci.curve_preset) == 0)
+		return &g_mock_curve_sec;
 	return NULL;
 }
 
@@ -103,6 +116,27 @@ static const char *uci_lookup_option_string(struct uci_context *ctx,
 	(void)ctx;
 	if (!s || !name)
 		return NULL;
+	if (s == &g_mock_curve_sec) {
+		if (strcmp(name, "point1_temp") == 0)
+			return g_mock_uci.point_temp[0];
+		if (strcmp(name, "point2_temp") == 0)
+			return g_mock_uci.point_temp[1];
+		if (strcmp(name, "point3_temp") == 0)
+			return g_mock_uci.point_temp[2];
+		if (strcmp(name, "point4_temp") == 0)
+			return g_mock_uci.point_temp[3];
+		if (strcmp(name, "point5_temp") == 0)
+			return g_mock_uci.point_temp[4];
+		if (strcmp(name, "point1_pwm") == 0)
+			return g_mock_uci.point_pwm[0];
+		if (strcmp(name, "point2_pwm") == 0)
+			return g_mock_uci.point_pwm[1];
+		if (strcmp(name, "point3_pwm") == 0)
+			return g_mock_uci.point_pwm[2];
+		if (strcmp(name, "point4_pwm") == 0)
+			return g_mock_uci.point_pwm[3];
+		return NULL;
+	}
 	if (strcmp(name, "mode") == 0)
 		return g_mock_uci.mode;
 	if (strcmp(name, "manual_pwm") == 0)
@@ -111,6 +145,8 @@ static const char *uci_lookup_option_string(struct uci_context *ctx,
 		return g_mock_uci.profile;
 	if (strcmp(name, "seasonal_adapt") == 0)
 		return g_mock_uci.seasonal_adapt;
+	if (strcmp(name, "curve_preset") == 0)
+		return g_mock_uci.curve_preset;
 	return NULL;
 }
 
@@ -118,11 +154,18 @@ static const char *uci_lookup_option_string(struct uci_context *ctx,
 
 static void mock_uci_reset(void)
 {
+	size_t i;
+
 	g_mock_uci.enabled = false;
 	g_mock_uci.mode = NULL;
 	g_mock_uci.manual_pwm = NULL;
 	g_mock_uci.profile = NULL;
 	g_mock_uci.seasonal_adapt = NULL;
+	g_mock_uci.curve_preset = NULL;
+	for (i = 0; i < 5; i++)
+		g_mock_uci.point_temp[i] = NULL;
+	for (i = 0; i < 4; i++)
+		g_mock_uci.point_pwm[i] = NULL;
 	g_mock_uci.alloc_calls = 0;
 	g_mock_uci.load_calls = 0;
 	g_reload_requested = 0;
@@ -1557,6 +1600,389 @@ static void test_status_snapshot_backward_compat_plus_w3_fields(void)
 	printf("PASS: test_status_snapshot_backward_compat_plus_w3_fields\n");
 }
 
+static long mono_ms_now(void)
+{
+	struct timespec ts;
+
+	assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+	return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+struct w3_m13_missing_ctx {
+	const char *nct_name_path;
+	const char *pt1_path;
+	const char *en_path;
+	long t_sample1_ms;
+	long t_sample2_ms;
+	int seen_samples;
+};
+
+static void w3_m13_missing_step_cb(long sample, void *raw_ctx)
+{
+	struct w3_m13_missing_ctx *c = (struct w3_m13_missing_ctx *)raw_ctx;
+
+	c->seen_samples++;
+	if (sample == 1) {
+		/* W3-M13: SIGHUP was pending while !nct.valid; must be consumed before sleeping! */
+		assert(g_reload_requested == 0);
+		assert(g_mock_uci.load_calls == 1);
+		c->t_sample1_ms = mono_ms_now();
+	} else if (sample == 2) {
+		/* Must have actually slept >= 900ms instead of 0ms busy-spin, and no extra UCI load. */
+		c->t_sample2_ms = mono_ms_now();
+		assert(c->t_sample2_ms - c->t_sample1_ms >= 900);
+		assert(g_reload_requested == 0);
+		assert(g_mock_uci.load_calls == 1);
+		/* Bring nct7802 online for sample 3 (late bind) -> pending turbo curve must apply. */
+		write_file_str(c->nct_name_path, "nct7802\n");
+	} else if (sample == 3) {
+		assert(g_reload_requested == 0);
+		assert(read_file_int(c->en_path) == 2);
+		assert(read_file_int(c->pt1_path) == TURBO_TEMP_1_MC);
+	}
+}
+
+static void test_w3_m13_sighup_missing_sensor_no_busy_spin(void)
+{
+	struct mock_env e;
+	struct w3_m13_missing_ctx ctx;
+	char name_path[PATH_MAX], pt1_path[PATH_MAX], en_path[PATH_MAX], temp4_path[PATH_MAX];
+
+	install_signals();
+	mock_uci_reset();
+	mock_env_setup(&e, "w3m13miss");
+
+	join_path(name_path, sizeof(name_path), e.nct, "name");
+	join_path(pt1_path, sizeof(pt1_path), e.nct, "pwm1_auto_point1_temp");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+	join_path(temp4_path, sizeof(temp4_path), e.nct, "temp4_input");
+
+	/* Hide nct7802 so !nct.valid triggers early exit to next_sample. */
+	write_file_str(name_path, "other_sensor\n");
+	write_file_int(temp4_path, 25000);
+
+	g_mock_uci.enabled = true;
+	g_mock_uci.profile = "turbo";
+	g_reload_requested = 1;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.nct_name_path = name_path;
+	ctx.pt1_path = pt1_path;
+	ctx.en_path = en_path;
+
+	e.cfg.failsafe_interval_s = 1;
+	e.cfg.monitor_max_samples = 3;
+	g_test_after_sample_cb = w3_m13_missing_step_cb;
+	g_test_after_sample_ctx = &ctx;
+	assert(monitor_fan(&e.cfg) == 0);
+	g_test_after_sample_cb = NULL;
+	g_test_after_sample_ctx = NULL;
+
+	assert(ctx.seen_samples == 3);
+	assert(g_reload_requested == 0);
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_w3_m13_sighup_missing_sensor_no_busy_spin\n");
+}
+
+struct w3_m13_readfail_ctx {
+	const char *temp1_path;
+	const char *temp4_path;
+	const char *pt1_path;
+	const char *en_path;
+	const char *status_path;
+	long t_sample2_ms;
+	long t_sample3_ms;
+	int seen_samples;
+};
+
+static void w3_m13_readfail_step_cb(long sample, void *raw_ctx)
+{
+	struct w3_m13_readfail_ctx *c = (struct w3_m13_readfail_ctx *)raw_ctx;
+	char buf[1024], prof[32];
+
+	c->seen_samples++;
+	if (sample == 1) {
+		assert(read_file_all(c->status_path, buf, sizeof(buf)));
+		assert(status_get_int(buf, "uci_reloads") == 1);
+		assert(read_file_int(c->pt1_path) == STOCK_TEMP_1_MC);
+		/* Break temp1_input (read_sample() fails) and inject SIGHUP with turbo + 40C ambient. */
+		write_file_str(c->temp1_path, "corrupt\n");
+		write_file_int(c->temp4_path, 40000);
+		g_mock_uci.profile = "turbo";
+		assert(raise(SIGHUP) == 0);
+	} else if (sample == 2) {
+		/* W3-M13: read_sample() failed -> goto next_sample must still consume SIGHUP! */
+		assert(g_reload_requested == 0);
+		assert(g_mock_uci.load_calls == 2);
+		c->t_sample2_ms = mono_ms_now();
+		/* Restore temp1_input for sample 3 so deferred SIGHUP config applies immediately. */
+		write_file_int(c->temp1_path, 42000);
+	} else if (sample == 3) {
+		c->t_sample3_ms = mono_ms_now();
+		/* Proves sleep_interruptible(1) slept cleanly after sample 2 (no 0ms spin). */
+		assert(c->t_sample3_ms - c->t_sample2_ms >= 900);
+		assert(g_reload_requested == 0);
+		assert(read_file_int(c->en_path) == 2);
+		/* Deferred SIGHUP bypassed seasonal cooldown: TURBO 35000 - 5000 = 30000 mC. */
+		assert(read_file_int(c->pt1_path) == 30000);
+		assert(read_file_all(c->status_path, buf, sizeof(buf)));
+		status_get_str(buf, "profile", prof, sizeof(prof));
+		assert(strcmp(prof, "turbo") == 0);
+		assert(status_get_int(buf, "seasonal_shift_mc") == -5000);
+		assert(status_get_int(buf, "uci_reloads") == 2);
+	}
+}
+
+static void test_w3_m13_sighup_read_sample_fail_no_busy_spin_and_deferred_apply(void)
+{
+	struct mock_env e;
+	struct w3_m13_readfail_ctx ctx;
+	char temp1_path[PATH_MAX], temp4_path[PATH_MAX], pt1_path[PATH_MAX], en_path[PATH_MAX];
+	char fan_cfg[PATH_MAX];
+
+	install_signals();
+	mock_uci_reset();
+	mock_env_setup(&e, "w3m13rf");
+
+	join_path(temp1_path, sizeof(temp1_path), e.nct, "temp1_input");
+	join_path(temp4_path, sizeof(temp4_path), e.nct, "temp4_input");
+	join_path(pt1_path, sizeof(pt1_path), e.nct, "pwm1_auto_point1_temp");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+	join_path(fan_cfg, sizeof(fan_cfg), e.root, "fan");
+
+	write_file_int(temp4_path, 25000);
+	write_file_str(fan_cfg, "config fan settings\n\toption profile balanced\n");
+	g_mock_uci.enabled = true;
+	g_mock_uci.profile = "balanced";
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.temp1_path = temp1_path;
+	ctx.temp4_path = temp4_path;
+	ctx.pt1_path = pt1_path;
+	ctx.en_path = en_path;
+	ctx.status_path = e.status;
+
+	e.cfg.seasonal_cooldown_samples = 100;
+	e.cfg.failsafe_interval_s = 1;
+	e.cfg.monitor_max_samples = 3;
+	g_test_after_sample_cb = w3_m13_readfail_step_cb;
+	g_test_after_sample_ctx = &ctx;
+	assert(monitor_fan(&e.cfg) == 0);
+	g_test_after_sample_cb = NULL;
+	g_test_after_sample_ctx = NULL;
+
+	assert(ctx.seen_samples == 3);
+	(void)unlink(fan_cfg);
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_w3_m13_sighup_read_sample_fail_no_busy_spin_and_deferred_apply\n");
+}
+
+struct w3_m17_ctx {
+	const char *sh_dir;
+	const char *sh_path;
+	const char *tz_temp;
+	const char *status_path;
+	int seen_samples;
+};
+
+static void w3_m17_step_cb(long sample, void *raw_ctx)
+{
+	struct w3_m17_ctx *c = (struct w3_m17_ctx *)raw_ctx;
+	char buf[1024], sh_buf[2048];
+
+	c->seen_samples++;
+	assert(read_file_all(c->status_path, buf, sizeof(buf)));
+
+	if (sample == 1) {
+		/* Parent dir missing -> write failed; dumps must remain 0 and enter 4-sample backoff. */
+		assert(status_get_int(buf, "subhealth_dumps") == 0);
+		/* Make parent dir writable right after sample 1 to prove backoff prevents tight retry. */
+		mkdir_p(c->sh_dir);
+	} else if (sample >= 2 && sample <= SUBHEALTH_RETRY_BACKOFF_SAMPLES) {
+		/* Still within 4-sample short backoff -> must NOT retry early. */
+		assert(status_get_int(buf, "subhealth_dumps") == 0);
+		assert(access(c->sh_path, F_OK) != 0);
+	} else if (sample == SUBHEALTH_RETRY_BACKOFF_SAMPLES + 1) {
+		/* Short backoff expired (5th sample, far earlier than 38-sample cooldown) -> dumps! */
+		assert(status_get_int(buf, "subhealth_dumps") == 1);
+		assert(read_file_all(c->sh_path, sh_buf, sizeof(sh_buf)));
+		assert(strstr(sh_buf, "XR1710G_SUBHEALTH reason=0x1 ") == sh_buf);
+	} else if (sample == SUBHEALTH_RETRY_BACKOFF_SAMPLES + 2) {
+		/* Now in full 38-sample cooldown for reason 0x1 -> must NOT dump again. */
+		assert(status_get_int(buf, "subhealth_dumps") == 1);
+		/* Escalate with overtemp (CPU 95C -> eff 80000 mC) -> new fault bit dumps immediately. */
+		write_file_int(c->tz_temp, 95000);
+	} else if (sample == SUBHEALTH_RETRY_BACKOFF_SAMPLES + 3) {
+		assert(status_get_int(buf, "subhealth_dumps") == 2);
+		assert(read_file_all(c->sh_path, sh_buf, sizeof(sh_buf)));
+		assert(strstr(sh_buf, "XR1710G_SUBHEALTH reason=0x3 ") == sh_buf);
+	}
+}
+
+static void test_w3_m17_subhealth_write_failure_short_backoff(void)
+{
+	struct mock_env e;
+	struct w3_m17_ctx ctx;
+	char in0_path[PATH_MAX], in1_path[PATH_MAX], tz_temp[PATH_MAX];
+	char sh_dir[PATH_MAX], sh_path[PATH_MAX];
+
+	mock_uci_reset();
+	mock_env_setup(&e, "w3m17");
+
+	join_path(in0_path, sizeof(in0_path), e.nct, "in0_input");
+	join_path(in1_path, sizeof(in1_path), e.nct, "in1_input");
+	join_path(tz_temp, sizeof(tz_temp), e.tz0, "temp");
+	join_path(sh_dir, sizeof(sh_dir), e.root, "late_run");
+	join_path(sh_path, sizeof(sh_path), sh_dir, "subhealth.txt");
+
+	/* Do not create sh_dir yet so sample 1 fails to write subhealth snapshot. */
+	write_file_int(in0_path, 2850); /* SUBHEALTH_VOLT_RAIL */
+	write_file_int(in1_path, 624);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.sh_dir = sh_dir;
+	ctx.sh_path = sh_path;
+	ctx.tz_temp = tz_temp;
+	ctx.status_path = e.status;
+
+	e.cfg.subhealth_path = sh_path;
+	e.cfg.pmsg_path = "";
+	e.cfg.subhealth_cooldown_samples = 38;
+	e.cfg.monitor_max_samples = SUBHEALTH_RETRY_BACKOFF_SAMPLES + 3;
+	g_test_after_sample_cb = w3_m17_step_cb;
+	g_test_after_sample_ctx = &ctx;
+	assert(monitor_fan(&e.cfg) == 0);
+	g_test_after_sample_cb = NULL;
+	g_test_after_sample_ctx = NULL;
+
+	assert(ctx.seen_samples == SUBHEALTH_RETRY_BACKOFF_SAMPLES + 3);
+	(void)unlink(sh_path);
+	(void)rmdir(sh_dir);
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_w3_m17_subhealth_write_failure_short_backoff\n");
+}
+
+static void test_w2_m01_seasonal_continuity_manual_pwm_and_uci_curve_validation(void)
+{
+	struct mock_env e;
+	struct nct_fds nct;
+	struct fan_uci_cfg uci_cfg;
+	char pwm_path[PATH_MAX], en_path[PATH_MAX];
+	int a, prev_shift, applied_shift = -1;
+
+	mock_uci_reset();
+
+	/* 1. Seasonal continuity: zero step jump across 65000<->65001 mC and 5000<->4999 mC. */
+	assert(compute_seasonal_shift_mc(true, true, 60000) == -5000);
+	assert(compute_seasonal_shift_mc(true, true, 62500) == -2500);
+	assert(compute_seasonal_shift_mc(true, true, 64999) == -1);
+	assert(compute_seasonal_shift_mc(true, true, 65000) == 0);
+	assert(compute_seasonal_shift_mc(true, true, 65001) == 0);
+	assert(compute_seasonal_shift_mc(true, true, 5000) == 0);
+	assert(compute_seasonal_shift_mc(true, true, 4999) == 0);
+	assert(compute_seasonal_shift_mc(true, true, 10000) == 3000);
+
+	prev_shift = compute_seasonal_shift_mc(true, true, 4000);
+	for (a = 4001; a <= 70000; a++) {
+		int cur = compute_seasonal_shift_mc(true, true, a);
+		int delta = cur - prev_shift;
+
+		if (delta < 0)
+			delta = -delta;
+		assert(delta <= 1);
+		prev_shift = cur;
+	}
+
+	/* 2. Manual restore must verify both pwm1_enable == 1 AND pwm1 == manual_pwm. */
+	mock_env_setup(&e, "w2m01");
+	join_path(pwm_path, sizeof(pwm_path), e.nct, "pwm1");
+	join_path(en_path, sizeof(en_path), e.nct, "pwm1_enable");
+
+	g_mock_uci.enabled = true;
+	g_mock_uci.mode = "manual";
+	g_mock_uci.manual_pwm = "80";
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(uci_cfg.has_config && uci_cfg.manual_mode && uci_cfg.manual_pwm == 80);
+
+	nct_fds_init(&nct);
+	assert(open_nct7802_from_dir(&nct, e.nct));
+	/* Make pwm1 read-only and stuck at 255 -> manual restore must reject mismatch & fall back to auto. */
+	write_file_int(pwm_path, 255);
+	close_fd(&nct.pwm1_fd);
+	nct.pwm1_fd = open(pwm_path, O_RDONLY);
+	assert(nct.pwm1_fd >= 0);
+	assert(restore_fan_control(&nct, &e.cfg, &uci_cfg, "manual mismatch", 45000, true, 0, &applied_shift));
+	assert(read_file_int(en_path) == 2); /* safely fell back to HW auto curve */
+
+	/* Restore writable pwm1_fd -> manual restore lands pwm1_enable=1 AND pwm1=80. */
+	close_fd(&nct.pwm1_fd);
+	nct.pwm1_fd = open(pwm_path, O_RDWR);
+	assert(nct.pwm1_fd >= 0);
+	assert(restore_fan_control(&nct, &e.cfg, &uci_cfg, "manual ok", 45000, true, 0, &applied_shift));
+	assert(read_file_int(en_path) == 1);
+	assert(read_file_int(pwm_path) == 80);
+	nct_fds_close(&nct);
+
+	/* 3. UCI custom curve parsing must enforce curve_temps_valid (min gap & bounds). */
+	mock_uci_reset();
+	g_mock_uci.enabled = true;
+	g_mock_uci.profile = "quiet";
+	g_mock_uci.curve_preset = "custom_curve";
+	g_mock_uci.point_pwm[0] = "60";
+	g_mock_uci.point_pwm[1] = "80";
+	g_mock_uci.point_pwm[2] = "120";
+	g_mock_uci.point_pwm[3] = "200";
+
+	/* Too-narrow gap (40C -> 41C, 1000 mC < CURVE_MIN_GAP_MC=2000 mC) -> rejected. */
+	g_mock_uci.point_temp[0] = "40";
+	g_mock_uci.point_temp[1] = "41";
+	g_mock_uci.point_temp[2] = "60";
+	g_mock_uci.point_temp[3] = "70";
+	g_mock_uci.point_temp[4] = "80";
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(!uci_cfg.has_curve);
+	assert(uci_cfg.profile == PROFILE_QUIET);
+
+	/* Below CURVE_MIN_TEMP_MC (20C < 30C) -> rejected. */
+	g_mock_uci.point_temp[0] = "20";
+	g_mock_uci.point_temp[1] = "45";
+	g_mock_uci.point_temp[2] = "55";
+	g_mock_uci.point_temp[3] = "65";
+	g_mock_uci.point_temp[4] = "75";
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(!uci_cfg.has_curve);
+
+	/* Above CURVE_MAX_TEMP_MC (85C > 80C) -> rejected. */
+	g_mock_uci.point_temp[0] = "40";
+	g_mock_uci.point_temp[1] = "50";
+	g_mock_uci.point_temp[2] = "60";
+	g_mock_uci.point_temp[3] = "70";
+	g_mock_uci.point_temp[4] = "85";
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(!uci_cfg.has_curve);
+
+	/* Valid strictly-ascending curve with >= 2C gaps within [30C, 80C] -> accepted. */
+	g_mock_uci.point_temp[0] = "35";
+	g_mock_uci.point_temp[1] = "45";
+	g_mock_uci.point_temp[2] = "55";
+	g_mock_uci.point_temp[3] = "65";
+	g_mock_uci.point_temp[4] = "75";
+	load_fan_uci(&e.cfg, &uci_cfg);
+	assert(uci_cfg.has_curve);
+	assert(uci_cfg.point_temp_mc[0] == 35000);
+	assert(uci_cfg.point_temp_mc[4] == 75000);
+	assert(uci_cfg.point_pwm[0] == 60);
+	assert(uci_cfg.point_pwm[3] == 200);
+
+	mock_uci_reset();
+	mock_env_cleanup(&e);
+	printf("PASS: test_w2_m01_seasonal_continuity_manual_pwm_and_uci_curve_validation\n");
+}
+
 int main(void)
 {
 	test_cfg_and_init_fan();
@@ -1576,6 +2002,10 @@ int main(void)
 	test_canon120_subhealth_ring_pmsg_and_cooldown();
 	test_canon120_pmsg_symlink_refused();
 	test_status_snapshot_backward_compat_plus_w3_fields();
-	printf("ALL W0-01 + W2-T01 + W3-T01 UNIT TESTS PASSED (17/17)\n");
+	test_w3_m13_sighup_missing_sensor_no_busy_spin();
+	test_w3_m13_sighup_read_sample_fail_no_busy_spin_and_deferred_apply();
+	test_w3_m17_subhealth_write_failure_short_backoff();
+	test_w2_m01_seasonal_continuity_manual_pwm_and_uci_curve_validation();
+	printf("ALL W0-01 + W2-T01 + W3-T01 + FIX-T03 UNIT TESTS PASSED (21/21)\n");
 	return 0;
 }

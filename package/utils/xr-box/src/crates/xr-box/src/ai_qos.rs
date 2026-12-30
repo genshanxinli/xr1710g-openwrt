@@ -15,9 +15,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -35,12 +37,13 @@ use crate::micro_ml::{
     DEFAULT_TREE_CONF_PATH,
 };
 use crate::netlink_qos::{
-    compute_trtcm_dual_queue_budget, AirohaPpeMigrateHostReq, AirohaPpeReweightReq,
-    MockPpeBackend, MockQdmaBackend, PpeControlBackend, PpeGenlBackend, QdmaNetlinkBackend,
-    QdmaShaperBackend, AIROHA_PPE_MAX_REWEIGHT_BATCH, AIROHA_PPE_RW_F_BIDIR,
-    AIROHA_PPE_RW_F_INCLUDE_PENDING, AIROHA_PPE_RW_F_SET_CHAN, AIROHA_PPE_RW_F_SET_DSCP,
-    HTB_ACK_SP_CHAN, HTB_ISOLATION_FIRST_CHAN, HTB_ISOLATION_LAST_CHAN, HTB_ISOLATION_POOL_SIZE,
-    HTB_MAIN_WAN_CHAN, PPE_EGRESS_WAN_QDMA1,
+    compute_trtcm_dual_queue_budget, reweight_batch_resilient, AirohaPpeHealthStats,
+    AirohaPpeMigrateHostReq, AirohaPpeReweightReq, MockPpeBackend, MockQdmaBackend,
+    PpeControlBackend, PpeGenlBackend, PpeReqOutcome, QdmaNetlinkBackend, QdmaShaperBackend,
+    AIROHA_PPE_MAX_REWEIGHT_BATCH, AIROHA_PPE_RW_F_BIDIR, AIROHA_PPE_RW_F_INCLUDE_PENDING,
+    AIROHA_PPE_RW_F_SET_CHAN, AIROHA_PPE_RW_F_SET_DSCP, AIROHA_PPE_WATERLINE_CRIT,
+    AIROHA_PPE_WATERLINE_OK, AIROHA_PPE_WATERLINE_WARN, HTB_ACK_SP_CHAN, HTB_ISOLATION_FIRST_CHAN,
+    HTB_ISOLATION_LAST_CHAN, HTB_ISOLATION_POOL_SIZE, HTB_MAIN_WAN_CHAN, PPE_EGRESS_WAN_QDMA1,
 };
 use crate::npud::{execute_policy_tx, PolicyPlan, TxOutcome};
 use crate::transport::{DeviceTransport, MockTransport, NpuTransport};
@@ -206,6 +209,14 @@ const REWEIGHT_MISS_BACKOFF_TICKS: [u64; 4] = [5, 15, 45, 120];
 const REWEIGHT_ERR_BACKOFF_TICKS: u64 = 2;
 /// Hard entry cap for `reweight_miss` to guarantee bounded RSS under flow churn.
 const REWEIGHT_MISS_MAX_ENTRIES: usize = 2048;
+/// Interval (in 1 Hz ticks) between PPE health waterline polls.
+const HEALTH_POLL_INTERVAL_TICKS: u64 = 4;
+/// Per-tick PPE reweight batch caps indexed by health waterline state.
+const PPE_BATCH_CAP_OK: usize = AIROHA_PPE_MAX_REWEIGHT_BATCH;
+const PPE_BATCH_CAP_WARN: usize = 16;
+const PPE_BATCH_CAP_CRIT: usize = 8;
+/// Process-wide sequence counter ensuring unique atomic status temp filenames.
+static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReweightMissState {
@@ -242,6 +253,9 @@ pub struct AiQosTickSummary {
     pub ppe_reweights: u64,
     pub ppe_reweight_misses: u64,
     pub ppe_reweight_suppressed: u64,
+    pub ppe_waterline: u8,
+    pub ppe_sram_util_permille: u32,
+    pub ppe_resilient_fallbacks: u64,
     pub ppe_migrations: u64,
     pub qdma_updates: u64,
     pub ppe_dscp_remark: bool,
@@ -269,6 +283,12 @@ pub struct AiQosController {
     pub ppe_reweights: u64,
     pub ppe_reweight_misses: u64,
     pub ppe_reweight_suppressed: u64,
+    pub ppe_waterline: u8,
+    pub ppe_sram_util_permille: u32,
+    pub ppe_health_supported: bool,
+    pub ppe_resilient_fallbacks: u64,
+    pub last_health_poll_tick: u64,
+    pub fe_err_radar_truncated: u64,
     pub ppe_migrations: u64,
     pub qdma_updates: u64,
     pub last_fe_drops: Option<u64>,
@@ -736,6 +756,12 @@ impl AiQosController {
             ppe_reweights: 0,
             ppe_reweight_misses: 0,
             ppe_reweight_suppressed: 0,
+            ppe_waterline: AIROHA_PPE_WATERLINE_OK,
+            ppe_sram_util_permille: 0,
+            ppe_health_supported: true,
+            ppe_resilient_fallbacks: 0,
+            last_health_poll_tick: 0,
+            fe_err_radar_truncated: 0,
             ppe_migrations: 0,
             qdma_updates: 0,
             last_fe_drops: None,
@@ -780,17 +806,25 @@ impl AiQosController {
         spec: (u8, u8, u8),
         last_seen_ns: u64,
     ) {
-        // Transient Genl transport failure: short 2-tick retry without advancing
-        // miss streak or engaging idle suppression (streak == 0).
-        self.reweight_miss.insert(
-            key,
-            ReweightMissState {
-                until_tick: self.tick_count.saturating_add(REWEIGHT_ERR_BACKOFF_TICKS),
+        // Transient Genl transport failure: short 2-tick retry while preserving
+        // any existing miss streak and idle-suppression fingerprint for the same
+        // target policy so a transient error never resets a 120-tick ceiling.
+        let retry_at = self.tick_count.saturating_add(REWEIGHT_ERR_BACKOFF_TICKS);
+        let state = match self.reweight_miss.get(&key) {
+            Some(prev) if prev.last_spec == spec => ReweightMissState {
+                until_tick: prev.until_tick.max(retry_at),
+                streak: prev.streak,
+                last_seen_ns: last_seen_ns.max(prev.last_seen_ns),
+                last_spec: spec,
+            },
+            _ => ReweightMissState {
+                until_tick: retry_at,
                 streak: 0,
                 last_seen_ns,
                 last_spec: spec,
             },
-        );
+        };
+        self.reweight_miss.insert(key, state);
     }
 
     fn prune_reweight_miss_if_oversized(&mut self) {
@@ -881,7 +915,7 @@ impl AiQosController {
     /// Read `/sys/kernel/debug/fe/fe_err_radar` strictly read-only, refusing
     /// symlinks and non-regular files, with a 64 KiB read cap against OOM
     /// (100% Fail-Open when absent).
-    fn read_fe_err_radar_total(&self) -> Option<u64> {
+    fn read_fe_err_radar_total(&mut self) -> Option<u64> {
         use std::io::Read;
         const MAX_RADAR_BYTES: u64 = 64 * 1024;
         let meta = fs::symlink_metadata(&self.cfg.fe_err_radar_path).ok()?;
@@ -889,8 +923,17 @@ impl AiQosController {
             return None;
         }
         let file = fs::File::open(&self.cfg.fe_err_radar_path).ok()?;
-        let mut text = String::new();
-        file.take(MAX_RADAR_BYTES).read_to_string(&mut text).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_RADAR_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() > MAX_RADAR_BYTES as usize {
+            self.fe_err_radar_truncated = self.fe_err_radar_truncated.saturating_add(1);
+            eprintln!(
+                "xr-ai-qos: fe_err_radar exceeded {} bytes; ignoring truncated read",
+                MAX_RADAR_BYTES
+            );
+            return None;
+        }
+        let text = String::from_utf8(buf).ok()?;
         parse_fe_err_radar_total(&text)
     }
 
@@ -1087,13 +1130,11 @@ impl AiQosController {
                         64,
                     );
                     match ppe.migrate_host(&vreq) {
-                        Ok(r) => {
-                            if r.applied > 0 {
-                                self.ppe_migrations += 1;
-                            }
+                        Ok(r) if r.applied > 0 => {
+                            self.ppe_migrations += 1;
                             true
                         }
-                        Err(_) => false,
+                        Ok(_) | Err(_) => false,
                     }
                 } else {
                     true
@@ -1197,24 +1238,63 @@ impl AiQosController {
         }
 
         // Batched live PPE flow reweight (`992-60` CMD_REWEIGHT_BATCH) for newly classified
-        // or re-classified flows observed in `xr_flow_stats` (bounded <= 32 reqs/tick).
+        // or re-classified flows observed in `xr_flow_stats` (waterline-throttled <= 32/16/8 reqs/tick).
+        if self.cfg.ppe_genl
+            && self.ppe_health_supported
+            && (self.tick_count == 1
+                || self.tick_count.saturating_sub(self.last_health_poll_tick)
+                    >= HEALTH_POLL_INTERVAL_TICKS)
+        {
+            self.last_health_poll_tick = self.tick_count;
+            match ppe.get_health() {
+                Ok(h) => {
+                    let (util_pm, computed_wl) =
+                        AirohaPpeHealthStats::compute_waterline(h.bnd_total, h.sram_entries);
+                    self.ppe_sram_util_permille = util_pm;
+                    self.ppe_waterline = h
+                        .waterline_state
+                        .max(computed_wl)
+                        .min(AIROHA_PPE_WATERLINE_CRIT);
+                }
+                Err(e) if e.contains("unsupported") => {
+                    self.ppe_health_supported = false;
+                    self.ppe_waterline = AIROHA_PPE_WATERLINE_OK;
+                }
+                Err(_) => {}
+            }
+        }
+        let batch_cap = match self.ppe_waterline {
+            AIROHA_PPE_WATERLINE_OK => PPE_BATCH_CAP_OK,
+            AIROHA_PPE_WATERLINE_WARN => PPE_BATCH_CAP_WARN,
+            _ => PPE_BATCH_CAP_CRIT,
+        };
+        let crit_only = self.ppe_waterline >= AIROHA_PPE_WATERLINE_CRIT;
         if self.cfg.ppe_genl && maps.available() {
             let flows = maps
                 .list_classified_flows(AIROHA_PPE_MAX_REWEIGHT_BATCH * 2)
                 .unwrap_or_default();
-            // Up to AIROHA_PPE_MAX_REWEIGHT_BATCH (32) flows are submitted in
-            // one Genl batch per tick; the kernel replies with a per-request
-            // `matched_mask` so a permanently-unbound flow (e.g. SSH traffic
-            // that never creates a PPE entry) only backs off itself and cannot
-            // starve other flows from being cached as reweighted.
+            // Up to `batch_cap` (32/16/8 by PPE health waterline) flows are submitted
+            // via `reweight_batch_resilient` per tick; each flow gets an authoritative
+            // Matched/Missed/Failed/RateLimited outcome so a permanently-unbound or
+            // malformed flow cannot starve healthy flows in the same batch.
             let mut batch: Vec<AirohaPpeReweightReq> = Vec::new();
             let mut pending_marks: Vec<(XrFlowTupleKey, (u8, u8, u8), u64)> = Vec::new();
             let mut sent = 0usize;
             for flow in flows {
-                if sent >= AIROHA_PPE_MAX_REWEIGHT_BATCH {
+                if sent >= batch_cap {
                     break;
                 }
                 let cls = TrafficClass::from_id(flow.cls_id).unwrap_or(TrafficClass::DefaultMixed);
+                if crit_only
+                    && !matches!(
+                        cls,
+                        TrafficClass::RealtimeGamingVoip
+                            | TrafficClass::InteractiveControl
+                            | TrafficClass::InteractiveProxy
+                    )
+                {
+                    continue;
+                }
                 let qid = cls.qid();
                 let dscp = if flow.cls_dscp <= 63 {
                     flow.cls_dscp
@@ -1304,46 +1384,27 @@ impl AiQosController {
                 // + idle zero-packet suppression.
                 let reqs: Vec<AirohaPpeReweightReq> =
                     marked.iter().map(|(r, _, _, _)| *r).collect();
-                match ppe.reweight_batch(&reqs) {
-                    Ok(res) if res.matched_present => {
-                        // Current kernel always sends AIROHA_PPE_ATTR_MATCHED,
-                        // so the per-request bitmap is authoritative even when
-                        // it is all-zero (all flows missed): back those flows
-                        // off without re-submitting them one by one.
+                match reweight_batch_resilient(ppe, &reqs) {
+                    Ok(res) => {
                         self.ppe_reweights =
                             self.ppe_reweights.saturating_add(res.applied as u64);
-                        for (i, (_req, k, spec, last_seen_ns)) in marked.iter().enumerate() {
-                            let matched = (res.matched_mask & (1u32 << i)) != 0;
-                            if matched {
-                                self.reweighted_flows
-                                    .insert(*k, (spec.0, spec.1, spec.2, self.tick_count));
-                                self.reweight_miss.remove(k);
-                            } else {
-                                self.record_reweight_miss(*k, *spec, *last_seen_ns);
-                            }
-                        }
-                    }
-                    Ok(_) => {
-                        // Legacy kernel without AIROHA_PPE_ATTR_MATCHED: no
-                        // per-request attribution, so fall back to one request
-                        // per flow to keep each verdict attributable (cost is
-                        // bounded by the 32-entry batch and only applies to
-                        // older kernels).
-                        for (req, k, spec, last_seen_ns) in marked {
-                            match ppe.reweight_batch(std::slice::from_ref(&req)) {
-                                Ok(r) => {
-                                    self.ppe_reweights =
-                                        self.ppe_reweights.saturating_add(r.applied as u64);
-                                    if r.applied > 0 || r.matched_mask != 0 {
-                                        self.reweighted_flows
-                                            .insert(k, (spec.0, spec.1, spec.2, self.tick_count));
-                                        self.reweight_miss.remove(&k);
-                                    } else {
-                                        self.record_reweight_miss(k, spec, last_seen_ns);
-                                    }
+                        self.ppe_resilient_fallbacks = self
+                            .ppe_resilient_fallbacks
+                            .saturating_add(res.fallback_singles as u64);
+                        for ((_req, k, spec, last_seen_ns), outcome) in
+                            marked.iter().zip(res.per_req.iter().copied())
+                        {
+                            match outcome {
+                                PpeReqOutcome::Matched => {
+                                    self.reweighted_flows
+                                        .insert(*k, (spec.0, spec.1, spec.2, self.tick_count));
+                                    self.reweight_miss.remove(k);
                                 }
-                                Err(_) => {
-                                    self.record_reweight_err(k, spec, last_seen_ns);
+                                PpeReqOutcome::Missed => {
+                                    self.record_reweight_miss(*k, *spec, *last_seen_ns);
+                                }
+                                PpeReqOutcome::Failed | PpeReqOutcome::RateLimited => {
+                                    self.record_reweight_err(*k, *spec, *last_seen_ns);
                                 }
                             }
                         }
@@ -1396,6 +1457,9 @@ impl AiQosController {
             ppe_reweights: self.ppe_reweights,
             ppe_reweight_misses: self.ppe_reweight_misses,
             ppe_reweight_suppressed: self.ppe_reweight_suppressed,
+            ppe_waterline: self.ppe_waterline,
+            ppe_sram_util_permille: self.ppe_sram_util_permille,
+            ppe_resilient_fallbacks: self.ppe_resilient_fallbacks,
             ppe_migrations: self.ppe_migrations,
             qdma_updates: self.qdma_updates,
             ppe_dscp_remark: self.cfg.ppe_dscp_remark,
@@ -1479,7 +1543,7 @@ pub fn write_status_json_atomic(
         .map(|(ch, k)| format!("{{\"chan\":{ch},\"ip\":\"{}\"}}", k.display_ip()))
         .collect();
     let body = format!(
-        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolation_pool_cap\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"trtcm_ack_sp_cir_mbit\": {},\n  \"trtcm_main_cir_mbit\": {},\n  \"mark_bit\": \"0x{:08x}\",\n  \"ppe_dscp_remark\": {},\n  \"experimental_qos15\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"fe_err_radar_events\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }},\n  \"ppe_reweight_misses\": {},\n  \"ppe_reweight_suppressed\": {}\n}}\n",
+        "{{\n  \"tick\": {},\n  \"heartbeat_ns\": {},\n  \"active_hosts\": {},\n  \"isolated_hosts\": {},\n  \"isolation_pool_cap\": {},\n  \"isolated\": [{}],\n  \"ppe_reweights\": {},\n  \"ppe_migrations\": {},\n  \"qdma_updates\": {},\n  \"trtcm_ack_sp_cir_mbit\": {},\n  \"trtcm_main_cir_mbit\": {},\n  \"mark_bit\": \"0x{:08x}\",\n  \"ppe_dscp_remark\": {},\n  \"experimental_qos15\": {},\n  \"mib13\": \"0x{:08x}\",\n  \"aqm_congested\": {},\n  \"fe_drops\": {},\n  \"fe_err_radar_events\": {},\n  \"bpf_metrics\": {{\n    \"pkts_seen\": {},\n    \"classified\": {},\n    \"dscp_rewrites\": {},\n    \"gated_held\": {},\n    \"failopen_bypass\": {},\n    \"rb_emitted\": {},\n    \"rb_drops\": {}\n  }},\n  \"ppe_reweight_misses\": {},\n  \"ppe_reweight_suppressed\": {},\n  \"ppe_waterline\": {},\n  \"ppe_sram_util_permille\": {},\n  \"ppe_resilient_fallbacks\": {}\n}}\n",
         s.tick,
         s.heartbeat_ns,
         s.active_hosts,
@@ -1507,24 +1571,29 @@ pub fn write_status_json_atomic(
         s.metrics.rb_drops,
         s.ppe_reweight_misses,
         s.ppe_reweight_suppressed,
+        s.ppe_waterline,
+        s.ppe_sram_util_permille,
+        s.ppe_resilient_fallbacks,
     );
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("status.json");
-    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    if let Ok(meta) = fs::symlink_metadata(&tmp) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write status json temp through symlink {}",
-                tmp.display()
-            ));
-        }
-    }
-    if let Err(e) = fs::write(&tmp, body) {
+    let seq = STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(xr_sys::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| format!("create temp {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(body.as_bytes()) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(format!("write {}: {e}", tmp.display()));
     }
+    drop(file);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("rename {} -> {}: {e}", tmp.display(), path.display()));
@@ -2938,7 +3007,7 @@ mod tests {
         sym_cfg.fe_err_radar_path = sym_radar;
         sym_cfg.npu_telemetry_path = tmp.join("missing-tel");
         sym_cfg.mt76_token_info_path = tmp.join("missing-tok");
-        let sym_ctrl = AiQosController::new(sym_cfg).unwrap();
+        let mut sym_ctrl = AiQosController::new(sym_cfg).unwrap();
         assert_eq!(sym_ctrl.read_fe_err_radar_total(), None);
 
         // 2. Real radar file: baseline capture on tick 1, delta on tick 2 recorded in status.json.
@@ -3306,5 +3375,174 @@ mod tests {
             .find("\"ppe_reweight_suppressed\": 19")
             .expect("ppe_reweight_suppressed present");
         assert!(bpf_pos < miss_pos && miss_pos < supp_pos);
+    }
+
+    #[test]
+    fn record_reweight_err_preserves_existing_streak_and_until_tick() {
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = true;
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let key = XrFlowTupleKey {
+            family: 2,
+            proto: 6,
+            sport: 12345,
+            dport: 443,
+            saddr: XrHostKey::from_ipv4_octets([10, 0, 0, 2]).ip,
+            daddr: XrHostKey::from_ipv4_octets([1, 1, 1, 1]).ip,
+            ..Default::default()
+        };
+        let spec = (3u8, 0u8, 0xffu8);
+        ctrl.tick_count = 10;
+        ctrl.record_reweight_miss(key, spec, 100);
+        ctrl.record_reweight_miss(key, spec, 200);
+        ctrl.record_reweight_miss(key, spec, 300);
+        ctrl.record_reweight_miss(key, spec, 400);
+        let before = *ctrl.reweight_miss.get(&key).unwrap();
+        assert_eq!(before.streak, 4);
+        assert_eq!(before.until_tick, 130);
+
+        ctrl.tick_count = 11;
+        ctrl.record_reweight_err(key, spec, 350);
+        let after = *ctrl.reweight_miss.get(&key).unwrap();
+        assert_eq!(after.streak, 4);
+        assert_eq!(after.until_tick, 130);
+        assert_eq!(after.last_seen_ns, 400);
+    }
+
+    #[test]
+    fn read_fe_err_radar_total_rejects_oversized_truncated_file() {
+        let tmp = unique_test_dir("xr-aiqos-radar-big");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let path = tmp.join("fe_err_radar");
+        let mut content = "total_events: 42\n".to_string();
+        content.push_str(&"x".repeat(65 * 1024));
+        fs::write(&path, content).unwrap();
+
+        let mut cfg = AiQosConfig::default();
+        cfg.fe_err_radar_path = path;
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        assert_eq!(ctrl.read_fe_err_radar_total(), None);
+        assert_eq!(ctrl.fe_err_radar_truncated, 1);
+    }
+
+    #[test]
+    fn write_status_json_atomic_sets_0600_mode_and_waterline_fields() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = unique_test_dir("xr-aiqos-status-mode");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let _guard = TmpDirGuard(tmp.clone());
+
+        let summary = AiQosTickSummary {
+            tick: 4,
+            ppe_waterline: AIROHA_PPE_WATERLINE_WARN,
+            ppe_sram_util_permille: 850,
+            ppe_resilient_fallbacks: 2,
+            ..Default::default()
+        };
+        let out = tmp.join("status.json");
+        write_status_json_atomic(&out, &summary, &BTreeMap::new()).unwrap();
+        let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let body = fs::read_to_string(&out).unwrap();
+        assert!(body.contains("\"ppe_waterline\": 1"));
+        assert!(body.contains("\"ppe_sram_util_permille\": 850"));
+        assert!(body.contains("\"ppe_resilient_fallbacks\": 2"));
+    }
+
+    #[test]
+    fn waterline_crit_throttles_and_filters_to_realtime_control_flows() {
+        struct HealthAndBatchMock {
+            waterline_state: u8,
+            bnd_total: u32,
+            sram_entries: u32,
+            last_batch_len: usize,
+        }
+        impl PpeControlBackend for HealthAndBatchMock {
+            fn reweight_batch(
+                &mut self,
+                reqs: &[AirohaPpeReweightReq],
+            ) -> Result<crate::netlink_qos::PpeBatchResult, String> {
+                self.last_batch_len = reqs.len();
+                let mask = if reqs.len() >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << reqs.len()) - 1
+                };
+                Ok(crate::netlink_qos::PpeBatchResult {
+                    applied: reqs.len() as u32,
+                    missed: 0,
+                    matched_mask: mask,
+                    matched_present: true,
+                })
+            }
+            fn migrate_host(
+                &mut self,
+                _req: &AirohaPpeMigrateHostReq,
+            ) -> Result<crate::netlink_qos::PpeBatchResult, String> {
+                Ok(crate::netlink_qos::PpeBatchResult::default())
+            }
+            fn get_stats(&mut self) -> Result<crate::netlink_qos::AirohaPpeReweightStats, String> {
+                Ok(crate::netlink_qos::AirohaPpeReweightStats::default())
+            }
+            fn get_health(&mut self) -> Result<AirohaPpeHealthStats, String> {
+                Ok(AirohaPpeHealthStats {
+                    bnd_total: self.bnd_total,
+                    sram_entries: self.sram_entries,
+                    waterline_state: self.waterline_state,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let mut cfg = AiQosConfig::default();
+        cfg.dry_run = true;
+        cfg.ppe_genl = true;
+        cfg.qdma_shaping = false;
+        cfg.npu_aqm_dynamic = false;
+        let mut ctrl = AiQosController::new(cfg).unwrap();
+        let mut maps = MockBpfMaps::default();
+        let mut qdma = MockQdmaBackend::default();
+        let mut npu = MockTransport::default();
+
+        // Populate 20 flows: 12 BulkElephant + 8 RealtimeGamingVoip
+        for i in 0..20u16 {
+            let cls = if i < 12 {
+                TrafficClass::BulkElephant
+            } else {
+                TrafficClass::RealtimeGamingVoip
+            };
+            maps.classified_flows.push(XrClassifiedFlow {
+                key: XrFlowTupleKey {
+                    family: 2,
+                    proto: 6,
+                    sport: 10_000 + i,
+                    dport: 443,
+                    saddr: XrHostKey::from_ipv4_octets([10, 0, 0, 5]).ip,
+                    daddr: XrHostKey::from_ipv4_octets([1, 1, 1, 1]).ip,
+                    ..Default::default()
+                },
+                cls_id: cls as u8,
+                cls_dscp: cls.dscp(),
+                last_seen_ns: 1_000,
+            });
+        }
+
+        let mut ppe_crit = HealthAndBatchMock {
+            waterline_state: AIROHA_PPE_WATERLINE_OK,
+            bnd_total: 920,
+            sram_entries: 1000,
+            last_batch_len: 0,
+        };
+        let s1 = ctrl
+            .tick(1_000_000_000, &mut maps, &mut ppe_crit, &mut qdma, &mut npu)
+            .unwrap();
+        assert_eq!(s1.ppe_waterline, AIROHA_PPE_WATERLINE_CRIT);
+        assert_eq!(s1.ppe_sram_util_permille, 920);
+        // Only the 8 realtime flows should be submitted under CRIT waterline.
+        assert_eq!(ppe_crit.last_batch_len, 8);
     }
 }

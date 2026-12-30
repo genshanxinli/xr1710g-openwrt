@@ -47,6 +47,7 @@ const CLOCK_MONOTONIC: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const ENOENT: i32 = 2;
+const EINVAL: i32 = 22;
 
 #[cfg(target_arch = "aarch64")]
 pub const O_NOFOLLOW: i32 = 0o100000;
@@ -318,25 +319,51 @@ pub struct FileLock {
 }
 
 impl FileLock {
-    pub fn try_lock_exclusive(path: &str) -> io::Result<Self> {
-        use std::os::fd::AsRawFd;
+    fn open_lock_file(path: &str) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         if path.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty lock path"));
         }
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .mode(0o600)
             .custom_flags(O_NOFOLLOW)
-            .open(path)?;
+            .open(path)
+    }
+
+    /// Acquire a blocking exclusive `flock(2)` file lock (retrying on `EINTR`).
+    pub fn lock_exclusive(path: &str) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = Self::open_lock_file(path)?;
         let lock = Self { file };
-        // SAFETY: `lock.file` owns a valid file descriptor for the duration of `flock`.
-        let rc = unsafe { flock(lock.file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        retry_eintr(|| {
+            // SAFETY: `lock.file` owns a valid file descriptor for the duration of `flock`.
+            let rc = unsafe { flock(lock.file.as_raw_fd(), LOCK_EX) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(lock)
+    }
+
+    /// Acquire a non-blocking exclusive `flock(2)` file lock (retrying on `EINTR`).
+    pub fn try_lock_exclusive(path: &str) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = Self::open_lock_file(path)?;
+        let lock = Self { file };
+        retry_eintr(|| {
+            // SAFETY: `lock.file` owns a valid file descriptor for the duration of `flock`.
+            let rc = unsafe { flock(lock.file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })?;
         Ok(lock)
     }
 }
@@ -344,10 +371,15 @@ impl FileLock {
 impl Drop for FileLock {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
-        // SAFETY: `self.file` is exclusively owned; `File`'s drop closes the fd after `flock`.
-        unsafe {
-            let _ = flock(self.file.as_raw_fd(), LOCK_UN);
-        }
+        let _ = retry_eintr(|| {
+            // SAFETY: `self.file` is exclusively owned; `File`'s drop closes the fd after `flock`.
+            let rc = unsafe { flock(self.file.as_raw_fd(), LOCK_UN) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
 }
 
@@ -386,18 +418,39 @@ impl MemoryEventsWatcher {
     }
 
     /// Block up to `timeout_ms` waiting for `EPOLLPRI` or `EPOLLERR`.
+    /// Rejects `timeout_ms < -1` with `EINVAL`.
     /// Returns `Ok(true)` if an event fired, `Ok(false)` on timeout.
     pub fn wait_event(&self, timeout_ms: i32) -> io::Result<bool> {
+        if timeout_ms < -1 {
+            return Err(io::Error::from_raw_os_error(EINVAL));
+        }
+        let deadline = if timeout_ms > 0 {
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
+        } else {
+            None
+        };
         let mut ev = EpollEvent { events: 0, data: 0 };
-        retry_eintr(|| {
+        loop {
+            let rem_ms = match deadline {
+                Some(dl) => match dl.checked_duration_since(std::time::Instant::now()) {
+                    Some(rem) if !rem.is_zero() => {
+                        (rem.as_millis().min(i32::MAX as u128) as i32).max(1)
+                    }
+                    _ => return Ok(false),
+                },
+                None => timeout_ms,
+            };
             // SAFETY: `self.epfd` is valid and `ev` points to writable memory for 1 event.
-            let n = unsafe { epoll_wait(self.epfd, &mut ev, 1, timeout_ms) };
+            let n = unsafe { epoll_wait(self.epfd, &mut ev, 1, rem_ms) };
             if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n > 0)
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
-        })
+            return Ok(n > 0);
+        }
     }
 }
 
@@ -568,6 +621,71 @@ mod tests {
     fn memory_events_watcher_rejects_empty_and_missing() {
         assert!(MemoryEventsWatcher::open("").is_err());
         assert!(MemoryEventsWatcher::open("/nonexistent/xr-sys-memory.events").is_err());
+    }
+
+    #[test]
+    fn file_lock_blocking_and_epoll_wait_pipe_smoke() {
+        use std::os::fd::FromRawFd;
+
+        extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+            fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+        }
+        const EPOLLIN: u32 = 0x001;
+
+        // Blocking lock acquire + drop + re-acquire.
+        let lock_path = std::env::temp_dir().join(format!("xr-sys-flock-blk-{}.lock", std::process::id()));
+        let s = lock_path.to_str().unwrap();
+        let _ = std::fs::remove_file(&lock_path);
+        {
+            let _l1 = FileLock::lock_exclusive(s).expect("blocking lock succeeds");
+            let err = FileLock::try_lock_exclusive(s).err().expect("try_lock must fail while held");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        }
+        let _l2 = FileLock::lock_exclusive(s).expect("blocking lock succeeds after drop");
+        drop(_l2);
+        let _ = std::fs::remove_file(&lock_path);
+
+        // Real epoll_wait smoke test with anonymous pipe: timeout when empty, ready after 1 B write.
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a valid 2-element i32 array for `pipe(2)`.
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let rfd = fds[0];
+        let wfd = fds[1];
+        // SAFETY: Fixed `EPOLL_CLOEXEC` flag.
+        let epfd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+        assert!(epfd >= 0);
+
+        let mut reg = EpollEvent { events: EPOLLIN | EPOLLERR, data: rfd as u64 };
+        // SAFETY: `epfd` and `rfd` are valid open descriptors.
+        assert_eq!(unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, rfd, &mut reg) }, 0);
+
+        // Empty pipe times out in 10ms -> 0 events.
+        let mut out = EpollEvent { events: 0, data: 0 };
+        // SAFETY: `epfd` is valid and `out` is writable for 1 event.
+        let n_empty = unsafe { epoll_wait(epfd, &mut out, 1, 10) };
+        assert_eq!(n_empty, 0, "empty pipe must time out with 0 events");
+
+        // Write 1 byte -> epoll_wait returns 1 ready event.
+        let byte: u8 = 0x42;
+        // SAFETY: `wfd` is valid and `&byte` is 1 readable byte.
+        assert_eq!(unsafe { write(wfd, (&byte as *const u8).cast(), 1) }, 1);
+        let n_ready = unsafe { epoll_wait(epfd, &mut out, 1, 100) };
+        assert_eq!(n_ready, 1, "pipe with 1 byte must wake epoll_wait");
+
+        // Verify MemoryEventsWatcher::wait_event rejects timeout_ms < -1 with EINVAL.
+        // SAFETY: `rfd` is owned exclusively and transferred to `File`; `epfd` is owned by `watcher`.
+        let watcher = MemoryEventsWatcher {
+            epfd,
+            _evfile: unsafe { std::fs::File::from_raw_fd(rfd) },
+        };
+        let err_neg = watcher.wait_event(-2).unwrap_err();
+        assert_eq!(err_neg.raw_os_error(), Some(EINVAL));
+        drop(watcher);
+        // SAFETY: `wfd` is still open and exclusively owned here.
+        unsafe {
+            let _ = close(wfd);
+        }
     }
 
     #[test]

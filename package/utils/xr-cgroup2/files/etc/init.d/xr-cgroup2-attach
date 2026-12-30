@@ -7,6 +7,46 @@ CGROUP2_INIT="${XR_CGROUP2_INIT:-/etc/init.d/xr-cgroup2}"
 DNS_RAM_DIR="${XR_DNS_RAM_DIR:-/tmp/xr-edge-dns}"
 MOUNTS_FILE="${XR_MOUNTS_FILE:-/proc/mounts}"
 
+# Keep in sync with _xr_validate_mounts_file() in /etc/init.d/xr-cgroup2.
+_attach_validate_mounts_file() {
+	local p="$1" pdir pdir_canon raw_tgt canon rel mid
+	[ -n "$p" ] || return 2
+	case "$p" in
+	*/) return 2 ;;
+	esac
+	[ -L "$p" ] || return 0
+	case "$p" in
+	*/mounts) ;;
+	*) return 2 ;;
+	esac
+	# Verify target readability via $p itself (not $canon): on real Linux /proc/mounts -> self/mounts,
+	# readlink -f resolves self to its own transient child PID, which exits before [ -f "$canon" ] runs.
+	[ -f "$p" ] && [ -r "$p" ] || return 2
+	pdir="${p%/*}"
+	[ -n "$pdir" ] || return 2
+	pdir_canon="$(readlink -f "$pdir" 2>/dev/null || true)"
+	[ -n "$pdir_canon" ] && [ -d "$pdir_canon" ] || return 2
+	raw_tgt="$(readlink "$p" 2>/dev/null || true)"
+	case "$raw_tgt" in
+	self/mounts|"$pdir/self/mounts"|"$pdir_canon/self/mounts") ;;
+	*) return 2 ;;
+	esac
+	canon="$(readlink -f "$p" 2>/dev/null || true)"
+	[ -n "$canon" ] || return 2
+	case "$canon" in
+	"$pdir_canon/self/mounts") return 0 ;;
+	"$pdir_canon/"*/mounts)
+		rel="${canon#"$pdir_canon/"}"
+		mid="${rel%/mounts}"
+		case "$mid" in
+		""|*[!0-9]*) return 2 ;;
+		*) return 0 ;;
+		esac
+		;;
+	*) return 2 ;;
+	esac
+}
+
 _attach_ensure_dns_ram_dir() {
 	local fstype cur
 	case "$DNS_RAM_DIR" in
@@ -26,7 +66,7 @@ _attach_ensure_dns_ram_dir() {
 		[ -L "$cur" ] && return 0
 		cur="${cur%/*}"
 	done
-	[ -L "$MOUNTS_FILE" ] && return 0
+	_attach_validate_mounts_file "$MOUNTS_FILE" || return 0
 	[ -f "$MOUNTS_FILE" ] && [ -r "$MOUNTS_FILE" ] || return 0
 	fstype="$(LC_ALL=C awk -v target="$DNS_RAM_DIR" '
 		BEGIN {

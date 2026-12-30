@@ -88,6 +88,7 @@ SECTIONS
     ASSERT(__sram_hot_end <= 0x3E903800, ".sram_hot exceeds 0x3E903800 ceiling")
     ASSERT(__sram_hot_end - __sram_hot_start <= 12288, ".sram_hot exceeds 12 KiB budget")
     ASSERT(__bss_end < 0x3E904000, "globals overlap operator scratch")
+    ASSERT(0x3E904000 - __bss_end >= 1920, "CANON-071 low Data SRAM headroom < 1920 B")
     ASSERT(__bss_end + 0x1000 <= 0x3E907800,
            "data+bss+NDBG exceeds the Data SRAM upper window")
 

@@ -19,7 +19,7 @@ EXTRA_HELP="        selfcheck           Verify cgroup2 mount, controllers, quota
         cpustats            Sample total ARM u_cp and idle i_task_pct over window
         attach_npud         Move running xr-npud PID(s) into ctl.slice and set oom_score_adj=-500
         attach_services     Move hostapd/dnsmasq/ntpd/uhttpd/fan/flowsense/app services into slices
-        set_profile         Switch app.slice (edge.slice) quota profile: mainline | vpn-edge
+        set_profile         Switch app.slice (edge.slice) quota profile: mainline | vpn-edge | ultra-idle
         tighten_edge        One-click reversible tighten of app.slice (edge.slice) back to mainline (384 MiB)
         ensure_dns_ram_dirs Create 0750 encrypted DNS runtime dir on tmpfs only (zero Flash wear)
         edge_privacy_audit  Read-only CANON-037 + SUPER-08 audit [--json] (rc: 0=OK, 10=WARN, 2=USAGE/SYMLINK)"
@@ -71,6 +71,10 @@ VPN_EDGE_DNS_MAX=67108864
 # Hard invariants (IDEA-EDGE-17 <= 160 MiB per child slice; GRILL-04 B parent <= 512 MiB)
 EDGE_CHILD_MAX_CAP=167772160
 EDGE_PARENT_MAX_CAP=536870912
+
+# Parent app.slice (edge.slice) cpu.max budgets (SSOT with xr-box/profile.rs)
+MAINLINE_APP_CPU_MAX="160000 100000"
+ULTRA_IDLE_APP_CPU_MAX="80000 100000"
 
 # OOM score adjustments (F-S304-02 / GRILL-04 B / S3-15 §3.1)
 OOM_CTL_NPUD=-500
@@ -152,12 +156,40 @@ set_oom_score_adj() {
 
 resolve_edge_profile() {
 	local p="${XR_EDGE_PROFILE:-}"
-	if [ -z "$p" ] && [ -r "$EDGE_PROFILE_FILE" ] && [ ! -L "$EDGE_PROFILE_FILE" ]; then
-		p="$(tr -d ' \t\r\n' < "$EDGE_PROFILE_FILE" 2>/dev/null || true)"
+	if [ -z "$p" ]; then
+		if [ -L "$EDGE_PROFILE_FILE" ]; then
+			echo "ERROR: refusing symlink $EDGE_PROFILE_FILE" >&2
+			return 2
+		fi
+		if [ -e "$EDGE_PROFILE_FILE" ]; then
+			if [ ! -f "$EDGE_PROFILE_FILE" ] || [ ! -r "$EDGE_PROFILE_FILE" ]; then
+				echo "ERROR: unreadable edge profile $EDGE_PROFILE_FILE" >&2
+				return 1
+			fi
+			p="$(tr -d ' \t\r\n' < "$EDGE_PROFILE_FILE" 2>/dev/null || true)"
+		fi
 	fi
 	case "$p" in
-	vpn-edge|VPN-EDGE) echo "vpn-edge" ;;
-	*) echo "mainline" ;;
+	""|mainline|MAINLINE|mainline-24x7|MAINLINE-24X7)
+		echo "mainline"
+		return 0
+		;;
+	vpn-edge|VPN-EDGE)
+		echo "vpn-edge"
+		return 0
+		;;
+	ultra-idle|ULTRA-IDLE)
+		echo "ultra-idle"
+		return 0
+		;;
+	lab-bench|LAB-BENCH)
+		echo "lab-bench"
+		return 0
+		;;
+	*)
+		echo "ERROR: unknown edge profile '$p'" >&2
+		return 1
+		;;
 	esac
 }
 
@@ -165,6 +197,7 @@ load_edge_budget() {
 	local profile="$1"
 	case "$profile" in
 	vpn-edge)
+		EDGE_APP_CPU_MAX="$MAINLINE_APP_CPU_MAX"
 		EDGE_APP_HIGH="$VPN_EDGE_APP_HIGH"
 		EDGE_APP_MAX="$VPN_EDGE_APP_MAX"
 		EDGE_PROXY_HIGH="$VPN_EDGE_PROXY_HIGH"
@@ -174,7 +207,8 @@ load_edge_budget() {
 		EDGE_DNS_HIGH="$VPN_EDGE_DNS_HIGH"
 		EDGE_DNS_MAX="$VPN_EDGE_DNS_MAX"
 		;;
-	*)
+	ultra-idle)
+		EDGE_APP_CPU_MAX="$ULTRA_IDLE_APP_CPU_MAX"
 		EDGE_APP_HIGH="$MAINLINE_APP_HIGH"
 		EDGE_APP_MAX="$MAINLINE_APP_MAX"
 		EDGE_PROXY_HIGH="$MAINLINE_PROXY_HIGH"
@@ -183,6 +217,21 @@ load_edge_budget() {
 		EDGE_VPN_MAX="$MAINLINE_VPN_MAX"
 		EDGE_DNS_HIGH="$MAINLINE_DNS_HIGH"
 		EDGE_DNS_MAX="$MAINLINE_DNS_MAX"
+		;;
+	mainline|lab-bench)
+		EDGE_APP_CPU_MAX="$MAINLINE_APP_CPU_MAX"
+		EDGE_APP_HIGH="$MAINLINE_APP_HIGH"
+		EDGE_APP_MAX="$MAINLINE_APP_MAX"
+		EDGE_PROXY_HIGH="$MAINLINE_PROXY_HIGH"
+		EDGE_PROXY_MAX="$MAINLINE_PROXY_MAX"
+		EDGE_VPN_HIGH="$MAINLINE_VPN_HIGH"
+		EDGE_VPN_MAX="$MAINLINE_VPN_MAX"
+		EDGE_DNS_HIGH="$MAINLINE_DNS_HIGH"
+		EDGE_DNS_MAX="$MAINLINE_DNS_MAX"
+		;;
+	*)
+		echo "ERROR: unknown edge profile '$profile' in load_edge_budget" >&2
+		return 1
 		;;
 	esac
 }
@@ -201,11 +250,87 @@ validate_edge_budget_invariants() {
 	return 0
 }
 
+_xr_validate_mounts_file() {
+	local p="$1" pdir pdir_canon raw_tgt canon rel mid
+	[ -n "$p" ] || return 2
+	case "$p" in
+	*/) return 2 ;;
+	esac
+	[ -L "$p" ] || return 0
+	case "$p" in
+	*/mounts) ;;
+	*) return 2 ;;
+	esac
+	# Verify target readability via $p itself (not $canon): on real Linux /proc/mounts -> self/mounts,
+	# readlink -f resolves self to its own transient child PID, which exits before [ -f "$canon" ] runs.
+	[ -f "$p" ] && [ -r "$p" ] || return 2
+	pdir="${p%/*}"
+	[ -n "$pdir" ] || return 2
+	pdir_canon="$(readlink -f "$pdir" 2>/dev/null || true)"
+	[ -n "$pdir_canon" ] && [ -d "$pdir_canon" ] || return 2
+	raw_tgt="$(readlink "$p" 2>/dev/null || true)"
+	case "$raw_tgt" in
+	self/mounts|"$pdir/self/mounts"|"$pdir_canon/self/mounts") ;;
+	*) return 2 ;;
+	esac
+	canon="$(readlink -f "$p" 2>/dev/null || true)"
+	[ -n "$canon" ] || return 2
+	case "$canon" in
+	"$pdir_canon/self/mounts") return 0 ;;
+	"$pdir_canon/"*/mounts)
+		rel="${canon#"$pdir_canon/"}"
+		mid="${rel%/mounts}"
+		case "$mid" in
+		""|*[!0-9]*) return 2 ;;
+		*) return 0 ;;
+		esac
+		;;
+	*) return 2 ;;
+	esac
+}
+
+_xr_validate_zram_sysfs_dir() {
+	local dir="$1" zname="$2" zidx canon zroot sys_parent sys_parent_canon
+	[ -n "$dir" ] || return 2
+	case "$dir" in
+	*/) return 2 ;;
+	esac
+	case "$zname" in
+	zram*)
+		zidx="${zname#zram}"
+		case "$zidx" in
+		""|*[!0-9]*) return 2 ;;
+		esac
+		;;
+	*) return 2 ;;
+	esac
+	if [ ! -L "$dir" ]; then
+		[ ! -e "$dir" ] || [ -d "$dir" ] || return 2
+		return 0
+	fi
+	canon="$(readlink -f "$dir" 2>/dev/null || true)"
+	[ -n "$canon" ] && [ -d "$canon" ] || return 2
+	[ "${canon##*/}" = "$zname" ] || return 2
+	zroot="${ZRAM_SYS_ROOT%/}"
+	if [ "$zroot" = "/sys/block" ]; then
+		case "$canon" in
+		/sys/devices/*/"$zname") return 0 ;;
+		*) return 2 ;;
+		esac
+	fi
+	sys_parent="${zroot%/*}"
+	[ -n "$sys_parent" ] || return 2
+	sys_parent_canon="$(readlink -f "$sys_parent" 2>/dev/null || true)"
+	[ -n "$sys_parent_canon" ] && [ -d "$sys_parent_canon" ] || return 2
+	case "$canon" in
+	"$sys_parent_canon/devices/"*"/$zname"|"$sys_parent_canon/devices/$zname") return 0 ;;
+	*) return 2 ;;
+	esac
+}
+
 resolve_mount_info() {
 	local target="$1" mfile="$2"
-	if [ -L "$mfile" ]; then
-		return 2
-	fi
+	_xr_validate_mounts_file "$mfile" || return 2
 	if [ ! -f "$mfile" ] || [ ! -r "$mfile" ]; then
 		return 1
 	fi
@@ -242,7 +367,7 @@ resolve_mount_info() {
 }
 
 _xr_check_path_safe_no_symlinks() {
-	local path="$1" cur
+	local path="$1" cur resolved_cur
 	case "$path" in
 	/*) ;;
 	*) return 1 ;;
@@ -258,7 +383,25 @@ _xr_check_path_safe_no_symlinks() {
 	cur="$path"
 	while [ -n "$cur" ] && [ "$cur" != "/" ]; do
 		if [ -L "$cur" ]; then
-			return 2
+			if [ "$cur" = "$path" ]; then
+				return 2
+			fi
+			case "$cur" in
+			/run|/var/run|/var)
+				resolved_cur="$(readlink -f "$cur" 2>/dev/null || true)"
+				case "$resolved_cur" in
+				/tmp/run|/run|/tmp)
+					[ -d "$cur" ] || return 2
+					;;
+				*)
+					return 2
+					;;
+				esac
+				;;
+			*)
+				return 2
+				;;
+			esac
 		fi
 		cur="${cur%/*}"
 	done
@@ -276,8 +419,8 @@ ensure_dns_ram_dirs() {
 		log_info "WARN: refusing unsafe DNS_RAM_DIR '$DNS_RAM_DIR'"
 		return 1
 	fi
-	if [ -L "$MOUNTS_FILE" ]; then
-		log_info "ERROR: refusing symlink mounts file $MOUNTS_FILE"
+	if ! _xr_validate_mounts_file "$MOUNTS_FILE"; then
+		log_info "ERROR: refusing symlink mounts file: $MOUNTS_FILE"
 		return 2
 	fi
 	info="$(resolve_mount_info "$DNS_RAM_DIR" "$MOUNTS_FILE")" || {
@@ -298,7 +441,7 @@ ensure_dns_ram_dirs() {
 }
 
 write_edge_profile_atomic() {
-	local target="$1" state_dir rc
+	local target="$1" state_dir rc tmp_file
 	_xr_check_path_safe_no_symlinks "$EDGE_PROFILE_FILE"
 	rc=$?
 	if [ "$rc" -eq 2 ]; then
@@ -317,14 +460,22 @@ write_edge_profile_atomic() {
 	(
 		tmp_file="$(mktemp "$state_dir/.edge-profile.XXXXXX" 2>/dev/null)" || exit 1
 		trap 'rm -f "$tmp_file"' EXIT HUP INT TERM
+		chmod 0600 "$tmp_file" 2>/dev/null || exit 1
 		printf '%s\n' "$target" > "$tmp_file" || exit 1
-		chmod 0644 "$tmp_file" 2>/dev/null || true
+		if [ -L "$EDGE_PROFILE_FILE" ]; then
+			exit 2
+		fi
 		mv -f "$tmp_file" "$EDGE_PROFILE_FILE" || exit 1
 		trap - EXIT HUP INT TERM
-	) || {
+	)
+	rc=$?
+	if [ "$rc" -eq 2 ]; then
+		echo "ERROR: refusing to write symlink path $EDGE_PROFILE_FILE" >&2
+		return 2
+	elif [ "$rc" -ne 0 ]; then
 		echo "ERROR: failed to persist profile to $EDGE_PROFILE_FILE" >&2
 		return 1
-	}
+	fi
 	return 0
 }
 
@@ -394,12 +545,12 @@ setup_slices() {
 	# Note: CONFIG_KERNEL_SWAP=n means hitting memory.max triggers immediate OOM-kill; Go services
 	# should set GOMEMLIMIT to 70%-75% of their slice's memory.high and keep GOGC <= 200.
 	local edge_profile
-	edge_profile="$(resolve_edge_profile)"
-	load_edge_budget "$edge_profile"
+	edge_profile="$(resolve_edge_profile)" || return $?
+	load_edge_budget "$edge_profile" || return $?
 	validate_edge_budget_invariants || return 1
 
 	mkdir -p "$APP_SLICE"
-	[ -w "$APP_SLICE/cpu.max" ] && printf '160000 100000\n' > "$APP_SLICE/cpu.max" 2>/dev/null || true
+	[ -w "$APP_SLICE/cpu.max" ] && printf '%s\n' "$EDGE_APP_CPU_MAX" > "$APP_SLICE/cpu.max" 2>/dev/null || true
 	[ -w "$APP_SLICE/memory.high" ] && printf '%s\n' "$EDGE_APP_HIGH" > "$APP_SLICE/memory.high" 2>/dev/null || true
 	[ -w "$APP_SLICE/memory.max" ] && printf '%s\n' "$EDGE_APP_MAX" > "$APP_SLICE/memory.max" 2>/dev/null || true
 	[ -w "$APP_SLICE/pids.max" ] && printf '256\n' > "$APP_SLICE/pids.max" 2>/dev/null || true
@@ -439,22 +590,118 @@ setup_slices() {
 	ensure_dns_ram_dirs || true
 }
 
+_xr_check_txn_idle() {
+	local state_dir="$1" txn_file
+	txn_file="$state_dir/xr-profile.txn"
+	if [ -L "$txn_file" ]; then
+		echo "ERROR: refusing symlink $txn_file" >&2
+		return 2
+	fi
+	if [ -f "$txn_file" ] && [ -r "$txn_file" ]; then
+		if grep -Eq '(^|[[:space:]])state=(BEGIN|ROLLING_BACK)([[:space:]]|$)' "$txn_file" 2>/dev/null; then
+			echo "ERROR: EBUSY: xr-profile transaction in progress ($txn_file)" >&2
+			return 1
+		fi
+	fi
+	return 0
+}
+
+_xr_acquire_profile_lock() {
+	local state_dir lock_file rc tries
+	_xr_check_path_safe_no_symlinks "$EDGE_PROFILE_FILE"
+	rc=$?
+	if [ "$rc" -eq 2 ]; then
+		echo "ERROR: refusing symlink path $EDGE_PROFILE_FILE" >&2
+		return 2
+	elif [ "$rc" -ne 0 ]; then
+		echo "ERROR: refusing unsafe EDGE_PROFILE_FILE '$EDGE_PROFILE_FILE'" >&2
+		return 1
+	fi
+	state_dir="${EDGE_PROFILE_FILE%/*}"
+	[ -n "$state_dir" ] || state_dir="/"
+	lock_file="$state_dir/xr-profile.lock"
+	_xr_check_path_safe_no_symlinks "$lock_file"
+	rc=$?
+	if [ "$rc" -eq 2 ]; then
+		echo "ERROR: refusing symlink lock path $lock_file" >&2
+		return 2
+	elif [ "$rc" -ne 0 ]; then
+		echo "ERROR: refusing unsafe lock path '$lock_file'" >&2
+		return 1
+	fi
+	mkdir -p "$state_dir" 2>/dev/null || {
+		echo "ERROR: failed to create profile dir $state_dir" >&2
+		return 1
+	}
+	if [ -L "$lock_file" ]; then
+		echo "ERROR: refusing symlink lock path $lock_file" >&2
+		return 2
+	fi
+	if command -v flock >/dev/null 2>&1; then
+		if [ ! -e "$lock_file" ]; then
+			( umask 077; : >> "$lock_file" ) 2>/dev/null || true
+		fi
+		if [ -L "$lock_file" ]; then
+			echo "ERROR: refusing symlink lock path $lock_file" >&2
+			return 2
+		fi
+		exec 9>>"$lock_file" || {
+			echo "ERROR: failed to open lock file $lock_file" >&2
+			return 1
+		}
+		tries=0
+		while ! flock -n 9 2>/dev/null; do
+			tries=$((tries + 1))
+			if [ "$tries" -ge 5 ]; then
+				exec 9>&-
+				echo "ERROR: EBUSY: failed to acquire profile lock $lock_file" >&2
+				return 1
+			fi
+			sleep 1
+		done
+	fi
+	_xr_check_txn_idle "$state_dir"
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		if command -v flock >/dev/null 2>&1; then
+			exec 9>&-
+		fi
+		return "$rc"
+	fi
+	return 0
+}
+
 set_profile() {
-	local target="${1:-}" rc
-	case "$target" in
-	mainline|vpn-edge) ;;
+	local raw="${1:-}" target rc
+	case "$raw" in
+	mainline|MAINLINE|mainline-24x7|MAINLINE-24X7)
+		target="mainline"
+		;;
+	vpn-edge|VPN-EDGE)
+		target="vpn-edge"
+		;;
+	ultra-idle|ULTRA-IDLE)
+		target="ultra-idle"
+		;;
+	lab-bench|LAB-BENCH)
+		echo "ERROR: LAB-BENCH must be entered via 'xr-profile lab-bench enter' (admission gates required)" >&2
+		return 1
+		;;
 	*)
-		echo "ERROR: usage: set_profile <mainline|vpn-edge> (got '$target')" >&2
+		echo "ERROR: usage: set_profile <mainline|vpn-edge|ultra-idle> (got '$raw')" >&2
 		return 1
 		;;
 	esac
-	load_edge_budget "$target"
+	load_edge_budget "$target" || return $?
 	validate_edge_budget_invariants || return 1
-	write_edge_profile_atomic "$target"
+	(
+		_xr_acquire_profile_lock || exit $?
+		write_edge_profile_atomic "$target" || exit $?
+		XR_EDGE_PROFILE="$target"
+		setup_slices || exit $?
+	)
 	rc=$?
-	[ "$rc" -eq 0 ] || return "$rc"
-	XR_EDGE_PROFILE="$target"
-	setup_slices
+	return "$rc"
 }
 
 tighten_edge() {
@@ -524,7 +771,7 @@ start_service() {
 
 	ensure_cgroup2_mounted || return 1
 	enable_controllers
-	setup_slices
+	setup_slices || return $?
 	attach_npud
 	attach_services
 
@@ -660,13 +907,24 @@ check_slice_oom() {
 	[ -r "$procs_file" ] || return 0
 	for pid in $(cat "$procs_file" 2>/dev/null || true); do
 		valid_pid "$pid" || continue
+		if [ -L "$PROC_ROOT/$pid" ]; then
+			echo "FAIL: $label pid=$pid proc dir is a symlink ($PROC_ROOT/$pid)"
+			rc=1
+			continue
+		fi
+		[ -d "$PROC_ROOT/$pid" ] || continue
 		adj_path="$PROC_ROOT/$pid/oom_score_adj"
 		if [ -L "$adj_path" ]; then
 			echo "FAIL: $label pid=$pid oom_score_adj is a symlink ($adj_path)"
 			rc=1
 			continue
 		fi
-		[ -r "$adj_path" ] || continue
+		if [ ! -r "$adj_path" ]; then
+			[ -d "$PROC_ROOT/$pid" ] || continue
+			echo "FAIL: $label pid=$pid oom_score_adj unreadable ($adj_path)"
+			rc=1
+			continue
+		fi
 		got="$(cat "$adj_path" 2>/dev/null || echo n/a)"
 		if [ "$got" = "$want" ]; then
 			echo "PASS: $label pid=$pid oom_score_adj=$want"
@@ -681,8 +939,8 @@ check_slice_oom() {
 selfcheck() {
 	local rc=0 sub app_sub app_procs ctl_cpus obs_cpus wifi_cpus sys_cpus
 	local app_cpus proxy_cpus vpn_cpus dns_cpus app_w npud_pids pid ctrl edge_profile
-	edge_profile="$(resolve_edge_profile)"
-	load_edge_budget "$edge_profile"
+	edge_profile="$(resolve_edge_profile)" || return $?
+	load_edge_budget "$edge_profile" || return $?
 	if [ ! -f "$CGROUP_ROOT/cgroup.controllers" ]; then
 		echo "FAIL: cgroup2 not mounted at $CGROUP_ROOT"
 		return 1
@@ -748,7 +1006,7 @@ selfcheck() {
 			[ "$app_w" = "100" ] && echo "PASS: app.slice cpu.weight=100" || { echo "FAIL: app.slice cpu.weight=$app_w (expected 100)"; rc=1; }
 		fi
 		check_slice_eq "app.slice cpuset.cpus" "$APP_SLICE/cpuset.cpus" "0-1" || rc=1
-		check_slice_eq "app.slice cpu.max" "$APP_SLICE/cpu.max" "160000 100000" || rc=1
+		check_slice_eq "app.slice cpu.max" "$APP_SLICE/cpu.max" "$EDGE_APP_CPU_MAX" || rc=1
 		check_slice_eq "app.slice memory.high" "$APP_SLICE/memory.high" "$EDGE_APP_HIGH" || rc=1
 		check_slice_eq "app.slice memory.max" "$APP_SLICE/memory.max" "$EDGE_APP_MAX" || rc=1
 		check_slice_le "app.slice memory.max cap" "$APP_SLICE/memory.max" "$EDGE_PARENT_MAX_CAP" || rc=1
@@ -1023,8 +1281,12 @@ edge_privacy_audit() {
 		esac
 	done
 
-	# Strict symlink refusal on all read-only inputs (rc=2)
-	for p in "$EDGE_PROFILE_FILE" "$MOUNTS_FILE" "$SWAPS_FILE" "$ZRAM_SYS_ROOT" \
+	# Strict symlink refusal on all read-only inputs (rc=2); MOUNTS_FILE allows real Linux /proc/mounts -> self/mounts
+	if ! _xr_validate_mounts_file "$MOUNTS_FILE"; then
+		echo "ERROR: refusing symlink mounts file: $MOUNTS_FILE" >&2
+		return 2
+	fi
+	for p in "$EDGE_PROFILE_FILE" "$SWAPS_FILE" "$ZRAM_SYS_ROOT" \
 		"$MGLRU_ENABLED" "$ZONEINFO_FILE" "$PROC_CMDLINE" "$EXP_CONF" "$DNS_RAM_DIR" \
 		"$PROC_ROOT" "$APP_SLICE" "$APP_PROXY_SLICE" "$APP_VPN_SLICE" "$APP_DNS_SLICE" \
 		"$APP_DNS_SLICE/cgroup.procs" \
@@ -1060,7 +1322,7 @@ edge_privacy_audit() {
 	}
 
 	# 1. edge.slice (app.slice) quotas, IDEA-EDGE-17 cap, cpuset isolation, and dns OOM score
-	edge_profile="$(resolve_edge_profile)"
+	edge_profile="$(resolve_edge_profile)" || return $?
 	app_max="$(cat "$APP_SLICE/memory.max" 2>/dev/null || echo -1)"
 	proxy_max="$(cat "$APP_PROXY_SLICE/memory.max" 2>/dev/null || echo -1)"
 	vpn_max="$(cat "$APP_VPN_SLICE/memory.max" 2>/dev/null || echo -1)"
@@ -1107,12 +1369,19 @@ edge_privacy_audit() {
 				echo "ERROR: refusing to read symlink: $PROC_ROOT/$pid" >&2
 				return 2
 			fi
+			[ -d "$PROC_ROOT/$pid" ] || continue
 			adj_path="$PROC_ROOT/$pid/oom_score_adj"
 			if [ -L "$adj_path" ]; then
 				echo "ERROR: refusing to read symlink: $adj_path" >&2
 				return 2
 			fi
-			[ -r "$adj_path" ] || continue
+			if [ ! -r "$adj_path" ]; then
+				[ -d "$PROC_ROOT/$pid" ] || continue
+				dns_oom_ok=0
+				edge_ok=0
+				_audit_warn "dns_oom_score_unreadable"
+				continue
+			fi
 			got_oom="$(cat "$adj_path" 2>/dev/null || echo n/a)"
 			if [ "$got_oom" != "$OOM_EDGE_DNS" ]; then
 				dns_oom_ok=0
@@ -1208,7 +1477,7 @@ edge_privacy_audit() {
 				if [ "$is_zram" -eq 1 ]; then
 					zname="${dev#/dev/}"
 					zram_devices=$((zram_devices + 1))
-					if [ -L "$ZRAM_SYS_ROOT/$zname" ] || \
+					if ! _xr_validate_zram_sysfs_dir "$ZRAM_SYS_ROOT/$zname" "$zname" || \
 						[ -L "$ZRAM_SYS_ROOT/$zname/comp_algorithm" ] || \
 						[ -L "$ZRAM_SYS_ROOT/$zname/disksize" ]; then
 						echo "ERROR: refusing to read symlink under $ZRAM_SYS_ROOT/$zname" >&2
