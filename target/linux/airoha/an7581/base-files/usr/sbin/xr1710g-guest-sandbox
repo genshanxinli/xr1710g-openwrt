@@ -938,6 +938,9 @@ read_state_fields() {
 	ST_RATE=""
 	ST_BRIDGE=""
 	ST_BRIDGE_CREATED="0"
+	ST_BRIDGE_SELF_VLAN="0"
+	ST_ORIG_BRIDGE_PVID="1"
+	ST_ORIG_BRIDGE_VID1_REMOVED="0"
 	ST_ORIG_MASTERS=""
 	ST_ORIG_PVIDS=""
 	ST_TABLE=""
@@ -958,6 +961,8 @@ read_state_fields() {
 			egress_rate_mbps) ST_RATE="$val" ;;
 			bridge_dev) ST_BRIDGE="$val" ;;
 			bridge_created) ST_BRIDGE_CREATED="$val" ;;
+			orig_bridge_pvid) ST_ORIG_BRIDGE_PVID="$val"; ST_BRIDGE_SELF_VLAN="1" ;;
+			orig_bridge_vid1_removed) ST_ORIG_BRIDGE_VID1_REMOVED="$val" ;;
 			orig_masters) ST_ORIG_MASTERS="$val" ;;
 			orig_pvids) ST_ORIG_PVIDS="$val" ;;
 			table) ST_TABLE="$val" ;;
@@ -982,6 +987,14 @@ read_state_fields() {
 	case "$ST_BRIDGE_CREATED" in
 	0|1) ;;
 	*) ST_BRIDGE_CREATED="0" ;;
+	esac
+	if ! is_uint_in_range "$ST_ORIG_BRIDGE_PVID" 1 4094; then
+		ST_ORIG_BRIDGE_PVID="1"
+		ST_BRIDGE_SELF_VLAN="0"
+	fi
+	case "$ST_ORIG_BRIDGE_VID1_REMOVED" in
+	0|1) ;;
+	*) ST_ORIG_BRIDGE_VID1_REMOVED="0" ;;
 	esac
 
 	safe_masters=""
@@ -1042,6 +1055,9 @@ RB_HAS_NFT=0
 RB_TABLE=""
 RB_BRIDGE_DEV=""
 RB_BRIDGE_CREATED=0
+RB_BRIDGE_SELF_VLAN=0
+RB_ORIG_BRIDGE_PVID="1"
+RB_BRIDGE_VID1_REMOVED=0
 RB_ORIG_MASTERS=""
 RB_ORIG_PVIDS=""
 
@@ -1056,6 +1072,9 @@ reset_rollback_ledger() {
 	RB_BRIDGE_CREATED="${8:-0}"
 	RB_ORIG_MASTERS="${9:-}"
 	RB_ORIG_PVIDS="${10:-}"
+	RB_BRIDGE_SELF_VLAN="${11:-0}"
+	RB_ORIG_BRIDGE_PVID="${12:-1}"
+	RB_BRIDGE_VID1_REMOVED="${13:-0}"
 }
 
 # Lossless reverse-order teardown using RB_* ledger; propagates errors (non-zero return)
@@ -1110,6 +1129,31 @@ teardown_ledger() {
 			fi
 		fi
 	done
+
+	# Restore pre-existing bridge self VLANs BEFORE detaching ports so the bridge still holds
+	# a valid non-zero MAC address (Linux br_fdb_add_local rejects 00:00:00:00:00:00 with -EINVAL).
+	if [ "$RB_BRIDGE_CREATED" != "1" ] && [ "$RB_BRIDGE_SELF_VLAN" = "1" ] && validate_bridge_dev "$RB_BRIDGE_DEV" && command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
+		if [ -e "$SYS_NET_DIR/$RB_BRIDGE_DEV" ] || "$IP_BIN" link show dev "$RB_BRIDGE_DEV" >/dev/null 2>&1; then
+			if is_uint_in_range "$RB_ORIG_BRIDGE_PVID" 1 4094; then
+				if ! "$BRIDGE_BIN" vlan add dev "$RB_BRIDGE_DEV" vid "$RB_ORIG_BRIDGE_PVID" pvid untagged self 2>/dev/null; then
+					err_msg "teardown failed: cannot restore self PVID $RB_ORIG_BRIDGE_PVID on $RB_BRIDGE_DEV"
+					td_rc="$RC_ERR"
+				fi
+			fi
+			if [ "$RB_BRIDGE_VID1_REMOVED" = "1" ] && [ "$RB_ORIG_BRIDGE_PVID" != "1" ]; then
+				if ! "$BRIDGE_BIN" vlan add dev "$RB_BRIDGE_DEV" vid 1 untagged self 2>/dev/null; then
+					err_msg "teardown failed: cannot restore self VLAN 1 on $RB_BRIDGE_DEV"
+					td_rc="$RC_ERR"
+				fi
+			fi
+			if [ "$RB_VLAN_ID" != "$RB_ORIG_BRIDGE_PVID" ]; then
+				if ! "$BRIDGE_BIN" vlan del dev "$RB_BRIDGE_DEV" vid "$RB_VLAN_ID" self 2>/dev/null; then
+					err_msg "teardown failed: cannot remove self VLAN $RB_VLAN_ID on $RB_BRIDGE_DEV"
+					td_rc="$RC_ERR"
+				fi
+			fi
+		fi
+	fi
 
 	for p in $RB_MIGRATED_PORTS; do
 		if is_allowed_port "$p" && [ -e "$SYS_NET_DIR/$p" ] && command -v "$IP_BIN" >/dev/null 2>&1; then
@@ -1424,6 +1468,10 @@ cmd_plan() {
 		for p in $CFG_GSW_PORTS; do
 			printf '  step2_migrate_vlan: ip link set dev %s master %s && bridge vlan add dev %s vid %s pvid untagged && bridge vlan del dev %s vid 1\n' \
 				"$p" "$CFG_BRIDGE_DEV" "$p" "$CFG_VLAN_ID" "$p"
+		done
+		printf '  step2b_bridge_self: bridge vlan add dev %s vid %s pvid untagged self && bridge vlan del dev %s vid 1 self\n' \
+			"$CFG_BRIDGE_DEV" "$CFG_VLAN_ID" "$CFG_BRIDGE_DEV"
+		for p in $CFG_GSW_PORTS; do
 			printf '  step3_erlcr: tc qdisc replace dev %s root handle %s tbf rate %smbit burst %skbit latency %sms\n' \
 				"$p" "$SANDBOX_TC_HANDLE" "$CFG_EGRESS_RATE_MBPS" "$CFG_BURST_KBIT" "$CFG_LATENCY_MS"
 		done
@@ -1496,7 +1544,8 @@ cmd_apply() {
 	# Idempotent re-apply: tear down prior active sandbox first so ports return to original topology
 	if [ "$ST_ACTIVE" -eq 1 ]; then
 		reset_rollback_ledger "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" "$ST_PORTS" 1 \
-			"$ST_TABLE" "$ST_BRIDGE" "$ST_BRIDGE_CREATED" "$ST_ORIG_MASTERS" "$ST_ORIG_PVIDS"
+			"$ST_TABLE" "$ST_BRIDGE" "$ST_BRIDGE_CREATED" "$ST_ORIG_MASTERS" "$ST_ORIG_PVIDS" \
+			"$ST_BRIDGE_SELF_VLAN" "$ST_ORIG_BRIDGE_PVID" "$ST_ORIG_BRIDGE_VID1_REMOVED"
 		if ! teardown_ledger; then
 			err_msg "idempotent re-apply failed: could not cleanly tear down prior sandbox state"
 			return "$RC_ERR"
@@ -1520,12 +1569,14 @@ cmd_apply() {
 	# Step 1: Create dedicated vlan_filtering=1 isolation bridge (or enforce on pre-existing)
 	if [ -e "$SYS_NET_DIR/$CFG_BRIDGE_DEV" ] || "$IP_BIN" link show dev "$CFG_BRIDGE_DEV" >/dev/null 2>&1; then
 		RB_BRIDGE_CREATED=0
+		RB_ORIG_BRIDGE_PVID=$(detect_port_pvid "$CFG_BRIDGE_DEV")
 		if ! "$IP_BIN" link set dev "$CFG_BRIDGE_DEV" type bridge vlan_filtering 1 || \
 		   ! "$IP_BIN" link set dev "$CFG_BRIDGE_DEV" up; then
 			err_msg "Step 1 failed: cannot enable vlan_filtering=1 and UP on existing bridge $CFG_BRIDGE_DEV"
 			return "$RC_ERR"
 		fi
 	else
+		RB_ORIG_BRIDGE_PVID="1"
 		if ! "$IP_BIN" link add name "$CFG_BRIDGE_DEV" type bridge vlan_filtering 1; then
 			err_msg "Step 1 failed: ip link add $CFG_BRIDGE_DEV type bridge vlan_filtering 1"
 			return "$RC_ERR"
@@ -1538,6 +1589,8 @@ cmd_apply() {
 	fi
 
 	# Step 2: Migrate guest port(s) out of br-lan into br-guest + MT7530 hardware VLAN isolation
+	# (Run BEFORE Step 2b so even a pre-existing bridge whose last port was previously detached
+	# inherits a valid non-zero MAC before `bridge vlan add ... self` invokes br_fdb_add_local.)
 	for p in $CFG_GSW_PORTS; do
 		if ! "$IP_BIN" link set dev "$p" master "$CFG_BRIDGE_DEV"; then
 			fail_and_rollback "Step 2 failed: ip link set dev $p master $CFG_BRIDGE_DEV"
@@ -1563,6 +1616,25 @@ cmd_apply() {
 			fi
 		fi
 	done
+
+	# Step 2b: Add bridge self (CPU port) VLAN & PVID so guest L3/DHCP/DNS/WAN passes
+	# br_allowed_egress() / br_dev_xmit() and MT7530 DSA host VLAN programming.
+	if ! "$BRIDGE_BIN" vlan add dev "$CFG_BRIDGE_DEV" vid "$CFG_VLAN_ID" pvid untagged self; then
+		fail_and_rollback "Step 2b failed: bridge vlan add dev $CFG_BRIDGE_DEV vid $CFG_VLAN_ID pvid untagged self"
+		return "$RC_ERR"
+	fi
+	RB_BRIDGE_SELF_VLAN=1
+	if ! vlan_out=$("$BRIDGE_BIN" vlan show dev "$CFG_BRIDGE_DEV" 2>/dev/null); then
+		fail_and_rollback "Step 2b failed: cannot inspect VLAN table on $CFG_BRIDGE_DEV before removing default self VLAN 1"
+		return "$RC_ERR"
+	fi
+	if vlan_out_has_vid "$vlan_out" "1"; then
+		if ! "$BRIDGE_BIN" vlan del dev "$CFG_BRIDGE_DEV" vid 1 self; then
+			fail_and_rollback "Step 2b failed: cannot remove default self VLAN 1 on $CFG_BRIDGE_DEV"
+			return "$RC_ERR"
+		fi
+		RB_BRIDGE_VID1_REMOVED=1
+	fi
 
 	# Step 3: Egress TBF rate limiter with unique handle 7530: (ERLCR offload requested)
 	for p in $CFG_GSW_PORTS; do
@@ -1625,6 +1697,8 @@ ports=${CFG_GSW_PORTS}
 egress_rate_mbps=${CFG_EGRESS_RATE_MBPS}
 bridge_dev=${CFG_BRIDGE_DEV}
 bridge_created=${RB_BRIDGE_CREATED}
+orig_bridge_pvid=${RB_ORIG_BRIDGE_PVID}
+orig_bridge_vid1_removed=${RB_BRIDGE_VID1_REMOVED}
 orig_masters=${RB_ORIG_MASTERS}
 orig_pvids=${RB_ORIG_PVIDS}
 table=${CFG_FW4_TABLE}
@@ -1676,7 +1750,8 @@ cmd_rollback() {
 	fi
 
 	reset_rollback_ledger "$ST_VLAN_ID" "$ST_PORTS" "$ST_PORTS" "$ST_PORTS" 1 \
-		"$ST_TABLE" "$ST_BRIDGE" "$ST_BRIDGE_CREATED" "$ST_ORIG_MASTERS" "$ST_ORIG_PVIDS"
+		"$ST_TABLE" "$ST_BRIDGE" "$ST_BRIDGE_CREATED" "$ST_ORIG_MASTERS" "$ST_ORIG_PVIDS" \
+		"$ST_BRIDGE_SELF_VLAN" "$ST_ORIG_BRIDGE_PVID" "$ST_ORIG_BRIDGE_VID1_REMOVED"
 	if ! teardown_ledger; then
 		err_msg "rollback incomplete: state file preserved at $STATE_FILE for retry"
 		return "$RC_ERR"
@@ -1735,7 +1810,12 @@ cmd_status() {
 		out_bridge="$ST_BRIDGE"
 		out_table="$ST_TABLE"
 		if bridge_has_vlan_filtering "$out_bridge"; then
-			live_vf="true"
+			if command -v "$BRIDGE_BIN" >/dev/null 2>&1 && \
+			   _st_br_vlan=$("$BRIDGE_BIN" vlan show dev "$out_bridge" 2>/dev/null) && \
+			   vlan_out_has_pvid "$_st_br_vlan" "$out_vlan" && \
+			   ! vlan_out_has_vid "$_st_br_vlan" "1"; then
+				live_vf="true"
+			fi
 		fi
 		if probe_ports_tc_attached "$out_ports"; then
 			live_tc="true"
@@ -1875,9 +1955,34 @@ cmd_audit() {
 		out_bridge="$ST_BRIDGE"
 		out_table="$ST_TABLE"
 
-		# Active check 1: dedicated bridge exists and vlan_filtering == 1
+		# Active check 1: dedicated bridge exists, vlan_filtering == 1, and bridge self has PVID out_vlan (no vid 1)
 		if bridge_has_vlan_filtering "$out_bridge"; then
-			bridge_vf_ok=1
+			if ! command -v "$BRIDGE_BIN" >/dev/null 2>&1; then
+				err_msg "bridge binary not found ($BRIDGE_BIN); audit fail-closed"
+				cmd_failure=1
+				audit_findings="${audit_findings:+$audit_findings }bridge_binary_missing"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			elif ! vlan_out=$("$BRIDGE_BIN" vlan show dev "$out_bridge" 2>/dev/null); then
+				err_msg "bridge vlan show failed for $out_bridge; audit fail-closed"
+				cmd_failure=1
+				audit_findings="${audit_findings:+$audit_findings }bridge_vlan_show_failed_${out_bridge}"
+				[ "$rc" -eq 0 ] && rc="$RC_ERR"
+			else
+				_br_self_ok=1
+				if ! vlan_out_has_pvid "$vlan_out" "$out_vlan"; then
+					err_msg "audit failed: bridge $out_bridge missing self PVID $out_vlan"
+					audit_findings="${audit_findings:+$audit_findings }bridge_${out_bridge}_missing_self_pvid_${out_vlan}"
+					rc="$RC_ISOLATION"
+					_br_self_ok=0
+				fi
+				if vlan_out_has_vid "$vlan_out" "1"; then
+					err_msg "audit failed: bridge $out_bridge still carries default self VLAN 1"
+					audit_findings="${audit_findings:+$audit_findings }bridge_${out_bridge}_vid1_leak"
+					rc="$RC_ISOLATION"
+					_br_self_ok=0
+				fi
+				[ "$_br_self_ok" -eq 1 ] && bridge_vf_ok=1
+			fi
 		else
 			err_msg "audit failed: bridge $out_bridge missing or vlan_filtering!=1"
 			audit_findings="${audit_findings:+$audit_findings }bridge_vlan_filtering_inactive"

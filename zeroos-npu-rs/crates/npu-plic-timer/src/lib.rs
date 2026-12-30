@@ -162,6 +162,10 @@ impl An7581Plic {
 
 pub const NPU_TIMER0_BASE: u32 = 0x1EC1_0100;
 pub const NPU_TIMER_CTRL_KEEP: u32 = 0x1E00_01EF;
+/// Preserved high control bits (`[28:25] = 0x1E00_0000`, including `WDT_EN = BIT(25)`)
+/// inside `NPU_TIMER0_BASE` (`REG_WDT_TIMER_CTRL(0)`). Must be preserved verbatim when
+/// set in hardware and NEVER forced on when clear (`W2-T07 M1`).
+pub const NPU_TIMER_CTRL_HIGH_KEEP: u32 = NPU_TIMER_CTRL_KEEP & 0xFFFF_0000;
 pub const AN7581_TIMER_COUNT: usize = 4;
 
 pub const PLL_CFG_REG: u32 = 0x1FA2_01FC;
@@ -840,6 +844,16 @@ const _: () = {
             == 0
     );
     assert!((CTRL_TIMER_ENABLE_MASK_NO_AOT & (1u32 << t1.enable_bit)) == 0);
+    assert!(NPU_TIMER_CTRL_HIGH_KEEP == 0x1E00_0000);
+    assert!((NPU_TIMER_CTRL_HIGH_KEEP & (1u32 << 25)) != 0);
+    assert!(
+        (NPU_TIMER_CTRL_HIGH_KEEP
+            & ((1u32 << t0.clr_bit)
+                | (1u32 << t1.clr_bit)
+                | (1u32 << t2.clr_bit)
+                | (1u32 << t3.clr_bit)))
+            == 0
+    );
     // W3-10 (CANON-077): PLIC src=95 bounds, timer IRQ orthogonality, priority & cold-boot default
     assert!(PLIC_SRC_PPE_WIFI_BUF < PLIC_MAX_SOURCE);
     assert!(PLIC_SRC_PPE_WIFI_BUF != t0.irq);
@@ -917,23 +931,48 @@ pub fn configure_ctrl_hart_wfi_timer<M: MmioOps>(
     own_rb && t1_clear_rb
 }
 
+/// Snapshot preserved high control bits (`[28:25] = 0x1E00_0000`, including
+/// `WDT_EN = BIT(25)`) from `NPU_TIMER0_BASE` and merge them with `base_keep`
+/// (`W2-T07 M1`).
+///
+/// Low timer enable bits (`[15:0]`) come strictly from the caller's deterministic
+/// `base_keep` (preventing concurrent RMW races on Timer 0/1/2/3 enables), while
+/// high bits (`[28:25]`) track live hardware state (preserving active `WDT_EN`
+/// without spuriously arming it when hardware has it disabled). Bus-fault sentinel
+/// `u32::MAX` safely degrades to `0` for high bits.
+#[inline(always)]
+pub fn merge_timer_ctrl_high_keep<M: MmioOps>(mmio: &M, base_keep: u32) -> u32 {
+    let raw = mmio.read32(NPU_TIMER0_BASE);
+    let hw_high = if raw == u32::MAX {
+        0
+    } else {
+        raw & NPU_TIMER_CTRL_HIGH_KEEP
+    };
+    (base_keep & NPU_TIMER_CTRL_KEEP) | hw_high
+}
+
 /// Stateless W1C acknowledge of Bank A `Timer 0` (`irq = 18`) performed solely by Hart 0
 /// (`W3-M10`). Prevents level-interrupt storms when Hart 3 uses `Timer 0` as a read-only
 /// WFI timeout fallback while keeping Hart 3 strictly off `NPU_TIMER0_BASE`.
+///
+/// Preserves live hardware high control bits (`NPU_TIMER_CTRL_HIGH_KEEP = 0x1E00_0000`,
+/// including `WDT_EN = BIT(25)`) while keeping low timer enable bits strictly deterministic
+/// (`W2-T07 M1`).
 #[inline(always)]
 pub fn ack_timer0_irq_stateless<H: MmioOps + npu_hal_iface::CacheOps>(
     timer: &An7581Timer,
     hal: &H,
     ctrl_keep: u32,
-    is_aot_active: bool,
+    is_aot_timer1_armed: bool,
 ) -> bool {
     let t0_irq = AN7581_TIMERS[CTRL_HART0_TIMER_ID as usize].irq;
     let t1_enable_bit = 1u32 << AN7581_TIMERS[AOT_SANDBOX_TIMER_ID as usize].enable_bit;
-    let effective_keep = if is_aot_active {
+    let base_keep = if is_aot_timer1_armed {
         ctrl_keep | t1_enable_bit
     } else {
         ctrl_keep
     };
+    let effective_keep = merge_timer_ctrl_high_keep(hal, base_keep);
     let ok = timer.ack_irq_stateless(hal, effective_keep, t0_irq);
     hal.fence_rw();
     ok
@@ -1019,14 +1058,19 @@ where
             first_src = Some(src);
         }
         if src == t1.irq {
+            // W2-T07 M2 defense-in-depth: idle WFI never writes NPU_TIMER0_BASE for
+            // reserved AOT Timer 1 (irq=19), so disable src=19 on this hart's own PLIC
+            // context before completing to prevent a permanent level-IRQ busy-spin.
+            let _ = plic.disable(hal, src);
             hal.fence_rw();
             let _ = plic.complete(hal, src);
         } else {
-            let effective_keep = if is_aot_active() {
+            let base_keep = if is_aot_active() {
                 ctrl_keep | t1_enable_bit
             } else {
                 ctrl_keep
             };
+            let effective_keep = merge_timer_ctrl_high_keep(hal, base_keep);
             let _ = ack_timer_fence_complete(plic, timer, hal, src, Some(effective_keep));
         }
         drained += 1;
@@ -1698,5 +1742,164 @@ mod tests {
             mon.poll_heartbeat_timer0(&timer, &mmio, true),
             Mbq8LivenessState::Healthy
         );
+    }
+
+    #[test]
+    fn w2_t07_m1_stateless_ack_preserves_hw_high_keep_and_wdt_en_without_forcing() {
+        let hal = FencedTraceMmio::new();
+        let plic = An7581Plic::new();
+        let timer = An7581Timer::new();
+
+        // 1. Hardware has all high preserved bits [28:25] (0x1E00_0000, incl. WDT_EN BIT(25)) set:
+        //    ack_timer0_irq_stateless with production CTRL_TIMER_ENABLE_MASK_NO_AOT MUST preserve them!
+        hal.regs.borrow_mut().insert(NPU_TIMER0_BASE, 0x1E00_0025);
+        assert!(ack_timer0_irq_stateless(
+            &timer,
+            &hal,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            true
+        ));
+        assert_eq!(
+            *hal.regs.borrow().get(&NPU_TIMER0_BASE).unwrap(),
+            0x1E01_0027
+        );
+
+        // 2. Hardware has ONLY WDT_EN (BIT(25) = 0x0200_0000) set:
+        //    ctrl_hart_wfi_cycle preserves BIT(25) verbatim without turning on bits 26..28.
+        hal.regs.borrow_mut().insert(NPU_TIMER0_BASE, 0x0200_0025);
+        hal.ops.borrow_mut().clear();
+        hal.push_claims(&[21, 0]); // HW claim 21 -> SW irq 20 (Hart 7 Timer 2, clr_bit=18)
+        let got = ctrl_hart_wfi_cycle(
+            &plic,
+            &timer,
+            &hal,
+            7,
+            false,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            || {},
+            || false,
+        );
+        assert_eq!(got, Some(20));
+        assert_eq!(
+            *hal.regs.borrow().get(&NPU_TIMER0_BASE).unwrap(),
+            0x0204_0025
+        );
+
+        // 3. Hardware has WDT_EN = 0 (0x0000_0025): MUST NOT spuriously force BIT(25) on!
+        hal.regs.borrow_mut().insert(NPU_TIMER0_BASE, 0x0000_0025);
+        assert!(ack_timer0_irq_stateless(
+            &timer,
+            &hal,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            false
+        ));
+        assert_eq!(
+            *hal.regs.borrow().get(&NPU_TIMER0_BASE).unwrap(),
+            0x0001_0025
+        );
+
+        // 4. Bus-fault sentinel (0xFFFF_FFFF) degrades safely (zero leaked high/W1C bits).
+        hal.regs.borrow_mut().insert(NPU_TIMER0_BASE, u32::MAX);
+        assert!(ack_timer0_irq_stateless(
+            &timer,
+            &hal,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            false
+        ));
+        assert_eq!(
+            *hal.regs.borrow().get(&NPU_TIMER0_BASE).unwrap(),
+            0x0001_0025
+        );
+    }
+
+    #[test]
+    fn w2_t07_m2_stale_timer1_level_irq_is_masked_on_first_wfi_cycle_no_busy_spin() {
+        // Stateful level-triggered PLIC + W1C Timer1 model reproducing DSH M2 probe:
+        // status17 remains latched high in hardware while Hart 6 enters idle WFI.
+        // Layer 3 in ctrl_hart_wfi_cycle MUST mask src=19 on Hart 6's PLIC context
+        // without ever touching NPU_TIMER0_BASE, so subsequent WFI cycles return None!
+        struct LevelPlicHal {
+            regs: RefCell<BTreeMap<u32, u32>>,
+            timer1_status17: core::cell::Cell<bool>,
+            timer0_writes: core::cell::Cell<u32>,
+        }
+        impl LevelPlicHal {
+            fn new() -> Self {
+                let mut map = BTreeMap::new();
+                // Simulate stale state where Hart 6 PLIC still had src=19 enabled.
+                let (w19, b19) = plic_word_and_bit(19).unwrap();
+                map.insert(plic_enable_reg(w19), b19);
+                map.insert(plic_mask_reg(w19), 0);
+                Self {
+                    regs: RefCell::new(map),
+                    timer1_status17: core::cell::Cell::new(true),
+                    timer0_writes: core::cell::Cell::new(0),
+                }
+            }
+        }
+        impl MmioOps for LevelPlicHal {
+            fn read32(&self, addr: u32) -> u32 {
+                if addr == PLIC_CLAIM_REG {
+                    let (w19, b19) = plic_word_and_bit(19).unwrap();
+                    let en = *self.regs.borrow().get(&plic_enable_reg(w19)).unwrap_or(&0);
+                    let mask = *self.regs.borrow().get(&plic_mask_reg(w19)).unwrap_or(&0);
+                    if self.timer1_status17.get() && (en & b19) != 0 && (mask & b19) == 0 {
+                        return 20; // HW claim 20 -> SW src=19
+                    }
+                    return 0;
+                }
+                *self.regs.borrow().get(&addr).unwrap_or(&0)
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                if addr == NPU_TIMER0_BASE {
+                    self.timer0_writes.set(self.timer0_writes.get() + 1);
+                    if (val & (1u32 << 17)) != 0 {
+                        self.timer1_status17.set(false);
+                    }
+                }
+                self.regs.borrow_mut().insert(addr, val);
+            }
+        }
+        impl npu_hal_iface::CacheOps for LevelPlicHal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+
+        let hal = LevelPlicHal::new();
+        let plic = An7581Plic::new();
+        let timer = An7581Timer::new();
+
+        // Cycle 1 drains and disables stale src=19 on Hart 6 PLIC (0 NPU_TIMER0_BASE writes).
+        let c1 = ctrl_hart_wfi_cycle(
+            &plic,
+            &timer,
+            &hal,
+            6,
+            false,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            || {},
+            || false,
+        );
+        assert_eq!(c1, Some(19));
+        assert_eq!(hal.timer0_writes.get(), 0);
+        let (w19, b19) = plic_word_and_bit(19).unwrap();
+        assert_eq!(*hal.regs.borrow().get(&plic_enable_reg(w19)).unwrap() & b19, 0);
+        assert_ne!(*hal.regs.borrow().get(&plic_mask_reg(w19)).unwrap() & b19, 0);
+
+        // Cycles 2..=5 NEVER re-trigger src=19 (no permanent busy-spin!).
+        for _ in 0..4 {
+            let cn = ctrl_hart_wfi_cycle(
+                &plic,
+                &timer,
+                &hal,
+                6,
+                false,
+                CTRL_TIMER_ENABLE_MASK_NO_AOT,
+                || {},
+                || false,
+            );
+            assert_eq!(cn, None);
+        }
+        assert_eq!(hal.timer0_writes.get(), 0);
     }
 }

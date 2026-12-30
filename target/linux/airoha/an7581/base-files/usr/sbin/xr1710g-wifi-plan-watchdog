@@ -872,8 +872,9 @@ accum_na_uint() {
 	fi
 }
 
-# Pure-shell parser for twt_stats: ignores headers/titles/no-entry lines, handles explicit
-# twt_unicast=/btwt_groups= without double-counting, and counts real entry lines otherwise.
+# Pure-shell parser for twt_stats: ignores headers/titles/no-entry lines, supports real
+# mt7996/debugfs.c two-section pipe-delimited tables (unicast + broadcast) as well as
+# explicit twt_unicast=/btwt_groups= and synthetic key=value fixtures without double-counting.
 parse_twt_stats_file() {
 	_tp="$1"
 	_P_TWT_U=0
@@ -882,16 +883,39 @@ parse_twt_stats_file() {
 	_btwt_g_explicit=0
 	_twt_u_exp_val=0
 	_btwt_g_exp_val=0
+	_twt_sec="none"
+	_cr=$(printf '\r')
 	while IFS= read -r _tl || [ -n "$_tl" ]; do
 		while :; do
 			case "$_tl" in
-				' '*|'	'*) _tl="${_tl#?}" ;;
+				' '*|'	'*|*"$_cr")
+					case "$_tl" in
+						*"$_cr") _tl="${_tl%$_cr}" ;;
+						' '*|'	'*) _tl="${_tl#?}" ;;
+					esac
+					;;
 				*' '|*'	') _tl="${_tl%?}" ;;
 				*) break ;;
 			esac
 		done
 		case "$_tl" in
-			''|'==='*|'---'*|'#'*|*:|\
+			'')
+				_twt_sec="none"
+				continue
+				;;
+			'==='*|'---'*|'#'*)
+				continue
+				;;
+			[Bb][Rr][Oo][Aa][Dd][Cc][Aa][Ss][Tt]:*'|'*|\
+			[Bb][Rr][Oo][Aa][Dd][Cc][Aa][Ss][Tt]:\ [Ee][Nn][Tt][Rr][Yy]*)
+				_twt_sec="broadcast"
+				continue
+				;;
+			*wcid*'|'*id*'|'*flags*|*WCID*'|'*ID*'|'*FLAGS*)
+				_twt_sec="unicast"
+				continue
+				;;
+			*:|\
 			[Cc][Uu][Rr][Rr][Ee][Nn][Tt]\ [Tt][Ww][Tt]*|\
 			[Bb][Rr][Oo][Aa][Dd][Cc][Aa][Ss][Tt]\ [Tt][Ww][Tt]*|\
 			[Bb][Tt][Ww][Tt]\ [Tt][Aa][Bb][Ll][Ee]*|\
@@ -916,6 +940,13 @@ parse_twt_stats_file() {
 					parse_uint_or "$_tv" 0
 					_btwt_g_explicit=1
 					_btwt_g_exp_val="$_UINT_VAL"
+				fi
+				;;
+			[0-9]*'|'*)
+				if [ "$_twt_sec" = "unicast" ] && [ "$_twt_u_explicit" -eq 0 ]; then
+					_P_TWT_U=$((_P_TWT_U + 1))
+				elif [ "$_twt_sec" = "broadcast" ] && [ "$_btwt_g_explicit" -eq 0 ]; then
+					_P_BTWT_G=$((_P_BTWT_G + 1))
 				fi
 				;;
 			*btwt_id=*|*broadcast=1*|*broadcast_id=*)

@@ -176,6 +176,7 @@ impl TdmaTxRing {
     ) -> Result<u32, TdmaError> {
         if !tdma_ring_base_avoids_s4_s5(self.base_addr)
             || (self.ring_id as usize) >= TDMA_RING_COUNT
+            || self.sw_idx >= TDMA_RING_ENTRIES
         {
             return Err(TdmaError::InvalidRing);
         }
@@ -184,13 +185,14 @@ impl TdmaTxRing {
             return Err(TdmaError::InvalidRing);
         }
         let dma_idx = raw_dma_idx & TDMA_RING_MASK;
-        let next = (self.sw_idx.wrapping_add(1)) & TDMA_RING_MASK;
+        let slot = self.sw_idx & TDMA_RING_MASK;
+        let next = (slot.wrapping_add(1)) & TDMA_RING_MASK;
         if next == dma_idx {
             self.full_drops = self.full_drops.wrapping_add(1);
             return Err(TdmaError::RingFull);
         }
 
-        let desc_addr = self.base_addr.wrapping_add(self.sw_idx * TDMA_DESC_BYTES);
+        let desc_addr = self.base_addr.wrapping_add(slot * TDMA_DESC_BYTES);
         hal.write32(desc_addr + 0x04, buf_addr & 0x3FFF_FFFF);
         hal.write32(desc_addr + 0x08, (fport as u32) & 0x0F);
         hal.wmb();
@@ -209,6 +211,9 @@ impl TdmaTxRing {
     /// Returns `false` on bus-hang sentinel (`u32::MAX`).
     #[inline]
     pub fn is_idle<H: MmioOps>(&self, hal: &H) -> bool {
+        if (self.ring_id as usize) >= TDMA_RING_COUNT || self.sw_idx >= TDMA_RING_ENTRIES {
+            return false;
+        }
         let raw_dma_idx = hal.read32(tdma_tx_dma_idx(self.ring_id as u32));
         if raw_dma_idx == u32::MAX {
             return false;
@@ -232,12 +237,14 @@ impl TdmaScheduler {
         }
     }
 
-    /// Fallible dual-ring initialization (`W1-m14`): validates both ring bases before
-    /// touching MMIO so a bad ring1 never leaves ring0 half-configured.
+    /// Fallible dual-ring initialization (`W1-m14`): validates both ring bases and IDs
+    /// before touching MMIO so a bad ring1 never leaves ring0 half-configured.
     #[must_use]
     pub fn init<H: MmioOps + CacheOps>(&mut self, hal: &H) -> Result<(), TdmaError> {
         if !tdma_ring_base_avoids_s4_s5(self.rings[0].base_addr)
             || !tdma_ring_base_avoids_s4_s5(self.rings[1].base_addr)
+            || (self.rings[0].ring_id as usize) >= TDMA_RING_COUNT
+            || (self.rings[1].ring_id as usize) >= TDMA_RING_COUNT
         {
             return Err(TdmaError::InvalidRing);
         }
@@ -409,5 +416,42 @@ mod tests {
         assert_eq!(sched_ok.init(&hal_sched_ok), Ok(()));
         assert_eq!(hal_sched_ok.read32(tdma_tx_base_ptr(0)), 0x040E_0000);
         assert_eq!(hal_sched_ok.read32(tdma_tx_base_ptr(1)), 0x040F_0000);
+    }
+
+    #[test]
+    fn tdma_poisoned_sw_idx_fails_closed_without_s4_write() {
+        // W1-T12 DSH M1: mutating `pub sw_idx >= TDMA_RING_ENTRIES` on a valid S3 ring
+        // (e.g. 0x840F_0000 + 0x1000 * 32 = 0x8411_0000 inside DP_Arena S4) MUST fail
+        // closed with InvalidRing and ZERO MMIO writes.
+        for &bad_idx in &[
+            TDMA_RING_ENTRIES,
+            TDMA_RING_ENTRIES + 1,
+            0x1000,
+            0x1001,
+            0x2000,
+            u32::MAX,
+        ] {
+            let hal = MockTdmaHal::new(true);
+            let mut ring = TdmaTxRing::new(1, 0x840F_0000);
+            ring.sw_idx = bad_idx;
+            assert!(!ring.is_idle(&hal), "bad_idx={bad_idx:#x}");
+            assert_eq!(
+                ring.submit(&hal, 0x4400_2000, 128, 2),
+                Err(TdmaError::InvalidRing),
+                "bad_idx={bad_idx:#x}"
+            );
+            assert_eq!(ring.sw_idx, bad_idx, "sw_idx mutated for bad_idx={bad_idx:#x}");
+            assert_eq!(ring.submitted, 0);
+            assert_eq!(ring.full_drops, 0);
+            assert!(hal.regs.borrow().is_empty(), "S4/MMIO written for bad_idx={bad_idx:#x}");
+        }
+
+        // Out-of-range ring_id on is_idle & TdmaScheduler::init also fails closed atomically.
+        let hal_id = MockTdmaHal::new(true);
+        let mut sched = TdmaScheduler::new(0x840E_0000, 0x840F_0000);
+        sched.rings[1].ring_id = 2;
+        assert!(!sched.rings[1].is_idle(&hal_id));
+        assert_eq!(sched.init(&hal_id), Err(TdmaError::InvalidRing));
+        assert!(hal_id.regs.borrow().is_empty());
     }
 }

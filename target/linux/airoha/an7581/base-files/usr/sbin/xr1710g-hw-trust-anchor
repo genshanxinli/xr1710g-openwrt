@@ -92,11 +92,15 @@ json_escape() {
 		{
 			if (!first) printf "\\n"
 			first=0
-			gsub(/\\/, "\\\\")
-			gsub(/"/, "\\\"")
-			gsub(/\r/, "")
-			gsub(/\t/, "\\t")
-			printf "%s", $0
+			n = length($0)
+			for (i = 1; i <= n; i++) {
+				c = substr($0, i, 1)
+				if (c == "\\") printf "\\\\"
+				else if (c == "\"") printf "\\\""
+				else if (c == "\t") printf "\\t"
+				else if (c == "\r") { }
+				else printf "%s", c
+			}
 		}
 	'
 }
@@ -220,8 +224,15 @@ probe_trng() {
 		if [ -n "$_rc" ]; then
 			TRNG_CURRENT_VAL="$_rc"
 			case "$_rc" in
-			*airoha-trng*|*trng*)
+			*airoha-trng*|*trng*|1faa1000.rng)
 				TRNG_ACTIVE="true"
+				;;
+			*/*|*..*)
+				;;
+			*)
+				if [ -e "/sys/bus/platform/drivers/airoha-trng/$_rc" ]; then
+					TRNG_ACTIVE="true"
+				fi
 				;;
 			esac
 		fi
@@ -621,6 +632,28 @@ get_file_mode_octal() {
 			*) printf '%s' "$_m" ;;
 			esac
 			return 0
+		fi
+	fi
+	if command -v ls >/dev/null 2>&1; then
+		_ls_mode=$(ls -ld "$_gfm_path" 2>/dev/null | awk '{print $1}')
+		if [ "${#_ls_mode}" -ge 10 ]; then
+			_oct=$(printf '%s' "$_ls_mode" | awk '{
+				s = substr($0, 2, 9)
+				o = 0
+				for (g = 0; g < 3; g++) {
+					v = 0
+					c1 = substr(s, g*3+1, 1); c2 = substr(s, g*3+2, 1); c3 = substr(s, g*3+3, 1)
+					if (c1 == "r") v += 4
+					if (c2 == "w") v += 2
+					if (c3 == "x" || c3 == "s" || c3 == "t") v += 1
+					o = o * 10 + v
+				}
+				printf "0%03d", o
+			}')
+			if [ -n "$_oct" ]; then
+				printf '%s' "$_oct"
+				return 0
+			fi
 		fi
 	fi
 	printf 'unknown'

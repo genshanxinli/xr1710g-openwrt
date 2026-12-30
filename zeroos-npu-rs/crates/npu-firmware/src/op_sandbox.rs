@@ -244,9 +244,12 @@ pub fn sandbox_plic_enter<M: npu_hal_iface::MmioOps>(mmio: &M) -> SavedPlicMboxS
     saved
 }
 
-/// Restore `OP_PLIC_SRC_MBOX` (14) enable/mask bits to their pre-sandbox snapshot without
-/// disturbing other PLIC sources in the same register word.
+/// Restore `OP_PLIC_SRC_MBOX` (14) enable/mask bits to their pre-sandbox snapshot and
+/// explicitly disable `OP_PLIC_SRC_TIMER1` (19) on Hart 6's PLIC context so a stale
+/// Timer 1 level IRQ can never spin Hart 6's post-AOT idle WFI (`W2-T07 M2`).
 pub fn sandbox_plic_exit<M: npu_hal_iface::MmioOps>(mmio: &M, saved: SavedPlicMboxState) {
+    let plic = npu_plic_timer::An7581Plic::new();
+    let _ = plic.disable(mmio, OP_PLIC_SRC_TIMER1);
     if let Some((word, bit)) = npu_plic_timer::plic_word_and_bit(OP_PLIC_SRC_MBOX) {
         if saved.was_masked {
             mmio.rmw32(npu_plic_timer::plic_mask_reg(word), 0, bit);
@@ -526,7 +529,8 @@ impl Hart6SandboxHook {
     /// Initialize Hart 6 sandbox state safely (`npu_op.c:npu_op_init`):
     /// 1. Zeroes `OP_SAVE_BASE` (`active = 0`) so stale SRAM cannot corrupt trap recovery.
     /// 2. Installs `mscratch = OP_TRAP_STACK_TOP`, `mtvec = op_trap_vector`, `mie = MIE_MEIE_BIT`.
-    /// 3. Enables PLIC source 19 (Timer 1 watchdog) on Hart 6.
+    /// 3. Sets PLIC threshold & priority for source 19 (Timer 1 watchdog) while keeping it
+    ///    disabled until `sandbox_plic_enter` explicitly arms a sandbox run (`W2-T07 M2`).
     pub fn install_trap_vector(&mut self) {
         #[cfg(target_arch = "riscv32")]
         debug_assert_eq!(an7581_npu_hal::read_mhartid(), 6, "op_sandbox is single-context (Hart 6 only)");
@@ -543,7 +547,7 @@ impl Hart6SandboxHook {
                 OP_PLIC_SRC_TIMER1,
                 npu_plic_timer::PLIC_DEFAULT_PRIORITY,
             );
-            let _ = plic.enable(&Hart6RawMmio, OP_PLIC_SRC_TIMER1);
+            let _ = plic.disable(&Hart6RawMmio, OP_PLIC_SRC_TIMER1);
         }
         #[cfg(not(target_arch = "riscv32"))]
         write_mtvec(0);
@@ -603,6 +607,11 @@ impl OperatorSandboxHook for Hart6SandboxHook {
             write_mscratch(OP_TRAP_STACK_TOP);
 
             let wd_ticks = compute_watchdog_ticks(max_cycles, self.cycles_per_tick_shift);
+            // Publish HART6_AOT_TIMER1_ARMED=1 strictly around live Timer 1 ownership so
+            // Hart 0/7 stateless ACKs preserve bit1 during execution but never re-enable
+            // Timer 1 between sandbox runs (`W2-T07 M2`).
+            crate::set_hart6_timer1_armed(true);
+            an7581_npu_hal::fence_rw();
             let _ = timer.arm_raw_fenced(&Hart6RawMmio, 1, wd_ticks);
 
             // Populate deterministic op_pkt_ctx header at OP_CTX_ADDR (0x3E90_4900)
@@ -624,7 +633,9 @@ impl OperatorSandboxHook for Hart6SandboxHook {
             let ret = unsafe { op_enter(entry_addr) };
 
             let _ = timer.stop_clear(&Hart6RawMmio, 1);
-            // Restore OP_PLIC_SRC_MBOX (14) enable/mask state before re-enabling interrupts.
+            an7581_npu_hal::fence_rw();
+            crate::set_hart6_timer1_armed(false);
+            // Restore OP_PLIC_SRC_MBOX (14) and disable OP_PLIC_SRC_TIMER1 (19) before re-enabling interrupts.
             sandbox_plic_exit(&Hart6RawMmio, saved_plic);
             an7581_npu_hal::fence_rw();
 
@@ -853,9 +864,12 @@ mod tests {
         assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & peer_bit, 0);
 
         sandbox_plic_exit(&mmio, saved);
-        // Post-sandbox: MBOX restored to enabled & unmasked, peer still untouched
+        // Post-sandbox: MBOX restored to enabled & unmasked, TIMER1 disabled & masked (`W2-T07 M2`),
+        // and peer still untouched.
         assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & mbox_bit, 0);
         assert_eq!(mmio.0.borrow().get(&mask_reg).copied().unwrap() & mbox_bit, 0);
+        assert_eq!(mmio.0.borrow().get(&en_reg).copied().unwrap() & tmr1_bit, 0);
+        assert_ne!(mmio.0.borrow().get(&mask_reg).copied().unwrap() & tmr1_bit, 0);
         assert_ne!(mmio.0.borrow().get(&en_reg).copied().unwrap() & peer_bit, 0);
     }
 

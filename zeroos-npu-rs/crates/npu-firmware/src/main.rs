@@ -168,6 +168,11 @@ static CTRL_WFI_TIMER_KEEP: core::sync::atomic::AtomicU32 = core::sync::atomic::
 /// Hart 6 AOT active/loaded flag in `.bss` (`0` = inactive, `1` = active/loaded;
 /// forces control harts to Fail-Open `delay_cycles` so `op_sandbox` owns Timer 1 exclusively).
 static HART6_AOT_ACTIVE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Hart 6 AOT Timer 1 armed flag in `.bss` (`1` ONLY while `op_sandbox::run_sandbox`
+/// has armed Timer 1; `0` between runs and when unloaded). Prevents Hart 0/7 stateless
+/// ACKs from re-enabling Timer 1 while Hart 6 is idle between runs (`W2-T07 M2`).
+static HART6_AOT_TIMER1_ARMED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 /// Hart 0 latched `MIB15` bit 6 (`THERMAL_PAUSE_NONCRIT`) broadcast to Harts 0/6/7 (`W3-M2`).
 static THERMAL_PAUSE_LATCHED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Hart 0 latched `MIB15` bit 8 (`HART3_SRC95_WFI_EN`) broadcast to Hart 3 (`W3-M2`/`W3-M10`).
@@ -228,6 +233,16 @@ const _: () = {
             != npu_mbox_sram::sram_alloc::SRAM_BUF_MUTEX_ID
     );
 };
+
+#[inline(always)]
+pub(crate) fn set_hart6_timer1_armed(armed: bool) {
+    HART6_AOT_TIMER1_ARMED.store(if armed { 1 } else { 0 }, core::sync::atomic::Ordering::Release);
+}
+
+#[inline(always)]
+fn is_hart6_timer1_armed() -> bool {
+    HART6_AOT_TIMER1_ARMED.load(core::sync::atomic::Ordering::Acquire) != 0
+}
 
 #[inline(always)]
 fn ctrl_wfi_state() -> (bool, bool, u32) {
@@ -296,7 +311,7 @@ fn ctrl_hart_idle_wait(
             hart6_op_active,
             ctrl_keep,
             boot::cpu_wfi_meie_masked,
-            || ctrl_wfi_state().1,
+            is_hart6_timer1_armed,
         );
     } else {
         delay_cycles(hal, idle_delay);
@@ -2075,7 +2090,7 @@ fn run_hart0(cluster: *mut FirmwareCluster) -> ! {
                         &timer,
                         &hal,
                         CTRL_WFI_TIMER_KEEP.load(Ordering::Acquire),
-                        HART6_AOT_ACTIVE.load(Ordering::Acquire) != 0,
+                        is_hart6_timer1_armed(),
                     );
                 }
                 if ticked {
@@ -2739,6 +2754,7 @@ fn run_hart6_governance(
     let mut idle_delay = HART6_IDLE_BASE;
     let mut wfi_configured = false;
     let mut wfi_init_failed = false;
+    let mut prev_aot_active = false;
     let mut seen_sig: [(u32, u32, u32); 4] = [(0, 0, 0); 4];
     let mut scan_div: u32 = 0;
     let mut last_telemetry_cycle = hal.mcycle();
@@ -2819,6 +2835,7 @@ fn run_hart6_governance(
                                     (*rt).operator.unload_slot(s as u8);
                                     if (*rt).operator.loaded_mask() == 0 {
                                         HART6_AOT_ACTIVE.store(0, Ordering::Release);
+            HART6_AOT_TIMER1_ARMED.store(0, Ordering::Release);
                                     }
                                     let _ = ndbg.inc_counter(&hal, NdbgCounter::AotFaultCount);
                                     ndbg.set_counter(
@@ -2905,6 +2922,17 @@ fn run_hart6_governance(
                 );
             }
             let aot_active = (*rt).operator.loaded_mask() != 0;
+            if prev_aot_active && !aot_active {
+                // W2-T07 M2: on AOT unload transition, unconditionally stop/clear Timer 1
+                // (clears any stale W1C bit17) and force PLIC re-verification (disables src19,
+                // enables own Timer 3 irq=21) before Hart 6 re-enters idle WFI.
+                let _ = npu_plic_timer::An7581Timer::new()
+                    .stop_clear(&hal, npu_plic_timer::AOT_SANDBOX_TIMER_ID);
+                hal.fence_rw();
+                wfi_configured = false;
+                wfi_init_failed = false;
+            }
+            prev_aot_active = aot_active;
             HART6_AOT_ACTIVE.store(if aot_active { 1 } else { 0 }, Ordering::Release);
             (*rt).operator.is_bypass()
         };
@@ -3231,6 +3259,7 @@ pub extern "C" fn rust_npu_main() -> ! {
                 Ordering::Release,
             );
             HART6_AOT_ACTIVE.store(0, Ordering::Release);
+            HART6_AOT_TIMER1_ARMED.store(0, Ordering::Release);
             THERMAL_PAUSE_LATCHED.store(0, Ordering::Release);
             HART3_SRC95_WFI_ENABLED.store(0, Ordering::Release);
             FASTTAB_PRESSURE_HINT.store(0, Ordering::Release);
@@ -4380,5 +4409,57 @@ mod tests {
             }
         }
         assert!(cleared, "idle SRAM window must trigger ClearReroute");
+    }
+
+    #[test]
+    fn w2_t07_m2_timer1_armed_flag_is_decoupled_from_loaded_slot_flag() {
+        use npu_plic_timer::{
+            An7581Timer, CTRL_TIMER_ENABLE_MASK_NO_AOT, NPU_TIMER0_BASE,
+        };
+
+        struct TimerRegHal(RefCell<u32>);
+        impl MmioOps for TimerRegHal {
+            fn read32(&self, addr: u32) -> u32 {
+                if addr == NPU_TIMER0_BASE { *self.0.borrow() } else { 0 }
+            }
+            fn write32(&self, addr: u32, val: u32) {
+                if addr == NPU_TIMER0_BASE {
+                    *self.0.borrow_mut() = val;
+                }
+            }
+        }
+        impl CacheOps for TimerRegHal {
+            fn fence_rw(&self) {}
+            fn dcache_inv_line_0xfc2(&self, _addr: u32) {}
+        }
+
+        // Loaded AOT slot between runs: hart6_op_active=true keeps WFI disabled (S305-F05),
+        // while HART6_AOT_TIMER1_ARMED=0 ensures Hart 0 periodic ack NEVER re-enables
+        // Timer 1 (bit1), while preserving WDT_EN (bit25).
+        assert!(!ctrl_hart_should_wfi(true, 6, true, 128_000, 128_000));
+        set_hart6_timer1_armed(false);
+        let hal = TimerRegHal(RefCell::new(0x0200_0025));
+        let timer = An7581Timer::new();
+        assert!(npu_plic_timer::ack_timer0_irq_stateless(
+            &timer,
+            &hal,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            is_hart6_timer1_armed(),
+        ));
+        assert_eq!(*hal.0.borrow(), 0x0201_0025);
+        assert_eq!(*hal.0.borrow() & (1 << 1), 0);
+
+        // During live sandbox execution: HART6_AOT_TIMER1_ARMED=1 preserves bit1 AND WDT_EN.
+        set_hart6_timer1_armed(true);
+        assert!(npu_plic_timer::ack_timer0_irq_stateless(
+            &timer,
+            &hal,
+            CTRL_TIMER_ENABLE_MASK_NO_AOT,
+            is_hart6_timer1_armed(),
+        ));
+        assert_eq!(*hal.0.borrow(), 0x0201_0027);
+
+        // Clean up global .bss flag for test isolation.
+        set_hart6_timer1_armed(false);
     }
 }
