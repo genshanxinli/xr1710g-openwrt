@@ -30,6 +30,11 @@ const PPE_AGE_DEFAULT_SEC: u32 = 60;
 const PPE_AGE_MAX_SEC: u32 = 32_767;
 const FDB_AGE_FLOOR_SEC: u32 = 300;
 const FDB_AGE_MAX_CS: u32 = 600_000;
+const DEFAULT_TXPOWER_RETRIES: u32 = 2;
+const MAX_TXPOWER_RETRIES: u32 = 5;
+const DEFAULT_TXPOWER_DELAY_MS: u64 = 500;
+const MAX_TXPOWER_DELAY_MS: u64 = 2_000;
+const MAX_TXPOWER_WALL_CLOCK_MS: u64 = 3_000;
 const MAX_SYSFS_INT_BYTES: u64 = 64;
 
 #[derive(Debug, Clone)]
@@ -495,12 +500,18 @@ fn handle_pppoe_mtu(ev: &HotplugEvent, rep: &mut HotplugReport) {
     raise_mtu_if_needed(&ev.sysroot, &st.device, 1508, ev.dry_run, &mut rep.actions);
 }
 
+fn is_valid_phy_name(name: &str) -> bool {
+    name.strip_prefix("phy")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        && valid_ifname(name)
+}
+
 fn resolve_wifi_phy(sysroot: &str, ifname: &str) -> String {
     if valid_ifname(ifname) {
         let name_path = sysroot_path(sysroot, &format!("/sys/class/net/{ifname}/phy80211/name"));
-        if let Ok(raw) = fs::read_to_string(&name_path) {
+        if let Some(raw) = read_regular_no_symlink_small(&name_path) {
             let phy = raw.trim();
-            if !phy.is_empty() && valid_ifname(phy) {
+            if is_valid_phy_name(phy) {
                 return phy.to_string();
             }
         }
@@ -508,7 +519,7 @@ fn resolve_wifi_phy(sysroot: &str, ifname: &str) -> String {
     if ifname.starts_with("phy") {
         if let Some((prefix, _)) = ifname.split_once('-') {
             let base = prefix.split_once('.').map(|(b, _)| b).unwrap_or(prefix);
-            if !base.is_empty() && valid_ifname(base) {
+            if is_valid_phy_name(base) {
                 return base.to_string();
             }
         }
@@ -516,7 +527,59 @@ fn resolve_wifi_phy(sysroot: &str, ifname: &str) -> String {
     "phy0".to_string()
 }
 
-fn parse_txpower_is_zero(iw_info: &str) -> bool {
+fn log_wifi_action(ev: &HotplugEvent, msg: &str, actions: &mut Vec<String>) {
+    if let Err(e) = run_live_cmd(
+        &ev.sysroot,
+        ev.dry_run,
+        "logger",
+        &["-t", "xr1710g-wifi", msg],
+        actions,
+    ) {
+        actions.push(format!("warn: {msg} ({e})"));
+    }
+}
+
+/// W3-07 (CANON-092): Read-only `nohwcrypt` check on HL-01 (no ARMv8 CE) SoC.
+/// Rejects symlinks, bounds read size, performs zero writes, and is Fail-Open.
+/// Matches `ieee80211/20-xr1710g-wireless-defaults` (no ifname) and
+/// `net/21-xr1710g-txpower-guard` (with `(<ifname>)`) verbatim.
+fn check_hw_crypto_offload(ev: &HotplugEvent, ifname: Option<&str>, rep: &mut HotplugReport) {
+    const PARAMS: &[(&str, &str)] = &[
+        ("/sys/module/mt76/parameters", "nohwcrypt"),
+        ("/sys/module/mt7996e/parameters", "nohwcrypt"),
+    ];
+    for &(dir_abs, leaf) in PARAMS {
+        let dir = sysroot_path(&ev.sysroot, dir_abs);
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(raw) = read_regular_no_symlink_small(&dir.join(leaf)) else {
+            continue;
+        };
+        if matches!(raw.trim(), "1" | "Y" | "y") {
+            let msg = match ifname {
+                Some(name) => format!(
+                    "WARNING: nohwcrypt=1 detected on HL-01 no-CE SoC ({name}); WPA3-SAE GCMP-256 hardware offload degraded"
+                ),
+                None => "WARNING: nohwcrypt=1 detected on HL-01 no-CE SoC; WPA3-SAE GCMP-256 hardware offload degraded".to_string(),
+            };
+            log_wifi_action(ev, &msg, &mut rep.actions);
+            return;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TxPowerState {
+    Positive(String),
+    Zero,
+    Absent,
+}
+
+fn parse_txpower_state(iw_info: &str) -> TxPowerState {
     for line in iw_info.lines() {
         let trimmed = line.trim_start();
         let Some(rest) = trimmed.strip_prefix("txpower ") else {
@@ -525,42 +588,157 @@ fn parse_txpower_is_zero(iw_info: &str) -> bool {
         let Some((val, tail)) = rest.split_once(' ') else {
             continue;
         };
-        if !val.is_empty()
-            && val.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            && tail.starts_with("dBm")
+        if val.is_empty()
+            || val.starts_with('.')
+            || val.ends_with('.')
+            || !val.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || val.bytes().filter(|&b| b == b'.').count() > 1
         {
-            return matches!(val, "0" | "0.0" | "0.00");
+            continue;
         }
+        if !(tail == "dBm" || tail.starts_with("dBm ") || tail.starts_with("dBm\t")) {
+            continue;
+        }
+        if val.bytes().all(|b| b == b'0' || b == b'.') {
+            return TxPowerState::Zero;
+        }
+        return TxPowerState::Positive(val.to_string());
     }
-    false
+    TxPowerState::Absent
 }
 
-fn handle_txpower_guard(ev: &HotplugEvent, ifname: &str, rep: &mut HotplugReport) {
+fn parse_clamped_env_u64(var: &str, default: u64, max: u64) -> u64 {
+    match std::env::var(var) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return default;
+            }
+            trimmed.parse::<u64>().unwrap_or(max).min(max)
+        }
+        Err(_) => default,
+    }
+}
+
+fn handle_txpower_guard_with(
+    ev: &HotplugEvent,
+    ifname: &str,
+    retries: u32,
+    delay: Duration,
+    rep: &mut HotplugReport,
+) {
     if !valid_ifname(ifname) {
         return;
     }
-    let Some(info) = run_capture(&ev.sysroot, "iw", &["dev", ifname, "info"]) else {
-        return;
+    // On change/move, perform only a single immediate non-sleeping probe.
+    let (max_sleeps, step_delay) = if ev.action == "add" {
+        (retries, delay)
+    } else {
+        (0, Duration::ZERO)
     };
-    if parse_txpower_is_zero(&info) {
-        let msg = format!("cold-boot txpower=0 dBm on {ifname}; refreshing auto power limit");
-        let _ = run_live_cmd(
-            &ev.sysroot,
-            ev.dry_run,
-            "logger",
-            &["-t", "xr1710g-wifi", &msg],
-            &mut rep.actions,
-        );
-        if let Err(e) = run_live_cmd(
-            &ev.sysroot,
-            ev.dry_run,
-            "iw",
-            &["dev", ifname, "set", "txpower", "auto"],
-            &mut rep.actions,
-        ) {
-            rep.actions.push(format!("warn: {e}"));
+    let wall_cap = Duration::from_millis(MAX_TXPOWER_WALL_CLOCK_MS);
+    let started = std::time::Instant::now();
+    let mut total_sleeps = 0u32;
+    let mut refreshed = false;
+
+    loop {
+        let Some(info) = run_capture(&ev.sysroot, "iw", &["dev", ifname, "info"]) else {
+            if refreshed && !ev.dry_run {
+                let final_msg =
+                    format!("WARNING: iw dev {ifname} info failed after txpower refresh");
+                log_wifi_action(ev, &final_msg, &mut rep.actions);
+            }
+            return;
+        };
+        let state = parse_txpower_state(&info);
+
+        match state {
+            TxPowerState::Positive(dbm) => {
+                if refreshed {
+                    let msg = format!("txpower recovered on {ifname} ({dbm} dBm)");
+                    log_wifi_action(ev, &msg, &mut rep.actions);
+                }
+                return;
+            }
+            TxPowerState::Zero => {
+                if refreshed && (total_sleeps >= max_sleeps || started.elapsed() >= wall_cap) {
+                    let final_msg = format!(
+                        "WARNING: txpower remained 0 dBm on {ifname} after {max_sleeps} retries"
+                    );
+                    log_wifi_action(ev, &final_msg, &mut rep.actions);
+                    return;
+                }
+                let msg = if !refreshed {
+                    format!("cold-boot txpower=0 dBm on {ifname}; refreshing auto power limit")
+                } else {
+                    format!(
+                        "txpower still 0 dBm on {ifname} (retry {total_sleeps}/{max_sleeps}); refreshing auto power limit"
+                    )
+                };
+                log_wifi_action(ev, &msg, &mut rep.actions);
+                if let Err(e) = run_live_cmd(
+                    &ev.sysroot,
+                    ev.dry_run,
+                    "iw",
+                    &["dev", ifname, "set", "txpower", "auto"],
+                    &mut rep.actions,
+                ) {
+                    rep.actions.push(format!("warn: {e}"));
+                }
+                refreshed = true;
+                if ev.dry_run || total_sleeps >= max_sleeps {
+                    return;
+                }
+                let remaining = wall_cap.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return;
+                }
+                total_sleeps += 1;
+                let nap = step_delay.min(remaining);
+                if !nap.is_zero() {
+                    std::thread::sleep(nap);
+                }
+            }
+            TxPowerState::Absent => {
+                if ev.dry_run || total_sleeps >= max_sleeps {
+                    if refreshed && !ev.dry_run {
+                        let final_msg =
+                            format!("WARNING: txpower missing on {ifname} after refresh");
+                        log_wifi_action(ev, &final_msg, &mut rep.actions);
+                    }
+                    return;
+                }
+                let remaining = wall_cap.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    if refreshed {
+                        let final_msg =
+                            format!("WARNING: txpower missing on {ifname} after refresh");
+                        log_wifi_action(ev, &final_msg, &mut rep.actions);
+                    }
+                    return;
+                }
+                total_sleeps += 1;
+                let nap = step_delay.min(remaining);
+                if !nap.is_zero() {
+                    std::thread::sleep(nap);
+                }
+            }
         }
     }
+}
+
+fn handle_txpower_guard(ev: &HotplugEvent, ifname: &str, rep: &mut HotplugReport) {
+    let retries = parse_clamped_env_u64(
+        "XR1710G_TXPOWER_RETRIES",
+        DEFAULT_TXPOWER_RETRIES as u64,
+        MAX_TXPOWER_RETRIES as u64,
+    ) as u32;
+    let delay_ms = parse_clamped_env_u64(
+        "XR1710G_TXPOWER_DELAY_MS",
+        DEFAULT_TXPOWER_DELAY_MS,
+        MAX_TXPOWER_DELAY_MS,
+    );
+    handle_txpower_guard_with(ev, ifname, retries, Duration::from_millis(delay_ms), rep);
 }
 
 fn is_bridge_hw_ignored(dev: &str, bridge: &str) -> bool {
@@ -992,6 +1170,7 @@ pub fn dispatch_event(ev: &HotplugEvent) -> Result<HotplugReport, String> {
                     ev.devicename.as_str()
                 };
                 enable_implicit_txbf(&ev.sysroot, phy, ev.dry_run, &mut rep.actions)?;
+                check_hw_crypto_offload(ev, None, &mut rep);
             }
         }
         "iface" => {
@@ -1044,16 +1223,20 @@ pub fn dispatch_event(ev: &HotplugEvent) -> Result<HotplugReport, String> {
             let is_ap = (ifname.starts_with("phy")
                 && (ifname.contains("-ap") || ifname.contains("-mld")))
                 || ifname.starts_with("ap-mld");
-            if ev.action == "add" && is_xr1710g && is_ap {
-                rep.matched_handlers.push("net/20-xr1710g-implicit-txbf");
-                let phy = resolve_wifi_phy(&ev.sysroot, ifname);
-                record_err(
-                    &mut first_err,
-                    enable_implicit_txbf(&ev.sysroot, &phy, ev.dry_run, &mut rep.actions),
-                );
-
-                rep.matched_handlers.push("net/21-xr1710g-txpower-guard");
-                handle_txpower_guard(ev, ifname, &mut rep);
+            if is_xr1710g && is_ap {
+                if ev.action == "add" {
+                    rep.matched_handlers.push("net/20-xr1710g-implicit-txbf");
+                    let phy = resolve_wifi_phy(&ev.sysroot, ifname);
+                    record_err(
+                        &mut first_err,
+                        enable_implicit_txbf(&ev.sysroot, &phy, ev.dry_run, &mut rep.actions),
+                    );
+                    check_hw_crypto_offload(ev, Some(ifname), &mut rep);
+                }
+                if matches!(ev.action.as_str(), "add" | "change" | "move") {
+                    rep.matched_handlers.push("net/21-xr1710g-txpower-guard");
+                    handle_txpower_guard(ev, ifname, &mut rep);
+                }
             }
             if matches!(ev.action.as_str(), "add" | "remove") && !ev.devicename.is_empty() {
                 record_err(&mut first_err, handle_bridge_hw_offload(ev, &mut rep));
@@ -1093,7 +1276,7 @@ fn enable_implicit_txbf(
             if !meta.file_type().is_file() {
                 return Ok(());
             }
-            if let Ok(cur) = fs::read_to_string(&p) {
+            if let Some(cur) = read_regular_no_symlink_small(&p) {
                 if cur.trim() == "1" {
                     return Ok(());
                 }
@@ -1102,7 +1285,13 @@ fn enable_implicit_txbf(
                 actions.push(format!("dry-run: write 1 -> {}", p.display()));
                 return Ok(());
             }
-            match fs::write(&p, "1\n") {
+            match OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .custom_flags(xr_sys::O_NOFOLLOW)
+                .open(&p)
+                .and_then(|mut f| f.write_all(b"1\n"))
+            {
                 Ok(()) => actions.push(format!("enabled implicit_txbf on {phy}")),
                 Err(e) => actions.push(format!("warn: write {}: {e}", p.display())),
             }
@@ -1626,15 +1815,40 @@ pub(crate) mod tests {
 
     #[test]
     fn txpower_guard_recovers_zero_dbm_variants_and_skips_healthy() {
-        assert!(parse_txpower_is_zero("\ttxpower 0 dBm\n"));
-        assert!(parse_txpower_is_zero("  txpower 0.0 dBm\n"));
-        assert!(parse_txpower_is_zero("\ttxpower 0.00 dBm\n"));
-        assert!(!parse_txpower_is_zero("\ttxpower 20.00 dBm\n"));
-        assert!(!parse_txpower_is_zero("\ttxpower 0.50 dBm\n"));
-        assert!(!parse_txpower_is_zero("\ttxpower 20.00 dBm\n\ttxpower 0.00 dBm\n"));
+        assert_eq!(parse_txpower_state("\ttxpower 0 dBm\n"), TxPowerState::Zero);
+        assert_eq!(parse_txpower_state("  txpower 0.0 dBm\n"), TxPowerState::Zero);
+        assert_eq!(parse_txpower_state("\ttxpower 0.00 dBm\n"), TxPowerState::Zero);
+        assert_eq!(parse_txpower_state("\ttxpower 0.000 dBm\n"), TxPowerState::Zero);
+        assert_eq!(
+            parse_txpower_state("\ttxpower 20.00 dBm\n"),
+            TxPowerState::Positive("20.00".into())
+        );
+        assert_eq!(
+            parse_txpower_state("\ttxpower 0.50 dBm\n"),
+            TxPowerState::Positive("0.50".into())
+        );
+        assert_eq!(
+            parse_txpower_state("\ttxpower 20.00 dBm\n\ttxpower 0.00 dBm\n"),
+            TxPowerState::Positive("20.00".into())
+        );
+        assert_eq!(
+            parse_txpower_state("\ttxpower 28.00 dBm (mBm: 2800)\n"),
+            TxPowerState::Positive("28.00".into())
+        );
+        assert_eq!(parse_txpower_state("\ttype AP\n"), TxPowerState::Absent);
+        assert_eq!(parse_txpower_state("\ttxpower abc dBm\n"), TxPowerState::Absent);
+        assert_eq!(parse_txpower_state("\ttxpower 28.00 dBmx\n"), TxPowerState::Absent);
+        assert_eq!(parse_txpower_state("\ttxpower .5 dBm\n"), TxPowerState::Absent);
+        assert_eq!(parse_txpower_state("\ttxpower 5. dBm\n"), TxPowerState::Absent);
+        assert_eq!(parse_txpower_state("\ttxpower 1.2.3 dBm\n"), TxPowerState::Absent);
+        assert_eq!(parse_txpower_state("\ttxpower -3.00 dBm\n"), TxPowerState::Absent);
+        assert_eq!(
+            parse_txpower_state("\ttxpower bad dBm\n\ttxpower 30.00 dBm\n"),
+            TxPowerState::Positive("30.00".into())
+        );
 
         let _exec_guard = lock_exec();
-        let tmp = std::env::temp_dir().join(format!("xr-hp-txp-{}", std::process::id()));
+        let tmp = unique_tmp_dir("xr-hp-txp");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();
         fs::write(tmp.join("tmp/sysinfo/board_name"), "gemtek,xr1710g-ubi\n").unwrap();
@@ -1664,6 +1878,7 @@ pub(crate) mod tests {
                 .any(|a| a.contains("iw dev phy0.1-ap0 set txpower auto")));
         }
 
+        // Healthy radio: zero retries, zero logger/set calls.
         write_exe(
             &tmp.join("usr/sbin/iw"),
             "#!/bin/sh\nprintf '\\ttxpower 23.00 dBm\\n'\n",
@@ -1673,11 +1888,299 @@ pub(crate) mod tests {
             action: "add".into(),
             interface: "phy0.1-ap0".into(),
             devicename: "phy0.1-ap0".into(),
-            sysroot: sr,
+            sysroot: sr.clone(),
             dry_run: true,
         })
         .unwrap();
         assert!(!rep_ok.actions.iter().any(|a| a.contains("set txpower auto")));
+
+        // Live mocked logger + stateful iw for transition tests.
+        let log_file = tmp.join("logger.log");
+        let calls_file = tmp.join("iw.calls");
+        let seq_file = tmp.join("iw.seq");
+        write_exe(
+            &tmp.join("usr/bin/logger"),
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log_file.display()),
+        );
+        write_exe(
+            &tmp.join("usr/sbin/iw"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{calls}'\n\
+                 if [ \"$3\" = \"info\" ]; then\n\
+                   line=\"$(head -n 1 '{seq}' 2>/dev/null || true)\"\n\
+                   if [ -n \"$line\" ]; then\n\
+                     tail -n +2 '{seq}' > '{seq}.tmp' && mv '{seq}.tmp' '{seq}'\n\
+                     printf '%s\\n' \"$line\"\n\
+                   fi\n\
+                 fi\n",
+                calls = calls_file.display(),
+                seq = seq_file.display(),
+            ),
+        );
+
+        let make_live_ev = |action: &str| HotplugEvent {
+            subsystem: "net".into(),
+            action: action.into(),
+            interface: "phy0.1-ap0".into(),
+            devicename: "phy0.1-ap0".into(),
+            sysroot: sr.clone(),
+            dry_run: false,
+        };
+
+        // 1. Positive immediately: 1 info call, 0 set calls, 0 logs.
+        fs::write(&seq_file, "\ttxpower 28.00 dBm\n").unwrap();
+        let _ = fs::remove_file(&calls_file);
+        let _ = fs::remove_file(&log_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        handle_txpower_guard_with(&make_live_ev("add"), "phy0.1-ap0", 3, Duration::ZERO, &mut rep);
+        assert_eq!(fs::read_to_string(&calls_file).unwrap().lines().count(), 1);
+        assert!(!log_file.exists());
+
+        // 2. Absent -> Zero -> Positive (post-START_AP recovery, 2 total sleeps <= retries=2).
+        fs::write(&seq_file, "\ttype AP\n\ttxpower 0.00 dBm\n\ttxpower 30.00 dBm\n").unwrap();
+        let _ = fs::remove_file(&calls_file);
+        let _ = fs::remove_file(&log_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        handle_txpower_guard_with(&make_live_ev("add"), "phy0.1-ap0", 2, Duration::ZERO, &mut rep);
+        let calls = fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(calls.lines().filter(|l| l.ends_with("info")).count(), 3);
+        assert_eq!(calls.lines().filter(|l| l.ends_with("set txpower auto")).count(), 1);
+        let logs = fs::read_to_string(&log_file).unwrap();
+        assert!(logs.contains("cold-boot txpower=0 dBm on phy0.1-ap0"));
+        assert!(logs.contains("txpower recovered on phy0.1-ap0 (30.00 dBm)"));
+
+        // 2b. Absent -> Absent -> Zero with retries=2: total sleep budget stops after 3 probes / 1 set.
+        fs::write(&seq_file, "\ttype AP\n\ttype AP\n\ttxpower 0.00 dBm\n\ttxpower 30.00 dBm\n").unwrap();
+        let _ = fs::remove_file(&calls_file);
+        let _ = fs::remove_file(&log_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        handle_txpower_guard_with(&make_live_ev("add"), "phy0.1-ap0", 2, Duration::ZERO, &mut rep);
+        let calls = fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(calls.lines().filter(|l| l.ends_with("info")).count(), 3);
+        assert_eq!(calls.lines().filter(|l| l.ends_with("set txpower auto")).count(), 1);
+
+        // 3. ACTION=change on Zero: single non-sleeping refresh (1 info, 1 set).
+        fs::write(&seq_file, "\ttxpower 0.00 dBm\n\ttxpower 27.00 dBm\n").unwrap();
+        let _ = fs::remove_file(&calls_file);
+        let _ = fs::remove_file(&log_file);
+        let rep_chg = dispatch_event(&make_live_ev("change")).unwrap();
+        assert!(!rep_chg.matched_handlers.contains(&"net/20-xr1710g-implicit-txbf"));
+        assert!(rep_chg.matched_handlers.contains(&"net/21-xr1710g-txpower-guard"));
+        let calls = fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(calls.lines().filter(|l| l.ends_with("info")).count(), 1);
+        assert_eq!(calls.lines().filter(|l| l.ends_with("set txpower auto")).count(), 1);
+        let logs = fs::read_to_string(&log_file).unwrap();
+        assert!(logs.contains("cold-boot txpower=0 dBm on phy0.1-ap0"));
+
+        // 3b. ACTION=change / ACTION=move on Absent: non-blocking single probe even with max retries/delay.
+        for act in ["change", "move"] {
+            fs::write(&seq_file, "\ttype AP\n").unwrap();
+            let _ = fs::remove_file(&calls_file);
+            let _ = fs::remove_file(&log_file);
+            let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+            let t0 = std::time::Instant::now();
+            handle_txpower_guard_with(&make_live_ev(act), "phy0.1-ap0", 5, Duration::from_millis(2000), &mut rep);
+            assert!(t0.elapsed() < Duration::from_millis(200), "ACTION={act} stalled on Absent");
+            assert_eq!(fs::read_to_string(&calls_file).unwrap().lines().count(), 1);
+            assert!(!log_file.exists());
+        }
+
+        // 3c. retries=0: Zero refreshes once with 0 sleeps; Absent exits after 1 probe with 0 sets.
+        fs::write(&seq_file, "\ttxpower 0.00 dBm\n\ttxpower 28.00 dBm\n").unwrap();
+        let _ = fs::remove_file(&calls_file);
+        let _ = fs::remove_file(&log_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        handle_txpower_guard_with(&make_live_ev("add"), "phy0.1-ap0", 0, Duration::from_millis(2000), &mut rep);
+        let calls = fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(calls.lines().filter(|l| l.ends_with("info")).count(), 1);
+        assert_eq!(calls.lines().filter(|l| l.ends_with("set txpower auto")).count(), 1);
+
+        fs::write(&seq_file, "\ttype AP\n").unwrap();
+        let _ = fs::remove_file(&calls_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        let t0 = std::time::Instant::now();
+        handle_txpower_guard_with(&make_live_ev("add"), "phy0.1-ap0", 0, Duration::from_millis(2000), &mut rep);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert_eq!(fs::read_to_string(&calls_file).unwrap().lines().count(), 1);
+
+        // 4. Persistent Zero with retries=2: 2 set calls, 3 info calls, final WARNING.
+        fs::write(&seq_file, "\ttxpower 0.00 dBm\n\ttxpower 0.00 dBm\n\ttxpower 0.00 dBm\n").unwrap();
+        let _ = fs::remove_file(&calls_file);
+        let _ = fs::remove_file(&log_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        handle_txpower_guard_with(&make_live_ev("add"), "phy0.1-ap0", 2, Duration::ZERO, &mut rep);
+        let calls = fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(calls.lines().filter(|l| l.ends_with("info")).count(), 3);
+        assert_eq!(calls.lines().filter(|l| l.ends_with("set txpower auto")).count(), 2);
+        let logs = fs::read_to_string(&log_file).unwrap();
+        assert!(logs.contains("WARNING: txpower remained 0 dBm on phy0.1-ap0 after 2 retries"));
+
+        // 5. dry_run on Absent and Zero is completely non-blocking (< 200ms) and single-shot.
+        for content in ["\ttype AP\n", "\ttxpower 0.00 dBm\n"] {
+            fs::write(&seq_file, content).unwrap();
+            let _ = fs::remove_file(&calls_file);
+            let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+            let dry_ev = HotplugEvent { dry_run: true, ..make_live_ev("add") };
+            let t0 = std::time::Instant::now();
+            handle_txpower_guard_with(&dry_ev, "phy0.1-ap0", 5, Duration::from_millis(2000), &mut rep);
+            assert!(t0.elapsed() < Duration::from_millis(200), "dry_run stalled");
+            assert_eq!(fs::read_to_string(&calls_file).unwrap().lines().count(), 1);
+        }
+
+        // 6. Missing/failing iw binary causes 0 retries and instant fail-open (< 200ms).
+        write_exe(&tmp.join("usr/sbin/iw"), "#!/bin/sh\nexit 127\n");
+        let _ = fs::remove_file(&log_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        let t0 = std::time::Instant::now();
+        handle_txpower_guard_with(&make_live_ev("add"), "phy0.1-ap0", 5, Duration::from_millis(2000), &mut rep);
+        assert!(t0.elapsed() < Duration::from_millis(200), "failing iw retried");
+        assert!(rep.actions.is_empty());
+
+        // 7. Traversal IFNAME is rejected immediately.
+        let _ = fs::remove_file(&calls_file);
+        let mut rep = HotplugReport { matched_handlers: Vec::new(), actions: Vec::new() };
+        handle_txpower_guard_with(&make_live_ev("add"), "../phy0-ap0", 5, Duration::from_millis(2000), &mut rep);
+        assert!(rep.actions.is_empty());
+        assert!(enable_implicit_txbf(&sr, "../phy0", false, &mut rep.actions).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nohwcrypt_warning_and_phy_fallback_symlink_guards() {
+        use std::os::unix::fs::symlink;
+        let _exec_guard = lock_exec();
+        let tmp = unique_tmp_dir("xr-hp-nohc");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("tmp/sysinfo")).unwrap();
+        fs::write(tmp.join("tmp/sysinfo/board_name"), "gemtek,xr1710g-ubi\n").unwrap();
+        let sr = tmp.to_str().unwrap().to_string();
+
+        let mt76_dir = tmp.join("sys/module/mt76/parameters");
+        let mt7996_dir = tmp.join("sys/module/mt7996e/parameters");
+        fs::create_dir_all(&mt76_dir).unwrap();
+        fs::create_dir_all(&mt7996_dir).unwrap();
+
+        let want_msg = "WARNING: nohwcrypt=1 detected on HL-01 no-CE SoC";
+
+        // nohwcrypt=0: no warning.
+        fs::write(mt76_dir.join("nohwcrypt"), "0\n").unwrap();
+        fs::write(mt7996_dir.join("nohwcrypt"), "N\n").unwrap();
+        let r0 = dispatch_event(&HotplugEvent {
+            subsystem: "ieee80211".into(),
+            action: "add".into(),
+            interface: String::new(),
+            devicename: "phy0".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(!r0.actions.iter().any(|a| a.contains(want_msg)));
+
+        // nohwcrypt=1 on mt76 triggers on both ieee80211 add and net add.
+        fs::write(mt76_dir.join("nohwcrypt"), "1\n").unwrap();
+        let r_ieee = dispatch_event(&HotplugEvent {
+            subsystem: "ieee80211".into(),
+            action: "add".into(),
+            interface: String::new(),
+            devicename: "phy1".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(r_ieee
+            .actions
+            .iter()
+            .any(|a| a.contains(&format!("{want_msg}; WPA3-SAE GCMP-256 hardware offload degraded"))));
+
+        let r_net = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "phy0.1-ap0".into(),
+            devicename: "phy0.1-ap0".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(r_net
+            .actions
+            .iter()
+            .any(|a| a.contains(&format!("{want_msg} (phy0.1-ap0); WPA3-SAE GCMP-256 hardware offload degraded"))));
+
+        // nohwcrypt=Y on mt7996e also warns.
+        fs::write(mt76_dir.join("nohwcrypt"), "0\n").unwrap();
+        fs::write(mt7996_dir.join("nohwcrypt"), "Y\n").unwrap();
+        let r_y = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "ap-mld0".into(),
+            devicename: "ap-mld0".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(r_y.actions.iter().any(|a| a.contains(want_msg)));
+
+        // Symlinked nohwcrypt leaf MUST be rejected (no warning).
+        let victim = tmp.join("victim_hc");
+        fs::write(&victim, "1\n").unwrap();
+        fs::remove_file(mt7996_dir.join("nohwcrypt")).unwrap();
+        symlink(&victim, mt7996_dir.join("nohwcrypt")).unwrap();
+        let r_sym = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "ap-mld0".into(),
+            devicename: "ap-mld0".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(!r_sym.actions.iter().any(|a| a.contains(want_msg)));
+
+        // Symlinked parameters parent directory MUST be rejected (no warning).
+        let real_params = tmp.join("real_hc_params");
+        fs::create_dir_all(&real_params).unwrap();
+        fs::write(real_params.join("nohwcrypt"), "1\n").unwrap();
+        fs::remove_dir_all(&mt7996_dir).unwrap();
+        symlink(&real_params, &mt7996_dir).unwrap();
+        let r_sym_dir = dispatch_event(&HotplugEvent {
+            subsystem: "net".into(),
+            action: "add".into(),
+            interface: "ap-mld0".into(),
+            devicename: "ap-mld0".into(),
+            sysroot: sr.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(!r_sym_dir.actions.iter().any(|a| a.contains(want_msg)));
+
+        // Unified defaults contract check.
+        assert_eq!(DEFAULT_TXPOWER_RETRIES, 2);
+        assert_eq!(DEFAULT_TXPOWER_DELAY_MS, 500);
+        assert_eq!(MAX_TXPOWER_WALL_CLOCK_MS, 3_000);
+
+        // resolve_wifi_phy hardening: .radio fallback, invalid names, symlink rejection.
+        assert_eq!(resolve_wifi_phy(&sr, "phy0.1-ap0"), "phy0");
+        assert_eq!(resolve_wifi_phy(&sr, "phy0.2-mld0"), "phy0");
+        assert_eq!(resolve_wifi_phy(&sr, "phy1.1-ap0"), "phy1");
+        assert_eq!(resolve_wifi_phy(&sr, "phy0abc-ap0"), "phy0");
+        assert_eq!(resolve_wifi_phy(&sr, "ap-mld0"), "phy0");
+
+        let bad_dir = tmp.join("sys/class/net/ap-mld0/phy80211");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let sym_src = tmp.join("sym_phy");
+        fs::write(&sym_src, "phy2\n").unwrap();
+        symlink(&sym_src, bad_dir.join("name")).unwrap();
+        assert_eq!(resolve_wifi_phy(&sr, "ap-mld0"), "phy0");
+
+        fs::remove_file(bad_dir.join("name")).unwrap();
+        fs::write(bad_dir.join("name"), "../phy2\n").unwrap();
+        assert_eq!(resolve_wifi_phy(&sr, "ap-mld0"), "phy0");
+        fs::write(bad_dir.join("name"), "phy2.1\n").unwrap();
+        assert_eq!(resolve_wifi_phy(&sr, "ap-mld0"), "phy0");
+        fs::write(bad_dir.join("name"), "phy2\n").unwrap();
+        assert_eq!(resolve_wifi_phy(&sr, "ap-mld0"), "phy2");
 
         let _ = fs::remove_dir_all(&tmp);
     }

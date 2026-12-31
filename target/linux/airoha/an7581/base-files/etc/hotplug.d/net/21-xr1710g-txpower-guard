@@ -9,9 +9,13 @@ if [ "${XR_LEGACY_HOTPLUG_FORCE:-0}" != "1" ] &&
 	exit 0
 fi
 
-[ "$ACTION" = "add" ] || exit 0
+case "$ACTION" in
+add|change|move) ;;
+*) exit 0 ;;
+esac
 IFNAME="${INTERFACE:-${DEVICENAME:-}}"
 case "$IFNAME" in
+*/*|*..*) exit 0 ;;
 phy*-ap*|ap-mld*|phy*-mld*) ;;
 *) exit 0 ;;
 esac
@@ -33,22 +37,72 @@ log_wifi_msg() {
 	fi
 }
 
-# W3-07 (CANON-092): Lightweight read-only nohwcrypt check (zero extra forks, zero EEPROM writes).
-for _hc_file in \
-	"${XR1710G_MT76_PARAM_DIR:-/sys/module/mt76/parameters}/nohwcrypt" \
-	"${XR1710G_MT7996_PARAM_DIR:-/sys/module/mt7996e/parameters}/nohwcrypt"; do
-	[ -f "$_hc_file" ] && [ -r "$_hc_file" ] && [ ! -L "$_hc_file" ] || continue
-	_hc_val=""
-	IFS= read -r _hc_val < "$_hc_file" || [ -n "$_hc_val" ] || continue
-	_hc_val="${_hc_val#"${_hc_val%%[! 	]*}"}"
-	_hc_val="${_hc_val%"${_hc_val##*[! 	]}"}"
-	case "$_hc_val" in
-	1|Y|y)
-		log_wifi_msg "WARNING: nohwcrypt=1 detected on HL-01 no-CE SoC ($IFNAME); WPA3-SAE GCMP-256 hardware offload degraded"
-		break
-		;;
+clamp_uint() {
+	_cu_val="$1"
+	_cu_def="$2"
+	_cu_max="$3"
+	case "$_cu_val" in
+	''|*[!0-9]*) _CLAMPED="$_cu_def"; return 0 ;;
 	esac
-done
+	while [ "${_cu_val#0}" != "$_cu_val" ] && [ "$_cu_val" != "0" ]; do
+		_cu_val="${_cu_val#0}"
+	done
+	if [ "${#_cu_val}" -gt "${#_cu_max}" ]; then
+		_CLAMPED="$_cu_max"
+	elif [ "$_cu_val" -gt "$_cu_max" ]; then
+		_CLAMPED="$_cu_max"
+	else
+		_CLAMPED="$_cu_val"
+	fi
+}
+
+sleep_ms() {
+	_sm_ms="$1"
+	_SLEPT_THIS_MS=0
+	[ "$_sm_ms" -gt 0 ] || return 0
+	if command -v usleep >/dev/null 2>&1; then
+		if usleep $((_sm_ms * 1000)) 2>/dev/null; then
+			_SLEPT_THIS_MS="$_sm_ms"
+			return 0
+		fi
+	fi
+	_sm_sec=$((_sm_ms / 1000))
+	_sm_rem=$((_sm_ms % 1000))
+	if [ "$_sm_rem" -eq 0 ]; then
+		sleep "$_sm_sec" 2>/dev/null || true
+		_SLEPT_THIS_MS="$_sm_ms"
+		return 0
+	fi
+	_sm_frac="$(printf '%03d' "$_sm_rem")"
+	if sleep "${_sm_sec}.${_sm_frac}" 2>/dev/null; then
+		_SLEPT_THIS_MS="$_sm_ms"
+		return 0
+	fi
+	_sm_ceil_sec=$(((_sm_ms + 999) / 1000))
+	sleep "$_sm_ceil_sec" 2>/dev/null || true
+	_SLEPT_THIS_MS=$((_sm_ceil_sec * 1000))
+}
+
+# W3-07 (CANON-092): Lightweight read-only nohwcrypt check (zero extra forks, zero EEPROM writes).
+if [ "$ACTION" = "add" ]; then
+	for _hc_dir in \
+		"${XR1710G_MT76_PARAM_DIR:-/sys/module/mt76/parameters}" \
+		"${XR1710G_MT7996_PARAM_DIR:-/sys/module/mt7996e/parameters}"; do
+		[ ! -L "$_hc_dir" ] && [ -d "$_hc_dir" ] || continue
+		_hc_file="$_hc_dir/nohwcrypt"
+		[ -f "$_hc_file" ] && [ -r "$_hc_file" ] && [ ! -L "$_hc_file" ] || continue
+		_hc_val=""
+		IFS= read -r _hc_val < "$_hc_file" || [ -n "$_hc_val" ] || continue
+		_hc_val="${_hc_val#"${_hc_val%%[! 	]*}"}"
+		_hc_val="${_hc_val%"${_hc_val##*[! 	]}"}"
+		case "$_hc_val" in
+		1|Y|y)
+			log_wifi_msg "WARNING: nohwcrypt=1 detected on HL-01 no-CE SoC ($IFNAME); WPA3-SAE GCMP-256 hardware offload degraded"
+			break
+			;;
+		esac
+	done
+fi
 
 IW_BIN="${XR1710G_IW_BIN:-iw}"
 case "$IW_BIN" in
@@ -56,12 +110,129 @@ case "$IW_BIN" in
 *) command -v "$IW_BIN" >/dev/null 2>&1 || exit 0 ;;
 esac
 
-_txp="$("$IW_BIN" dev "$IFNAME" info 2>/dev/null | sed -n 's/^[[:space:]]*txpower \([0-9.]*\) dBm.*/\1/p' | head -n 1)"
-case "$_txp" in
-0|0.0|0.00)
-	log_wifi_msg "cold-boot txpower=0 dBm on $IFNAME; refreshing auto power limit"
-	"$IW_BIN" dev "$IFNAME" set txpower auto 2>/dev/null || true
-	;;
-esac
+# Classify `iw dev <if> info` output into absent | zero | positive without extra forks.
+probe_txpower_state() {
+	_ts_info="$1"
+	_TXP_STATE="absent"
+	_TXP_VAL=""
+	[ -n "$_ts_info" ] || return 0
+	_ts_old_ifs="$IFS"
+	_ts_nl='
+'
+	case "$-" in
+	*f*) _ts_had_f=1 ;;
+	*) _ts_had_f=0; set -f ;;
+	esac
+	IFS="$_ts_nl"
+	for _ts_line in $_ts_info; do
+		IFS="$_ts_old_ifs"
+		_ts_t="${_ts_line#"${_ts_line%%[! 	]*}"}"
+		case "$_ts_t" in
+		"txpower "*)
+			_ts_rest="${_ts_t#txpower }"
+			_ts_val="${_ts_rest%% *}"
+			_ts_tail="${_ts_rest#* }"
+			[ "$_ts_tail" != "$_ts_rest" ] || continue
+			case "$_ts_tail" in
+			dBm|dBm" "*|dBm"	"*) ;;
+			*) continue ;;
+			esac
+			case "$_ts_val" in
+			''|.*|*.|*[!0-9.]*|*.*.*) continue ;;
+			esac
+			_ts_int="${_ts_val%%.*}"
+			_ts_frac=""
+			case "$_ts_val" in
+			*.*) _ts_frac="${_ts_val#*.}" ;;
+			esac
+			case "$_ts_int$_ts_frac" in
+			''|*[!0]*) _TXP_STATE="positive" ;;
+			*) _TXP_STATE="zero" ;;
+			esac
+			_TXP_VAL="$_ts_val"
+			break
+			;;
+		esac
+	done
+	IFS="$_ts_old_ifs"
+	[ "$_ts_had_f" -eq 1 ] || set +f
+}
+
+clamp_uint "${XR1710G_TXPOWER_RETRIES-2}" 2 5
+_retries="$_CLAMPED"
+clamp_uint "${XR1710G_TXPOWER_DELAY_MS-500}" 500 2000
+_delay_ms="$_CLAMPED"
+
+# On change/move, perform only a single immediate non-sleeping probe.
+if [ "$ACTION" != "add" ]; then
+	_retries=0
+	_delay_ms=0
+fi
+
+_wall_cap_ms=3000
+_slept_ms=0
+_total_sleeps=0
+_refreshed=0
+
+while :; do
+	if ! _iw_info="$("$IW_BIN" dev "$IFNAME" info 2>/dev/null)"; then
+		if [ "$_refreshed" -eq 1 ]; then
+			log_wifi_msg "WARNING: iw dev $IFNAME info failed after txpower refresh"
+		fi
+		exit 0
+	fi
+	probe_txpower_state "$_iw_info"
+	case "$_TXP_STATE" in
+	positive)
+		if [ "$_refreshed" -eq 1 ]; then
+			log_wifi_msg "txpower recovered on $IFNAME (${_TXP_VAL} dBm)"
+		fi
+		exit 0
+		;;
+	zero)
+		if [ "$_refreshed" -eq 1 ] && { [ "$_total_sleeps" -ge "$_retries" ] || [ "$_slept_ms" -ge "$_wall_cap_ms" ]; }; then
+			log_wifi_msg "WARNING: txpower remained 0 dBm on $IFNAME after $_retries retries"
+			exit 0
+		fi
+		if [ "$_refreshed" -eq 0 ]; then
+			log_wifi_msg "cold-boot txpower=0 dBm on $IFNAME; refreshing auto power limit"
+		else
+			log_wifi_msg "txpower still 0 dBm on $IFNAME (retry $_total_sleeps/$_retries); refreshing auto power limit"
+		fi
+		"$IW_BIN" dev "$IFNAME" set txpower auto 2>/dev/null || true
+		_refreshed=1
+		if [ "$_total_sleeps" -ge "$_retries" ]; then
+			exit 0
+		fi
+		_rem_ms=$((_wall_cap_ms - _slept_ms))
+		[ "$_rem_ms" -gt 0 ] || exit 0
+		_this_sleep_ms="$_delay_ms"
+		[ "$_this_sleep_ms" -gt "$_rem_ms" ] && _this_sleep_ms="$_rem_ms"
+		_total_sleeps=$((_total_sleeps + 1))
+		sleep_ms "$_this_sleep_ms"
+		_slept_ms=$((_slept_ms + _SLEPT_THIS_MS))
+		;;
+	absent)
+		if [ "$_total_sleeps" -ge "$_retries" ]; then
+			if [ "$_refreshed" -eq 1 ]; then
+				log_wifi_msg "WARNING: txpower missing on $IFNAME after refresh"
+			fi
+			exit 0
+		fi
+		_rem_ms=$((_wall_cap_ms - _slept_ms))
+		if [ "$_rem_ms" -le 0 ]; then
+			if [ "$_refreshed" -eq 1 ]; then
+				log_wifi_msg "WARNING: txpower missing on $IFNAME after refresh"
+			fi
+			exit 0
+		fi
+		_this_sleep_ms="$_delay_ms"
+		[ "$_this_sleep_ms" -gt "$_rem_ms" ] && _this_sleep_ms="$_rem_ms"
+		_total_sleeps=$((_total_sleeps + 1))
+		sleep_ms "$_this_sleep_ms"
+		_slept_ms=$((_slept_ms + _SLEPT_THIS_MS))
+		;;
+	esac
+done
 
 exit 0

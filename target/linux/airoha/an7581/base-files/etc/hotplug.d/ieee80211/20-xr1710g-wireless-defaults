@@ -58,8 +58,38 @@ check_hw_crypto_offload() {
 
 check_hw_crypto_offload
 
+# Tuning revision marker. Devices at _xr1710g_tuned_rev >= target exit early.
+# To force re-applying rev-2 migrations on a live router without wiping user config:
+#   uci set wireless.radio0._xr1710g_tuned_rev=1 && uci commit wireless
+#   ACTION=add DEVICENAME=phy0 sh /etc/hotplug.d/ieee80211/20-xr1710g-wireless-defaults
+# (Or delete both _xr1710g_tuned and _xr1710g_tuned_rev to re-run fresh-install defaults.)
+XR1710G_TUNED_TARGET_REV=2
+
+get_tuned_rev() {
+	_tuned_rev=0
+	_has_tuned_flag=0
+	_gtr_val="$(uci -q get wireless.radio0._xr1710g_tuned_rev)"
+	case "$_gtr_val" in
+	''|*[!0-9]*)
+		_gtr_val="0"
+		;;
+	*)
+		# Strip leading zeros to avoid octal interpretation in POSIX ash arithmetic.
+		while [ "${_gtr_val#0}" != "$_gtr_val" ] && [ "$_gtr_val" != "0" ]; do
+			_gtr_val="${_gtr_val#0}"
+		done
+		;;
+	esac
+	_tuned_rev="$_gtr_val"
+	if [ "$_tuned_rev" -eq 0 ] && [ "$(uci -q get wireless.radio0._xr1710g_tuned)" = "1" ]; then
+		_tuned_rev=1
+		_has_tuned_flag=1
+	fi
+}
+
 [ -s "$WIRELESS_CFG" ] || exit 0
-[ "$(uci -q get wireless.radio0._xr1710g_tuned)" = "1" ] && exit 0
+get_tuned_rev
+[ "$_tuned_rev" -ge "$XR1710G_TUNED_TARGET_REV" ] && exit 0
 
 # Trust boundary: the final LOCK_DIR and LOCK_FILE are symlink-checked below; ancestor
 # directories (e.g. /var -> /tmp on OpenWrt) are trusted and intentionally not rejected.
@@ -94,17 +124,57 @@ set_from() {
 	changed=1
 }
 
+byte_len() {
+	_bl_val="$(printf '%s' "$1" | LC_ALL=C wc -c)"
+	_bl_val="${_bl_val#"${_bl_val%%[! 	]*}"}"
+	_bl_val="${_bl_val%"${_bl_val##*[! 	]}"}"
+	printf '%s\n' "$_bl_val"
+}
+
+# Trims leading/trailing spaces, tabs, and CR/LF without echoing secrets.
+# Stores a valid trimmed 8..63-byte key (raw length <= 63) in _trimmed_key and
+# the verbatim untrimmed UCI value in _raw_key, returning 0; else returns 1.
+get_trimmed_sae_key() {
+	_trimmed_key=""
+	_raw_key=""
+	_gtk_raw="$(uci -q get "wireless.$1.key")"
+	[ -n "$_gtk_raw" ] || return 1
+	_gtk_raw_len="$(byte_len "$_gtk_raw")"
+	_gtk_val="$(printf '%s' "$_gtk_raw" | tr -d '\r\n')"
+	_gtk_val="${_gtk_val#"${_gtk_val%%[! 	]*}"}"
+	_gtk_val="${_gtk_val%"${_gtk_val##*[! 	]}"}"
+	_gtk_len="$(byte_len "$_gtk_val")"
+	if [ -n "$_gtk_val" ] && [ "$_gtk_len" -ge 8 ] && [ "$_gtk_len" -le 63 ] && [ "$_gtk_raw_len" -le 63 ]; then
+		_trimmed_key="$_gtk_val"
+		_raw_key="$_gtk_raw"
+		_gtk_raw=""
+		_gtk_val=""
+		return 0
+	fi
+	_gtk_raw=""
+	_gtk_val=""
+	return 1
+}
+
+is_hex64_psk() {
+	_ihp_raw="$(uci -q get "wireless.$1.key")"
+	[ "${#_ihp_raw}" -eq 64 ] || { _ihp_raw=""; return 1; }
+	case "$_ihp_raw" in
+	*[!0-9a-fA-F]*)
+		_ihp_raw=""
+		return 1
+		;;
+	esac
+	_ihp_raw=""
+	return 0
+}
+
 has_sae_key() {
 	_hsk_sec="$1"
-	_hsk_key="$(uci -q get "wireless.$_hsk_sec.key")"
-	if [ -n "$_hsk_key" ]; then
-		_hsk_trimmed="$(printf '%s' "$_hsk_key" | tr -d '\r\n')"
-		_hsk_trimmed="${_hsk_trimmed#"${_hsk_trimmed%%[! 	]*}"}"
-		_hsk_trimmed="${_hsk_trimmed%"${_hsk_trimmed##*[! 	]}"}"
-		_hsk_len=${#_hsk_trimmed}
-		if [ -n "$_hsk_trimmed" ] && [ "$_hsk_len" -ge 8 ] && [ "$_hsk_len" -le 63 ]; then
-			return 0
-		fi
+	if get_trimmed_sae_key "$_hsk_sec"; then
+		_trimmed_key=""
+		_raw_key=""
+		return 0
 	fi
 	[ -n "$(uci -q get "wireless.$_hsk_sec.ppsk")" ] && return 0
 	[ -n "$(uci -q get "wireless.$_hsk_sec.sae_station_passwords")" ] && return 0
@@ -124,7 +194,9 @@ has_sae_key() {
 		sleep 1
 	done
 
-	[ "$(uci -q get wireless.radio0._xr1710g_tuned)" = "1" ] && exit 0
+	get_tuned_rev
+	_cur_rev="$_tuned_rev"
+	[ "$_cur_rev" -ge "$XR1710G_TUNED_TARGET_REV" ] && exit 0
 
 	# Dual-HIF golden band consistency guard (6G+5G -> PCIe0, 2.4G -> PCIe2, pcie1 disabled).
 	_b0="$(uci -q get wireless.radio0.band)"
@@ -158,40 +230,7 @@ has_sae_key() {
 	done
 
 	changed=0
-	set_from radio0 channel 6 1 auto
-	set_from radio0 he_mu_beamformer 0
-	set_from radio0 he_bss_color 37 128
-
-	if [ "$(uci -q get wireless.radio1.xr1710g_5g160)" = "1" ]; then
-		set_from radio1 channel 36 auto
-		case "$(uci -q get wireless.radio1.channel)" in
-		36|40|44|48|52|56|60|64)
-			case "$(uci -q get wireless.radio1.htmode)" in
-			EHT160|HE160|VHT160) ;;
-			*) uci -q set wireless.radio1.htmode=EHT160; changed=1 ;;
-			esac
-			;;
-		esac
-	else
-		set_from radio1 channel 149 36 auto
-		case "$(uci -q get wireless.radio1.channel)" in
-		149|153|157|161|165) set_from radio1 htmode EHT80 EHT160 ;;
-		esac
-	fi
-	set_from radio1 he_bss_color 38 128
-
-	set_from radio2 channel 37 auto 1
-	set_from radio2 htmode EHT320 EHT80
-	set_from radio2 he_bss_color 39 128
-
-	for r in radio0 radio1 radio2; do
-		uci -q get "wireless.default_$r" >/dev/null || continue
-		set_from "default_$r" disassoc_low_ack 0
-		set_from "default_$r" uapsd 0
-		set_from "default_$r" max_inactivity 86400
-		set_from "default_$r" ieee80211k 1
-		set_from "default_$r" bss_transition 1
-	done
+	_rev_changed=0
 
 	# shellcheck disable=SC2018,SC2019
 	c1="$(uci -q get wireless.radio1.country | tr 'a-z' 'A-Z')"
@@ -203,119 +242,416 @@ has_sae_key() {
 		;;
 	esac
 
-	# CANON-027: Zero-Wait DFS background radar prescan (MT7996E VAR_TYPE_444).
-	# Idempotently enable background_radar=1 only when radio1 uses EHT160 (xr1710g_5g160=1
-	# on UNII-1/2A/2C) or an explicit 5 GHz DFS channel, under a valid 2-letter regdomain,
-	# and not opted out via xr1710g_zwdfs='0'. Default non-DFS ch149/EHT80 stays untouched.
-	if [ "$(uci -q get wireless.radio1.xr1710g_zwdfs)" != "0" ]; then
-		_zwdfs_need=0
-		_r1_ch="$(uci -q get wireless.radio1.channel)"
+	# =========================================================================
+	# Fresh install defaults (_cur_rev -eq 0)
+	# =========================================================================
+	if [ "$_cur_rev" -eq 0 ]; then
+		set_from radio0 channel 6 1 auto
+		set_from radio0 he_mu_beamformer 0
+		set_from radio0 he_bss_color 37 128
+
+		# WF-01: 5 GHz (radio1) defaults.
+		# Default: ch 36 @ EHT80 (30.0 dBm EEPROM ceiling, lower path loss, zero DFS).
+		# High-throughput 160 MHz (xr1710g_5g160=1):
+		#   - US: ch 149 @ EHT160 (UNII-3+4 28 dBm, zero DFS; only 149..161 promote to 160 MHz).
+		#   - Non-US: stay on ch 36..48 @ EHT160 (ZW-DFS background_radar enabled below).
 		if [ "$(uci -q get wireless.radio1.xr1710g_5g160)" = "1" ]; then
-			case "$_r1_ch" in
-			36|40|44|48|52|56|60|64|100|104|108|112|116|120|124|128|132|136|140|144) _zwdfs_need=1 ;;
-			esac
-		fi
-		case "$_r1_ch" in
-		52|56|60|64|100|104|108|112|116|120|124|128|132|136|140|144) _zwdfs_need=1 ;;
-		esac
-		if [ "$_zwdfs_need" -eq 1 ]; then
-			case "$c1" in
-			00|ZZ|'') ;;
-			[A-Z][A-Z]) set_from radio1 background_radar 1 ;;
-			esac
-		fi
-	fi
-
-	# 6 GHz mandates WPA3-SAE (H2E); ap.uc refuses SAE without a valid passphrase (SAE_NO_PASSWORD).
-	if uci -q get wireless.default_radio2 >/dev/null; then
-		case "$c2" in
-		00|ZZ|'') ;;
-		[A-Z][A-Z])
-			set_from default_radio2 encryption sae owe none
-			set_from default_radio2 ieee80211w 2 0 1
-			if has_sae_key default_radio2; then
-				set_from default_radio2 disabled 0 1
+			if [ "$c1" = "US" ]; then
+				set_from radio1 channel 149 36 auto
+				case "$(uci -q get wireless.radio1.channel)" in
+				149|153|157|161)
+					case "$(uci -q get wireless.radio1.htmode)" in
+					EHT160|HE160|VHT160) ;;
+					*) uci -q set wireless.radio1.htmode=EHT160; changed=1 ;;
+					esac
+					;;
+				esac
 			else
-				set_from default_radio2 disabled 1 0
+				set_from radio1 channel 36 auto
+				case "$(uci -q get wireless.radio1.channel)" in
+				36|40|44|48)
+					case "$(uci -q get wireless.radio1.htmode)" in
+					EHT160|HE160|VHT160) ;;
+					*) uci -q set wireless.radio1.htmode=EHT160; changed=1 ;;
+					esac
+					;;
+				esac
 			fi
-			;;
-		esac
-	fi
+		else
+			set_from radio1 channel 36 149 auto
+			case "$(uci -q get wireless.radio1.channel)" in
+			36|40|44|48) set_from radio1 htmode EHT80 EHT160 HE160 VHT160 ;;
+			esac
+		fi
+		set_from radio1 he_bss_color 38 128
 
-	# Idempotently provision 5G+6G dual-high-band MLO AP preset if no mlo='1' section exists
-	# (radio0 2.4 GHz remains standalone for legacy IoT compatibility and Plan 2 PCIe0 offload).
-	has_mlo=0
-	for _sec in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
-		if [ "$(uci -q get "wireless.$_sec.mlo")" = "1" ]; then
-			has_mlo=1
-			_mlo_devs=" $(uci -q get "wireless.$_sec.device" | tr '\t\r\n' '   ') "
-			case "$_mlo_devs" in
-			*" radio0 "*)
-				logger -t xr1710g-wifi "warning: mlo section '$_sec' mixes radio0 (2.4G PCIe2 Host DMA); keeping user config (Fail-Open)"
+		set_from radio2 channel 37 auto 1
+		set_from radio2 htmode EHT320 EHT80
+		set_from radio2 he_bss_color 39 128
+
+		for r in radio0 radio1 radio2; do
+			uci -q get "wireless.default_$r" >/dev/null || continue
+			set_from "default_$r" disassoc_low_ack 0
+			set_from "default_$r" uapsd 0
+			set_from "default_$r" max_inactivity 86400
+			set_from "default_$r" ieee80211k 1
+			set_from "default_$r" bss_transition 1
+		done
+
+		# 6 GHz mandates WPA3-SAE (H2E); ap.uc refuses SAE without a valid passphrase (SAE_NO_PASSWORD).
+		if uci -q get wireless.default_radio2 >/dev/null; then
+			case "$c2" in
+			00|ZZ|'') ;;
+			[A-Z][A-Z])
+				set_from default_radio2 encryption sae owe none
+				set_from default_radio2 ieee80211w 2 0 1
+				if has_sae_key default_radio2; then
+					set_from default_radio2 disabled 0 1
+				else
+					set_from default_radio2 disabled 1 0
+				fi
 				;;
 			esac
 		fi
-	done
-	if [ "$has_mlo" -eq 0 ] && ! uci -q get wireless.mlo0 >/dev/null 2>&1; then
-		uci -q set wireless.mlo0=wifi-iface
-		uci -q add_list wireless.mlo0.device=radio1
-		uci -q add_list wireless.mlo0.device=radio2
-		uci -q set wireless.mlo0.network=lan
-		uci -q set wireless.mlo0.mode=ap
-		uci -q set wireless.mlo0.mlo=1
-		uci -q set wireless.mlo0.ssid=OpenWrt-MLO
-		uci -q set wireless.mlo0.encryption=sae
-		uci -q set wireless.mlo0.ieee80211w=2
-		uci -q set wireless.mlo0.disassoc_low_ack=0
-		uci -q set wireless.mlo0.uapsd=0
-		uci -q set wireless.mlo0.max_inactivity=86400
-		uci -q set wireless.mlo0.ieee80211k=1
-		uci -q set wireless.mlo0.bss_transition=1
-		if has_sae_key mlo0; then
-			uci -q set wireless.mlo0.disabled=0
-		else
-			uci -q set wireless.mlo0.disabled=1
-		fi
-		changed=1
 	fi
 
-	# W3-04 (CANON-083): Broadcast TWT (BTWT) + Unicast TWT Responder (MT7996E hardware).
-	# Single escape hatch: wireless.radio0.xr1710g_twt='0' disables all TWT defaults.
-	# Never sets he_twt_required=1 so non-TWT legacy stations stay 100% compatible.
-	if [ "$(uci -q get wireless.radio0.xr1710g_twt)" != "0" ]; then
-		for _tr in radio0 radio1 radio2; do
-			set_from "$_tr" he_twt_responder 1
-		done
-		# 2.4 GHz IoT BSS: enable BTWT + Demand BTWT by default (opt-out via xr1710g_btwt='0').
-		if uci -q get wireless.default_radio0 >/dev/null &&
-			[ "$(uci -q get wireless.default_radio0.xr1710g_btwt)" != "0" ]; then
-			set_from default_radio0 btwt 1
-			set_from default_radio0 btwt_demand 1
-		fi
-		# 5G / 6G / MLO low-latency BSS: do not force BTWT by default; opt-in via xr1710g_btwt='1'.
-		for _bsec in default_radio1 default_radio2 mlo0; do
-			uci -q get "wireless.$_bsec" >/dev/null || continue
-			if [ "$(uci -q get "wireless.$_bsec.xr1710g_btwt")" = "1" ]; then
-				set_from "$_bsec" btwt 1
+	# =========================================================================
+	# Rev-2 upgrade migrations (_cur_rev -lt 2)
+	# Covers both fresh installs (_cur_rev -eq 0) and rev-1 upgrades (_cur_rev -eq 1).
+	# WF-03 and WF-05 rev-2 migrations attach cleanly at the placeholders below.
+	# =========================================================================
+	if [ "$_cur_rev" -lt 2 ]; then
+		# WF-01: Legacy rev-1 upgrade migration for radio1 (5 GHz).
+		# Migrates only the legacy throttled ch 36 EHT160 config; custom channels stay untouched.
+		# Only US may steer xr1710g_5g160=1 onto UNII-3+4 ch 149; non-US stays on ch 36 EHT160.
+		if [ "$_cur_rev" -eq 1 ]; then
+			_r1_ch="$(uci -q get wireless.radio1.channel)"
+			_r1_hm="$(uci -q get wireless.radio1.htmode)"
+			if [ "$_r1_ch" = "36" ] && [ "$_r1_hm" = "EHT160" ]; then
+				if [ "$(uci -q get wireless.radio1.xr1710g_5g160)" = "1" ]; then
+					if [ "$c1" = "US" ]; then
+						uci -q set wireless.radio1.channel=149
+						changed=1
+					fi
+				else
+					uci -q set wireless.radio1.htmode=EHT80
+					changed=1
+				fi
 			fi
-		done
-	fi
+		fi
 
-	# W3-07 (CANON-092): Hardware WPA3-SAE GCMP-256 on EHT Wi-Fi 7 SAE interfaces
-	# (6 GHz default_radio2 + 5G/6G mlo0). Opt-out via wireless.<sec>.xr1710g_gcmp256='0'.
-	for _gsec in default_radio2 mlo0; do
-		uci -q get "wireless.$_gsec" >/dev/null || continue
-		[ "$(uci -q get "wireless.$_gsec.xr1710g_gcmp256")" != "0" ] || continue
-		case "$(uci -q get "wireless.$_gsec.encryption")" in
-		sae|sae-mixed)
-			set_from "$_gsec" gcmp256 1
+		# CANON-027 / WF-01: Zero-Wait DFS background radar prescan (MT7996E VAR_TYPE_444).
+		# Enable background_radar=1 only when radio1 actually uses a DFS channel (52..144)
+		# or ch 36..48 at 160 MHz, under a valid 2-letter regdomain and not opted out via
+		# xr1710g_zwdfs='0'. Clear stale background_radar=1 on non-DFS channels unless
+		# the user explicitly opted in via xr1710g_zwdfs='1'.
+		_r1_ch="$(uci -q get wireless.radio1.channel)"
+		_r1_hm="$(uci -q get wireless.radio1.htmode)"
+		_r1_zwdfs="$(uci -q get wireless.radio1.xr1710g_zwdfs)"
+		_zwdfs_need=0
+		case "$_r1_ch" in
+		52|56|60|64|100|104|108|112|116|120|124|128|132|136|140|144)
+			_zwdfs_need=1
+			;;
+		36|40|44|48)
+			case "$_r1_hm" in
+			EHT160|HE160|VHT160) _zwdfs_need=1 ;;
+			esac
 			;;
 		esac
-	done
+		if [ "$_zwdfs_need" -eq 1 ]; then
+			if [ "$_r1_zwdfs" != "0" ]; then
+				case "$c1" in
+				00|ZZ|'') ;;
+				[A-Z][A-Z]) set_from radio1 background_radar 1 ;;
+				esac
+			fi
+		elif [ "$_r1_zwdfs" != "1" ]; then
+			if [ "$(uci -q get wireless.radio1.background_radar)" = "1" ]; then
+				uci -q delete wireless.radio1.background_radar
+				changed=1
+			fi
+		fi
 
-	uci -q set wireless.radio0._xr1710g_tuned='1'
-	uci -q commit wireless
-	[ -f "$WIRELESS_CFG" ] && chmod 600 "$WIRELESS_CFG"
+		# WF-02: 2.4 GHz (radio0) EHT MU beamformer symmetry with he_mu_beamformer=0.
+		# Never clobbers an explicit user setting (e.g. '1').
+		set_from radio0 eht_mu_beamformer 0
+
+		# WF-02: Idempotently provision and activate 5G+6G dual-high-band MLO AP (mlo0)
+		# without modifying existing default_radio0/1/2 SSIDs or passphrases.
+		# radio0 (2.4 GHz) remains standalone for legacy IoT compatibility and Plan 2 PCIe0 offload.
+		has_mlo=0
+		has_other_mlo=0
+		for _sec in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+			if [ "$(uci -q get "wireless.$_sec.mlo")" = "1" ]; then
+				has_mlo=1
+				[ "$_sec" = "mlo0" ] || has_other_mlo=1
+				_mlo_devs=" $(uci -q get "wireless.$_sec.device" | tr '\t\r\n' '   ') "
+				case "$_mlo_devs" in
+				*" radio0 "*)
+					logger -t xr1710g-wifi "warning: mlo section '$_sec' mixes radio0 (2.4G PCIe2 Host DMA); keeping user config (Fail-Open)"
+					;;
+				esac
+			fi
+		done
+
+		if [ "$(uci -q get wireless.radio0.xr1710g_mlo)" != "0" ]; then
+			_mlo_can_enable=0
+			case "$c1:$c2" in
+			00:*|ZZ:*|CN:*|*:00|*:ZZ|*:CN) ;;
+			[A-Z][A-Z]:[A-Z][A-Z])
+				if [ "$c1" = "$c2" ] &&
+					uci -q get wireless.default_radio2 >/dev/null &&
+					[ "$(uci -q get wireless.default_radio2.disabled)" != "1" ] &&
+					[ "$(uci -q get wireless.radio1.disabled)" != "1" ] &&
+					[ "$(uci -q get wireless.radio2.disabled)" != "1" ]; then
+					_mlo_can_enable=1
+				fi
+				;;
+			esac
+
+			_mlo_inh_key=""
+			_mlo_has_inh_key=0
+			for _ksec in default_radio2 default_radio1; do
+				uci -q get "wireless.$_ksec" >/dev/null || continue
+				case "$(uci -q get "wireless.$_ksec.encryption")" in
+				sae|sae-mixed)
+					if get_trimmed_sae_key "$_ksec"; then
+						_mlo_inh_key="$_raw_key"
+						_trimmed_key=""
+						_raw_key=""
+						_mlo_has_inh_key=1
+						break
+					fi
+					;;
+				esac
+			done
+
+			if [ "$has_mlo" -eq 0 ] && ! uci -q get wireless.mlo0 >/dev/null 2>&1; then
+				_base_ssid="$(uci -q get wireless.default_radio2.ssid)"
+				[ -n "$_base_ssid" ] || _base_ssid="$(uci -q get wireless.default_radio1.ssid)"
+				[ -n "$_base_ssid" ] || _base_ssid="OpenWrt"
+				_mlo_ssid_cand="${_base_ssid}-MLO"
+				if [ "$(byte_len "$_mlo_ssid_cand")" -le 32 ]; then
+					_mlo_ssid="$_mlo_ssid_cand"
+				elif [ "$(byte_len "$_base_ssid")" -le 32 ]; then
+					_mlo_ssid="$_base_ssid"
+				else
+					_mlo_ssid="OpenWrt-MLO"
+				fi
+
+				uci -q set wireless.mlo0=wifi-iface
+				uci -q add_list wireless.mlo0.device=radio1
+				uci -q add_list wireless.mlo0.device=radio2
+				uci -q set wireless.mlo0.network=lan
+				uci -q set wireless.mlo0.mode=ap
+				uci -q set wireless.mlo0.mlo=1
+				uci -q set "wireless.mlo0.ssid=$_mlo_ssid"
+				uci -q set wireless.mlo0.encryption=sae
+				uci -q set wireless.mlo0.ieee80211w=2
+				uci -q set wireless.mlo0.disassoc_low_ack=0
+				uci -q set wireless.mlo0.uapsd=0
+				uci -q set wireless.mlo0.max_inactivity=86400
+				uci -q set wireless.mlo0.ieee80211k=1
+				uci -q set wireless.mlo0.bss_transition=1
+				if [ "$_mlo_has_inh_key" -eq 1 ]; then
+					uci -q set "wireless.mlo0.key=$_mlo_inh_key"
+				fi
+				if [ "$_mlo_can_enable" -eq 1 ] && [ "$(uci -q get wireless.mlo0.xr1710g_mlo_keep_disabled)" != "1" ] && has_sae_key mlo0; then
+					uci -q set wireless.mlo0.disabled=0
+				else
+					uci -q set wireless.mlo0.disabled=1
+				fi
+				changed=1
+			elif [ "$has_mlo" -eq 1 ] &&
+				[ "$has_other_mlo" -eq 0 ] &&
+				[ "$(uci -q get wireless.mlo0)" = "wifi-iface" ] &&
+				[ "$(uci -q get wireless.mlo0.mlo)" = "1" ] &&
+				[ "$(uci -q get wireless.mlo0.disabled)" = "1" ] &&
+				[ "$(uci -q get wireless.mlo0.ssid)" = "OpenWrt-MLO" ] &&
+				[ "$(uci -q get wireless.mlo0.xr1710g_mlo_keep_disabled)" != "1" ] &&
+				! has_sae_key mlo0; then
+				case "$(uci -q get wireless.mlo0.encryption)" in
+				sae|sae-mixed)
+					if [ "$_mlo_has_inh_key" -eq 1 ]; then
+						uci -q set "wireless.mlo0.key=$_mlo_inh_key"
+						changed=1
+					fi
+					if [ "$_mlo_can_enable" -eq 1 ] && has_sae_key mlo0; then
+						uci -q set wireless.mlo0.disabled=0
+						changed=1
+					fi
+					;;
+				esac
+			fi
+			unset _mlo_inh_key _trimmed_key _raw_key
+		fi
+
+		# W3-04 (CANON-083) / WF-02: Broadcast TWT (BTWT) + Unicast TWT Responder (MT7996E hardware).
+		# Single escape hatch: wireless.radio0.xr1710g_twt='0' disables all TWT defaults.
+		# Never sets he_twt_required=1 so non-TWT legacy stations stay 100% compatible.
+		if [ "$(uci -q get wireless.radio0.xr1710g_twt)" != "0" ]; then
+			for _tr in radio0 radio1 radio2; do
+				set_from "$_tr" he_twt_responder 1
+			done
+			# 2.4 GHz IoT BSS: enable BTWT + Demand BTWT by default (opt-out via xr1710g_btwt='0').
+			if uci -q get wireless.default_radio0 >/dev/null &&
+				[ "$(uci -q get wireless.default_radio0.xr1710g_btwt)" != "0" ]; then
+				set_from default_radio0 btwt 1
+				if [ "$(uci -q get wireless.default_radio0.btwt)" != "0" ]; then
+					set_from default_radio0 btwt_demand 1
+				fi
+			fi
+			# 5G / 6G / MLO low-latency BSS: do not force BTWT by default; opt-in via xr1710g_btwt='1'.
+			for _bsec in default_radio1 default_radio2 mlo0; do
+				uci -q get "wireless.$_bsec" >/dev/null || continue
+				if [ "$(uci -q get "wireless.$_bsec.xr1710g_btwt")" = "1" ]; then
+					set_from "$_bsec" btwt 1
+				fi
+			done
+		fi
+
+		# W3-07 (CANON-092) / WF-02: Hardware WPA3-SAE GCMP-256 on EHT Wi-Fi 7 SAE interfaces
+		# (6 GHz default_radio2 + 5G/6G mlo0). Opt-out via wireless.<sec>.xr1710g_gcmp256='0'.
+		for _gsec in default_radio2 mlo0; do
+			uci -q get "wireless.$_gsec" >/dev/null || continue
+			[ "$(uci -q get "wireless.$_gsec.xr1710g_gcmp256")" != "0" ] || continue
+			case "$(uci -q get "wireless.$_gsec.encryption")" in
+			sae|sae-mixed)
+				set_from "$_gsec" gcmp256 1
+				;;
+			esac
+		done
+
+		# WF-03: All-band Fast Roaming (802.11r FT-SAE/FT-PSK + MBO + RNR).
+		# Single escape hatch: wireless.radio0.xr1710g_roaming='0'.
+		# Per-BSS opt-outs: wireless.<sec>.xr1710g_11r='0', wireless.<sec>.xr1710g_mbo='0'.
+		# mobility_domain stays unset unless user/mesh-sync sets it so ap.uc derives
+		# substr(md5(ssid + '\n'), 0, 4) identically across all bands sharing an SSID.
+		if [ "$(uci -q get wireless.radio0.xr1710g_roaming)" != "0" ]; then
+			for _rsec in default_radio0 default_radio1 default_radio2 mlo0; do
+				uci -q get "wireless.$_rsec" >/dev/null || continue
+				_r_enc="$(uci -q get "wireless.$_rsec.encryption")"
+				_r_enc_base="${_r_enc%%+*}"
+
+				if [ "$(uci -q get "wireless.$_rsec.xr1710g_mbo")" != "0" ]; then
+					set_from "$_rsec" mbo 1
+				fi
+				set_from "$_rsec" rnr 1
+
+				case "$_r_enc_base" in
+				sae)
+					set_from "$_rsec" ieee80211w 2 0 1
+					;;
+				sae-mixed|psk2|psk-mixed)
+					if [ "$(uci -q get "wireless.$_rsec.mbo")" = "1" ]; then
+						set_from "$_rsec" ieee80211w 1 0
+					fi
+					;;
+				esac
+
+				if [ "$(uci -q get "wireless.$_rsec.xr1710g_11r")" != "0" ]; then
+					case "$_r_enc_base" in
+					sae|sae-mixed|psk2|psk-mixed)
+						# Guard against ap.uc FT_KEY_CANT_BE_DERIVED refusal: require a valid
+						# 8..63-byte passphrase (or exact 64-hex raw PSK for psk2/psk-mixed),
+						# explicit r0kh+r1kh pair, or auth_server_shared_secret.
+						_has_ft_key=0
+						if get_trimmed_sae_key "$_rsec"; then
+							_trimmed_key=""
+							_raw_key=""
+							_has_ft_key=1
+						elif { [ "$_r_enc_base" = "psk2" ] || [ "$_r_enc_base" = "psk-mixed" ]; } &&
+							is_hex64_psk "$_rsec"; then
+							_has_ft_key=1
+						elif [ -n "$(uci -q get "wireless.$_rsec.r0kh")" ] &&
+							[ -n "$(uci -q get "wireless.$_rsec.r1kh")" ]; then
+							_has_ft_key=1
+						elif [ -n "$(uci -q get "wireless.$_rsec.auth_server_shared_secret")" ]; then
+							_has_ft_key=1
+						fi
+						if [ "$_has_ft_key" -eq 1 ]; then
+							set_from "$_rsec" ieee80211r 1
+							if [ "$(uci -q get "wireless.$_rsec.ieee80211r")" = "1" ]; then
+								case "$_r_enc_base" in
+								psk2|psk-mixed)
+									# ap.uc defaults ft_psk_generate_local=1 for PSK and only emits
+									# r0kh/r1kh, ft_r0_key_lifetime, and pmk_r1_push when it is 0.
+									set_from "$_rsec" ft_psk_generate_local 0
+									;;
+								esac
+								set_from "$_rsec" ft_over_ds 0
+								set_from "$_rsec" ft_r0_key_lifetime 10000
+								set_from "$_rsec" pmk_r1_push 1
+								set_from "$_rsec" reassociation_deadline 20000
+							fi
+						fi
+						unset _has_ft_key _trimmed_key _raw_key
+						;;
+					esac
+				fi
+			done
+		fi
+
+		# WF-05 (WF-R01 Red Line): 2.4 GHz (radio0) legacy_rates=0 guard.
+		# mt7996_mcu_set_protection() returns 0 early on MT7996E (mt7996/mcu.c:3061-3063),
+		# leaving 802.11b CCK/DSSS stations without CTS-to-self ERP protection.
+		# Never override an explicit truthy user legacy_rates, but warn during migration.
+		_r0_legacy="$(uci -q get wireless.radio0.legacy_rates)"
+		_r0_legacy="${_r0_legacy#"${_r0_legacy%%[! 	]*}"}"
+		_r0_legacy="${_r0_legacy%"${_r0_legacy##*[! 	]}"}"
+		if [ -z "$_r0_legacy" ]; then
+			uci -q set wireless.radio0.legacy_rates=0
+			changed=1
+		elif [ "$_r0_legacy" != "0" ]; then
+			logger -t xr1710g-wifi "WARNING: radio0.legacy_rates is non-zero (WF-R01 guard bypassed); MT7996E mt7996_mcu_set_protection() returns early (no 802.11b ERP/CTS protection)"
+		fi
+		unset _r0_legacy
+
+		# WF-05: 2.4 GHz (radio0) hidden-node protection (opt-out: radio0.xr1710g_2g_rts='0').
+		# IEEE 802.11ax-2021 §9.4.2.249 / Table 9-262t, linux-7.4 mac80211.h:637, and
+		# hostapd ieee802_11_he.c:150-152 encode he_rts_threshold verbatim in 32 us units
+		# (1023 = disabled; 32 = 1024 us; 16 = 512 us). hostapd.conf:893 carries a stale
+		# "16 us" comment. Explicit UCI he_rts_threshold=1023 is preserved as user opt-out.
+		# Never force RTS settings on 5 GHz / 6 GHz.
+		if [ "$(uci -q get wireless.radio0.xr1710g_2g_rts)" != "0" ]; then
+			if [ "$(uci -q get wireless.radio0.xr1710g_2g_dense)" = "1" ]; then
+				set_from radio0 rts_threshold 1024 -1 2347
+				set_from radio0 he_rts_threshold 16 32
+			else
+				set_from radio0 he_rts_threshold 32
+			fi
+			set_from radio0 he_er_su_disable 0
+		fi
+
+		# WF-09: Automatic preamble puncturing threshold (ACS-time, 0..100; 0 disables)
+		# on 5 GHz / 6 GHz radios only (2.4 GHz cannot puncture 20 MHz subchannels).
+		# Per-radio opt-out: wireless.<radio>.xr1710g_punct_acs='0' (or global
+		# wireless.radio0.xr1710g_punct_acs='0'). Explicit user values (including '0')
+		# are preserved via set_from.
+		if [ "$(uci -q get wireless.radio0.xr1710g_punct_acs)" != "0" ]; then
+			for _pr in radio1 radio2; do
+				uci -q get "wireless.$_pr" >/dev/null || continue
+				[ "$(uci -q get "wireless.$_pr.xr1710g_punct_acs")" != "0" ] || continue
+				set_from "$_pr" punct_acs_threshold 75
+			done
+			unset _pr
+		fi
+	fi
+
+	# Persist backward-compatible _xr1710g_tuned='1' and versioned _xr1710g_tuned_rev.
+	if [ "$_has_tuned_flag" -ne 1 ] && [ "$(uci -q get wireless.radio0._xr1710g_tuned)" != "1" ]; then
+		uci -q set wireless.radio0._xr1710g_tuned='1'
+		_rev_changed=1
+	fi
+	if [ "$(uci -q get wireless.radio0._xr1710g_tuned_rev)" != "$XR1710G_TUNED_TARGET_REV" ]; then
+		uci -q set "wireless.radio0._xr1710g_tuned_rev=$XR1710G_TUNED_TARGET_REV"
+		_rev_changed=1
+	fi
+	if [ "$changed" -eq 1 ] || [ "$_rev_changed" -eq 1 ]; then
+		uci -q commit wireless
+		[ -f "$WIRELESS_CFG" ] && chmod 600 "$WIRELESS_CFG"
+	fi
 	exec 9>&-
 	if [ "$changed" -eq 1 ] && [ "${XR1710G_NO_UBUS:-0}" != "1" ] && [ -z "${IPKG_INSTROOT:-}" ] && command -v ubus >/dev/null 2>&1; then
 		ubus -t 5 call network reload >/dev/null 2>&1 || true

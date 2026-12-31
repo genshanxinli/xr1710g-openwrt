@@ -47,7 +47,18 @@ const CLOCK_MONOTONIC: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const ENOENT: i32 = 2;
+const ENOTDIR: i32 = 20;
+const ELOOP: i32 = 40;
 const EINVAL: i32 = 22;
+const AT_FDCWD: i32 = -100;
+const O_RDONLY: i32 = 0;
+const O_NONBLOCK: i32 = 0o4000;
+const O_CLOEXEC: i32 = 0o2000000;
+
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: i32 = 0o40000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_DIRECTORY: i32 = 0o200000;
 
 #[cfg(target_arch = "aarch64")]
 pub const O_NOFOLLOW: i32 = 0o100000;
@@ -127,9 +138,19 @@ extern "C" {
     fn ioctl(fd: i32, request: usize, ...) -> i32;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn bind(fd: i32, addr: *const SockAddrNl, addrlen: u32) -> i32;
+    fn getsockname(fd: i32, addr: *mut SockAddrNl, addrlen: *mut u32) -> i32;
     fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const u8, optlen: u32) -> i32;
     fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, dst: *const SockAddrNl, len2: u32) -> isize;
     fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    fn recvfrom(
+        fd: i32,
+        buf: *mut u8,
+        len: usize,
+        flags: i32,
+        src_addr: *mut SockAddrNl,
+        addrlen: *mut u32,
+    ) -> isize;
+    fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
     fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn syscall(num: isize, ...) -> isize;
@@ -240,6 +261,193 @@ impl NetlinkSocket {
             if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
         })
     }
+
+    /// Return the kernel-assigned bound `nl_pid` (portid) of this netlink socket.
+    pub fn local_pid(&self) -> io::Result<u32> {
+        let mut addr = SockAddrNl { nl_family: 0, nl_pad: 0, nl_pid: 0, nl_groups: 0 };
+        let mut len = size_of::<SockAddrNl>() as u32;
+        // SAFETY: `addr` and `len` are valid writable buffers matching `SockAddrNl`.
+        let rc = unsafe { getsockname(self.fd, &mut addr, &mut len) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (len as usize) < size_of::<SockAddrNl>() || addr.nl_family != AF_NETLINK as u16 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected netlink sockaddr"));
+        }
+        Ok(addr.nl_pid)
+    }
+
+    /// Receive a netlink datagram together with sender `(src_pid, src_groups)`.
+    pub fn recv_msg_from(&self, buf: &mut [u8]) -> io::Result<(usize, u32, u32)> {
+        if buf.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty recv buf"));
+        }
+        retry_eintr(|| {
+            let mut src = SockAddrNl { nl_family: 0, nl_pad: 0, nl_pid: 0, nl_groups: 0 };
+            let mut addrlen = size_of::<SockAddrNl>() as u32;
+            // SAFETY: `buf`, `src`, and `addrlen` are valid writable buffers for `recvfrom`.
+            let n = unsafe {
+                recvfrom(self.fd, buf.as_mut_ptr(), buf.len(), 0, &mut src, &mut addrlen)
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (addrlen as usize) < size_of::<SockAddrNl>() || src.nl_family != AF_NETLINK as u16 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid netlink peer addr"));
+            }
+            Ok((n as usize, src.nl_pid, src.nl_groups))
+        })
+    }
+}
+
+fn open_dir_component_nofollow(dir_fd: RawFd, c_part: &CString) -> io::Result<RawFd> {
+    // SAFETY: `dir_fd` is an open directory FD and `c_part` is NUL-terminated.
+    let next_fd = unsafe {
+        openat(dir_fd, c_part.as_ptr(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    };
+    if next_fd >= 0 {
+        return Ok(next_fd);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ENOTDIR) {
+        // Linux may return ENOTDIR instead of ELOOP for O_DIRECTORY | O_NOFOLLOW on a symlink.
+        // Probe without O_DIRECTORY on the error path only to report ELOOP accurately.
+        // SAFETY: `dir_fd` and `c_part` remain valid; O_NONBLOCK prevents FIFO hang,
+        // and any opened non-dir FD is closed immediately.
+        let probe = unsafe {
+            openat(
+                dir_fd,
+                c_part.as_ptr(),
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            )
+        };
+        if probe >= 0 {
+            // SAFETY: `probe` is exclusively owned here and not a directory.
+            unsafe { close(probe) };
+        } else {
+            let pe = io::Error::last_os_error();
+            if pe.raw_os_error() == Some(ELOOP) {
+                return Err(pe);
+            }
+        }
+    }
+    Err(err)
+}
+
+/// Open a regular file strictly without following symlinks in ANY component of `rel_path`
+/// under `anchor` using step-by-step `openat(dirfd, component, O_NOFOLLOW | O_CLOEXEC)`
+/// (eliminates parent-directory symlink escapes and TOCTOU races).
+pub fn open_readonly_no_symlinks(anchor: &str, rel_path: &str) -> io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+
+    if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative path"));
+    }
+    let anchor_str = if anchor.is_empty() { "/" } else { anchor };
+    let c_anchor = CString::new(anchor_str)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in anchor"))?;
+    let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty relative path"));
+    }
+    for part in &parts {
+        if *part == "." || *part == ".." {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path traversal rejected"));
+        }
+    }
+
+    // SAFETY: `c_anchor` is NUL-terminated; flags are fixed read-only directory flags.
+    let mut dir_fd = unsafe {
+        openat(AT_FDCWD, c_anchor.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
+        let c_part = match CString::new(*part) {
+            Ok(c) => c,
+            Err(_) => {
+                // SAFETY: `dir_fd` is exclusively owned here.
+                unsafe { close(dir_fd) };
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path segment"));
+            }
+        };
+        let res = if is_last {
+            // SAFETY: `dir_fd` is an open directory FD and `c_part` is NUL-terminated.
+            // O_NONBLOCK prevents blocking forever if leaf is a FIFO before fstat rejects it.
+            let fd = unsafe {
+                openat(
+                    dir_fd,
+                    c_part.as_ptr(),
+                    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                )
+            };
+            if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) }
+        } else {
+            open_dir_component_nofollow(dir_fd, &c_part)
+        };
+        // SAFETY: `dir_fd` is exclusively owned here and replaced or returned on error.
+        unsafe { close(dir_fd) };
+        dir_fd = res?;
+    }
+
+    // SAFETY: `dir_fd` is exclusively owned here and transferred to `std::fs::File`.
+    let file = unsafe { std::fs::File::from_raw_fd(dir_fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-regular file rejected"));
+    }
+    Ok(file)
+}
+
+/// Verify every component of `rel_path` under `anchor` is a real non-symlink directory
+/// via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+pub fn verify_dir_no_symlinks(anchor: &str, rel_path: &str) -> io::Result<()> {
+    if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative dir"));
+    }
+    let anchor_str = if anchor.is_empty() { "/" } else { anchor };
+    let c_anchor = CString::new(anchor_str)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in anchor"))?;
+    let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    for part in &parts {
+        if *part == "." || *part == ".." {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path traversal rejected"));
+        }
+    }
+    // SAFETY: `c_anchor` is NUL-terminated.
+    let mut dir_fd = unsafe {
+        openat(AT_FDCWD, c_anchor.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for part in &parts {
+        let c_part = match CString::new(*part) {
+            Ok(c) => c,
+            Err(_) => {
+                // SAFETY: `dir_fd` is exclusively owned here.
+                unsafe { close(dir_fd) };
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path segment"));
+            }
+        };
+        let res = open_dir_component_nofollow(dir_fd, &c_part);
+        // SAFETY: `dir_fd` is exclusively owned here.
+        unsafe { close(dir_fd) };
+        dir_fd = res?;
+    }
+    // SAFETY: `dir_fd` is exclusively owned here.
+    unsafe { close(dir_fd) };
+    Ok(())
+}
+
+pub fn is_eloop(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(ELOOP)
 }
 
 impl Drop for NetlinkSocket {
@@ -724,6 +932,53 @@ mod tests {
             let _ = counter.disable();
             let _ = counter.read_u64();
             drop(counter);
+        }
+    }
+
+    #[test]
+    fn open_readonly_no_symlinks_blocks_parent_and_leaf_symlinks() {
+        let base = std::env::temp_dir().join(format!("xr-sys-openat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        let anchor = base.join("sr");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(anchor.join("a/b")).unwrap();
+        std::fs::write(real_dir.join("ok.txt"), b"hello").unwrap();
+        std::fs::write(anchor.join("a/b/ok.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(&real_dir, anchor.join("a/symdir")).unwrap();
+        std::os::unix::fs::symlink(real_dir.join("ok.txt"), anchor.join("a/b/symleaf")).unwrap();
+
+        let anchor_s = anchor.to_str().unwrap();
+        assert!(open_readonly_no_symlinks(anchor_s, "a/b/ok.txt").is_ok());
+        assert!(verify_dir_no_symlinks(anchor_s, "a/b").is_ok());
+        let parent_err = open_readonly_no_symlinks(anchor_s, "a/symdir/ok.txt").unwrap_err();
+        assert!(is_eloop(&parent_err), "expected ELOOP for parent symlink, got {parent_err:?}");
+        let leaf_err = open_readonly_no_symlinks(anchor_s, "a/b/symleaf").unwrap_err();
+        assert!(is_eloop(&leaf_err), "expected ELOOP for leaf symlink, got {leaf_err:?}");
+        assert!(is_eloop(&verify_dir_no_symlinks(anchor_s, "a/symdir").unwrap_err()));
+        assert!(open_readonly_no_symlinks(anchor_s, "a/../a/b/ok.txt").is_err());
+
+        // FIFO MUST fail immediately without blocking (O_NONBLOCK + fstat regular-file check).
+        extern "C" {
+            fn mkfifo(pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        let fifo = anchor.join("a/b/pipe.fifo");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated with mode 0600 inside our temp dir.
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo_err = open_readonly_no_symlinks(anchor_s, "a/b/pipe.fifo").unwrap_err();
+        assert_eq!(fifo_err.kind(), io::ErrorKind::InvalidInput);
+        // FIFO in an intermediate directory slot also fails immediately without blocking.
+        let fifo_dir_err = open_readonly_no_symlinks(anchor_s, "a/b/pipe.fifo/x").unwrap_err();
+        assert_eq!(fifo_dir_err.raw_os_error(), Some(ENOTDIR));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn netlink_local_pid_nonzero_on_bound_socket() {
+        if let Ok(sock) = NetlinkSocket::open_proto(NETLINK_GENERIC, true) {
+            assert!(sock.local_pid().unwrap() > 0);
         }
     }
 }

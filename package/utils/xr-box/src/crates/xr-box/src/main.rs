@@ -11,6 +11,7 @@ mod hotplug;
 mod irq;
 mod micro_ml;
 mod netlink_qos;
+mod nl80211;
 mod npud;
 mod pcs;
 mod plugin;
@@ -18,6 +19,7 @@ mod pmu;
 mod profile;
 mod soe_ipsec;
 mod transport;
+mod wifi_rf;
 
 use std::env;
 use std::path::Path;
@@ -41,6 +43,7 @@ fn applet_from_argv0(argv0: &str) -> Option<&'static str> {
         "xr-plugin" => Some("plugin"),
         "xr-pmu" => Some("pmu"),
         "xr-profile" => Some("profile"),
+        "xr-wifi-rf" => Some("wifi-rf"),
         _ => None,
     }
 }
@@ -81,11 +84,15 @@ fn dispatch(applet: &str, args: &[String]) -> Result<(), String> {
                    hotplug    (etc/hotplug.d unified 10-script handler)\n\
                    plugin     (xr-plugin <status|check>)\n\
                    pmu        (xr-pmu <audit|status> [--duration <1..30>] [--json])\n\
-                   profile    (xr-profile <status|plan|ultra-idle-eval|audit|switch|watch-events>)"
+                   profile    (xr-profile <status|plan|ultra-idle-eval|audit|switch|watch-events>)\n\
+                   wifi-rf    (xr-wifi-rf <status|guard|bfrp-hook|mesh-sync|survey-analyze|survey-capture>)"
             );
             Ok(())
         }
-        other => Err(format!("unknown applet '{other}'; run 'xr-box --help'")),
+        other => {
+            let name = other.split('=').next().unwrap_or(other);
+            Err(format!("unknown applet '{name}'; run 'xr-box --help'"))
+        }
     }
 }
 
@@ -93,16 +100,24 @@ fn main() -> ExitCode {
     let raw: Vec<String> = env::args().collect();
     let argv0 = raw.first().map(|s| s.as_str()).unwrap_or("xr-box");
 
-    let res = if let Some(applet) = applet_from_argv0(argv0) {
-        dispatch(applet, &raw[1..])
+    let res: Result<ExitCode, String> = if let Some(applet) = applet_from_argv0(argv0) {
+        if applet == "wifi-rf" {
+            wifi_rf::run_exit(&raw[1..])
+        } else {
+            dispatch(applet, &raw[1..]).map(|()| ExitCode::SUCCESS)
+        }
     } else if let Some(sub) = raw.get(1) {
-        dispatch(sub.as_str(), &raw[2..])
+        if sub == "wifi-rf" {
+            wifi_rf::run_exit(&raw[2..])
+        } else {
+            dispatch(sub.as_str(), &raw[2..]).map(|()| ExitCode::SUCCESS)
+        }
     } else {
-        dispatch("help", &[])
+        dispatch("help", &[]).map(|()| ExitCode::SUCCESS)
     };
 
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("xr-box: error: {e}");
             ExitCode::FAILURE
@@ -128,6 +143,7 @@ mod tests {
         assert_eq!(applet_from_argv0("/usr/sbin/xr-plugin"), Some("plugin"));
         assert_eq!(applet_from_argv0("/usr/sbin/xr-pmu"), Some("pmu"));
         assert_eq!(applet_from_argv0("/usr/sbin/xr-profile"), Some("profile"));
+        assert_eq!(applet_from_argv0("/usr/sbin/xr-wifi-rf"), Some("wifi-rf"));
         assert_eq!(applet_from_argv0("/usr/bin/xr-box"), None);
     }
 }

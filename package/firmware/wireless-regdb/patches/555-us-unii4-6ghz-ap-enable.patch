@@ -1,28 +1,41 @@
 From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 13:12:00 +0800
-Subject: [PATCH] wireless-regdb: enable US U-NII-4 and 6 GHz AP operation
+Subject: [PATCH] wireless-regdb: enable US U-NII-1/U-NII-4/6 GHz AP power
 
-Split the US 5.8 GHz / U-NII-4 range into two adjacent AUTO-BW rules so
-5850-5895 MHz retains the FCC NO-OUTDOOR restriction while removing only NO-IR,
-and raise the U-NII-4 limit from the conservative 27 dBm client value to
-30 dBm for indoor AP operation (FCC 40 MHz+ indoor AP 36 dBm EIRP minus
-~6 dBi internal antenna gain), aligning with adjacent U-NII-3 (5730-5850 MHz,
-30 dBm) so 5 GHz 160 MHz channels spanning U-NII-3/4 are not throttled while
-strictly retaining NO-OUTDOOR and AUTO-BW.
+Raise the US U-NII-1 (5150-5250 MHz) rule from (23) to (30) dBm and add
+NO-OUTDOOR while retaining AUTO-BW. Upstream keeps 23 dBm conservatively
+alongside its line-35 comment ("30 dBm for master mode, 23 dBm for
+clients") because the rule lacks NO-OUTDOOR; this patch assumes indoor
+AP-only operation under FCC Part 15.407 (30 dBm conducted / 36 dBm EIRP
+minus ~6 dBi internal antenna gain), matching U-NII-4 and 6 GHz below.
 
-Enable US 6 GHz LPI AP operation by removing NO-IR on 5925-7125 MHz while
-retaining NO-OUTDOOR and the 30 dBm ceiling. Calibrated XR1710G DTS
-power-limits tables (including 6 GHz LPI PSD limits) are tracked separately
-in issue #423.
+Update the existing US U-NII-4 (5850-5895 MHz) rule by removing NO-IR and
+raising (27) to (30) dBm while retaining NO-OUTDOOR and AUTO-BW, aligning
+with adjacent U-NII-3 (5730-5850 MHz, 30 dBm) so 5 GHz 160 MHz channels
+spanning U-NII-3/4 are not throttled.
+
+Enable US 6 GHz LPI AP operation on 5925-7125 MHz by removing NO-IR and
+raising (12) to (30) dBm while retaining NO-OUTDOOR. Calibrated XR1710G
+DTS power-limits tables (including 6 GHz LPI PSD limits) are tracked
+separately in issue #423.
 
 Refreshed cleanly at offset 0 against wireless-regdb 2026.09.03.
 
-Origin: local, xr1710g (#414, #423)
+Origin: local, xr1710g (#414, #423, WF-01)
 Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
 ---
 diff --git a/db.txt b/db.txt
 --- a/db.txt
 +++ b/db.txt
+@@ -2081,7 +2081,7 @@ country US: DFS-FCC
+ 	(920 - 928 @ 8), (30)
+ 	(2400 - 2472 @ 40), (30)
+ 	# 5.15 ~ 5.25 GHz: 30 dBm for master mode, 23 dBm for clients
+-	(5150 - 5250 @ 80), (23), AUTO-BW
++	(5150 - 5250 @ 80), (30), NO-OUTDOOR, AUTO-BW
+ 	(5250 - 5350 @ 80), (24), DFS, AUTO-BW
+ 	# This range ends at 5725 MHz, but channel 144 extends to 5730 MHz.
+ 	# Since 5725 ~ 5730 MHz belongs to the next range which has looser
 @@ -2091,10 +2091,10 @@ country US: DFS-FCC
  	(5730 - 5850 @ 80), (30), AUTO-BW
  	# https://www.federalregister.gov/documents/2021/05/03/2021-08802/use-of-the-5850-5925-ghz-band

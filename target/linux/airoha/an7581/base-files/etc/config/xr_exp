@@ -22,6 +22,10 @@ config phy 'phy'
 config wifi 'wifi'
 	# IDEA-WIFI-14 (CANON-012): nighttime PCIe ASPM L0s/L1 default OFF (keep [performance])
 	option pcie_aspm_night '0'
+	# WF-10: MT7996E experimental UL-OFDMA trigger scheduling default OFF (RAM-Boot lab opt-in only)
+	option ul_ofdma '0'
+	# WF-10: MT7996E experimental UL-MU-MIMO scheduling default OFF (RAM-Boot lab opt-in only)
+	option ul_mimo '0'
 
 config pwr 'pwr'
 	# IDEA-PWR-20 (CANON-012): extreme night minimal mode default OFF (pwm1_enable=2 mandatory)

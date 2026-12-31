@@ -429,10 +429,10 @@ function device_htmode_append(config) {
 
 		/* whether or not the STA supports link adaptation using VHT variant */
 		let vht_link_adapt = vht_capab & 0xC000000;
-		if (vht_link_adapt >= 0xC000000 && config.vht_link_adapt > 3)
-			config.vht_capab += '[VHT-LINK-ADAPT-3]';
-		if (vht_link_adapt >= 0x8000000 && config.vht_link_adapt > 2)
-			config.vht_capab += '[VHT-LINK-ADAPT-2]';
+		if (vht_link_adapt >= 0xC000000 && config.vht_link_adapt >= 3)
+			config.vht_capab += '[VHT-LINK-ADAPT3]';
+		else if (vht_link_adapt >= 0x8000000 && config.vht_link_adapt >= 2)
+			config.vht_capab += '[VHT-LINK-ADAPT2]';
 
 		append_vars(config, [
 			'ieee80211ac', 'vht_oper_chwidth', 'vht_oper_centr_freq_seg0_idx',
@@ -469,14 +469,19 @@ function device_htmode_append(config) {
 			config.he_spr_psr_enabled = false;
 
 		if (config.he_bss_color_enabled) {
+			set_default(config, 'he_spr_sr_control', 3);
 			/* An offset of 0 is a valid offset, so the presence of the
 			 * option sets the Present bit, and not its value. */
-			if (config.he_spr_non_srg_obss_pd_max_offset != null)
+			if (config.he_spr_non_srg_obss_pd_max_offset != null) {
+				config.he_spr_sr_control &= ~(1 << 1);
 				config.he_spr_sr_control |= 1 << 2;
+			}
 			if (config.he_spr_srg_obss_pd_min_offset != null ||
 			    config.he_spr_srg_obss_pd_max_offset != null)
 				config.he_spr_sr_control |= 1 << 3;
-			if (!config.he_spr_psr_enabled)
+			if (config.he_spr_psr_enabled)
+				config.he_spr_sr_control &= ~1;
+			else
 				config.he_spr_sr_control |= 1;
 			append_vars(config, [
 				'he_bss_color', 'he_spr_non_srg_obss_pd_max_offset', 'he_spr_sr_control',
@@ -496,11 +501,26 @@ function device_htmode_append(config) {
 		if (!config.he_twt_responder)
 			config.he_twt_required= false;
 
+		if (config.he_default_pe_duration != null) {
+			let pe = +config.he_default_pe_duration;
+			if (pe != pe || pe < 0)
+				delete config.he_default_pe_duration;
+			else if (pe == 8)
+				config.he_default_pe_duration = 2;
+			else if (pe == 12)
+				config.he_default_pe_duration = 3;
+			else if (pe == 16 || pe > 4)
+				config.he_default_pe_duration = 4;
+			else
+				config.he_default_pe_duration = pe | 0;
+		}
+
 		append_vars(config, [
 			'ieee80211ax', 'he_oper_chwidth', 'he_oper_centr_freq_seg0_idx',
 			'he_su_beamformer', 'he_su_beamformee', 'he_mu_beamformer',
 			'he_twt_required', 'he_twt_responder',
-			'he_default_pe_duration', 'he_rts_threshold', 'he_mu_edca_qos_info_param_count',
+			'he_default_pe_duration', 'he_rts_threshold', 'he_er_su_disable',
+			'he_bss_color_partial', 'he_mu_edca_qos_info_param_count',
 			'he_mu_edca_qos_info_q_ack', 'he_mu_edca_qos_info_queue_request', 'he_mu_edca_qos_info_txop_request',
 			'he_mu_edca_ac_be_aifsn', 'he_mu_edca_ac_be_aci', 'he_mu_edca_ac_be_ecwmin',
 			'he_mu_edca_ac_be_ecwmax', 'he_mu_edca_ac_be_timer', 'he_mu_edca_ac_bk_aifsn',
@@ -510,6 +530,9 @@ function device_htmode_append(config) {
 			'he_mu_edca_ac_vo_aifsn', 'he_mu_edca_ac_vo_aci', 'he_mu_edca_ac_vo_ecwmin',
 			'he_mu_edca_ac_vo_ecwmax', 'he_mu_edca_ac_vo_timer',
 		]);
+
+		if (config.band in [ '5g', '6g' ])
+			append_vars(config, [ 'punct_acs_threshold' ]);
 	}
 
 	if (wildcard(config.htmode, 'EHT*')) {
@@ -524,9 +547,14 @@ function device_htmode_append(config) {
 		if (!(eht_phy_cap[7] & 0x70))
 			config.eht_mu_beamformer = false;
 
+		if (config.eht_default_pe_duration != null) {
+			let eht_pe = +config.eht_default_pe_duration;
+			config.eht_default_pe_duration = (eht_pe == eht_pe && eht_pe > 0) ? 1 : 0;
+		}
+
 		append_vars(config, [
 			'ieee80211be', 'eht_su_beamformer', 'eht_su_beamformee',
-			'eht_mu_beamformer', 'punct_bitmap',
+			'eht_mu_beamformer', 'eht_default_pe_duration', 'punct_bitmap',
 		]);
 
 		if (config.hw_mode == 'a')
@@ -574,7 +602,7 @@ function generate(config) {
 	device_country_code(config);
 
 	/* beacon */
-	append_vars(config, [ 'beacon_int', 'beacon_rate', 'rnr_beacon' ]);
+	append_vars(config, [ 'beacon_int', 'beacon_rate' ]);
 
 	/* wpa_supplicant co-exist */
 	append_vars(config, [ 'noscan' ]);
@@ -610,10 +638,6 @@ function generate(config) {
 
 	if (config.ieee80211ax || config.ieee80211be)
 		append_vars(config, [ 'mbssid' ]);
-
-	/* 6G power mode */
-	if (config.band != '6g')
-		append_vars(config, [ 'reg_power_type' ]);
 
 	/* raw options */
 	for (let raw in config.hostapd_options)

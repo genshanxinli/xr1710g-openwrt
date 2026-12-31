@@ -1,0 +1,433 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 06:00:00 +0000
+Subject: [PATCH] wifi: mt76: mt7996: TxBF edge sounding, OMN refresh, and dimension fixes
+
+Implement seven mt7996 TxBF breakthroughs and bugfixes behind runtime-visible
+Fail-Open bool module parameters (0644, default true), plus strict PFMU
+lifecycle and capability pre-validation hardening:
+
+1. txbf_low_rate_sounding: send NDPA and BFRP polling at OFDM 6 Mbps
+   (MT7992_CFEND_RATE_DEFAULT = 0x4b) instead of OFDM 24 Mbps (0x49) for
+   improved edge explicit-TxBF sounding link budget.
+2. txbf_vht160_full_tx: lift the stock 2T explicit-TxBF nrow clamp on VHT
+   160 MHz links so 4T MT7996E can sound up to 4TX (min(snd_dim, sts, tx_ant)),
+   while clamping nrow <= 1 and ncol <= nrow when reverted to false.
+3. txbf_omn_refresh: refresh STA_REC_BF and STA_REC_BFEE on dynamic
+   IEEE80211_RC_BW_CHANGED | IEEE80211_RC_NSS_CHANGED updates in
+   mt7996_mac_sta_rc_work() via mt7996_mcu_sta_update_bf() (releasing active
+   PFMU sounding slots after dropping RCU under dev->mt76.mutex, with active
+   connected/sta_rec_active/wcid checks and rate-limited warning on error),
+   and refresh STA_REC_EHT on BW changes in addition to NSS changes.
+   Keep msta_link->bf_active set until mt7996_mcu_sta_bf_release() succeeds
+   with ret == 0, abort before stacking a new STA_REC_BF on release failure in
+   both mt7996_mcu_sta_update_bf() and mt7996_mcu_update_sta_rec_bw(), and
+   set msta_link->bf_active = true only on ret == 0 across add_sta,
+   update_sta_rec_bw, and sta_update_bf.
+4. Read eht_nss->only_20mhz.rx_tx_mcs7_max_nss for 20 MHz-only non-AP EHT STAs
+   in mt7996_mcu_sta_bfer_eht() instead of aliasing into bw._80.
+5. Clamp bf->ncol_gt_bw80 to bf->nrow_gt_bw80 in mt7996_mcu_sta_bfer_he().
+6. Guard !phy || !phy->mt76->chainmask || !phy->mt76->chandef.chan, return
+   false before adding STA_REC_BF for non-eBF HE/EHT STAs on non-5T MT7992
+   hardware, and pre-validate mt76_connac_get_eht_phy_cap() /
+   mt7996_mcu_get_he_phy_cap() before adding STA_REC_BF so no zero-dimension
+   TLV is ever emitted.
+7. Initialize bf->ibf_nrow before calling band/mode BF helpers so the VHT
+   160 MHz iBF cap (clamped via min_t(u8, tx_ant, 1)) is never overwritten.
+
+Origin: local, xr1710g silicon-ceiling (WF-08)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1218,6 +1218,8 @@
+ int mt7996_mcu_sta_bf_release(struct mt7996_dev *dev,
+ 			      struct mt7996_vif_link *link,
+ 			      struct mt7996_sta_link *msta_link);
++int mt7996_mcu_sta_update_bf(struct mt7996_dev *dev, struct mt7996_sta *msta,
++			     struct ieee80211_vif *vif, u8 link_id);
+ int mt7996_mcu_update_mld_sta(struct mt7996_dev *dev,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta,
+
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -113,6 +113,18 @@
+ module_param(sku_bf_backoff, bool, 0644);
+ MODULE_PARM_DESC(sku_bf_backoff, "Enable firmware TxBF path backoff power limits (default: true)");
+ 
++static bool txbf_low_rate_sounding = true;
++module_param(txbf_low_rate_sounding, bool, 0644);
++MODULE_PARM_DESC(txbf_low_rate_sounding, "Use OFDM 6 Mbps for TxBF NDPA and BFRP polling (default: true)");
++
++static bool txbf_vht160_full_tx = true;
++module_param(txbf_vht160_full_tx, bool, 0644);
++MODULE_PARM_DESC(txbf_vht160_full_tx, "Allow 4T explicit TxBF on VHT 160 MHz links (default: true)");
++
++static bool txbf_omn_refresh = true;
++module_param(txbf_omn_refresh, bool, 0644);
++MODULE_PARM_DESC(txbf_omn_refresh, "Refresh STA_REC_BF and STA_REC_BFEE on dynamic BW/NSS changes (default: true)");
++
+ #define MT7996_SKU_PATH_CCK_LEN		5
+ #define MT7996_SKU_PATH_OFDM_LEN	5
+ #define MT7996_SKU_PATH_OFDM_BF_LEN	4
+@@ -3719,6 +3731,12 @@
+ {
+ 	bf->sounding_phy = MT_PHY_TYPE_OFDM;
+ 	bf->ndp_rate = 0;				/* mcs0 */
++	if (READ_ONCE(txbf_low_rate_sounding)) {
++		bf->ndpa_rate = MT7992_CFEND_RATE_DEFAULT;	/* ofdm 6m */
++		bf->rept_poll_rate = MT7992_CFEND_RATE_DEFAULT;	/* ofdm 6m */
++		return;
++	}
++
+ 	if (is_mt7996(phy->mt76->dev))
+ 		bf->ndpa_rate = MT7996_CFEND_RATE_DEFAULT;	/* ofdm 24m */
+ 	else
+@@ -3777,18 +3795,18 @@
+ 		snd_dim = FIELD_GET(IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK,
+ 				    vc->cap);
+ 		bf->nrow = min_t(u8, min_t(u8, snd_dim, sts), tx_ant);
++		if (link_sta->bandwidth == IEEE80211_STA_RX_BW_160 &&
++		    !READ_ONCE(txbf_vht160_full_tx))
++			bf->nrow = min_t(u8, bf->nrow, 1);
+ 		bf->ncol = min_t(u8, nss_mcs, bf->nrow);
+ 		bf->ibf_ncol = min_t(u8, MT7996_IBF_MAX_NC, bf->ncol);
+-
+-		if (link_sta->bandwidth == IEEE80211_STA_RX_BW_160)
+-			bf->nrow = 1;
+ 	} else {
+ 		bf->nrow = tx_ant;
+ 		bf->ncol = min_t(u8, nss_mcs, bf->nrow);
+ 		bf->ibf_ncol = min_t(u8, MT7996_IBF_MAX_NC, nss_mcs);
+ 
+ 		if (link_sta->bandwidth == IEEE80211_STA_RX_BW_160)
+-			bf->ibf_nrow = 1;
++			bf->ibf_nrow = min_t(u8, tx_ant, 1);
+ 	}
+ }
+ 
+@@ -3855,7 +3873,8 @@
+ 	sts = HE_PHY(CAP4_BEAMFORMEE_MAX_STS_ABOVE_80MHZ_MASK,
+ 		     pe->phy_cap_info[4]);
+ 
+-	bf->nrow_gt_bw80 = min_t(int, snd_dim, sts);
++	bf->nrow_gt_bw80 = min_t(u8, snd_dim, sts);
++	bf->ncol_gt_bw80 = min_t(u8, bf->ncol_gt_bw80, bf->nrow_gt_bw80);
+ }
+ 
+ static void
+@@ -3866,8 +3885,7 @@
+ 	struct ieee80211_sta_eht_cap *pc = &link_sta->eht_cap;
+ 	struct ieee80211_eht_cap_elem_fixed *pe = &pc->eht_cap_elem;
+ 	struct ieee80211_eht_mcs_nss_supp *eht_nss = &pc->eht_mcs_nss_supp;
+-	u8 nss_mcs = u8_get_bits(eht_nss->bw._80.rx_tx_mcs9_max_nss,
+-				 IEEE80211_EHT_MCS_NSS_RX);
++	u8 nss_mcs;
+ 	const struct ieee80211_eht_cap_elem_fixed *ve;
+ 	const struct ieee80211_sta_eht_cap *vc;
+ 	u8 snd_dim, sts;
+@@ -3876,6 +3894,15 @@
+ 	if (!vc)
+ 		return;
+ 
++	if (vif->type != NL80211_IFTYPE_STATION &&
++	    !(link_sta->he_cap.he_cap_elem.phy_cap_info[0] &
++	      IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_MASK_ALL))
++		nss_mcs = u8_get_bits(eht_nss->only_20mhz.rx_tx_mcs7_max_nss,
++				      IEEE80211_EHT_MCS_NSS_RX);
++	else
++		nss_mcs = u8_get_bits(eht_nss->bw._80.rx_tx_mcs9_max_nss,
++				      IEEE80211_EHT_MCS_NSS_RX);
++
+ 	bf->tx_mode = MT_PHY_TYPE_EHT_MU;
+ 	ve = &vc->eht_cap_elem;
+ 
+@@ -3952,7 +3979,7 @@
+ 	int tx_ant;
+ 	bool ebf;
+ 
+-	if (!phy)
++	if (!phy || !phy->mt76->chainmask || !phy->mt76->chandef.chan)
+ 		return false;
+ 
+ 	if (!(link_sta->ht_cap.ht_supported || link_sta->he_cap.has_he))
+@@ -3962,12 +3989,28 @@
+ 	if (!ebf && !dev->ibf)
+ 		return false;
+ 
++	tx_ant = hweight16(phy->mt76->chainmask) - 1;
++	/* he/eht: eBF only, except mt7992 that has 5T on 5GHz also supports iBF */
++	if (!ebf && (link_sta->he_cap.has_he || link_sta->eht_cap.has_eht) &&
++	    !(is_mt7992(&dev->mt76) && tx_ant == 4))
++		return false;
++
++	if (link_sta->eht_cap.has_eht) {
++		if (!mt76_connac_get_eht_phy_cap(phy->mt76, vif))
++			return false;
++	} else if (link_sta->he_cap.has_he) {
++		if (!mt7996_mcu_get_he_phy_cap(phy, vif))
++			return false;
++	}
++
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(*bf));
+ 	bf = (struct sta_rec_bf *)tlv;
+ 	/* the firmware keeps this id where it allocates no profile, and a
+ 	 * release frees the id that the entry holds
+ 	 */
+ 	bf->pfmu = cpu_to_le16(MT7996_BF_PFMU_NONE);
++	/* initialize before band/mode helpers so VHT160 iBF cap is preserved */
++	bf->ibf_nrow = tx_ant;
+ 
+ 	/* he/eht: eBF only, except mt7992 that has 5T on 5GHz also supports iBF
+ 	 * vht: support eBF and iBF
+@@ -3985,13 +4028,11 @@
+ 		return true;
+ 
+ 	bf->bf_cap = ebf ? EBF_MODE : (dev->ibf ? IBF_MODE : 0);
+-	tx_ant = hweight16(phy->mt76->chainmask) - 1;
+ 	if (is_mt7992(&dev->mt76) && tx_ant == 4)
+ 		bf->bf_cap |= IBF_MODE;
+ 
+ 	bf->bw = link_sta->bandwidth;
+ 	bf->ibf_dbw = link_sta->bandwidth;
+-	bf->ibf_nrow = tx_ant;
+ 
+ 	if (link_sta->eht_cap.has_eht || link_sta->he_cap.has_he)
+ 		bf->ibf_timeout = is_mt7992(&dev->mt76) ? MT7992_IBF_TIMEOUT :
+@@ -4577,7 +4618,7 @@
+ 	/* the firmware takes the streams of an EHT rate entry from the
+ 	 * EHT maps of sta_rec_eht
+ 	 */
+-	if (changed & IEEE80211_RC_NSS_CHANGED)
++	if (changed & (IEEE80211_RC_NSS_CHANGED | IEEE80211_RC_BW_CHANGED))
+ 		mt7996_mcu_sta_eht_tlv(dev, skb, link_sta);
+ 
+ 	/* sta_rec_ra accommodates BW, NSS and only MCS range format
+@@ -5479,6 +5520,7 @@
+ 	struct mt76_wcid *wcid = msta_link ? &msta_link->wcid : link->mt76.wcid;
+ 	struct ieee80211_sta *sta = link_sta ? link_sta->sta : NULL;
+ 	u16 weight = IEEE80211_DEFAULT_AIRTIME_WEIGHT;
++	bool bf_added = false;
+ 	struct sk_buff *skb;
+ 	int ret;
+ 
+@@ -5509,9 +5551,8 @@
+ 		mt7996_mcu_sta_hdrt_tlv(dev, skb);
+ 		if (conn_state == CONN_STATE_CONNECT) {
+ 			/* starec bfer */
+-			if (mt7996_mcu_sta_bfer_tlv(dev, skb, link_conf,
+-						    link_sta, link))
+-				msta_link->bf_active = true;
++			bf_added = mt7996_mcu_sta_bfer_tlv(dev, skb, link_conf,
++							   link_sta, link);
+ 			/* starec bfee */
+ 			mt7996_mcu_sta_bfee_tlv(dev, skb, link_conf, link_sta,
+ 						link);
+@@ -5547,6 +5588,9 @@
+ 	if (ret || conn_state == CONN_STATE_DISCONNECT)
+ 		return ret;
+ 
++	if (bf_added)
++		msta_link->bf_active = true;
++
+ 	mt7996_mcu_sta_init_vow(dev, &link->mt76, wcid, weight);
+ 
+ 	return 0;
+@@ -5640,11 +5684,6 @@
+ 	if (!msta_link->bf_active)
+ 		return 0;
+ 
+-	/* a release after the record is freed can hit the profile that
+-	 * another station took, so a lost release is not sent again
+-	 */
+-	msta_link->bf_active = false;
+-
+ 	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &link->mt76,
+ 					      &msta_link->wcid,
+ 					      MT7996_STA_UPDATE_MAX_SIZE);
+@@ -5660,6 +5699,11 @@
+ 
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
++	/* Keep bf_active set on alloc/send failure so retry or teardown can
++	 * still release the firmware PFMU slot while the STA_REC is alive.
++	 */
++	if (!ret)
++		msta_link->bf_active = false;
+ out:
+ 	if (ret)
+ 		dev_warn(dev->mt76.dev, "wcid %d: BF release not sent: %d\n",
+@@ -5668,6 +5712,104 @@
+ 	return ret;
+ }
+ 
++int mt7996_mcu_sta_update_bf(struct mt7996_dev *dev, struct mt7996_sta *msta,
++			     struct ieee80211_vif *vif, u8 link_id)
++{
++	struct ieee80211_bss_conf *link_conf;
++	struct ieee80211_link_sta *link_sta;
++	struct mt7996_sta_link *msta_link;
++	struct mt7996_vif_link *link;
++	struct mt7996_phy *phy;
++	struct ieee80211_sta *sta;
++	struct sk_buff *skb;
++	bool bf_added, release_only;
++	unsigned int base_len;
++	int ret = 0;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	if (!READ_ONCE(txbf_omn_refresh))
++		return 0;
++
++	if (vif->type != NL80211_IFTYPE_AP &&
++	    vif->type != NL80211_IFTYPE_STATION)
++		return 0;
++
++	rcu_read_lock();
++
++	link = mt7996_vif_link(dev, vif, link_id);
++	if (!link)
++		goto out_unlock;
++
++	phy = mt7996_vif_link_phy(link);
++	if (!phy || !phy->mt76->chandef.chan)
++		goto out_unlock;
++
++	msta_link = mt7996_sta_link(msta, link_id);
++	if (!msta_link || !msta_link->connected || !msta_link->sta_rec_active ||
++	    !msta_link->wcid.sta || msta_link->wcid.sta_disabled ||
++	    msta_link->wcid.idx >= mt7996_wtbl_sta_limit(dev))
++		goto out_unlock;
++
++	sta = wcid_to_sta(&msta_link->wcid);
++	link_sta = rcu_dereference(sta->link[link_id]);
++	if (!link_sta)
++		goto out_unlock;
++
++	link_conf = rcu_dereference(vif->link_conf[link_id]);
++	if (!link_conf)
++		goto out_unlock;
++
++	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &link->mt76,
++					      &msta_link->wcid,
++					      MT7996_STA_UPDATE_MAX_SIZE);
++	if (IS_ERR(skb)) {
++		ret = PTR_ERR(skb);
++		goto out_unlock;
++	}
++
++	base_len = skb->len;
++	bf_added = mt7996_mcu_sta_bfer_tlv(dev, skb, link_conf, link_sta, link);
++	mt7996_mcu_sta_bfee_tlv(dev, skb, link_conf, link_sta, link);
++	release_only = !bf_added && msta_link->bf_active;
++
++	if (skb->len == base_len) {
++		rcu_read_unlock();
++		dev_kfree_skb(skb);
++		if (release_only)
++			return mt7996_mcu_sta_bf_release(dev, link, msta_link);
++		return 0;
++	}
++
++	/* Drop RCU before sleeping MCU commands; dev->mt76.mutex keeps link
++	 * and msta_link alive across release + update.
++	 */
++	rcu_read_unlock();
++
++	/* Release active PFMU sounding slots before committing a new
++	 * STA_REC_BF entry so dynamic OMN updates never leak slots.
++	 */
++	if (bf_added || release_only) {
++		ret = mt7996_mcu_sta_bf_release(dev, link, msta_link);
++		if (ret) {
++			dev_kfree_skb(skb);
++			return ret;
++		}
++	}
++
++	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				    MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
++	if (bf_added && !ret)
++		msta_link->bf_active = true;
++
++	return ret;
++
++out_unlock:
++	rcu_read_unlock();
++
++	return ret;
++}
++
+ int mt7996_mcu_update_mld_sta(struct mt7996_dev *dev,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta,
+@@ -5700,6 +5842,7 @@
+ 	struct ieee80211_link_sta *link_sta;
+ 	struct ieee80211_vif *vif;
+ 	struct sk_buff *skb;
++	bool bf_added;
+ 	int link_id;
+ 
+ 	if (!phy)
+@@ -5732,9 +5875,10 @@
+ 	/* each explicit STA_REC_BF takes one more sounding slot of the wcid,
+ 	 * and the release frees those of the active list
+ 	 */
+-	if (mt7996_mcu_sta_bfer_tlv(dev, skb, link_conf, link_sta, link)) {
+-		mt7996_mcu_sta_bf_release(dev, link, msta_link);
+-		msta_link->bf_active = true;
++	bf_added = mt7996_mcu_sta_bfer_tlv(dev, skb, link_conf, link_sta, link);
++	if (bf_added && mt7996_mcu_sta_bf_release(dev, link, msta_link)) {
++		dev_kfree_skb(skb);
++		return;
+ 	}
+ 	mt7996_mcu_sta_rate_ctrl_tlv(skb, dev, vif, link_conf, link_sta, link);
+ 
+@@ -5742,6 +5886,9 @@
+ 				  MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true))
+ 		return;
+ 
++	if (bf_added)
++		msta_link->bf_active = true;
++
+ 	mt7996_mcu_add_rate_ctrl_fixed(dev, msta, vif, link_id);
+ }
+ 
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3879,10 +3879,25 @@
+ 
+ 		if (changed & (IEEE80211_RC_SUPP_RATES_CHANGED |
+ 			       IEEE80211_RC_NSS_CHANGED |
+-			       IEEE80211_RC_BW_CHANGED))
+-			mt7996_mcu_add_rate_ctrl(dev, msta_link->sta, vif,
+-						 msta_link->wcid.link_id,
+-						 changed);
++			       IEEE80211_RC_BW_CHANGED)) {
++			int ret;
++
++			ret = mt7996_mcu_add_rate_ctrl(dev, msta_link->sta, vif,
++						       msta_link->wcid.link_id,
++						       changed);
++			if (!ret && (changed & (IEEE80211_RC_BW_CHANGED |
++						IEEE80211_RC_NSS_CHANGED))) {
++				ret = mt7996_mcu_sta_update_bf(dev,
++							       msta_link->sta,
++							       vif,
++							       msta_link->wcid.link_id);
++				if (ret)
++					dev_warn_ratelimited(dev->mt76.dev,
++							     "wcid %d: failed to refresh BF state: %d\n",
++							     msta_link->wcid.idx,
++							     ret);
++			}
++		}
+ 
+ 		if (changed & IEEE80211_RC_SMPS_CHANGED)
+ 			mt7996_mcu_set_fixed_field(dev, msta_link->sta, NULL,

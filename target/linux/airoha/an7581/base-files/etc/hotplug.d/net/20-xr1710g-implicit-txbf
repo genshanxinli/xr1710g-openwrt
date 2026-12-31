@@ -12,31 +12,65 @@ fi
 [ "$ACTION" = "add" ] || exit 0
 IFNAME="${INTERFACE:-${DEVICENAME:-}}"
 case "$IFNAME" in
+*/*|*..*) exit 0 ;;
 phy*-ap*|ap-mld*|phy*-mld*) ;;
 *) exit 0 ;;
 esac
 
 # shellcheck disable=SC1090,SC1091
-. "${IPKG_INSTROOT:-}/lib/functions.sh"
-[ "$(board_name)" = "gemtek,xr1710g-ubi" ] || exit 0
+if [ -n "${XR1710G_BOARD_NAME:-}" ]; then
+	_board_name="$XR1710G_BOARD_NAME"
+else
+	. "${IPKG_INSTROOT:-}/lib/functions.sh"
+	_board_name="$(board_name)"
+fi
+[ "$_board_name" = "gemtek,xr1710g-ubi" ] || exit 0
 
 _phy=""
-if [ -r "/sys/class/net/$IFNAME/phy80211/name" ]; then
-	_phy="$(cat "/sys/class/net/$IFNAME/phy80211/name" 2>/dev/null || true)"
+_phy_name_file="${XR1710G_SYSFS_NET_DIR:-/sys/class/net}/$IFNAME/phy80211/name"
+if [ -f "$_phy_name_file" ] && [ -r "$_phy_name_file" ] && [ ! -L "$_phy_name_file" ]; then
+	IFS= read -r _phy < "$_phy_name_file" || [ -n "$_phy" ] || _phy=""
+	_phy="${_phy#"${_phy%%[! 	]*}"}"
+	_phy="${_phy%"${_phy##*[! 	]}"}"
 fi
+case "$_phy" in
+phy[0-9]*)
+	_phy_idx="${_phy#phy}"
+	case "$_phy_idx" in
+	''|*[!0-9]*) _phy="" ;;
+	esac
+	;;
+*) _phy="" ;;
+esac
 if [ -z "$_phy" ]; then
 	case "$IFNAME" in
-	phy*-*) _phy="${IFNAME%%-*}" ;;
+	phy*-*)
+		_phy="${IFNAME%%-*}"
+		_phy="${_phy%%.*}"
+		;;
+	*) _phy="phy0" ;;
+	esac
+	case "$_phy" in
+	phy[0-9]*)
+		_phy_idx="${_phy#phy}"
+		case "$_phy_idx" in
+		''|*[!0-9]*) _phy="phy0" ;;
+		esac
+		;;
 	*) _phy="phy0" ;;
 	esac
 fi
 
 DEBUGFS_ROOT="${XR1710G_DEBUGFS_DIR:-/sys/kernel/debug/ieee80211}"
-TXBF_NODE="$DEBUGFS_ROOT/$_phy/mt76/implicit_txbf"
-[ -L "$TXBF_NODE" ] && exit 0
-[ -w "$TXBF_NODE" ] || exit 0
+PHY_DIR="$DEBUGFS_ROOT/$_phy"
+MT76_DIR="$PHY_DIR/mt76"
+TXBF_NODE="$MT76_DIR/implicit_txbf"
+# Note: POSIX shell redirection cannot pass O_NOFOLLOW; xr-hotplug (Rust) enforces O_NOFOLLOW.
+{ [ -L "$PHY_DIR" ] || [ -L "$MT76_DIR" ] || [ -L "$TXBF_NODE" ]; } && exit 0
+[ -d "$MT76_DIR" ] && [ -f "$TXBF_NODE" ] && [ -w "$TXBF_NODE" ] || exit 0
 
-_txbf_cur="$(cat "$TXBF_NODE" 2>/dev/null || true)"
+_txbf_cur=""
+IFS= read -r _txbf_cur < "$TXBF_NODE" 2>/dev/null || [ -n "$_txbf_cur" ] || _txbf_cur=""
 [ "$_txbf_cur" = "1" ] || printf '1\n' > "$TXBF_NODE" 2>/dev/null || true
 
 exit 0

@@ -645,6 +645,12 @@ struct XrExpNpuFlags {
     therm_dvfs: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct XrExpWifiMuruFlags {
+    ul_ofdma: Option<String>,
+    ul_mimo: Option<String>,
+}
+
 /// Quote-aware UCI line tokenizer: strips `#` comments only outside quotes,
 /// supports single-quoted `'...'` and double-quoted `"..."` tokens (with `\"` escapes).
 fn tokenize_uci_line(raw_line: &str) -> Vec<String> {
@@ -749,6 +755,18 @@ fn parse_xr_exp_npu_flags(text: &str) -> XrExpNpuFlags {
     flags
 }
 
+fn parse_xr_exp_wifi_muru_flags(text: &str) -> XrExpWifiMuruFlags {
+    let mut flags = XrExpWifiMuruFlags::default();
+    for (sec, key, val) in parse_uci_options(text) {
+        match (sec.as_str(), key.as_str()) {
+            ("wifi", "ul_ofdma") => flags.ul_ofdma = Some(val),
+            ("wifi", "ul_mimo") => flags.ul_mimo = Some(val),
+            _ => {}
+        }
+    }
+    flags
+}
+
 /// Returns `true` iff a kernel cmdline / state value explicitly represents OFF (`0`, `00`, `false`, `no`, `off`, `n`).
 fn value_is_explicitly_off(v: &str) -> bool {
     let t = v.trim();
@@ -802,6 +820,49 @@ fn parse_cmdline_npu_flags(cmdline: &str) -> (bool, bool, bool) {
         }
     }
     (micro_orch, clk_dvfs, therm_dvfs)
+}
+
+fn parse_cmdline_muru_flags(cmdline: &str) -> (bool, bool) {
+    let mut ul_ofdma = false;
+    let mut ul_mimo = false;
+    for tok in cmdline.split_whitespace() {
+        if cmdline_tok_is_active(tok, "mt7996e.muru_ul_ofdma")
+            || cmdline_tok_is_active(tok, "mt7996.muru_ul_ofdma")
+        {
+            ul_ofdma = true;
+        }
+        if cmdline_tok_is_active(tok, "mt7996e.muru_ul_mimo")
+            || cmdline_tok_is_active(tok, "mt7996.muru_ul_mimo")
+        {
+            ul_mimo = true;
+        }
+    }
+    (ul_ofdma, ul_mimo)
+}
+
+fn check_sysfs_muru_params(sysroot: Option<&Path>) -> Vec<String> {
+    let mut findings = Vec::new();
+    for module in ["mt7996e", "mt7996"] {
+        for param in ["muru_ul_ofdma", "muru_ul_mimo"] {
+            let path = resolve_under_sysroot(
+                sysroot,
+                &format!("/sys/module/{module}/parameters/{param}"),
+            );
+            match read_file_bounded_no_symlink(&path, MAX_BOUNDED_READ_BYTES) {
+                SafeReadOutcome::Missing => {}
+                SafeReadOutcome::Rejected(reason) => {
+                    findings.push(format!("sysfs_param_untrusted:{module}.{param}:{reason}"));
+                }
+                SafeReadOutcome::Ok(val) => {
+                    let t = val.trim();
+                    if !value_is_explicitly_off(t) {
+                        findings.push(format!("wf10_muru_enabled_sysfs:{module}.{param}={t}"));
+                    }
+                }
+            }
+        }
+    }
+    findings
 }
 
 fn active_aspm_policy(text: &str) -> Option<&str> {
@@ -1105,6 +1166,7 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
         SafeReadOutcome::Ok(content) => {
             let flags = parse_xr_exp_night_flags(&content);
             let npu_flags = parse_xr_exp_npu_flags(&content);
+            let muru_flags = parse_xr_exp_wifi_muru_flags(&content);
             let mut ok = true;
             if let Some(v) = flags.pcie_aspm_night.as_deref() {
                 if v != "0" {
@@ -1136,6 +1198,18 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
                     ok = false;
                 }
             }
+            if let Some(v) = muru_flags.ul_ofdma.as_deref() {
+                if v != "0" {
+                    findings.push(format!("xr_exp_nonzero:wifi.ul_ofdma={v}"));
+                    ok = false;
+                }
+            }
+            if let Some(v) = muru_flags.ul_mimo.as_deref() {
+                if v != "0" {
+                    findings.push(format!("xr_exp_nonzero:wifi.ul_mimo={v}"));
+                    ok = false;
+                }
+            }
             if ok {
                 "ok".to_string()
             } else {
@@ -1158,6 +1232,7 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
         SafeReadOutcome::Ok(content) => {
             let (aspm_on, night_min_on) = parse_cmdline_night_flags(&content);
             let (micro_orch_on, clk_dvfs_on, therm_dvfs_on) = parse_cmdline_npu_flags(&content);
+            let (ul_ofdma_on, ul_mimo_on) = parse_cmdline_muru_flags(&content);
             if aspm_on {
                 findings.push("idea_wifi_14_enabled_cmdline".to_string());
             }
@@ -1173,13 +1248,29 @@ pub fn run_ultra_idle_audit(opts: &AuditOptions) -> UltraIdleAuditReport {
             if therm_dvfs_on {
                 findings.push("idea_pwr_22_enabled_cmdline".to_string());
             }
-            if aspm_on || night_min_on || micro_orch_on || clk_dvfs_on || therm_dvfs_on {
+            if ul_ofdma_on {
+                findings.push("wf10_ul_ofdma_enabled_cmdline".to_string());
+            }
+            if ul_mimo_on {
+                findings.push("wf10_ul_mimo_enabled_cmdline".to_string());
+            }
+            if aspm_on
+                || night_min_on
+                || micro_orch_on
+                || clk_dvfs_on
+                || therm_dvfs_on
+                || ul_ofdma_on
+                || ul_mimo_on
+            {
                 "violation".to_string()
             } else {
                 "ok".to_string()
             }
         }
     };
+
+    // 3b. Check /sys/module/mt7996{e,}/parameters/{muru_ul_ofdma,muru_ul_mimo} if present.
+    findings.extend(check_sysfs_muru_params(sr));
 
     // 4. Check /sys/module/pcie_aspm/parameters/policy keeps [performance] active.
     let aspm_p = opts
@@ -2314,7 +2405,7 @@ impl ProfileBackend for SysrootProfileBackend {
             SafeReadOutcome::Missing => {}
             SafeReadOutcome::Rejected(r) => return Err(format!("xr_exp untrusted: {r}")),
             SafeReadOutcome::Ok(s) => {
-                let (_cnt, non_zero) = check_all_13_xr_exp_options(&s);
+                let (_cnt, non_zero) = check_all_15_xr_exp_options(&s);
                 if !non_zero.is_empty() {
                     return Err(format!(
                         "EPERM: xr_exp experimental gate violation: {}",
@@ -2330,10 +2421,25 @@ impl ProfileBackend for SysrootProfileBackend {
             SafeReadOutcome::Ok(s) => {
                 let (aspm_on, night_min_on) = parse_cmdline_night_flags(&s);
                 let (micro_orch_on, clk_dvfs_on, therm_dvfs_on) = parse_cmdline_npu_flags(&s);
-                if aspm_on || night_min_on || micro_orch_on || clk_dvfs_on || therm_dvfs_on {
+                let (ul_ofdma_on, ul_mimo_on) = parse_cmdline_muru_flags(&s);
+                if aspm_on
+                    || night_min_on
+                    || micro_orch_on
+                    || clk_dvfs_on
+                    || therm_dvfs_on
+                    || ul_ofdma_on
+                    || ul_mimo_on
+                {
                     return Err("EPERM: /proc/cmdline xr_exp experimental override active".to_string());
                 }
             }
+        }
+        let sysfs_muru_findings = check_sysfs_muru_params(Some(root));
+        if !sysfs_muru_findings.is_empty() {
+            return Err(format!(
+                "EPERM: mt7996e muru sysfs experimental override active: {}",
+                sysfs_muru_findings.join(",")
+            ));
         }
         Ok(())
     }
@@ -3574,8 +3680,8 @@ pub fn execute_lab_bench_exit(
     })
 }
 
-fn check_all_13_xr_exp_options(text: &str) -> (usize, Vec<String>) {
-    const KNOWN_13: &[(&str, &str)] = &[
+fn check_all_15_xr_exp_options(text: &str) -> (usize, Vec<String>) {
+    const KNOWN_15: &[(&str, &str)] = &[
         ("dma", "arena_snap"),
         ("dma", "gdma_dmaengine"),
         ("dma", "zram_precopy"),
@@ -3584,6 +3690,8 @@ fn check_all_13_xr_exp_options(text: &str) -> (usize, Vec<String>) {
         ("stor", "sidly_probe"),
         ("phy", "tdr_led"),
         ("wifi", "pcie_aspm_night"),
+        ("wifi", "ul_ofdma"),
+        ("wifi", "ul_mimo"),
         ("pwr", "night_minimal"),
         ("ops", "diag_beacon"),
         ("npu", "micro_orch"),
@@ -3593,7 +3701,7 @@ fn check_all_13_xr_exp_options(text: &str) -> (usize, Vec<String>) {
     let mut seen_mask = 0u16;
     let mut non_zero = Vec::new();
     for (sec, k, v) in parse_uci_options(text) {
-        if let Some(pos) = KNOWN_13
+        if let Some(pos) = KNOWN_15
             .iter()
             .position(|&(s, opt)| s == sec.as_str() && opt == k.as_str())
         {
@@ -3995,7 +4103,7 @@ fn run_lab_bench(run_dir: &Path, rest: &[String]) -> Result<(), String> {
             if let SafeReadOutcome::Ok(content) =
                 read_file_bounded_no_symlink(&xr_exp_p, MAX_BOUNDED_READ_BYTES)
             {
-                let (cnt, non_zero) = check_all_13_xr_exp_options(&content);
+                let (cnt, non_zero) = check_all_15_xr_exp_options(&content);
                 xr_exp_options_checked = cnt;
                 for f in non_zero {
                     if !rep.findings.contains(&f) {
@@ -5068,11 +5176,144 @@ mod tests {
         );
 
         // Duplicate option in xr_exp must not inflate deduplicated option count.
-        let (dedup_cnt, dedup_nz) = check_all_13_xr_exp_options(
+        let (dedup_cnt, dedup_nz) = check_all_15_xr_exp_options(
             "config npu 'npu'\n\toption micro_orch '0'\n\toption micro_orch '0'\n",
         );
         assert_eq!(dedup_cnt, 1);
         assert!(dedup_nz.is_empty());
+    }
+
+    #[test]
+    fn wf10_xr_exp_cmdline_and_sysfs_muru_gates() {
+        let dir = TempDir(unique_dir("xr-prof-wf10"));
+        let sr = dir.0.join("sysroot");
+        let run_dir = dir.0.join("run");
+        fs::create_dir_all(sr.join("etc/config")).unwrap();
+        fs::create_dir_all(sr.join("proc")).unwrap();
+        fs::create_dir_all(sr.join("sys/module/mt7996e/parameters")).unwrap();
+        fs::create_dir_all(sr.join("sys/module/mt7996/parameters")).unwrap();
+
+        let all_15_zero = "\
+config dma 'dma'
+\toption arena_snap '0'
+\toption gdma_dmaengine '0'
+\toption zram_precopy '0'
+\toption emi_arb '0'
+\toption ch7_crash_dump '0'
+config stor 'stor'
+\toption sidly_probe '0'
+config phy 'phy'
+\toption tdr_led '0'
+config wifi 'wifi'
+\toption pcie_aspm_night '0'
+\toption ul_ofdma '0'
+\toption ul_mimo '0'
+config pwr 'pwr'
+\toption night_minimal '0'
+config ops 'ops'
+\toption diag_beacon '0'
+config npu 'npu'
+\toption micro_orch '0'
+\toption clk_dvfs '0'
+\toption therm_dvfs '0'
+";
+        let (cnt, nz) = check_all_15_xr_exp_options(all_15_zero);
+        assert_eq!(cnt, 15);
+        assert!(nz.is_empty());
+
+        fs::write(sr.join("etc/config/xr_exp"), all_15_zero).unwrap();
+        fs::write(
+            sr.join("proc/cmdline"),
+            "console=ttyS0,115200 mt7996e.muru_ul_ofdma=0 mt7996e.muru_ul_mimo=N\n",
+        )
+        .unwrap();
+        fs::write(sr.join("sys/module/mt7996e/parameters/muru_ul_ofdma"), "N\n").unwrap();
+        fs::write(sr.join("sys/module/mt7996e/parameters/muru_ul_mimo"), "0\n").unwrap();
+
+        let opts = AuditOptions {
+            run_dir,
+            sysroot: Some(sr.clone()),
+            ..Default::default()
+        };
+        let ok = run_ultra_idle_audit(&opts);
+        assert_eq!(ok.status, "OK", "findings: {:?}", ok.findings);
+
+        // UCI wifi.ul_ofdma='1' and wifi.ul_mimo='1' must fail closed.
+        for opt in ["ul_ofdma", "ul_mimo"] {
+            let mut bad_txt = all_15_zero.to_string();
+            bad_txt = bad_txt.replace(&format!("option {opt} '0'"), &format!("option {opt} '1'"));
+            let (bcnt, bnz) = check_all_15_xr_exp_options(&bad_txt);
+            assert_eq!(bcnt, 15);
+            assert_eq!(bnz, vec![format!("xr_exp_nonzero:wifi.{opt}=1")]);
+            fs::write(sr.join("etc/config/xr_exp"), &bad_txt).unwrap();
+            let rep = run_ultra_idle_audit(&opts);
+            assert_eq!(rep.status, "WARN");
+            assert_eq!(rep.xr_exp_status, "violation");
+            assert!(
+                rep.findings.contains(&format!("xr_exp_nonzero:wifi.{opt}=1")),
+                "opt={opt} findings={:?}",
+                rep.findings
+            );
+        }
+        fs::write(sr.join("etc/config/xr_exp"), all_15_zero).unwrap();
+
+        // /proc/cmdline overrides for both mt7996e and mt7996 module names.
+        for (tok, expected) in [
+            ("mt7996e.muru_ul_ofdma=1", "wf10_ul_ofdma_enabled_cmdline"),
+            ("mt7996.muru_ul_ofdma=1", "wf10_ul_ofdma_enabled_cmdline"),
+            ("mt7996e.muru_ul_mimo=Y", "wf10_ul_mimo_enabled_cmdline"),
+            ("mt7996.muru_ul_mimo=1", "wf10_ul_mimo_enabled_cmdline"),
+        ] {
+            fs::write(sr.join("proc/cmdline"), format!("console=ttyS0 {tok}\n")).unwrap();
+            let rep = run_ultra_idle_audit(&opts);
+            assert_eq!(rep.status, "WARN");
+            assert_eq!(rep.cmdline_status, "violation");
+            assert!(
+                rep.findings.iter().any(|f| f == expected),
+                "tok={tok} findings={:?}",
+                rep.findings
+            );
+        }
+        fs::write(sr.join("proc/cmdline"), "console=ttyS0,115200\n").unwrap();
+
+        // Sysfs live module params (Y / 1 rejected, symlink rejected).
+        fs::write(sr.join("sys/module/mt7996e/parameters/muru_ul_ofdma"), "Y\n").unwrap();
+        let rep = run_ultra_idle_audit(&opts);
+        assert_eq!(rep.status, "WARN");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f == "wf10_muru_enabled_sysfs:mt7996e.muru_ul_ofdma=Y"),
+            "findings={:?}",
+            rep.findings
+        );
+        fs::write(sr.join("sys/module/mt7996e/parameters/muru_ul_ofdma"), "N\n").unwrap();
+
+        fs::write(sr.join("sys/module/mt7996/parameters/muru_ul_mimo"), "1\n").unwrap();
+        let rep2 = run_ultra_idle_audit(&opts);
+        assert_eq!(rep2.status, "WARN");
+        assert!(
+            rep2.findings
+                .iter()
+                .any(|f| f == "wf10_muru_enabled_sysfs:mt7996.muru_ul_mimo=1"),
+            "findings={:?}",
+            rep2.findings
+        );
+        fs::remove_file(sr.join("sys/module/mt7996/parameters/muru_ul_mimo")).unwrap();
+
+        let target = dir.0.join("fake_param");
+        fs::write(&target, "N\n").unwrap();
+        fs::remove_file(sr.join("sys/module/mt7996e/parameters/muru_ul_mimo")).unwrap();
+        symlink(&target, sr.join("sys/module/mt7996e/parameters/muru_ul_mimo")).unwrap();
+        let rep3 = run_ultra_idle_audit(&opts);
+        assert_eq!(rep3.status, "WARN");
+        assert!(
+            rep3.findings
+                .iter()
+                .any(|f| f.starts_with("sysfs_param_untrusted:mt7996e.muru_ul_mimo:")),
+            "findings={:?}",
+            rep3.findings
+        );
     }
 
     #[test]

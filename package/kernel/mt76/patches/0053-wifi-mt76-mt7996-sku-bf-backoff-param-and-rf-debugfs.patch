@@ -1,0 +1,384 @@
+From: Codex <codex@openai.com>
+Date: Thu, 31 Dec 2026 05:45:00 +0000
+Subject: [PATCH] wifi: mt76: mt7996: add sku_bf_backoff param, regd sync, and RF debugfs
+
+Add a runtime-visible sku_bf_backoff bool module parameter (0644, default
+true) to gate UNI_TXPOWER_BACKOFF_POWER_LIMIT_CTRL together with
+phy->sku_path_en across mt7996_run(), mt7996_mcu_set_txpower_sku(), and
+mt7996_regd_notifier(). Keep the !phy->sku_path_en path free of extra
+MCU control commands on routine SKU refreshes, decouple backoff control
+failures (logged via dev_warn_ratelimited) from already-accepted
+rate+path SKU uploads so txpower_cur/txpower_sku_pending stay accurate,
+and clear stale firmware backoff state on dynamic regdomain changes
+under wiphy->mtx -> dev->mt76.mutex lock ordering.
+
+Capture the already-read EEPROM TX/RX path counts and eFuse STREAM_CAP
+TX/RX ceilings in struct mt7996_phy with zero extra MMIO/MCU traffic,
+and expose two strictly read-only (0400) debugfs nodes under
+/sys/kernel/debug/ieee80211/phy0/mt76/:
+- txpower_sku: in-memory + OF snapshot of per-band SKU state and active
+  DT power-limits summary (zero MCU commands, zero MMIO accesses; reads
+  limits->eht[7][13] = EHT996x4 BW320 in Connac3 order).
+- aux_rx: EEPROM/eFuse TX/RX path caps, has_aux_rx, chainmasks, and
+  active aux RX diversity state.
+
+Origin: local, xr1710g silicon-ceiling (WF-06, #423)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -729,6 +729,10 @@
+ 
+ 	u16 orig_chainmask;
+ 	u16 orig_antenna_mask;
++	u8 eeprom_tx_path;
++	u8 eeprom_rx_path;
++	u8 efuse_tx_cap;
++	u8 efuse_rx_cap;
+ 
+ 	bool has_aux_rx;
+ 	bool counter_reset;
+@@ -1129,6 +1133,7 @@
+ extern bool npu_bypass_5g_with_6g;
+ extern bool dynamic_mlo_select;
+ extern bool hw_ps_buffering;
++extern bool sku_bf_backoff;
+ 
+ extern const struct ieee80211_ops mt7996_ops;
+ extern struct pci_driver mt7996_pci_driver;
+@@ -1426,6 +1431,11 @@
+ 	return tx_chainmask | (BIT(fls(tx_chainmask)) * phy->has_aux_rx);
+ }
+ 
++static inline bool mt7996_sku_bf_backoff_enabled(struct mt7996_phy *phy)
++{
++	return phy->sku_path_en && READ_ONCE(sku_bf_backoff);
++}
++
+ static inline bool mt7996_has_wa(struct mt7996_dev *dev)
+ {
+ 	return !is_mt7990(&dev->mt76);
+
+diff --git a/mt7996/eeprom.c b/mt7996/eeprom.c
+--- a/mt7996/eeprom.c
++++ b/mt7996/eeprom.c
+@@ -252,9 +252,11 @@
+ 
+ 		dev->has_eht = !(cap & MODE_HE_ONLY);
+ 		dev->wtbl_size_group = u32_get_bits(cap, WTBL_SIZE_GROUP);
++		phy->efuse_tx_cap = STREAM_CAP(10 + band_offs);
++		phy->efuse_rx_cap = STREAM_CAP(19 + band_offs);
+ 		*nss = min_t(u8, *nss, STREAM_CAP(1 + band_offs));
+-		*path = min_t(u8, *path, STREAM_CAP(10 + band_offs));
+-		*rx_path = min_t(u8, *rx_path, STREAM_CAP(19 + band_offs));
++		*path = min_t(u8, *path, phy->efuse_tx_cap);
++		*rx_path = min_t(u8, *rx_path, phy->efuse_rx_cap);
+ 	}
+ 
+ 	if (dev->wtbl_size_group < 2 || dev->wtbl_size_group > 4)
+@@ -309,6 +311,8 @@
+ 	int ret;
+ 
+ 	mt7996_eeprom_parse_stream(eeprom, band_idx, &path, &rx_path, &nss);
++	phy->eeprom_tx_path = path;
++	phy->eeprom_rx_path = rx_path;
+ 	ret = mt7996_eeprom_parse_efuse_hw_cap(phy, &path, &rx_path, &nss);
+ 	if (ret)
+ 		return ret;
+
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -109,6 +109,10 @@
+ module_param(sr_scene_detect, bool, 0644);
+ MODULE_PARM_DESC(sr_scene_detect, "Enable firmware scene detection algorithm");
+ 
++bool sku_bf_backoff = true;
++module_param(sku_bf_backoff, bool, 0644);
++MODULE_PARM_DESC(sku_bf_backoff, "Enable firmware TxBF path backoff power limits (default: true)");
++
+ #define MT7996_SKU_PATH_CCK_LEN		5
+ #define MT7996_SKU_PATH_OFDM_LEN	5
+ #define MT7996_SKU_PATH_OFDM_BF_LEN	4
+@@ -11175,6 +11179,17 @@
+ 
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_WM_UNI_CMD(TXPOWER), true);
++	if (!ret) {
++		int ctrl_ret;
++
++		ctrl_ret = mt7996_mcu_set_tx_power_ctrl(phy,
++				UNI_TXPOWER_BACKOFF_POWER_LIMIT_CTRL,
++				mt7996_sku_bf_backoff_enabled(phy));
++		if (ctrl_ret)
++			dev_warn_ratelimited(dev->mt76.dev,
++					     "band %u: failed to update BF backoff ctrl: %d\n",
++					     phy->mt76->band_idx, ctrl_ret);
++	}
+ out:
+ 	if (!ret) {
+ 		mphy->txpower_cur = tx_power;
+
+diff --git a/mt7996/main.c b/mt7996/main.c
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -57,7 +57,7 @@
+ 		goto disable_radio;
+ 
+ 	ret = mt7996_mcu_set_tx_power_ctrl(phy, UNI_TXPOWER_BACKOFF_POWER_LIMIT_CTRL,
+-					   phy->sku_path_en);
++					   mt7996_sku_bf_backoff_enabled(phy));
+ 	if (ret)
+ 		goto disable_radio;
+ 
+
+diff --git a/mt7996/init.c b/mt7996/init.c
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -458,14 +458,42 @@
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+ 	struct mt7996_phy *phy;
+ 
++	/* Lock ordering across mt7996 is wiphy->mtx -> dev->mt76.mutex. */
++	mutex_lock(&dev->mt76.mutex);
+ 	memcpy(dev->mt76.alpha2, request->alpha2, sizeof(dev->mt76.alpha2));
+ 	dev->mt76.region = request->dfs_region;
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	mt7996_for_each_phy(dev, phy) {
+ 		if (dev->mt76.region == NL80211_DFS_UNSET)
+ 			mt7996_mcu_rdd_background_enable(phy, NULL);
+ 
++		mutex_lock(&dev->mt76.mutex);
+ 		mt7996_init_txpower(phy);
++		if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state)) {
++			int ret = 0;
++
++			if (phy->mt76->chandef.chan)
++				ret = mt7996_mcu_set_txpower_sku(phy);
++			if (ret)
++				dev_warn(dev->mt76.dev,
++					 "band %u: failed to refresh txpower SKU: %d\n",
++					 phy->mt76->band_idx, ret);
++
++			if (!phy->mt76->chandef.chan || !phy->sku_path_en) {
++				int ctrl_ret;
++
++				ctrl_ret = mt7996_mcu_set_tx_power_ctrl(phy,
++					UNI_TXPOWER_BACKOFF_POWER_LIMIT_CTRL,
++					mt7996_sku_bf_backoff_enabled(phy));
++				if (ctrl_ret)
++					dev_warn(dev->mt76.dev,
++						 "band %u: failed to sync BF backoff ctrl: %d\n",
++						 phy->mt76->band_idx, ctrl_ret);
++			}
++		}
++		mutex_unlock(&dev->mt76.mutex);
++
+ 		phy->mt76->dfs_state = MT_DFS_STATE_UNKNOWN;
+ 		mt7996_dfs_set_radar_required(phy);
+ 		mt7996_dfs_init_radar_detector(phy);
+
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1505,6 +1505,186 @@
+ 	return 0;
+ }
+ 
++static const char *mt7996_region_name(enum nl80211_dfs_regions region)
++{
++	switch (region) {
++	case NL80211_DFS_UNSET:
++		return "ww";
++	case NL80211_DFS_ETSI:
++		return "etsi";
++	case NL80211_DFS_FCC:
++		return "fcc";
++	case NL80211_DFS_JP:
++		return "jp";
++	default:
++		return "unknown";
++	}
++}
++
++static const char *mt7996_chan_width_name(enum nl80211_chan_width width)
++{
++	switch (width) {
++	case NL80211_CHAN_WIDTH_20_NOHT:
++		return "20noht";
++	case NL80211_CHAN_WIDTH_20:
++		return "20";
++	case NL80211_CHAN_WIDTH_40:
++		return "40";
++	case NL80211_CHAN_WIDTH_80:
++		return "80";
++	case NL80211_CHAN_WIDTH_80P80:
++		return "80p80";
++	case NL80211_CHAN_WIDTH_160:
++		return "160";
++	case NL80211_CHAN_WIDTH_320:
++		return "320";
++	case NL80211_CHAN_WIDTH_5:
++		return "5";
++	case NL80211_CHAN_WIDTH_10:
++		return "10";
++	default:
++		return "unknown";
++	}
++}
++
++static void mt7996_limits_update_minmax(const s8 *vals, size_t n,
++					int *min_v, int *max_v, bool *found)
++{
++	size_t i;
++
++	for (i = 0; i < n; i++) {
++		if (vals[i] >= S8_MAX - 1)
++			continue;
++		if (!*found) {
++			*min_v = vals[i];
++			*max_v = vals[i];
++			*found = true;
++		} else {
++			*min_v = min_t(int, *min_v, vals[i]);
++			*max_v = max_t(int, *max_v, vals[i]);
++		}
++	}
++}
++
++/* Read-only in-memory + OF snapshot: zero MCU commands, zero MMIO accesses. */
++static int mt7996_txpower_sku_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = s->private;
++	struct mt76_power_limits *limits;
++	int band;
++
++	limits = kzalloc(sizeof(*limits), GFP_KERNEL);
++	if (!limits)
++		return -ENOMEM;
++
++	mutex_lock(&dev->mt76.mutex);
++	for (band = MT_BAND0; band <= MT_BAND2; band++) {
++		struct mt76_phy *mphy = dev->mt76.phys[band];
++		struct ieee80211_channel *chan;
++		struct mt7996_phy *phy;
++		const char *alpha2;
++		u16 tx_chainmask;
++		int n_chains, path_delta;
++		int txpower_max = 0;
++		int dt_min = 0, dt_max = 0;
++		int dt_mcs0 = 0, dt_mcs11 = 0, dt_eht320_mcs13 = 0;
++		bool found = false;
++
++		if (!mphy || !mphy->priv)
++			continue;
++
++		phy = mphy->priv;
++		chan = mphy->chandef.chan;
++		alpha2 = dev->mt76.alpha2[0] ? dev->mt76.alpha2 : "00";
++		tx_chainmask = mphy->chainmask;
++		n_chains = hweight16(tx_chainmask);
++		path_delta = mt76_tx_power_path_delta(n_chains);
++
++		if (chan) {
++			int target_power = chan->max_power;
++
++			if (phy->txpower != INT_MIN)
++				target_power = min(target_power, phy->txpower);
++			target_power = clamp_t(int, target_power, -127, 127);
++			txpower_max = mt76_get_power_bound(mphy, target_power);
++
++			mt76_get_rate_power_limits(mphy, chan, limits,
++						   txpower_max);
++			mt7996_limits_update_minmax(limits->cck,
++						    ARRAY_SIZE(limits->cck),
++						    &dt_min, &dt_max, &found);
++			mt7996_limits_update_minmax(limits->ofdm,
++						    ARRAY_SIZE(limits->ofdm),
++						    &dt_min, &dt_max, &found);
++			mt7996_limits_update_minmax(&limits->mcs[0][0],
++						    sizeof(limits->mcs),
++						    &dt_min, &dt_max, &found);
++			mt7996_limits_update_minmax(&limits->ru[0][0],
++						    sizeof(limits->ru),
++						    &dt_min, &dt_max, &found);
++			mt7996_limits_update_minmax(&limits->eht[0][0],
++						    sizeof(limits->eht),
++						    &dt_min, &dt_max, &found);
++			if (!found) {
++				dt_min = txpower_max;
++				dt_max = txpower_max;
++			}
++			dt_mcs0 = limits->mcs[0][0];
++			dt_mcs11 = limits->ru[3][11];
++			/* Row 7 is EHT996x4 (BW320) in Connac3 SKU order. */
++			dt_eht320_mcs13 = limits->eht[7][13];
++		}
++
++		seq_printf(s,
++			   "band=%d alpha2=%.2s region=%s channel=%u bw=%s sku_limit_en=%u sku_path_en=%u sku_bf_backoff=%u txpower_sku_pending=%u txpower_cur_half_dbm=%d txpower_max_half_dbm=%d tx_chainmask=0x%x path_delta_half_db=%d dt_min=%d dt_max=%d dt_mcs0=%d dt_mcs11=%d dt_eht320_mcs13=%d\n",
++			   band, alpha2, mt7996_region_name(dev->mt76.region),
++			   chan ? chan->hw_value : 0,
++			   chan ? mt7996_chan_width_name(mphy->chandef.width) : "none",
++			   phy->sku_limit_en, phy->sku_path_en,
++			   READ_ONCE(sku_bf_backoff), phy->txpower_sku_pending,
++			   mphy->txpower_cur, txpower_max, tx_chainmask,
++			   path_delta, dt_min, dt_max, dt_mcs0, dt_mcs11,
++			   dt_eht320_mcs13);
++	}
++	mutex_unlock(&dev->mt76.mutex);
++
++	kfree(limits);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_txpower_sku);
++
++/* Read-only in-memory snapshot of EEPROM/eFuse TX/RX paths and aux RX state. */
++static int mt7996_aux_rx_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = s->private;
++	int band;
++
++	for (band = MT_BAND0; band <= MT_BAND2; band++) {
++		struct mt76_phy *mphy = dev->mt76.phys[band];
++		struct mt7996_phy *phy;
++		u16 tx_chainmask, rx_chainmask;
++
++		if (!mphy || !mphy->priv)
++			continue;
++
++		phy = mphy->priv;
++		tx_chainmask = READ_ONCE(mphy->chainmask);
++		rx_chainmask = mt7996_rx_chainmask(phy);
++
++		seq_printf(s,
++			   "band=%d eeprom_tx_path=%u eeprom_rx_path=%u efuse_tx_cap=%u efuse_rx_cap=%u has_aux_rx=%u max_nss=%u cur_nss=%u tx_chainmask=0x%x rx_chainmask=0x%x aux_rx_active=%u\n",
++			   band, phy->eeprom_tx_path, phy->eeprom_rx_path,
++			   phy->efuse_tx_cap, phy->efuse_rx_cap,
++			   phy->has_aux_rx, hweight16(tx_chainmask),
++			   hweight16(READ_ONCE(mphy->antenna_mask)),
++			   tx_chainmask, rx_chainmask,
++			   rx_chainmask != tx_chainmask);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_aux_rx);
++
+ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -1550,6 +1730,10 @@
+ 				    mt7996_token_info_read);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "plan2_health", dir,
+ 				    mt7996_plan2_health_read);
++	debugfs_create_file("txpower_sku", 0400, dir, dev,
++			    &mt7996_txpower_sku_fops);
++	debugfs_create_file("aux_rx", 0400, dir, dev,
++			    &mt7996_aux_rx_fops);
+ 
+ 	dev->debugfs_dir = dir;
+ 

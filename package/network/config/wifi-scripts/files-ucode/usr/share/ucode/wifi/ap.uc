@@ -189,6 +189,8 @@ function iface_setup(config) {
 	if (type(config.vendor_elements) == 'array')
 		config.vendor_elements = join('', config.vendor_elements);
 
+	config.max_listen_interval ??= config.max_listen_int;
+
 	append_vars(config, [
 		'ctrl_interface', 'ap_isolate', 'max_num_sta', 'ap_max_inactivity', 'airtime_bss_weight',
 		'airtime_bss_limit', 'airtime_sta_weight', 'bss_load_update_period', 'chan_util_avg_period',
@@ -196,9 +198,79 @@ function iface_setup(config) {
 		'utf8_ssid', 'multi_ap', 'multi_ap_vlanid', 'multi_ap_profile', 'tdls_prohibit', 'bridge',
 		'wds_sta', 'wds_bridge', 'snoop_iface', 'vendor_elements', 'nas_identifier', 'radius_acct_interim_interval',
 		'spp_amsdu', 'multicast_to_unicast', 'preamble', 'proxy_arp', 'per_sta_vif', 'mbo',
-		'bss_transition', 'wnm_sleep_mode', 'wnm_sleep_mode_no_keys', 'qos_map_set', 'max_listen_int',
+		'bss_transition', 'wnm_sleep_mode', 'wnm_sleep_mode_no_keys', 'qos_map_set', 'max_listen_interval',
 		'dtim_period', 'wmm_enabled', 'start_disabled', 'na_mcast_to_ucast', 'no_probe_resp_if_max_sta',
 	]);
+
+	if (config.mbo && config.mbo_cell_data_conn_pref != null)
+		append_vars(config, [ 'mbo_cell_data_conn_pref' ]);
+}
+
+const IPV4_ADDR = /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/;
+const NETIF_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/;
+const FILS_DHCP_SCRIPT = '/lib/netifd/dhcp-get-server.sh';
+
+/* FILS HLP requires a non-zero IPv4 address (src/ap/fils_hlp.c:387-388). */
+function valid_ipv4(addr) {
+	if (type(addr) != 'string')
+		return false;
+
+	let m = match(addr, IPV4_ADDR);
+	if (!m)
+		return false;
+
+	let nonzero = false;
+	for (let i = 1; i <= 4; i++) {
+		if (length(m[i]) > 1 && substr(m[i], 0, 1) == '0')
+			return false;
+		let octet = +m[i];
+		if (octet > 255)
+			return false;
+		if (octet > 0)
+			nonzero = true;
+	}
+
+	return nonzero;
+}
+
+function resolve_fils_dhcp(config) {
+	let server = config.fils_dhcp;
+	if (!server)
+		return null;
+	if (server != '*') {
+		if (valid_ipv4(server))
+			return server;
+		warn(`Ignoring invalid fils_dhcp '${server}'\n`);
+		return null;
+	}
+
+	if (global.ubus) {
+		let nets = (type(config.network) == 'array') ? config.network : (config.network ? [ config.network ] : []);
+		for (let net in nets) {
+			let status = global.ubus.call(`network.interface.${net}`, 'status');
+			let candidate = status?.data?.dhcpserver;
+			if (!candidate)
+				continue;
+			if (valid_ipv4(candidate))
+				return candidate;
+			warn(`Ignoring invalid ubus dhcpserver '${candidate}' for interface '${net}'\n`);
+		}
+	}
+
+	if (config.network_bridge && config.network_ifname &&
+	    match(config.network_ifname, NETIF_NAME) && fs.stat(FILS_DHCP_SCRIPT)) {
+		let p = fs.popen(`udhcpc -B -n -q -s ${FILS_DHCP_SCRIPT} -t 1 -i '${config.network_ifname}' 2>/dev/null`, 'r');
+		if (p) {
+			let discovered = trim(p.read('line') ?? '');
+			p.close();
+			if (valid_ipv4(discovered))
+				return discovered;
+			if (length(discovered))
+				warn(`Ignoring invalid discovered fils_dhcp '${discovered}'\n`);
+		}
+	}
+
+	return null;
 }
 
 function iface_authentication_server(config) {
@@ -338,6 +410,7 @@ function iface_auth_type(config, band, eht) {
 			set_default(config, 'fils_realm', config.erp_domain);
 			set_default(config, 'erp_send_reauth_start', 1);
 			set_default(config, 'fils_cache_id', substr(md5(config.fils_realm + '\n'), 0, 4));
+			set_default(config, 'dhcp_server', resolve_fils_dhcp(config));
 		}
 
 		if (!config.eap_server) {
@@ -366,7 +439,7 @@ function iface_auth_type(config, band, eht) {
 		'eapol_version', 'dynamic_vlan', 'radius_request_cui', 'eap_reauth_period',
 		'radius_das_client', 'radius_das_port', 'owe_groups', 'owe_ptk_workaround', 'own_ip_addr', 'dynamic_own_ip_addr',
 		'wpa_disable_eapol_key_retries', 'auth_algs', 'wpa', 'wpa_pairwise',
-		'erp_domain', 'fils_realm', 'erp_send_reauth_start', 'fils_cache_id'
+		'erp_domain', 'fils_realm', 'erp_send_reauth_start', 'fils_cache_id', 'dhcp_server'
 	]);
 
 	if (config.dpp && config.auth_type != 'dpp')
@@ -683,8 +756,9 @@ function iface_roaming(config) {
 			for (let val in config[name])
 				append(name, join(' ', split(val, ',', 3)));
 
+		config.ft_r0_key_lifetime ??= config.r0_key_lifetime;
 		append_vars(config, [
-			'r1_key_holder', 'r0_key_lifetime', 'pmk_r1_push'
+			'r1_key_holder', 'ft_r0_key_lifetime', 'pmk_r1_push'
 		]);
 	}
 

@@ -1,20 +1,47 @@
 #!/bin/sh
-# Tune usteer SNR thresholds and enable single-AP local_mode default on XR1710G.
+# Tune usteer SNR thresholds, single-AP local_mode, and gentle BTM/FT-SAE synergy on XR1710G.
 
 # shellcheck disable=SC1090,SC1091
 . "${IPKG_INSTROOT:-}/lib/functions.sh"
 
-[ -e "${IPKG_INSTROOT:-}/etc/config/usteer" ] || exit 0
+[ -s "${IPKG_INSTROOT:-}/etc/config/usteer" ] || exit 0
 
+XR1710G_USTEER_TARGET_REV=2
 changed=0
+
+get_usteer_rev() {
+	_usteer_rev=0
+	_gur_val="$(uci -q get usteer.@usteer[0]._xr1710g_usteer_rev)"
+	case "$_gur_val" in
+	''|*[!0-9]*)
+		_gur_val="0"
+		;;
+	*)
+		# Strip leading zeros to avoid octal interpretation in POSIX ash arithmetic.
+		while [ "${_gur_val#0}" != "$_gur_val" ] && [ "$_gur_val" != "0" ]; do
+			_gur_val="${_gur_val#0}"
+		done
+		;;
+	esac
+	_usteer_rev="$_gur_val"
+	if [ "$_usteer_rev" -eq 0 ] && [ "$(uci -q get usteer.@usteer[0]._xr1710g_local_mode_init)" = "1" ]; then
+		_usteer_rev=1
+	fi
+}
 
 uci_set_default() {
 	_usd_opt="$1"
-	_usd_stock="$2"
-	_usd_val="$3"
+	_usd_val="$2"
+	shift 2
 
-	_usd_cur=$(uci -q get "usteer.@usteer[0].$_usd_opt")
-	[ -z "$_usd_cur" ] || [ "$_usd_cur" = "$_usd_stock" ] || return 0
+	_usd_cur="$(uci -q get "usteer.@usteer[0].$_usd_opt")"
+	[ "$_usd_cur" = "$_usd_val" ] && return 0
+	_usd_match=0
+	[ -z "$_usd_cur" ] && _usd_match=1
+	for _usd_old in "$@"; do
+		[ "$_usd_cur" = "$_usd_old" ] && _usd_match=1
+	done
+	[ "$_usd_match" -eq 1 ] || return 0
 
 	uci -q set "usteer.@usteer[0].$_usd_opt=$_usd_val"
 	changed=1
@@ -22,19 +49,41 @@ uci_set_default() {
 
 case "$(board_name)" in
 gemtek,xr1710g-ubi)
-	uci_set_default band_steering_min_snr -60 -70
-	uci_set_default roam_scan_snr 0 -75
-	uci_set_default roam_trigger_snr 0 -78
-	uci_set_default signal_diff_threshold 0 8
-	uci_set_default roam_kick_delay 10000 15000
-	uci_set_default band_steering_signal_threshold 5 5
-	uci_set_default min_snr 0 0
-	if [ -z "$(uci -q get usteer.@usteer[0]._xr1710g_local_mode_init)" ]; then
-		_lm_cur=$(uci -q get usteer.@usteer[0].local_mode)
-		if [ -z "$_lm_cur" ] || [ "$_lm_cur" = "0" ]; then
-			uci -q set usteer.@usteer[0].local_mode='1'
+	uci -q get usteer.@usteer[0] >/dev/null || exit 0
+	get_usteer_rev
+	[ "$_usteer_rev" -ge "$XR1710G_USTEER_TARGET_REV" ] && exit 0
+
+	if [ "$_usteer_rev" -eq 0 ]; then
+		uci_set_default band_steering_min_snr -70 -60
+		uci_set_default roam_scan_snr -75 0
+		uci_set_default roam_trigger_snr -78 0
+		uci_set_default signal_diff_threshold 8 0
+		uci_set_default roam_kick_delay 20000 10000
+		# band_steering_signal_threshold omitted: compiled default is 5 (main.c:106) and not exposed in ubus.c __config_items.
+		uci_set_default min_snr 0 0
+		if [ -z "$(uci -q get usteer.@usteer[0]._xr1710g_local_mode_init)" ]; then
+			_lm_cur="$(uci -q get usteer.@usteer[0].local_mode)"
+			if [ -z "$_lm_cur" ] || [ "$_lm_cur" = "0" ]; then
+				uci -q set usteer.@usteer[0].local_mode='1'
+			fi
+			uci -q set usteer.@usteer[0]._xr1710g_local_mode_init='1'
+			changed=1
 		fi
-		uci -q set usteer.@usteer[0]._xr1710g_local_mode_init='1'
+	fi
+
+	# Rev-2 (WF-03): gentle passive BTM + FT-SAE synergy (verified against usteer ubus.c/main.c).
+	# Keep local_mode='1' and min_snr='0' (never hard-kick single-AP clients for weak signal).
+	if [ "$_usteer_rev" -lt 2 ]; then
+		if [ "$_usteer_rev" -eq 1 ]; then
+			uci_set_default roam_kick_delay 20000 15000
+		fi
+		# aggressiveness=1: passive BTM request (no disassoc_imminent / no forced kick_time).
+		uci_set_default aggressiveness 1 3
+		# Pause roam scanning for 60s after roam_scan_tries instead of jumping to SCAN_DONE.
+		uci_set_default roam_scan_timeout 60000 0
+		uci_set_default assoc_steering 0 0
+		uci_set_default load_kick_enabled 0 0
+		uci -q set "usteer.@usteer[0]._xr1710g_usteer_rev=$XR1710G_USTEER_TARGET_REV"
 		changed=1
 	fi
 	;;

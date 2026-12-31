@@ -153,6 +153,12 @@
 			"type": "boolean",
 			"default": true
 		},
+		"eht_default_pe_duration": {
+			"description": "Duration of PE field in an EHT TB PPDU: 0 = same as he_default_pe_duration (default), 1 = 20 us (IEEE 802.11be EHT Operation BIT(2))",
+			"type": "number",
+			"enum": [ 0, 1 ],
+			"default": 0
+		},
 		"eht_mu_beamformer": {
 			"description": "EHT multiple user beamformer support",
 			"type": "boolean",
@@ -193,11 +199,19 @@
 			"type": "boolean",
 			"default": true
 		},
+		"he_bss_color_partial": {
+			"description": "BSS color AID equation partial bit",
+			"type": "boolean"
+		},
 		"he_default_pe_duration": {
-			"description": "The duration of PE field in an HE PPDU in us",
+			"description": "Default PE field duration in an HE PPDU in 4 us steps (0=0us, 1=4us, 2=8us, 3=12us, 4=16us). Legacy microsecond values 8/12/16 are accepted and mapped to 2/3/4.",
 			"type": "number",
-			"default": 4,
-			"enum": [ 4, 8, 12, 16 ]
+			"default": 1,
+			"enum": [ 0, 1, 2, 3, 4, 8, 12, 16 ]
+		},
+		"he_er_su_disable": {
+			"description": "Disable 242-tone HE ER SU PPDU reception by the AP (0 = enable, 1 = disable)",
+			"type": "boolean"
 		},
 		"he_mu_beamformer": {
 			"description": "HE multiple user beamformer support",
@@ -301,12 +315,16 @@
 			"default": 0
 		},
 		"he_oper_centr_freq_seg0_idx": {
-			"description": "",
-			"type": "string"
+			"description": "HE operation center frequency segment 0 channel index",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 255
 		},
 		"he_oper_chwidth": {
-			"description": "",
-			"type": "string"
+			"description": "HE operation channel width enum (0=20/40MHz, 1=80MHz, 2=160MHz, 3=80+80MHz, 9=320MHz)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 9
 		},
 		"he_6ghz_reg_pwr_type": {
 			"description": "This config is to set the 6 GHz Access Point type.",
@@ -316,13 +334,17 @@
 			"default": 0
 		},
 		"he_rts_threshold": {
-			"description": "Duration of STA transmission",
+			"description": "HE TXOP duration-based RTS threshold in units of 32 us (0 = keep previous in Beacon/ProbeResp, 1023 = disabled)",
 			"type": "number",
-			"default": 1023
+			"default": 1023,
+			"minimum": 0,
+			"maximum": 1023
 		},
 		"he_spr_non_srg_obss_pd_max_offset": {
-			"description": "",
-			"type": "number"
+			"description": "Non-SRG OBSS PD Max Offset (dB)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 20
 		},
 		"he_spr_psr_enabled": {
 			"description": "",
@@ -330,9 +352,11 @@
 			"default": false
 		},
 		"he_spr_sr_control": {
-			"description": "",
+			"description": "HE Spatial Reuse Control field bitmask (B0=PSR Disallowed, B1=Non-SRG OBSS PD SR Disallowed, B2=Non-SRG Offset Present, B3=SRG Info Present, B4=HESIGA SR Val15 Allowed)",
 			"type": "number",
-			"default": 3
+			"default": 3,
+			"minimum": 0,
+			"maximum": 31
 		},
 		"he_spr_srg_bss_colors": {
 			"description": "BSS colors (0-63) of the Spatial Reuse Group",
@@ -342,12 +366,16 @@
 			}
 		},
 		"he_spr_srg_obss_pd_max_offset": {
-			"description": "SRG OBSS PD Max Offset",
-			"type": "number"
+			"description": "SRG OBSS PD Max Offset (dB)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 20
 		},
 		"he_spr_srg_obss_pd_min_offset": {
-			"description": "SRG OBSS PD Min Offset",
-			"type": "number"
+			"description": "SRG OBSS PD Min Offset (dB)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 20
 		},
 		"he_spr_srg_partial_bssid": {
 			"description": "Partial BSSID values (0-63) of the Spatial Reuse Group",
@@ -593,6 +621,12 @@
 			"description": "Name of the phy, as described in board.json",
 			"type": "string"
 		},
+		"punct_acs_threshold": {
+			"description": "Preamble puncturing threshold in ACS (0-100 percent of ideal channel average interference factor; 0 disables ACS puncturing)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 100
+		},
 		"punct_bitmap": {
 			"description": "EHT disabled subchannel bitmap: bit n punctures the nth 20 MHz subchannel from the lowest frequency",
 			"type": "number",
@@ -612,10 +646,6 @@
 			"description": "Sets the minimum client capability level mode that connecting clients must support to be allowed to connect",
 			"type": "string",
 			"enum": [ "n", "ac", "ax" ]
-		},
-		"rnr_beacon": {
-			"description": "",
-			"type": "string"
 		},
 		"rsn_preauth": {
 			"description": "Enable IEEE 802.11i/RSN/WPA2 pre-authentication",

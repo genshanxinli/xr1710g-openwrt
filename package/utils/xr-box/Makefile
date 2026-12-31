@@ -41,7 +41,7 @@ endef
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
+	$(CP) ./src/Cargo.toml ./src/Cargo.lock ./src/crates $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile
@@ -70,6 +70,7 @@ define Package/xr-box/install
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-plugin
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-profile
 	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-pmu
+	$(LN) ../bin/xr-box $(1)/usr/sbin/xr-wifi-rf
 
 	# Thin hotplug dispatchers delegating to xr-hotplug (Stage U2 cutover)
 	$(INSTALL_BIN) ./files/etc/hotplug.d/firewall/54-xr-hotplug $(1)/etc/hotplug.d/firewall/54-xr-hotplug

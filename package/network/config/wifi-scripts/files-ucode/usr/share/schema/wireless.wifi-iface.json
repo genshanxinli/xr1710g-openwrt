@@ -432,7 +432,7 @@
 			"type": "boolean"
 		},
 		"fils_dhcp": {
-			"description": "DHCP server for FILS HLP. Set to '*' for automatic lookup.",
+			"description": "DHCPv4 server IP address for FILS HLP (mapped to hostapd dhcp_server). Set to '*' for automatic lookup from network interface status.",
 			"type": "string"
 		},
 		"ft_iface": {
@@ -447,6 +447,10 @@
 		"ft_psk_generate_local": {
 			"description": "Whether to generate FT response locally for PSK networks. This avoids use of PMK-R1 push/pull from other APs with FT-PSK networks as the required information (PSK and other session data) is already locally available.",
 			"type": "boolean"
+		},
+		"ft_r0_key_lifetime": {
+			"description": "Default lifetime of the PMK-R0 in seconds (maps to hostapd ft_r0_key_lifetime; takes precedence over legacy r0_key_lifetime)",
+			"type": "number"
 		},
 		"ftm_responder": {
 			"description": "Publish fine timing measurement (FTM) responder functionality",
@@ -693,6 +697,12 @@
 		"mbo": {
 			"description": "Multiband Operation. On a BSS with WPA2 or later, sets ieee80211w to 1 (optional) if it is 0 or not set, because hostapd requires PMF for MBO with WPA2",
 			"type": "boolean"
+		},
+		"mbo_cell_data_conn_pref": {
+			"description": "MBO cellular data connection preference (0 = excluded, 1 = prefer not to use cellular, 255 = prefer cellular)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 255
 		},
 		"mcast_rate": {
 			"description": "Allowed multicast rate",
@@ -989,7 +999,7 @@
 			"default": "0,0,2,16,1,1,255,255,18,22,24,38,40,40,44,46,48,56"
 		},
 		"r0_key_lifetime": {
-			"description": "Default lifetime of the PMK-R0 in seconds",
+			"description": "Legacy name for ft_r0_key_lifetime (PMK-R0 lifetime in seconds; emitted as hostapd ft_r0_key_lifetime)",
 			"type": "number"
 		},
 		"r0kh": {

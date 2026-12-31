@@ -1,0 +1,457 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 07:50:00 +0000
+Subject: [PATCH] wifi: mt76: mt7996: SR control-plane synergy and sr_status debugfs
+
+Add Spatial Reuse control-plane synergy between firmware scene detection
+(sr_scene_detect) and explicit hostapd OBSS-PD configuration, plus a
+strictly read-only (0400) zero-MMIO sr_status debugfs node:
+
+1. sr_manual_override bool module parameter (0644, default true): when
+   hostapd supplies explicit OBSS-PD/SRG/SIGA control bits
+   (NON_SRG_OFFSET_PRESENT, SRG_INFORMATION_PRESENT, or
+   HESIGA_SR_VAL15_ALLOWED) with he_obss_pd->enable set, disable
+   UNI_CMD_SR_ENABLE_SD first so firmware scene detection cannot clobber
+   manual OBSS-PD thresholds. Stock OpenWrt sets he_spr_sr_control=3
+   (PSR_DISALLOWED | NON_SRG_OBSS_PD_SR_DISALLOWED) on default HE/EHT
+   APs, so NON_SRG_OBSS_PD_SR_DISALLOWED is intentionally excluded to
+   keep firmware scene detection active (sd=1, manual=0) by default.
+   Setting sr_manual_override=false restores stock upstream behavior
+   (Fail-Open). Read both params once via READ_ONCE() per call and
+   expose mt7996_sr_scene_detect_enabled() and
+   mt7996_sr_manual_override_enabled() helpers to debugfs.c.
+2. Clamp non_srg_max_offset and max_offset to max_th - non_srg_max_th
+   (20 dB) in mt7996_mcu_set_obss_spr_pd() for defense-in-depth against
+   u8 underflow from non-nl80211 callers, keeping PD thresholds inside
+   [-82, -62] dBm while preserving req.pd_th_srg = 0 when SRG is absent.
+3. Clean manual->SD and manual->disable teardown + unified failure
+   rollback: when leaving manual_active, explicitly send
+   UNI_CMD_SR_ENABLE_TX(false), UNI_CMD_SR_ENABLE_DPD(true), and (when
+   !he_obss_pd->enable) UNI_CMD_SR_ENABLE(false) via
+   mt7996_mcu_disable_obss_spr_manual(), adding zero extra commands on
+   the stock !manual_active path. Track sd_disabled, sr_enabled_sent,
+   tx_enabled, and dpd_disabled so ENABLE/TX/PD/SIGA/BITMAP failures
+   all share err_rollback: (reverting TX(false), DPD(true),
+   ENABLE(false) when !was_manual, and restoring ENABLE_SD(true) if
+   !rb_ret && sd_disabled), setting manual_active = was_manual ||
+   !!rb_ret and valid = false. ENABLE_SD and leave_manual failures
+   invalidate valid = false cleanly via err_invalidate. Log errors in
+   mt7996_link_info_changed() via dev_warn_ratelimited().
+4. Invalidate phy->sr_state via memset() under dev->mt76.mutex in
+   mt7996_stop_phy(), mt7996_stop(), and mt7996_mac_full_reset() (before
+   the restart loop, covering both success and failure) so sr_status
+   never reports stale valid=1 state across stop or reset.
+5. Register read-only (0400) /sys/kernel/debug/ieee80211/phy0/mt76/sr_status
+   reporting module flags and all active bands (MT_BAND0..MT_BAND2) from
+   cached driver state under dev->mt76.mutex (zero MMIO, zero MCU).
+   Output matches xr-box wifi_rf::parse_sr_status().
+
+Origin: local, xr1710g silicon-ceiling (WF-09)
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -743,6 +743,16 @@
+ 	bool fw_offchannel;
+ 	bool sku_limit_en;
+ 	bool sku_path_en;
++
++	struct {
++		bool valid;
++		bool enabled;
++		bool sd_enabled;
++		bool manual_active;
++		u8 sr_ctrl;
++		s8 obss_pd_non_srg;
++		s8 obss_pd_srg;
++	} sr_state;
+ };
+ 
+ struct mt7996_dev {
+@@ -1252,6 +1262,8 @@
+ int mt7996_mcu_beacon_inband_discov(struct mt7996_dev *dev,
+ 				    struct ieee80211_bss_conf *link_conf,
+ 				    struct mt7996_vif_link *link);
++bool mt7996_sr_scene_detect_enabled(void);
++bool mt7996_sr_manual_override_enabled(void);
+ int mt7996_mcu_add_obss_spr(struct mt7996_phy *phy,
+ 			    struct mt7996_vif_link *link,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd);
+
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -109,6 +109,11 @@
+ module_param(sr_scene_detect, bool, 0644);
+ MODULE_PARM_DESC(sr_scene_detect, "Enable firmware scene detection algorithm");
+ 
++static bool sr_manual_override = true;
++module_param(sr_manual_override, bool, 0644);
++MODULE_PARM_DESC(sr_manual_override,
++		 "Allow explicit hostapd OBSS-PD SR config to override firmware scene detection");
++
+ bool sku_bf_backoff = true;
+ module_param(sku_bf_backoff, bool, 0644);
+ MODULE_PARM_DESC(sku_bf_backoff, "Enable firmware TxBF path backoff power limits (default: true)");
+@@ -10315,12 +10320,46 @@
+ 				 &req, sizeof(req), true);
+ }
+ 
++bool mt7996_sr_scene_detect_enabled(void)
++{
++	return READ_ONCE(sr_scene_detect);
++}
++
++bool mt7996_sr_manual_override_enabled(void)
++{
++	return READ_ONCE(sr_manual_override);
++}
++
++static int mt7996_mcu_disable_obss_spr_manual(struct mt7996_phy *phy,
++					      bool disable_sr)
++{
++	int ret, err = 0;
++
++	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_TX, false);
++	if (ret)
++		err = ret;
++
++	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_DPD, true);
++	if (ret && !err)
++		err = ret;
++
++	if (disable_sr) {
++		ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE, false);
++		if (ret && !err)
++			err = ret;
++	}
++
++	return err;
++}
++
+ static int
+ mt7996_mcu_set_obss_spr_pd(struct mt7996_phy *phy,
+-			   struct ieee80211_he_obss_pd *he_obss_pd)
++			   struct ieee80211_he_obss_pd *he_obss_pd,
++			   s8 *pd_non_srg, s8 *pd_srg, bool *dpd_disabled)
+ {
+ 	struct mt7996_dev *dev = phy->dev;
+ 	u8 max_th = 82, non_srg_max_th = 62;
++	u8 max_offs = max_th - non_srg_max_th;
+ 	struct {
+ 		u8 band_idx;
+ 		u8 __rsv[3];
+@@ -10349,24 +10388,37 @@
+ 	};
+ 	int ret;
+ 
+-	/* disable firmware dynamical PD asjustment */
++	/* disable firmware dynamical PD adjustment */
+ 	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_DPD, false);
+ 	if (ret)
+ 		return ret;
++	if (dpd_disabled)
++		*dpd_disabled = true;
+ 
+ 	if (he_obss_pd->sr_ctrl &
+ 	    IEEE80211_HE_SPR_NON_SRG_OBSS_PD_SR_DISALLOWED)
+ 		req.pd_th_non_srg = max_th;
+ 	else if (he_obss_pd->sr_ctrl & IEEE80211_HE_SPR_NON_SRG_OFFSET_PRESENT)
+-		req.pd_th_non_srg  = max_th - he_obss_pd->non_srg_max_offset;
++		req.pd_th_non_srg = max_th - min_t(u8, he_obss_pd->non_srg_max_offset,
++						   max_offs);
+ 	else
+-		req.pd_th_non_srg  = non_srg_max_th;
++		req.pd_th_non_srg = non_srg_max_th;
+ 
+ 	if (he_obss_pd->sr_ctrl & IEEE80211_HE_SPR_SRG_INFORMATION_PRESENT)
+-		req.pd_th_srg = max_th - he_obss_pd->max_offset;
++		req.pd_th_srg = max_th - min_t(u8, he_obss_pd->max_offset,
++					       max_offs);
+ 
+-	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(SR),
+-				 &req, sizeof(req), true);
++	ret = mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(SR),
++				&req, sizeof(req), true);
++	if (ret)
++		return ret;
++
++	if (pd_non_srg)
++		*pd_non_srg = -(s8)req.pd_th_non_srg;
++	if (pd_srg)
++		*pd_srg = -(s8)(req.pd_th_srg ? req.pd_th_srg : max_th);
++
++	return 0;
+ }
+ 
+ static int
+@@ -10453,43 +10505,128 @@
+ 			    struct mt7996_vif_link *link,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd)
+ {
++	bool sd_param = READ_ONCE(sr_scene_detect);
++	bool override_param = READ_ONCE(sr_manual_override);
++	/* Stock OpenWrt sets he_spr_sr_control=3 (PSR_DISALLOWED |
++	 * NON_SRG_OBSS_PD_SR_DISALLOWED) on default HE/EHT APs; only explicit
++	 * offset/SRG/SIGA bits should override firmware scene detection.
++	 */
++	bool has_manual_cfg = he_obss_pd->enable &&
++		(he_obss_pd->sr_ctrl &
++		 (IEEE80211_HE_SPR_NON_SRG_OFFSET_PRESENT |
++		  IEEE80211_HE_SPR_SRG_INFORMATION_PRESENT |
++		  IEEE80211_HE_SPR_HESIGA_SR_VAL15_ALLOWED));
++	bool use_sd = sd_param && !(override_param && has_manual_cfg);
++	bool was_manual = phy->sr_state.manual_active;
++	bool leave_manual = was_manual && (use_sd || !he_obss_pd->enable);
++	bool sd_disabled = false, sr_enabled_sent = false;
++	bool tx_enabled = false, dpd_disabled = false;
++	s8 pd_non_srg = -82, pd_srg = -82;
+ 	int ret;
+ 
+-	/* enable firmware scene detection algorithms */
+-	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_SD,
+-					 sr_scene_detect);
++	lockdep_assert_held(&phy->dev->mt76.mutex);
++
++	/* disable firmware scene detection when explicit manual SR is active */
++	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_SD, use_sd);
+ 	if (ret)
+-		return ret;
++		goto err_invalidate;
++	sd_disabled = !use_sd && sd_param && !was_manual;
++
++	/* tear down latched manual TX/DPD/ENABLE flags before SD or disable */
++	if (leave_manual) {
++		ret = mt7996_mcu_disable_obss_spr_manual(phy,
++							 !he_obss_pd->enable);
++		if (ret)
++			goto err_invalidate;
++		phy->sr_state.manual_active = false;
++		if (!he_obss_pd->enable)
++			goto out_update;
++	}
+ 
+ 	/* firmware dynamically adjusts PD threshold so skip manual control */
+-	if (sr_scene_detect && !he_obss_pd->enable)
+-		return 0;
++	if (use_sd && !he_obss_pd->enable)
++		goto out_update;
+ 
+ 	/* enable spatial reuse */
+ 	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE,
+ 					 he_obss_pd->enable);
+ 	if (ret)
+-		return ret;
++		goto err_rollback;
++	sr_enabled_sent = !use_sd && he_obss_pd->enable;
+ 
+-	if (sr_scene_detect || !he_obss_pd->enable)
+-		return 0;
++	if (use_sd || !he_obss_pd->enable)
++		goto out_update;
+ 
+ 	ret = mt7996_mcu_enable_obss_spr(phy, UNI_CMD_SR_ENABLE_TX, true);
+ 	if (ret)
+-		return ret;
++		goto err_rollback;
++	tx_enabled = true;
+ 
+ 	/* set SRG/non-SRG OBSS PD threshold */
+-	ret = mt7996_mcu_set_obss_spr_pd(phy, he_obss_pd);
++	ret = mt7996_mcu_set_obss_spr_pd(phy, he_obss_pd, &pd_non_srg,
++					 &pd_srg, &dpd_disabled);
+ 	if (ret)
+-		return ret;
++		goto err_rollback;
+ 
+ 	/* Set SR prohibit */
+ 	ret = mt7996_mcu_set_obss_spr_siga(phy, link, he_obss_pd);
+ 	if (ret)
+-		return ret;
++		goto err_rollback;
+ 
+ 	/* set SRG BSS color/BSSID bitmap */
+-	return mt7996_mcu_set_obss_spr_bitmap(phy, he_obss_pd);
++	ret = mt7996_mcu_set_obss_spr_bitmap(phy, he_obss_pd);
++	if (ret)
++		goto err_rollback;
++
++out_update:
++	phy->sr_state.valid = true;
++	phy->sr_state.enabled = he_obss_pd->enable;
++	phy->sr_state.sd_enabled = use_sd;
++	phy->sr_state.manual_active = !use_sd && he_obss_pd->enable;
++	phy->sr_state.sr_ctrl = he_obss_pd->sr_ctrl;
++	phy->sr_state.obss_pd_non_srg = pd_non_srg;
++	phy->sr_state.obss_pd_srg = pd_srg;
++
++	return 0;
++
++err_rollback:
++	if (tx_enabled || dpd_disabled || (sr_enabled_sent && !was_manual) ||
++	    sd_disabled) {
++		int rb_ret = 0;
++
++		if (tx_enabled) {
++			int tmp = mt7996_mcu_enable_obss_spr(phy,
++							     UNI_CMD_SR_ENABLE_TX,
++							     false);
++			if (tmp)
++				rb_ret = tmp;
++		}
++		if (dpd_disabled) {
++			int tmp = mt7996_mcu_enable_obss_spr(phy,
++							     UNI_CMD_SR_ENABLE_DPD,
++							     true);
++			if (tmp && !rb_ret)
++				rb_ret = tmp;
++		}
++		if (sr_enabled_sent && !was_manual) {
++			int tmp = mt7996_mcu_enable_obss_spr(phy,
++							     UNI_CMD_SR_ENABLE,
++							     false);
++			if (tmp && !rb_ret)
++				rb_ret = tmp;
++		}
++		if (!rb_ret && sd_disabled) {
++			int tmp = mt7996_mcu_enable_obss_spr(phy,
++							     UNI_CMD_SR_ENABLE_SD,
++							     true);
++			if (tmp)
++				rb_ret = tmp;
++		}
++		phy->sr_state.manual_active = was_manual || !!rb_ret;
++	}
++err_invalidate:
++	phy->sr_state.valid = false;
++	return ret;
+ }
+ 
+ int mt7996_mcu_update_bss_color(struct mt7996_dev *dev,
+
+diff --git a/mt7996/main.c b/mt7996/main.c
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -116,12 +116,20 @@
+ 	mt7996_mcu_set_radio_en(phy, false);
+ 
+ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
++	memset(&phy->sr_state, 0, sizeof(phy->sr_state));
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static void mt7996_stop(struct ieee80211_hw *hw, bool suspend)
+ {
++	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	struct mt7996_phy *phy;
++
++	mutex_lock(&dev->mt76.mutex);
++	mt7996_for_each_phy(dev, phy)
++		memset(&phy->sr_state, 0, sizeof(phy->sr_state));
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static inline int get_free_idx(u64 mask, u8 start, u8 end)
+@@ -1608,8 +1616,14 @@
+ 	if (changed & (BSS_CHANGED_QOS | BSS_CHANGED_BEACON_ENABLED))
+ 		mt7996_mcu_set_tx(dev, vif, info);
+ 
+-	if (changed & BSS_CHANGED_HE_OBSS_PD)
+-		mt7996_mcu_add_obss_spr(phy, link, &info->he_obss_pd);
++	if (changed & BSS_CHANGED_HE_OBSS_PD) {
++		int ret = mt7996_mcu_add_obss_spr(phy, link,
++						  &info->he_obss_pd);
++		if (ret)
++			dev_warn_ratelimited(dev->mt76.dev,
++					     "band %d: failed to update OBSS SR: %d\n",
++					     phy->mt76->band_idx, ret);
++	}
+ 
+ 	if (changed & BSS_CHANGED_HE_BSS_COLOR) {
+ 		if ((vif->type == NL80211_IFTYPE_AP &&
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3117,6 +3117,8 @@
+ 	wiphy_unlock(hw->wiphy);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt7996_for_each_phy(dev, phy)
++		memset(&phy->sr_state, 0, sizeof(phy->sr_state));
+ 	mt76_put_kept_links(&dev->mt76);
+ 	for (i = 0; i < MT7996_FULL_RESET_MAX_ATTEMPTS; i++) {
+ 		int ret;
+
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1685,6 +1685,57 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7996_aux_rx);
+ 
++/* Read-only in-memory snapshot of Spatial Reuse state: zero MMIO, zero MCU. */
++static int mt7996_sr_status_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = s->private;
++	bool sd_param = mt7996_sr_scene_detect_enabled();
++	bool override_param = mt7996_sr_manual_override_enabled();
++	int band;
++
++	seq_printf(s, "sr_scene_detect=%u\nsr_manual_override=%u\n",
++		   sd_param, override_param);
++
++	mutex_lock(&dev->mt76.mutex);
++	for (band = MT_BAND0; band <= MT_BAND2; band++) {
++		struct mt76_phy *mphy = dev->mt76.phys[band];
++		struct mt7996_phy *phy;
++		bool valid, enabled, sd_en, manual;
++		s8 obss_pd, obss_pd_srg;
++		u8 sr_ctrl;
++
++		if (!mphy || !mphy->priv)
++			continue;
++
++		phy = mphy->priv;
++		valid = phy->sr_state.valid;
++		if (valid) {
++			enabled = phy->sr_state.enabled;
++			sd_en = phy->sr_state.sd_enabled;
++			manual = phy->sr_state.manual_active;
++			obss_pd = phy->sr_state.obss_pd_non_srg;
++			obss_pd_srg = phy->sr_state.obss_pd_srg;
++			sr_ctrl = phy->sr_state.sr_ctrl;
++		} else {
++			enabled = false;
++			sd_en = sd_param;
++			manual = phy->sr_state.manual_active;
++			obss_pd = -82;
++			obss_pd_srg = -82;
++			sr_ctrl = 0;
++		}
++
++		seq_printf(s,
++			   "band=%d valid=%u enabled=%u sd=%u manual=%u obss_pd=%d obss_pd_srg=%d sr_ctrl=0x%02x\n",
++			   band, valid, enabled, sd_en, manual,
++			   obss_pd, obss_pd_srg, sr_ctrl);
++	}
++	mutex_unlock(&dev->mt76.mutex);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_sr_status);
++
+ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -1734,6 +1785,8 @@
+ 			    &mt7996_txpower_sku_fops);
+ 	debugfs_create_file("aux_rx", 0400, dir, dev,
+ 			    &mt7996_aux_rx_fops);
++	debugfs_create_file("sr_status", 0400, dir, dev,
++			    &mt7996_sr_status_fops);
+ 
+ 	dev->debugfs_dir = dir;
+ 
